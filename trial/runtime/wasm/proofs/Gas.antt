@@ -1,0 +1,61 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `gas.rt`: the cost that each instruction gets.
+from RattleGenerated.Prelude use ThisTarget
+mod Gas {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Some, cond, eqb, length, refl, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, length-set, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Gas use AllPricedTo, PricedTo, bare, control, due, locals_price, owed
+from Rattle.wasm.types use module-Func, module-Ins
+from Rattle.wasm.crate.proofs.Prices use all_next, bare_set, owed_next, priced_next
+
+pub gas-price-loop-i-preserved : needs.gas-price-loop-i-preserved-goal
+gas-price-loop-i-preserved known =
+    let code = known.loop-i.code in
+    let i = known.loop-i.i in
+    let locals = known.args.locals in
+    let x = known.element-value-2.value in
+    let y : module-Ins = record { op = x.op; a = x.a; b = x.b; x = x.x; v = x.v;
+        cost = known.after-if-i-eq0.first + known.if-pays.value } in
+    let inv = known.loop-i.invariant in
+    let new : known.borrow-deref_mut.new ≡ set code i y = grind_qf in
+    let at : get_elem? code i ≡ Some x = grind_qf in
+    let bares = bare_set code i x y at refl in
+    let op : known.element-value.value.op ≡ x.op = grind_qf (at) in
+    let pays : known.is_control-pays.result ≡ control x.op = known.is_control-pays.ensures.value ∙ ap control op in
+    let next : known.i.result ≡ suc i = grind_qf in
+    let owing = owed_next code i x at in
+    let first : known.after-if-i-eq0.first ≡ locals_price (eqb i 0) locals = grind_qf in
+    let own : known.if-pays.value ≡ cond (control x.op) (owed (map bare code) i + 1610) 0 = grind_qf (pays, inv) in
+    let cost : y.cost ≡ due (map bare code) locals i x.op = grind_qf (first, own) in
+    let priced = priced_next code i locals x y at refl inv.6 cost in
+    let size : length known.borrow-deref_mut.new ≡ length code = ap length new ∙ length-set code i y in
+    let left : known.if-pays-2.value ≡ cond (control x.op) 0 (owed (map bare code) i + 115) = grind_qf (pays, inv) in
+    (grind_qf (size), grind_qf (size, inv), grind_qf (inv),
+     ap (map bare) new ∙ bares ∙ inv.3,
+     left ∙ sym owing ∙ ap (λ c. owed c (suc i)) (sym bares) ∙ ap (λ c. owed (map bare c) (suc i)) (sym new)
+        ∙ ap (owed (map bare known.borrow-deref_mut.new)) (sym next),
+     grind_qf (inv, next),
+     subst (λ n. PricedTo n known.borrow-deref_mut.new locals) (sym known.i.is)
+        (subst (λ c. PricedTo (i + 1) c locals) (sym new) priced))
+
+pub gas-price_all-loop-k-preserved : needs.gas-price_all-loop-k-preserved-goal
+gas-price_all-loop-k-preserved known =
+    let funcs = known.loop-k.funcs in
+    let k = known.loop-k.k in
+    let g = known.element-value-2.value in
+    let f : module-Func = record { ty = g.ty; locals = g.locals; code = known.borrow-price.new; targets = g.targets } in
+    let new : known.borrow-deref_mut.new ≡ set funcs k f = grind_qf in
+    let same : known.element-value.value.locals ≡ g.locals = grind_qf in
+    let this = known.price.ensures.priced known.in_ok-price.is in
+    let size : length known.borrow-deref_mut.new ≡ length funcs = ap length new ∙ length-set funcs k f in
+    let done = all_next funcs k f known.loop-k.invariant.1
+        (subst (λ n. PricedTo (length known.borrow-price.new) known.borrow-price.new n) same this) in
+    (grind_qf (size),
+     subst (λ n. AllPricedTo n known.borrow-deref_mut.new) (sym known.k.is)
+        (subst (AllPricedTo (k + 1)) (sym new) done))

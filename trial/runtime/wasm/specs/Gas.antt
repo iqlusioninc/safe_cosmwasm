@@ -4,29 +4,48 @@
 -- The gas of cosmwasm-vm 2.3.7: `cost` in its wasm_backend/engine.rs, the locals of its metering.rs, and the
 -- `GasConfig` of its environment.rs. What a chain charges for its own work comes with the job, as prices.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
-from RattleGenerated.Prelude use Bool, None, Option, Some, cond, eqb, false, length, ltb, true, ◌≡◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, length, ltb, true, ◌≡◌
+from native.List use get_elem?
+from std.List use map
 from Rattle.wasm.specs.Region use Bytes, word
-from Rattle.wasm.types use gas-Meter, gas-Prices, store-Entry
+from Rattle.wasm.types use gas-Prices, module-Func, module-Ins, store-Entry
 
 -- The instructions that branch, or that a branch can go to: loop, if, else, end, br, br_if, br_table, return,
 -- call and call_indirect.
 abbrev pub control : ℕ → Bool
 control op = cond (eqb op 3) true (cond (eqb op 4) true (cond (eqb op 5) true (cond (ltb op 11) false (ltb op 18))))
 
-abbrev pub price : ℕ → ℕ
-price op = cond (control op) 1610 115
-
 -- The locals that a function declares are paid when its first instruction runs, from the 30th on.
 abbrev pub locals_price : (first : Bool) (locals : ℕ) → ℕ
 locals_price first locals = cond first (115 * (locals - 29)) 0
 
--- What one instruction does to the gas. The price of a plain one waits in `pending` for the next control one,
--- which pays for them all before it runs.
-abbrev pub Pays : (op : ℕ) (first : Bool) (locals : ℕ) (before after : gas-Meter) → Type 0
-Pays op first locals before after =
-    (after.left + locals_price first locals + cond (control op) (before.pending + price op) 0 ≡ before.left)
-    × (after.pending ≡ cond (control op) 0 (before.pending + price op))
+-- An instruction as the module has it, without the cost that the runtime adds.
+abbrev pub bare : module-Ins → module-Ins
+bare i = record { op = i.op; a = i.a; b = i.b; x = i.x; v = i.v; cost = 0 }
+
+-- What is owed on reaching instruction p: 115 for each plain one since the last control one.
+abbrev pub owed : List module-Ins → ℕ → ℕ
+owed code zero = 0
+owed code (suc p) = elim (get_elem? code p) [ Some i ↦ cond (control i.op) 0 (owed code p + 115) | None ↦ 0 ]
+
+-- What instruction p takes before it runs. A control one pays for itself and for what is owed.
+abbrev pub due : (code : List module-Ins) (locals p op : ℕ) → ℕ
+due code locals p op = locals_price (eqb p 0) locals + cond (control op) (owed code p + 1610) 0
+
+-- The first n instructions have the cost that they are due.
+abbrev pub PricedTo : (n : ℕ) → List module-Ins → (locals : ℕ) → Type 0
+PricedTo n code locals =
+    (p : ℕ) (i : module-Ins) → p < n → get_elem? code p ≡ Some i → i.cost ≡ due (map bare code) locals p i.op
+
+abbrev pub Priced : List module-Ins → (locals : ℕ) → Type 0
+Priced code locals = PricedTo (length code) code locals
+
+abbrev pub AllPricedTo : (n : ℕ) → List module-Func → Type 0
+AllPricedTo n funcs = (k : ℕ) (f : module-Func) → k < n → get_elem? funcs k ≡ Some f → Priced f.code f.locals
+
+abbrev pub AllPriced : List module-Func → Type 0
+AllPriced funcs = AllPricedTo (length funcs) funcs
 
 -- Reading a region of n bytes.
 abbrev pub region_price : ℕ → ℕ

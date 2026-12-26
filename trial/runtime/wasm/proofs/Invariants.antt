@@ -12,8 +12,9 @@ use Rattle.wasm.crate.given {𝓁} as given
 from native.List use drop, length, take
 from std.List use []
 from Rattle.wasm.specs.Iterator use select
+from Rattle.wasm.specs.Gas use AllPriced, AllPricedTo, PricedTo, bare, owed
 from Rattle.wasm.specs.Storage use AllBelow, NoneBelow
-from std.List use List, ◌++◌
+from std.List use List, map, ◌++◌
 from std.Path use ◌≡◌
 
 -- Adapted from Rattle's examples/zlib/cli, by way of rattle-markdown.
@@ -98,6 +99,21 @@ exec-keep = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.arity - no
 abbrev pub exec-enter : given.exec-enter-given
 exec-enter = record { loop-i = λ _. ⊤; loop-i-measure = λ now. now.func.locals - now.i }
 
+abbrev pub gas-price : given.gas-price-given
+gas-price = record {
+  loop-i = λ now. (now.i ≤ length now.code.old) × (length now.code.old ≤ 16777216) × (now.locals ≤ 50000)
+      × (map bare now.code.old ≡ map bare now.args.code.old)
+      × (now.owed ≡ owed (map bare now.code.old) now.i) × (now.owed ≤ 115 * now.i)
+      × PricedTo now.i now.code.old now.locals;
+  loop-i-measure = λ now. length now.code - now.i;
+}
+
+abbrev pub gas-price_all : given.gas-price_all-given
+gas-price_all = record {
+  loop-k = λ now. (now.k ≤ length now.funcs.old) × AllPricedTo now.k now.funcs.old;
+  loop-k-measure = λ now. length now.funcs - now.k;
+}
+
 abbrev pub exec-invoke : given.exec-invoke-given
 exec-invoke = record {
   loop-i = λ _. ⊤;
@@ -116,11 +132,11 @@ exec-instantiate = record {
   loop-i-measure = λ now. length now.module.globals - now.i;
   loop-k = λ _. ⊤;
   loop-k-measure = λ now. now.size - now.k;
-  loop-e = λ _. ⊤;
+  loop-e = λ now. now.inst.module ≡ now.args.«module»;
   loop-e-measure = λ now. length now.inst.module.elems - now.e;
-  loop-j = λ _. ⊤;
+  loop-j = λ now. now.inst.module ≡ now.args.«module»;
   loop-j-measure = λ now. now.n - now.j;
-  loop-d = λ _. ⊤;
+  loop-d = λ now. now.inst.module ≡ now.args.«module»;
   loop-d-measure = λ now. length now.inst.module.datas - now.d;
   loop-s = λ _. ⊤;
   loop-s-measure = λ now. length now.module.datas - now.s;
@@ -167,4 +183,7 @@ abbrev pub job-invoke : given.job-invoke-given
 job-invoke = record { loop-job = λ _. ⊤; loop-i = λ _. ⊤; loop-i-measure = λ now. length now.results - now.i }
 
 abbrev pub job-run : given.job-run-given
-job-run = record { loop-job = λ _. ⊤ }
+job-run = record { loop-job = λ now. AllPriced now.inst.module.funcs }
+
+abbrev pub job-enter : given.job-enter-given
+job-enter = record { loop-i = λ now. now.inst.old.module ≡ now.args.inst.old.module }

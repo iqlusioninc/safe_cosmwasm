@@ -40,6 +40,8 @@ use crate::store::Store;
 use crate::reader::{byte, bytes};
 use crate::text::{push_dec, push_hex, push_str};
 
+ghost { from Rattle.wasm.specs.Gas use AllPriced };
+
 #[total]
 fn u32_le(b: &[u8], pos: &mut usize) -> Option<u32> {
     let Some(s) = bytes(b, pos, 4) else { return None };
@@ -113,7 +115,10 @@ fn push_value(out: &mut Vec<u8>, t: u8, v: u64) {
 
 /// One call of an export. Gives false if the job is malformed.
 #[total]
-fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) -> bool {
+fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) -> bool
+    requires { AllPriced inst.old.module.funcs }
+    ensures code { inst.new.module ≡ inst.old.module }
+{
     let Some(len) = u32_le(job, pos) else { return false };
     let Some(name) = bytes(job, pos, len as usize) else { return false };
     let Some(argc) = u32_le(job, pos) else { return false };
@@ -168,7 +173,7 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
 /// More gas than any run can use before its fuel ends.
 #[total]
 fn unlimited() -> Meter {
-    Meter { left: u64::MAX, pending: 0 }
+    Meter { left: u64::MAX }
 }
 
 /// The most that an entry point may give, as in cosmwasm-vm.
@@ -176,7 +181,10 @@ const MAX_RESULT: u32 = 1 << 26;
 
 /// Puts data into a new region of the contract's memory, and gives the region's address.
 #[total]
-fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64, gas: &mut Meter) -> Result<u32, u8> {
+fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64, gas: &mut Meter) -> Result<u32, u8>
+    requires { AllPriced inst.old.module.funcs }
+    ensures code { inst.new.module ≡ inst.old.module }
+{
     if inst.allocate == exec::NULL || data.len() > MAX_RESULT as usize {
         return Err(exec::HOST);
     }
@@ -196,7 +204,10 @@ fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64, gas: &mut
 /// Calls entry point f with these arguments, gives its result, and lets the contract free that, as cosmwasm-vm does. Each call into the contract may use
 /// all of `fuel`.
 #[total]
-fn enter(inst: &mut Instance, h: &mut Host<'_>, f: usize, args: &[Vec<u8>], fuel: u64, gas: &mut Meter) -> Result<Vec<u8>, u8> {
+fn enter(inst: &mut Instance, h: &mut Host<'_>, f: usize, args: &[Vec<u8>], fuel: u64, gas: &mut Meter) -> Result<Vec<u8>, u8>
+    requires { AllPriced inst.old.module.funcs }
+    ensures code { inst.new.module ≡ inst.old.module }
+{
     let mut ptrs: Vec<u64> = Vec::new();
     let mut types: Vec<u8> = Vec::new();
     for i in 0..args.len() {
@@ -222,7 +233,10 @@ fn enter(inst: &mut Instance, h: &mut Host<'_>, f: usize, args: &[Vec<u8>], fuel
 
 /// One call of a CosmWasm entry point. Gives false if the job is malformed.
 #[total]
-fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>, priced: bool) -> bool {
+fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>, priced: bool) -> bool
+    requires { AllPriced inst.old.module.funcs }
+    ensures code { inst.new.module ≡ inst.old.module }
+{
     let Some(name) = sized(job, pos) else { return false };
     let Some(argc) = u32_le(job, pos) else { return false };
     if argc > 16 {

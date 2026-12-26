@@ -1,0 +1,54 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What setting one instruction's cost leaves alone, and what is owed after it. No lemma here cites a goal.
+from RattleGenerated.Prelude use ThisTarget
+mod Prices ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use List, Some, [], cond, inl, inr, refl, ℕ, ◌+◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?, map-set, set
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set
+from Rattle.wasm.specs.Gas use AllPricedTo, Priced, PricedTo, bare, control, due, owed
+from Rattle.wasm.types use module-Func, module-Ins
+
+at_map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (x : A)
+    → get_elem? l i ≡ Some x → get_elem? (map f l) i ≡ Some (f x)
+at_map f [] i x is = absurd (grind_qf (is))
+at_map f (y ∷ l) zero x is = grind_qf (is)
+at_map f (y ∷ l) (suc i) x is = at_map f l i x is
+
+set_same : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x → set l i x ≡ l
+set_same [] i x is = absurd (grind_qf (is))
+set_same (y ∷ l) zero x is = grind_qf (is)
+set_same (y ∷ l) (suc i) x is = ap (λ l. y ∷ l) (set_same l i x is)
+
+pub bare_set : (code : List module-Ins) (i : ℕ) (x y : module-Ins)
+    → get_elem? code i ≡ Some x → bare y ≡ bare x → map bare (set code i y) ≡ map bare code
+bare_set code i x y is same =
+    map-set bare code i y ∙ ap (set (map bare code) i) same ∙ set_same (map bare code) i (bare x) (at_map bare code i x is)
+
+pub owed_next : (code : List module-Ins) (i : ℕ) (x : module-Ins)
+    → get_elem? code i ≡ Some x → owed (map bare code) (suc i) ≡ cond (control x.op) 0 (owed (map bare code) i + 115)
+owed_next code i x is = grind_qf (at_map bare code i x is)
+
+pub priced_next : (code : List module-Ins) (i locals : ℕ) (x y : module-Ins)
+    → get_elem? code i ≡ Some x → bare y ≡ bare x → PricedTo i code locals
+    → y.cost ≡ due (map bare code) locals i x.op → PricedTo (i + 1) (set code i y) locals
+priced_next code i locals x y is same before cost p z below at =
+    let still = sym (bare_set code i x y is same) in
+    let op : y.op ≡ x.op = ap (λ i. i.op) same in
+    elim (at_set code i p y at) [
+        inl (here, this) ↦
+            ap (λ i. i.cost) this ∙ cost ∙ ap (λ c. due c locals i x.op) still
+            ∙ ap (λ o. due (map bare (set code i y)) locals i o) (sym op ∙ ap (λ i. i.op) (sym this))
+            ∙ ap (λ p. due (map bare (set code i y)) locals p z.op) (sym here)
+        | inr (other, there) ↦ before p z (omega) there ∙ ap (λ c. due c locals p z.op) still ]
+
+pub all_next : (funcs : List module-Func) (k : ℕ) (f : module-Func)
+    → AllPricedTo k funcs → Priced f.code f.locals → AllPricedTo (k + 1) (set funcs k f)
+all_next funcs k f before this j g below at =
+    elim (at_set funcs k j f at) [
+        inl (_, is) ↦ subst (λ g. Priced g.code g.locals) (sym is) this
+        | inr (other, there) ↦ before j g (omega) there ]

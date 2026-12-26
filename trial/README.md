@@ -57,7 +57,9 @@ With prices in the job, each call of an entry point has a gas limit, and the run
 for the same gas as other calls.
 
 An instruction costs 115, and one that branches or that a branch can go to 1,610. The price of plain ones waits until
-the next of those, which pays for them all before it runs, so a trap between them leaves the last ones unpaid.
+the next of those, which pays for them all before it runs, so a trap between them leaves the last ones unpaid. Every
+branch lands right after one that pays, so what is owed at an instruction doesn't depend on how the call got there.
+`gas::price` therefore works it out once, when the module is decoded, and plain instructions do no work for gas.
 `specs/Gas.antt` has the whole table. What a chain charges for storage, iterators and addresses comes with the job as
 flat prices and prices for each byte, and each answer from the chain comes with its gas.
 
@@ -93,7 +95,8 @@ agree.
   finishes the read writes the waiting value to the region that `allocate` gave.
 - `query_chain` gives the contract the job's answer to the request in the contract's memory, or stops the run. It
   doesn't change the store.
-- Each instruction takes just the gas that the table says, and so do reading a region, `db_read`, `db_write`,
+- Each instruction takes just the gas that the table says for its place in the code, and no function runs before its
+  instructions have those prices. The same goes for reading a region, `db_read`, `db_write`,
   `db_remove`, `query_chain`, `db_scan` and the `db_next` functions, apart from the flat 18,000 for any call of a host
   function. What a call has left never goes up, and a price that it can't pay stops it with none left.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
@@ -105,7 +108,8 @@ agree.
 - That `address.rt` is bech32.
 - The two halves of `db_read`, `query_chain` and `db_next`, as one: no theorem follows the value through the run of `allocate` between them.
 - That each call of a contract starts without iterators.
-- The flat price of a host function, the prices of addresses, and that a branch skips the price of its target.
+- The flat price of a host function, the prices of addresses, and that every branch
+  lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that instructions compute the right values.
 

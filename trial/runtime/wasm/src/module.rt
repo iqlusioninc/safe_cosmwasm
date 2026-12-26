@@ -6,8 +6,11 @@
 //! interpreter checks at run time whatever it needs, so an invalid module can't escape either.
 
 use crate::compile;
+use crate::gas;
 use crate::host;
 use crate::reader::{byte, bytes, name, s32_leb, s64_leb, u32_leb};
+
+ghost { from Rattle.wasm.specs.Gas use AllPriced };
 
 pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
@@ -108,6 +111,8 @@ pub struct Ins {
     pub b: u32,
     pub x: usize,
     pub v: u64,
+    /// The gas to pay before it runs, which `gas::price` works out.
+    pub cost: u32,
 }
 
 #[derive(Drop)]
@@ -672,7 +677,9 @@ fn rank(id: u8) -> u8 {
 
 /// Decodes a module from its binary form.
 #[total]
-pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8> {
+pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8>
+    ensures priced { (m : _) → result ≡ Ok m → AllPriced m.funcs }
+{
     let mut m = Module {
         types: Vec::new(),
         imports: Vec::new(),
@@ -769,5 +776,6 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8> {
     if !saw_code && !m.func_types.is_empty() {
         return Err(MALFORMED);
     }
+    gas::price_all(&mut m.funcs)?;
     Ok(m)
 }

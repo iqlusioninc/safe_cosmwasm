@@ -18,7 +18,8 @@ use crate::region;
 
 ghost { from native.List use get_elem?, length };
 ghost { from Rattle.wasm.specs.Database use Reads };
-ghost { from Rattle.wasm.specs.Gas use Pays };
+ghost { from std.List use map };
+ghost { from Rattle.wasm.specs.Gas use AllPriced, bare, due };
 ghost { from Rattle.wasm.specs.Region use Fills };
 ghost { from Rattle.wasm.specs.Iterator use item, shown };
 
@@ -793,15 +794,18 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
 /// One instruction. Gives true when the outermost call has returned.
 #[total]
 fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<bool, u8>
+    requires { AllPriced inst.old.module.funcs }
     ensures pays {
         (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
-        → get_elem? f.code m.old.pc ≡ Some ins → result ≡ Ok done → ins.op ≢ 16 → ins.op ≢ 17
-        → Pays ins.op (eqb m.old.pc 0) f.locals gas.old gas.new
+        → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≡ Ok done → ins.op ≢ 16 → ins.op ≢ 17
+        → gas.new.left + due (map bare f.code) f.locals m.old.pc ins.op ≡ gas.old.left
     }
     ensures calls {
         (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
-        → get_elem? f.code m.old.pc ≡ Some ins → result ≡ Ok done → ins.op ≡ 16
-        → length inst.old.module.imports ≤ ins.a → Pays ins.op (eqb m.old.pc 0) f.locals gas.old gas.new
+        → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≡ Ok done → ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a
+        → gas.new.left + due (map bare f.code) f.locals m.old.pc ins.op ≡ gas.old.left
     }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures gas { gas.new.left ≤ gas.old.left }
@@ -820,8 +824,9 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64, 
         return Err(INVALID_CODE);
     }
     let ins: Ins = code[m.pc];
-    let locals = inst.module.funcs[m.fi].locals;
-    gas::instruction(gas, ins.op, m.pc == 0, locals)?;
+    if ins.cost != 0 {
+        gas::take(gas, ins.cost as u64)?;
+    }
     m.pc += 1;
     act(m, inst, h, ins, fuel, gas)
 }
@@ -1027,6 +1032,7 @@ fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &
 /// the function's results.
 #[total]
 pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], fuel: u64, gas: &mut Meter) -> Result<Vec<u64>, u8>
+    requires { AllPriced inst.old.module.funcs }
     ensures gas { gas.new.left ≤ gas.old.left }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
@@ -1054,7 +1060,6 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
     }
     let nimports = inst.module.imports.len();
     let mut left = fuel;
-    gas.pending = 0;
     if f < nimports {
         call(&mut m, inst, h, f, &mut left, gas)?;
         // A `db_read` that isn't called from the contract's code has nothing to return to.
@@ -1078,7 +1083,9 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
 /// Builds an instance: globals, memory (at most `cap` pages), table, and the active segments.
 /// It doesn't run the start function.
 #[total]
-pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
+pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8>
+    ensures code { (inst : _) → result ≡ Ok inst → inst.module ≡ «module» }
+{
     let mut globals: Vec<u64> = Vec::with_capacity(module.globals.len());
     let mut i = 0;
     while i < module.globals.len() {

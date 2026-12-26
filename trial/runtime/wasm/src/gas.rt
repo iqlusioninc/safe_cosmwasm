@@ -5,14 +5,15 @@
 //! `specs/Gas.antt` has the prices.
 
 use crate::exec::GAS;
+use crate::module::{Func, Ins, MAX_INSTRUCTIONS, MAX_LOCALS, TOO_LARGE};
 
-ghost { from Rattle.wasm.specs.Gas use Pays, control, region_price };
+ghost { from std.List use map };
+ghost { from Rattle.wasm.specs.Gas use AllPriced, Priced, bare, control, region_price };
 
-/// The gas that a call has left, and what the instructions since the last one that pays have cost.
+/// The gas that a call has left.
 #[derive(Clone, Copy)]
 pub struct Meter {
     pub left: u64,
-    pub pending: u64,
 }
 
 /// What the chain charges for its own work: flat, and for each byte of a key and of a value.
@@ -47,7 +48,6 @@ pub const TEXT_BYTE: u64 = 1400;
 pub fn take(gas: &mut Meter, n: u64) -> Result<(), u8>
     ensures paid { result ≡ Ok tt → gas.new.left + n ≡ gas.old.left }
     ensures short { (code : _) → result ≡ Err code → (gas.old.left < n) × (gas.new.left ≡ 0) }
-    ensures pending { gas.new.pending ≡ gas.old.pending }
     ensures gas { gas.new.left ≤ gas.old.left }
 {
     if gas.left < n {
@@ -63,7 +63,6 @@ pub fn take(gas: &mut Meter, n: u64) -> Result<(), u8>
 pub fn times(gas: &mut Meter, each: u64, n: u64) -> Result<(), u8>
     ensures paid { result ≡ Ok tt → gas.new.left + each * n ≡ gas.old.left }
     ensures short { (code : _) → result ≡ Err code → (gas.old.left < each * n) × (gas.new.left ≡ 0) }
-    ensures pending { gas.new.pending ≡ gas.old.pending }
     ensures gas { gas.new.left ≤ gas.old.left }
 {
     match each.checked_mul(n) {
@@ -79,7 +78,6 @@ pub fn times(gas: &mut Meter, each: u64, n: u64) -> Result<(), u8>
 #[total]
 pub fn region(gas: &mut Meter, n: u32) -> Result<(), u8>
     ensures paid { result ≡ Ok tt → gas.new.left + region_price n ≡ gas.old.left }
-    ensures pending { gas.new.pending ≡ gas.old.pending }
     ensures gas { gas.new.left ≤ gas.old.left }
 {
     let cost = if n > 8000000 { 520 * n as u64 } else { 200000 + 115 * n as u64 };
@@ -96,25 +94,39 @@ fn is_control(op: u8) -> bool
     if op < 11 { false } else { op < 18 }
 }
 
-/// Counts one instruction, before it runs. `first` is whether it is its function's first, which declares so many
-/// locals.
+/// Sets the cost of each instruction of a function that declares so many locals. A plain one costs nothing: the
+/// next control one pays for it. Every branch lands right after a control one, so what is owed at an instruction
+/// doesn't depend on how the function got there.
 #[total]
-pub fn instruction(gas: &mut Meter, op: u8, first: bool, locals: usize) -> Result<(), u8>
-    ensures pays { result ≡ Ok tt → Pays op first locals gas.old gas.new }
-    ensures gas { gas.new.left ≤ gas.old.left }
+fn price(code: &mut Vec<Ins>, locals: usize) -> Result<(), u8>
+    ensures same { map bare code.new ≡ map bare code.old }
+    ensures priced { result ≡ Ok tt → Priced code.new locals }
 {
-    if first && locals > 29 {
-        times(gas, 115, (locals - 29) as u64)?;
+    if code.len() > MAX_INSTRUCTIONS || locals > MAX_LOCALS {
+        return Err(TOO_LARGE);
     }
-    let pays = is_control(op);
-    let Some(cost) = gas.pending.checked_add(if pays { 1610 } else { 115 }) else {
-        gas.left = 0;
-        return Err(GAS);
-    };
-    if pays {
-        gas.pending = 0;
-        return take(gas, cost);
+    let mut owed: u32 = 0;
+    let mut i = 0;
+    while i < code.len() {
+        let pays = is_control(code[i].op);
+        let first: u32 = if i == 0 && locals > 29 { 115 * (locals as u32 - 29) } else { 0 };
+        code[i].cost = first + if pays { owed + 1610 } else { 0 };
+        owed = if pays { 0 } else { owed + 115 };
+        i += 1;
     }
-    gas.pending = cost;
+    Ok(())
+}
+
+/// Sets the costs in every function.
+#[total]
+pub fn price_all(funcs: &mut Vec<Func>) -> Result<(), u8>
+    ensures priced { result ≡ Ok tt → AllPriced funcs.new }
+{
+    let mut k = 0;
+    while k < funcs.len() {
+        let locals = funcs[k].locals;
+        price(&mut funcs[k].code, locals)?;
+        k += 1;
+    }
     Ok(())
 }

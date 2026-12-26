@@ -5,9 +5,12 @@
 //! u32) that say where some data is. The checks are those of cosmwasm-vm 2.3.7's memory.rs.
 
 use crate::exec::{HOST, OUT_OF_BOUNDS};
+use crate::gas;
+use crate::gas::Meter;
 use crate::memory::Memory;
 
 ghost { from native.List use length };
+ghost { from Rattle.wasm.specs.Gas use region_price };
 ghost { from Rattle.wasm.specs.Region use Fills, Holds, Valid, capacity, offset, size, word };
 
 #[derive(Clone, Copy)]
@@ -18,7 +21,7 @@ struct Region {
 }
 
 #[total]
-fn u32_at(b: &[u8], i: usize) -> u32
+pub fn u32_at(b: &[u8], i: usize) -> u32
     ensures { i + 4 ≤ length b.now → result ≡ word b.now i }
 {
     if b.len() < 4 || i > b.len() - 4 {
@@ -42,12 +45,16 @@ fn region(memory: &Memory, ptr: u32) -> Result<Region, u8>
     Ok(r)
 }
 
-/// The data of the region at ptr, if it has at most `max` bytes.
+/// The data of the region at ptr, if it has at most `max` bytes. It is paid for in any case.
 #[total]
-pub fn read(memory: &Memory, ptr: u32, max: u32) -> Result<&[u8], u8>
+pub fn read<'a>(memory: &'a Memory, ptr: u32, max: u32, gas: &mut Meter) -> Result<&'a [u8], u8>
+    ensures paid { (d : _) → result ≡ Ok d → gas.new.left + region_price (length d.now) ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures pending { gas.new.pending ≡ gas.old.pending }
     ensures { (d : _) → result ≡ Ok d → Holds memory.now ptr d.now × (length d.now ≤ max) }
 {
     let r = region(memory, ptr)?;
+    gas::region(gas, r.length)?;
     if r.length > max {
         return Err(HOST);
     }

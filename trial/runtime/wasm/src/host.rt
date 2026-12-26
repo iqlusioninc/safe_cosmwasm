@@ -13,6 +13,8 @@
 
 use crate::address;
 use crate::exec::{HOST, QUERY, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
+use crate::gas;
+use crate::gas::{Meter, Prices};
 use crate::iterator;
 use crate::iterator::Iter;
 use crate::memory::Memory;
@@ -23,6 +25,8 @@ use crate::text;
 
 ghost { from native.List use get_elem?, length, set };
 ghost { from Rattle.wasm.specs.Database use Deletes, Reads, Writes };
+ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
+ghost { from Rattle.wasm.specs.Region use Holds };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
 
 pub const PRINT: u8 = 1;
@@ -84,6 +88,9 @@ pub struct Host<'a> {
     /// The iterators of this call. The contract knows them by their numbers, from 1.
     pub iterators: Vec<Iter>,
     pub room: usize,
+    pub prices: Prices,
+    /// The gas that the chain took for each answer, by request, as a little-endian u64.
+    pub costs: Store,
 }
 
 /// Pays for looking through the whole store for a key of n bytes.
@@ -199,13 +206,21 @@ fn room(h: &Host<'_>, n: usize) -> Result<(), u8> {
 
 /// The value of the key in the region at ptr, if it has one.
 #[total]
-pub fn db_look_up(h: &Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) -> Result<Option<Vec<u8>>, u8>
+pub fn db_look_up(h: &Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Option<Vec<u8>>, u8>
     ensures { (found : _) → result ≡ Ok found → Reads ptr memory.now h.now.store found }
+    ensures paid {
+        (found : _) → result ≡ Ok found → (k : _) × Holds memory.now ptr k
+        × (gas.new.left + region_price (length k) + get_price h.now.prices k found ≡ gas.old.left)
+    }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
 {
-    let key = region::read(memory, ptr, MAX_KEY)?;
+    let key = region::read(memory, ptr, MAX_KEY, gas)?;
+    gas::take(gas, h.prices.read_flat)?;
+    gas::times(gas, h.prices.read_key, key.len() as u64)?;
     charge_search(h, key.len(), fuel)?;
     let Some(value) = h.store.get(key) else { return Ok(None) };
+    gas::times(gas, h.prices.read_value, value.len() as u64)?;
     // It is copied here, and into the contract's memory later.
     charge(fuel, for_bytes(value.len() as u64))?;
     charge(fuel, for_bytes(value.len() as u64))?;
@@ -216,19 +231,28 @@ pub fn db_look_up(h: &Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) -> Re
 }
 
 #[total]
-fn db_write(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, value_ptr: u32, fuel: &mut u64) -> Result<(), u8>
+fn db_write(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, value_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures done { result ≡ Ok tt → Writes key_ptr value_ptr memory.now h.old.store h.new.store }
+    ensures paid {
+        result ≡ Ok tt → (k : _) × (v : _) × Holds memory.now key_ptr k × Holds memory.now value_ptr v
+        × (gas.new.left + region_price (length k) + region_price (length v) + set_price h.old.prices k v ≡ gas.old.left)
+    }
     ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
     if h.read_only {
         return Err(HOST);
     }
-    let key = region::read(memory, key_ptr, MAX_KEY)?;
-    let value = region::read(memory, value_ptr, MAX_VALUE)?;
+    let key = region::read(memory, key_ptr, MAX_KEY, gas)?;
+    let value = region::read(memory, value_ptr, MAX_VALUE, gas)?;
+    gas::take(gas, h.prices.write_flat)?;
+    gas::times(gas, h.prices.write_key, key.len() as u64)?;
+    gas::times(gas, h.prices.write_value, value.len() as u64)?;
     charge(fuel, for_bytes(key.len() as u64 + value.len() as u64))?;
     charge_search(h, key.len(), fuel)?;
     h.store.set(copied(key), copied(value));
@@ -236,18 +260,26 @@ fn db_write(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, value_ptr: u32, fue
 }
 
 #[total]
-fn db_remove(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, fuel: &mut u64) -> Result<(), u8>
+fn db_remove(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures done { result ≡ Ok tt → Deletes key_ptr memory.now h.old.store h.new.store }
+    ensures paid {
+        result ≡ Ok tt → (k : _) × Holds memory.now key_ptr k
+        × (gas.new.left + region_price (length k) + remove_price h.old.prices k ≡ gas.old.left)
+    }
     ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
     if h.read_only {
         return Err(HOST);
     }
-    let key = region::read(memory, key_ptr, MAX_KEY)?;
+    let key = region::read(memory, key_ptr, MAX_KEY, gas)?;
+    gas::take(gas, h.prices.remove_flat)?;
+    gas::times(gas, h.prices.remove_key, key.len() as u64)?;
     charge_search(h, key.len(), fuel)?;
     h.store.remove(key);
     Ok(())
@@ -257,15 +289,21 @@ fn db_remove(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, fuel: &mut u64) ->
 /// request, and the run stops, so that the job can be run again with the answer. A run is deterministic, and
 /// the chain doesn't change during it, so it then comes to the same request.
 #[total]
-pub fn query_chain(h: &mut Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) -> Result<Vec<u8>, u8>
+pub fn query_chain(h: &mut Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Vec<u8>, u8>
     ensures { (v : _) → result ≡ Ok v → Reads ptr memory.now h.old.answers (Some v) }
+    ensures paid {
+        (v : _) → result ≡ Ok v → (k : _) × (c : _) × Holds memory.now ptr k × (h.old.costs k ≡ Some c)
+        × (gas.new.left + region_price (length k) + number c ≡ gas.old.left)
+    }
     ensures answers { h.new.answers ≡ h.old.answers }
     ensures store { h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
 {
-    let request = region::read(memory, ptr, MAX_REQUEST)?;
+    let request = region::read(memory, ptr, MAX_REQUEST, gas)?;
     let entries = h.answers.entries().len() as u64;
     let each = 1 + for_bytes(request.len() as u64);
     charge(fuel, entries.saturating_mul(each))?;
@@ -273,6 +311,11 @@ pub fn query_chain(h: &mut Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) 
         h.asked = Some(copied(request));
         return Err(QUERY);
     };
+    let Some(cost) = h.costs.get(request) else { return Err(HOST) };
+    if cost.len() != 8 {
+        return Err(HOST);
+    }
+    gas::take(gas, region::u32_at(cost, 0) as u64 + 4294967296 * (region::u32_at(cost, 4) as u64))?;
     charge(fuel, for_bytes(answer.len() as u64))?;
     charge(fuel, for_bytes(answer.len() as u64))?;
     Ok(copied(answer))
@@ -280,34 +323,41 @@ pub fn query_chain(h: &mut Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) 
 
 /// The key in the region at ptr, or nothing if ptr is 0.
 #[total]
-fn bound(memory: &Memory, ptr: u32) -> Result<&[u8], u8>
-    ensures { (b : _) → result ≡ Ok b → Bound ptr memory.now b.now }
+fn bound<'a>(memory: &'a Memory, ptr: u32, gas: &mut Meter) -> Result<&'a [u8], u8>
+    ensures paid { (b : _) → result ≡ Ok b → gas.new.left + bound_price ptr (length b.now) ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures gives { (b : _) → result ≡ Ok b → Bound ptr memory.now b.now }
 {
     if ptr == 0 {
         return Ok(b"");
     }
-    region::read(memory, ptr, MAX_KEY)
+    region::read(memory, ptr, MAX_KEY, gas)
 }
 
 /// Makes an iterator, and gives its number.
 #[total]
-fn db_scan(h: &mut Host<'_>, memory: &Memory, start_ptr: u32, end_ptr: u32, order: u32, fuel: &mut u64) -> Result<u32, u8>
+fn db_scan(h: &mut Host<'_>, memory: &Memory, start_ptr: u32, end_ptr: u32, order: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
     ensures scans {
         (id : _) → result ≡ Ok id → (it : _) × (s : _) × (e : _)
         × (h.new.iterators ≡ h.old.iterators ++ [ it ]) × (id ≡ length h.new.iterators)
         × Bound start_ptr memory.now s × Bound end_ptr memory.now e
         × Scans s e (not (eqb end_ptr 0)) h.old.store it.entries × (it.back ≡ eqb order 2) × (it.at ≡ 0)
+        × (gas.new.left + bound_price start_ptr (length s) + bound_price end_ptr (length e) + h.old.prices.scan
+            ≡ gas.old.left)
     }
     ensures store { h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
 {
-    let start = bound(memory, start_ptr)?;
-    let end = bound(memory, end_ptr)?;
+    let start = bound(memory, start_ptr, gas)?;
+    let end = bound(memory, end_ptr, gas)?;
     if order != 1 && order != 2 {
         return Err(HOST);
     }
+    gas::take(gas, h.prices.scan)?;
     if h.iterators.len() >= MAX_ITERATORS {
         return Err(HOST);
     }
@@ -319,7 +369,7 @@ fn db_scan(h: &mut Host<'_>, memory: &Memory, start_ptr: u32, end_ptr: u32, orde
 
 /// The next entry of iterator `id`, or a part of it, as `what` says: DB_NEXT, DB_NEXT_KEY or DB_NEXT_VALUE.
 #[total]
-pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64) -> Result<Option<Vec<u8>>, u8>
+pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64, gas: &mut Meter) -> Result<Option<Vec<u8>>, u8>
     ensures gives {
         (it : _) (out : _) → result ≡ Ok out → get_elem? h.old.iterators (id - 1) ≡ Some it
         → out ≡ shown what (item it.entries it.back it.at)
@@ -330,11 +380,17 @@ pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64) -> Result<Op
             (set h.old.iterators (id - 1) (record { entries = it.entries; back = it.back; at = it.at + 1 }))
             h.old.iterators
     }
+    ensures paid {
+        (it : _) (out : _) → result ≡ Ok out → get_elem? h.old.iterators (id - 1) ≡ Some it
+        → gas.new.left + next_price h.old.prices (item it.entries it.back it.at) ≡ gas.old.left
+    }
     ensures known { (out : _) → result ≡ Ok out → (1 ≤ id) × (id ≤ length h.old.iterators) }
     ensures store { h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
 {
     if id == 0 || id as usize > h.iterators.len() {
         return Err(HOST);
@@ -344,6 +400,7 @@ pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64) -> Result<Op
     let at = h.iterators[i].at;
     let mut out: Vec<u8> = Vec::new();
     if at >= n {
+        gas::take(gas, h.prices.end)?;
         if what != DB_NEXT {
             return Ok(None);
         }
@@ -353,6 +410,9 @@ pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64) -> Result<Op
     }
     let k = if h.iterators[i].back { n - 1 - at } else { at };
     let e = &h.iterators[i].entries[k];
+    gas::take(gas, h.prices.next_flat)?;
+    gas::times(gas, h.prices.next_key, e.key.len() as u64)?;
+    gas::times(gas, h.prices.next_value, e.value.len() as u64)?;
     // They are copied here, and into the contract's memory later.
     charge(fuel, 2 * for_bytes(e.key.len() as u64))?;
     charge(fuel, 2 * for_bytes(e.value.len() as u64))?;
@@ -368,10 +428,27 @@ pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64) -> Result<Op
     Ok(Some(out))
 }
 
+/// Pays for checking that an address is text, and if so, for converting it.
+#[total]
+fn pay_text(h: &Host<'_>, s: &[u8], gas: &mut Meter) -> Result<(), u8>
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if s.is_empty() {
+        return Ok(());
+    }
+    gas::take(gas, gas::TEXT_FLAT)?;
+    gas::times(gas, gas::TEXT_BYTE, s.len() as u64)?;
+    if core::str::from_utf8(s).is_err() {
+        return Ok(());
+    }
+    gas::take(gas, h.prices.canonicalize)
+}
+
 /// CosmWasm's functions on addresses. Gives the message for the contract if the address is wrong.
 #[total]
-pub fn address(h: &Host<'_>, memory: &mut Memory, id: u8, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<Option<&'static [u8]>, u8>
+pub fn address(h: &Host<'_>, memory: &mut Memory, id: u8, stack: &mut Vec<u64>, fuel: &mut u64, gas: &mut Meter) -> Result<Option<&'static [u8]>, u8>
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures refused { (why : _) → result ≡ Ok (Some why) → memory.new ≡ memory.old }
     ensures validate { id ≡ 10 → memory.new ≡ memory.old }
 {
@@ -381,14 +458,23 @@ pub fn address(h: &Host<'_>, memory: &mut Memory, id: u8, stack: &mut Vec<u64>, 
     charge(fuel, ADDRESS_FUEL)?;
     if id == ADDR_VALIDATE {
         let ptr = lo(stack.pop())?;
-        return Ok(address::wrong(h.prefix, region::read(memory, ptr, MAX_ADDRESS)?));
+        let s = region::read(memory, ptr, MAX_ADDRESS, gas)?;
+        pay_text(h, s, gas)?;
+        if address::canonical(h.prefix, s).is_ok() {
+            gas::take(gas, h.prices.humanize)?;
+        }
+        return Ok(address::wrong(h.prefix, s));
     }
     let to = lo(stack.pop())?;
     let from = lo(stack.pop())?;
     let converted = if id == ADDR_CANONICALIZE {
-        address::canonical(h.prefix, region::read(memory, from, MAX_ADDRESS)?)
+        let s = region::read(memory, from, MAX_ADDRESS, gas)?;
+        pay_text(h, s, gas)?;
+        address::canonical(h.prefix, s)
     } else {
-        address::human(h.prefix, region::read(memory, from, MAX_CANONICAL)?)
+        let s = region::read(memory, from, MAX_CANONICAL, gas)?;
+        gas::take(gas, h.prices.humanize)?;
+        address::human(h.prefix, s)
     };
     match converted {
         Ok(bytes) => {
@@ -401,9 +487,10 @@ pub fn address(h: &Host<'_>, memory: &mut Memory, id: u8, stack: &mut Vec<u64>, 
 
 /// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
 #[total]
-pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
+pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures db_write {
         (s : _) (k v : ℕ) → id ≡ 8 → result ≡ Ok tt → stack.old ≡ s ++ [ k ] ++ [ v ]
         → Writes (k % 4294967296) (v % 4294967296) mem.old h.old.store h.new.store
@@ -414,22 +501,23 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
     }
     ensures others { id ≢ 8 → id ≢ 9 → h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
     if id == DB_WRITE {
         let value_ptr = lo(stack.pop())?;
         let key_ptr = lo(stack.pop())?;
-        return db_write(h, mem, key_ptr, value_ptr, fuel);
+        return db_write(h, mem, key_ptr, value_ptr, fuel, gas);
     }
     if id == DB_REMOVE {
         let key_ptr = lo(stack.pop())?;
-        return db_remove(h, mem, key_ptr, fuel);
+        return db_remove(h, mem, key_ptr, fuel, gas);
     }
     if id == DB_SCAN {
         let order = lo(stack.pop())?;
         let end_ptr = lo(stack.pop())?;
         let start_ptr = lo(stack.pop())?;
-        let number = db_scan(h, mem, start_ptr, end_ptr, order, fuel)?;
+        let number = db_scan(h, mem, start_ptr, end_ptr, order, fuel, gas)?;
         stack.push(number as u64);
         return Ok(());
     }
@@ -487,7 +575,7 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
         Ok(())
     } else if id == DEBUG {
         let ptr = lo(stack.pop())?;
-        let _ = region::read(mem, ptr, MAX_DEBUG)?;
+        let _ = region::read(mem, ptr, MAX_DEBUG, gas)?;
         Ok(())
     } else if id == NOT_YET {
         Err(crate::exec::NOT_YET)

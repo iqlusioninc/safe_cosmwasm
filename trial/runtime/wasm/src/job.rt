@@ -6,16 +6,18 @@
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
 //! through; 2: a module size limit follows; 4: a storage follows; 8: the calls may only read the storage;
-//! 16: a chain follows; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
+//! 16: a chain follows; 32: gas prices follow, and calls of entry points have a gas limit; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
 //! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), with flag 4 a u32
 //! count of storage entries, each a u32 length and the key, and a u32 length and the value, with flag 16 a
 //! u32 length and the prefix of the chain's addresses, and the chain's answers to queries in the way of a
-//! storage, by request, a u32 count of calls, and then each call:
+//! storage, by request, with flag 32 the `Prices` of gas.rt as u64s in their order and the gas that the chain took
+//! for each answer, in the way of a storage, by request and as a u64, a u32 count of calls, and then each call:
 //! a u8 kind (1: call an export, 2: read an exported global, 3: write out the storage, with nothing more
 //! after the kind, 4: call a CosmWasm entry point), a u32 length and the export's name,
 //! and for a call, a u32 count of arguments, each a u8 type (0x7f i32, 0x7e i64) and its u64 bits,
 //! or for an entry point, each a u32 length and its bytes,
-//! then a u64 of fuel: the most work it may do (see docs/PROOFS.md, How fuel is counted).
+//! then a u64 of fuel: the most work it may do (see docs/PROOFS.md, How fuel is counted),
+//! and for an entry point with flag 32 a u64 of gas.
 //!
 //! The output is text. First a line `module: ok`, or `module: error: ...` or `module: trap: ...`;
 //! then a line for each call: `ok`, followed by each result as ` i32:N` or ` i64:N` (N the bits as an
@@ -23,11 +25,13 @@
 //! An entry point gives `ok` and its result in hexadecimal. The storage is a line `entry KEY VALUE` for
 //! each entry, in hexadecimal and in the order of the keys, and then `ok`. If a contract asks the
 //! chain something that the job has no answer to, the output ends with a line `query REQUEST`, in hexadecimal:
-//! run the job again with the answer.
+//! run the job again with the answer. With flag 32, a line `gas N` after each call of an entry point says how much
+//! gas is left, and before a `query` line, how much the chain may take for the answer.
 
 use crate::address;
 use crate::exec;
 use crate::exec::Instance;
+use crate::gas::{Meter, Prices};
 use crate::host::{Host, ITERATOR_ROOM, copied};
 use crate::module;
 use crate::module::{F32, F64, I32, I64};
@@ -76,6 +80,7 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
     else if code == exec::HOST { b"refused by the host" }
     else if code == exec::NOT_YET { b"host function not done yet" }
+    else if code == exec::GAS { b"out of gas" }
     else if code == exec::QUERY { b"no answer from the chain" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
     else if code == crate::float::BAD_CONVERSION { b"invalid conversion to integer" }
@@ -136,7 +141,7 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
         push_str(&mut h.out, b"error: wrong arguments\n");
         return true;
     }
-    match exec::invoke(inst, h, f, &args, fuel) {
+    match exec::invoke(inst, h, f, &args, fuel, &mut unlimited()) {
         Ok(results) => {
             if t >= inst.module.types.len() {
                 trap(&mut h.out, exec::INVALID_CODE);
@@ -160,17 +165,23 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
     true
 }
 
+/// More gas than any run can use before its fuel ends.
+#[total]
+fn unlimited() -> Meter {
+    Meter { left: u64::MAX, pending: 0 }
+}
+
 /// The most that an entry point may give, as in cosmwasm-vm.
 const MAX_RESULT: u32 = 1 << 26;
 
 /// Puts data into a new region of the contract's memory, and gives the region's address.
 #[total]
-fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64) -> Result<u32, u8> {
+fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64, gas: &mut Meter) -> Result<u32, u8> {
     if inst.allocate == exec::NULL || data.len() > MAX_RESULT as usize {
         return Err(exec::HOST);
     }
     let f = inst.allocate;
-    let results = exec::invoke(inst, h, f, &[data.len() as u64], fuel)?;
+    let results = exec::invoke(inst, h, f, &[data.len() as u64], fuel, gas)?;
     if results.len() != 1 {
         return Err(exec::INVALID_CODE);
     }
@@ -182,30 +193,36 @@ fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64) -> Result
     Ok(ptr)
 }
 
-/// Calls entry point f with these arguments, and gives its result. Each call into the contract may use
+/// Calls entry point f with these arguments, gives its result, and lets the contract free that, as cosmwasm-vm does. Each call into the contract may use
 /// all of `fuel`.
 #[total]
-fn enter(inst: &mut Instance, h: &mut Host<'_>, f: usize, args: &[Vec<u8>], fuel: u64) -> Result<Vec<u8>, u8> {
+fn enter(inst: &mut Instance, h: &mut Host<'_>, f: usize, args: &[Vec<u8>], fuel: u64, gas: &mut Meter) -> Result<Vec<u8>, u8> {
     let mut ptrs: Vec<u64> = Vec::new();
     let mut types: Vec<u8> = Vec::new();
     for i in 0..args.len() {
-        ptrs.push(give(inst, h, &args[i], fuel)? as u64);
+        ptrs.push(give(inst, h, &args[i], fuel, gas)? as u64);
         types.push(I32);
     }
     if !inst.module.has_type(f, &types, &[I32]) {
         return Err(exec::SIGNATURE);
     }
-    let results = exec::invoke(inst, h, f, &ptrs, fuel)?;
+    let results = exec::invoke(inst, h, f, &ptrs, fuel, gas)?;
     if results.len() != 1 {
         return Err(exec::INVALID_CODE);
     }
-    let data = region::read(&inst.memory, (results[0] & 0xffff_ffff) as u32, MAX_RESULT)?;
-    Ok(copied(data))
+    let ptr = results[0] & 0xffff_ffff;
+    let data = copied(region::read(&inst.memory, ptr as u32, MAX_RESULT, gas)?);
+    let Some(free) = inst.module.find_export(b"deallocate", 0) else { return Err(exec::HOST) };
+    if !inst.module.has_type(free, &[I32], &[]) {
+        return Err(exec::HOST);
+    }
+    let _ = exec::invoke(inst, h, free, &[ptr], fuel, gas)?;
+    Ok(data)
 }
 
 /// One call of a CosmWasm entry point. Gives false if the job is malformed.
 #[total]
-fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) -> bool {
+fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>, priced: bool) -> bool {
     let Some(name) = sized(job, pos) else { return false };
     let Some(argc) = u32_le(job, pos) else { return false };
     if argc > 16 {
@@ -217,13 +234,18 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) 
         args.push(copied(arg));
     }
     let Some(fuel) = u64_le(job, pos) else { return false };
+    let mut gas = unlimited();
+    if priced {
+        let Some(limit) = u64_le(job, pos) else { return false };
+        gas.left = limit;
+    }
     let Some(f) = inst.module.find_export(name, 0) else {
         push_str(&mut h.out, b"error: no such function\n");
         return true;
     };
     h.iterators = Vec::new();
     h.room = ITERATOR_ROOM;
-    match enter(inst, h, f, &args, fuel) {
+    match enter(inst, h, f, &args, fuel, &mut gas) {
         Ok(data) => {
             push_str(&mut h.out, b"ok ");
             push_hex(&mut h.out, &data);
@@ -232,6 +254,11 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) 
         // `run` writes the request.
         Err(exec::QUERY) => {}
         Err(code) => trap(&mut h.out, code),
+    }
+    if priced {
+        push_str(&mut h.out, b"gas ");
+        push_dec(&mut h.out, gas.left);
+        h.out.push(b'\n');
     }
     true
 }
@@ -254,6 +281,40 @@ fn storage(job: &[u8], pos: &mut usize) -> Option<Store> {
         store.set(copied(key), copied(value));
     }
     Some(store)
+}
+
+#[total]
+fn prices(job: &[u8], pos: &mut usize) -> Option<Prices> {
+    let Some(read_flat) = u64_le(job, pos) else { return None };
+    let Some(read_key) = u64_le(job, pos) else { return None };
+    let Some(read_value) = u64_le(job, pos) else { return None };
+    let Some(write_flat) = u64_le(job, pos) else { return None };
+    let Some(write_key) = u64_le(job, pos) else { return None };
+    let Some(write_value) = u64_le(job, pos) else { return None };
+    let Some(remove_flat) = u64_le(job, pos) else { return None };
+    let Some(remove_key) = u64_le(job, pos) else { return None };
+    let Some(scan) = u64_le(job, pos) else { return None };
+    let Some(next_flat) = u64_le(job, pos) else { return None };
+    let Some(next_key) = u64_le(job, pos) else { return None };
+    let Some(next_value) = u64_le(job, pos) else { return None };
+    let Some(end) = u64_le(job, pos) else { return None };
+    let Some(canonicalize) = u64_le(job, pos) else { return None };
+    let Some(humanize) = u64_le(job, pos) else { return None };
+    Some(Prices {
+        read_flat, read_key, read_value, write_flat, write_key, write_value, remove_flat, remove_key,
+        scan, next_flat, next_key, next_value, end, canonicalize, humanize,
+    })
+}
+
+/// Free answers, for a job without prices.
+#[total]
+fn free(answers: &Store) -> Store {
+    let mut costs = Store::new();
+    let entries = answers.entries();
+    for i in 0..entries.len() {
+        costs.set(copied(&entries[i].key), vec![0; 8]);
+    }
+    costs
 }
 
 #[total]
@@ -308,7 +369,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    if flags & !31 != 0 {
+    if flags & !63 != 0 {
         push_str(&mut out, b"error: bad job\n");
         return out;
     }
@@ -334,6 +395,15 @@ pub fn run(job: &[u8]) -> Vec<u8> {
         prefix = p;
         answers = given;
     }
+    let priced = flags & 32 != 0;
+    let mut costs = free(&answers);
+    let mut given_prices = Prices {read_flat: 0, read_key: 0, read_value: 0, write_flat: 0, write_key: 0, write_value: 0, remove_flat: 0, remove_key: 0, scan: 0, next_flat: 0, next_key: 0, next_value: 0, end: 0, canonicalize: 0, humanize: 0 };
+    if priced {
+        let Some(p) = prices(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+        let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+        given_prices = p;
+        costs = given;
+    }
     let Some(count) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
 
     let m = match module::decode(wasm, max_module) {
@@ -352,12 +422,12 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, iterators: Vec::new(), room: ITERATOR_ROOM };
+    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices: given_prices, costs };
     if let Some(f) = start {
-        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
+        if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel, &mut unlimited()) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
-            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _ } = h;
+            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _, prices: _, costs: _ } = h;
             return out;
         }
     }
@@ -372,7 +442,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             write_storage(&h.store, &mut h.out);
             true
         } else if kind == 4 {
-            contract(job, &mut pos, &mut inst, &mut h)
+            contract(job, &mut pos, &mut inst, &mut h, priced)
         } else {
             false
         };
@@ -387,6 +457,6 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _ } = h;
+    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _, prices: _, costs: _ } = h;
     out
 }

@@ -35,7 +35,7 @@ all are equal.
   both directions, writes and removals between steps, unknown iterators and bad orders. It prints them as `seq` does.
 - `tools/iterators.py WORK/drive RUNNER` tries the limits.
 
-Two limits are the runtime's own, since it has no gas: a call can make 65,536 iterators, and they can hold 64 MiB
+Two limits are the runtime's own: a call can make 65,536 iterators, and they can hold 64 MiB
 together, counting 64 bytes more for each entry. A call that goes over stops, where `cosmwasm-vm` would go on until its
 gas ends. A scan pays fuel for every entry in the storage, also those out of its range.
 
@@ -52,22 +52,26 @@ contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use ot
 
 ## Gas
 
-Measured, not built: the runtime still counts fuel. `harness seq`, `drive` and `vm` print the gas of each call, and
-`tools/gas_probe.py` and `tools/gas_gap.py` compare it with the runtime's fuel.
+With prices in the job, each call of an entry point has a gas limit, and the runtime counts gas exactly as `cosmwasm-vm`
+2.3.7 does. Fuel stays beside it: gas doesn't follow this runtime's own work, and argon2 does about 1.6 times as much
+for the same gas as other calls.
 
-- **No rate turns fuel into gas.** One unit of fuel is 234 to 323 gas in the 113 calls, 167 in argon2 and 114 to 2,073 in
-  the random iterator programs. The best single rate for the 113 calls is off by up to 17%.
-- **The gas can be counted exactly.** An unproved copy of the runtime that also counts by `cosmwasm-vm`'s table comes to
-  the same gas in 3,162 of 3,163 calls, 154 of them failed ones. The other names an entry point that the contract lacks.
+An instruction costs 115, and one that branches or that a branch can go to 1,610. The price of plain ones waits until
+the next of those, which pays for them all before it runs, so a trap between them leaves the last ones unpaid.
+`specs/Gas.antt` has the whole table. What a chain charges for storage, iterators and addresses comes with the job as
+flat prices and prices for each byte, and each answer from the chain comes with its gas.
 
-The table is 115 for an instruction and 1,610 for one that branches or that a branch can go to. It is paid only at the
-latter, before it runs, so a trap between them leaves the last ones unpaid. A branch doesn't pay for the `end` or `loop`
-that it goes to, though this runtime runs those again. Declared locals from the 30th on cost 115 each. Host functions,
-regions and addresses have their own costs, and so does the call of `deallocate` on the result, which this runtime
-doesn't make.
+- `harness limited WORK N` repeats each call of WORK/seq.txt with just its gas, 1 less, and N random amounts below, and
+  `tools/gas.py WORK RUNNER` compares: the outcome, the gas left and every entry of the storage.
+- With N = 20 for the 113 calls and 3 for the 3,000 random programs, all 17,486 runs are equal. `tools/chain.py` compares
+  the gas of its 12,023 addresses and requests too.
 
-Not measured: a call that runs out of gas, wrong addresses, and what a chain charges for its storage and queries, where
-the mock has token prices.
+A real chain's prices don't all fit. The Cosmos SDK also charges for the first entry when an iterator is made, for one.
+Nothing here has been compared with a real chain.
+
+A branch now goes on after the `loop` or `end` that it goes to, where the vendored runtime ran that again.
+WebAssembly's own tests (20,369, run with the vendored project's `tests/spec`) and 2,000 random modules against Wasmtime
+agree.
 
 ## What is proved
 
@@ -89,6 +93,9 @@ the mock has token prices.
   finishes the read writes the waiting value to the region that `allocate` gave.
 - `query_chain` gives the contract the job's answer to the request in the contract's memory, or stops the run. It
   doesn't change the store.
+- Each instruction takes just the gas that the table says, and so do reading a region, `db_read`, `db_write`,
+  `db_remove`, `query_chain`, `db_scan` and the `db_next` functions, apart from the flat 18,000 for any call of a host
+  function. What a call has left never goes up, and a price that it can't pay stops it with none left.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
 `specs/Region.antt` and `specs/Database.antt` state these.
@@ -98,8 +105,9 @@ the mock has token prices.
 - That `address.rt` is bech32.
 - The two halves of `db_read`, `query_chain` and `db_next`, as one: no theorem follows the value through the run of `allocate` between them.
 - That each call of a contract starts without iterators.
+- The flat price of a host function, the prices of addresses, and that a branch skips the price of its target.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that instructions compute the right values.
 
-**Not done:** cryptography and `abort`, which end the run. Fuel isn't CosmWasm's gas. A failed call's
+**Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

@@ -1,0 +1,120 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! CosmWasm's gas, counted as cosmwasm-vm 2.3.7 does. It is apart from fuel, which bounds this runtime's own work.
+//! `specs/Gas.antt` has the prices.
+
+use crate::exec::GAS;
+
+ghost { from Rattle.wasm.specs.Gas use Pays, control, region_price };
+
+/// The gas that a call has left, and what the instructions since the last one that pays have cost.
+#[derive(Clone, Copy)]
+pub struct Meter {
+    pub left: u64,
+    pub pending: u64,
+}
+
+/// What the chain charges for its own work: flat, and for each byte of a key and of a value.
+#[derive(Clone, Copy)]
+pub struct Prices {
+    pub read_flat: u64,
+    pub read_key: u64,
+    pub read_value: u64,
+    pub write_flat: u64,
+    pub write_key: u64,
+    pub write_value: u64,
+    pub remove_flat: u64,
+    pub remove_key: u64,
+    /// Making an iterator, taking an entry from one, and finding one at its end.
+    pub scan: u64,
+    pub next_flat: u64,
+    pub next_key: u64,
+    pub next_value: u64,
+    pub end: u64,
+    /// Converting an address to bytes, and back. Checking one does both.
+    pub canonicalize: u64,
+    pub humanize: u64,
+}
+
+/// Any call of a host function, and checking that n bytes are text.
+pub const HOST_CALL: u64 = 18000;
+pub const TEXT_FLAT: u64 = 28700;
+pub const TEXT_BYTE: u64 = 1400;
+
+/// Takes n gas, or all of it and stops the call if that isn't enough.
+#[total]
+pub fn take(gas: &mut Meter, n: u64) -> Result<(), u8>
+    ensures paid { result ≡ Ok tt → gas.new.left + n ≡ gas.old.left }
+    ensures short { (code : _) → result ≡ Err code → (gas.old.left < n) × (gas.new.left ≡ 0) }
+    ensures pending { gas.new.pending ≡ gas.old.pending }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if gas.left < n {
+        gas.left = 0;
+        return Err(GAS);
+    }
+    gas.left -= n;
+    Ok(())
+}
+
+/// Takes `each` gas n times.
+#[total]
+pub fn times(gas: &mut Meter, each: u64, n: u64) -> Result<(), u8>
+    ensures paid { result ≡ Ok tt → gas.new.left + each * n ≡ gas.old.left }
+    ensures short { (code : _) → result ≡ Err code → (gas.old.left < each * n) × (gas.new.left ≡ 0) }
+    ensures pending { gas.new.pending ≡ gas.old.pending }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    match each.checked_mul(n) {
+        Some(all) => take(gas, all),
+        None => {
+            gas.left = 0;
+            Err(GAS)
+        }
+    }
+}
+
+/// Pays for reading a region of n bytes.
+#[total]
+pub fn region(gas: &mut Meter, n: u32) -> Result<(), u8>
+    ensures paid { result ≡ Ok tt → gas.new.left + region_price n ≡ gas.old.left }
+    ensures pending { gas.new.pending ≡ gas.old.pending }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let cost = if n > 8000000 { 520 * n as u64 } else { 200000 + 115 * n as u64 };
+    take(gas, cost)
+}
+
+#[total]
+fn is_control(op: u8) -> bool
+    ensures { result ≡ control op }
+{
+    if op == 3 || op == 4 || op == 5 {
+        return true;
+    }
+    if op < 11 { false } else { op < 18 }
+}
+
+/// Counts one instruction, before it runs. `first` is whether it is its function's first, which declares so many
+/// locals.
+#[total]
+pub fn instruction(gas: &mut Meter, op: u8, first: bool, locals: usize) -> Result<(), u8>
+    ensures pays { result ≡ Ok tt → Pays op first locals gas.old gas.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if first && locals > 29 {
+        times(gas, 115, (locals - 29) as u64)?;
+    }
+    let pays = is_control(op);
+    let Some(cost) = gas.pending.checked_add(if pays { 1610 } else { 115 }) else {
+        gas.left = 0;
+        return Err(GAS);
+    };
+    if pays {
+        gas.pending = 0;
+        return take(gas, cost);
+    }
+    gas.pending = cost;
+    Ok(())
+}

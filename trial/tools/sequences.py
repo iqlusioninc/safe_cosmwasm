@@ -8,16 +8,22 @@ def sized(b): return struct.pack('<I', len(b)) + b
 
 def table(entries): return struct.pack('<I', len(entries)) + b''.join(sized(k) + sized(v) for k, v in entries.items())
 
-def call(entry, args, fuel=2**62):
+# What the mock chain charges, in the order of `Prices` in gas.rt, and for an answer.
+PRICES = [0, 1, 0, 0, 1, 1, 0, 1, 11, 0, 1, 1, 37, 700000, 560000]
+def cost(answer): return 100000 + 100 * len(answer)
+
+def call(entry, args, fuel=2**62, gas=None):
     return (b'\4' + sized(entry.encode()) + struct.pack('<I', len(args)) + b''.join(map(sized, args))
-            + struct.pack('<Q', fuel))
+            + struct.pack('<Q', fuel) + (b'' if gas is None else struct.pack('<Q', gas)))
 
-def jobs(wasm, calls, storage, read_only=False, answers={}, prefix=b'cosmwasm', pages=512):
-    return (b'WJOB' + sized(wasm) + sized(b'') + struct.pack('<IBQ', pages, 4 | 16 | (8 if read_only else 0), 0)
-            + table(storage) + sized(prefix) + table(answers) + struct.pack('<I', len(calls)) + b''.join(calls))
+def jobs(wasm, calls, storage, read_only=False, answers={}, prefix=b'cosmwasm', pages=512, priced=False):
+    return (b'WJOB' + sized(wasm) + sized(b'') + struct.pack('<IBQ', pages, 4 | 16 | (8 if read_only else 0) | (32 if priced else 0), 0)
+            + table(storage) + sized(prefix) + table(answers)
+            + (struct.pack('<15Q', *PRICES) + table({q: struct.pack('<Q', cost(a)) for q, a in answers.items()}) if priced else b'')
+            + struct.pack('<I', len(calls)) + b''.join(calls))
 
-def job(wasm, entry, args, storage, fuel=2**62, read_only=False, answers={}):
-    return jobs(wasm, [call(entry, args, fuel), b'\3'], storage, read_only, answers)
+def job(wasm, entry, args, storage, fuel=2**62, read_only=False, answers={}, gas=None):
+    return jobs(wasm, [call(entry, args, fuel, gas), b'\3'], storage, read_only, answers, priced=gas is not None)
 
 def parse(s): return {} if s == '-' else {bytes.fromhex(k): bytes.fromhex(v) for k, v in (e.split(':') for e in s.split(','))}
 

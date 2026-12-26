@@ -8,6 +8,8 @@
 
 use crate::compile::is_numeric;
 use crate::float;
+use crate::gas;
+use crate::gas::Meter;
 use crate::host;
 use crate::host::Host;
 use crate::memory::Memory;
@@ -16,6 +18,7 @@ use crate::region;
 
 ghost { from native.List use get_elem?, length };
 ghost { from Rattle.wasm.specs.Database use Reads };
+ghost { from Rattle.wasm.specs.Gas use Pays };
 ghost { from Rattle.wasm.specs.Region use Fills };
 ghost { from Rattle.wasm.specs.Iterator use item, shown };
 
@@ -39,11 +42,13 @@ pub const FUEL: u8 = 11;
 pub const TABLE_BOUNDS: u8 = 12;
 pub const OUTPUT_LIMIT: u8 = 13;
 /// A host function refused what the contract gave it.
-pub const HOST: u8 = 14;
+pub const HOST: u8 = 18;
 /// A host function that we don't have yet.
 pub const NOT_YET: u8 = 15;
 /// The contract asked the chain something that the job has no answer to.
 pub const QUERY: u8 = 16;
+/// The call has no gas left.
+pub const GAS: u8 = 17;
 
 /// An empty slot of the table.
 pub const NULL: usize = usize::MAX;
@@ -85,6 +90,8 @@ struct Label {
     cont: usize,
     height: usize,
     arity: usize,
+    /// Whether a branch to it keeps it open, as for a loop.
+    again: bool,
 }
 
 #[derive(Drop)]
@@ -490,7 +497,8 @@ fn branch(m: &mut Machine, depth: usize, fuel: &mut u64) -> Result<(), u8>
     let label = m.labels[at];
     charge(fuel, label.arity as u64 / 8)?;
     keep(&mut m.stack, label.height, label.arity)?;
-    m.labels.truncate(at);
+    // A loop stays open.
+    m.labels.truncate(if label.again { at + 1 } else { at });
     jump(m, label.cont, fuel)
 }
 
@@ -563,7 +571,7 @@ fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(
     }
     m.frames.push(Frame { fi: m.fi, pc: m.pc, locals: m.locals, nlocals: m.nlocals, labels: m.label_base });
     m.label_base = m.labels.len();
-    m.labels.push(Label { cont: func.code.len() - 1, height: m.stack.len(), arity: nr });
+    m.labels.push(Label { cont: func.code.len() - 1, height: m.stack.len(), arity: nr, again: false });
     m.fi = k;
     m.pc = 0;
     m.locals = len - np;
@@ -595,8 +603,9 @@ fn same_type(module: &Module, a: usize, b: usize) -> bool {
 /// Starts CosmWasm's `db_read`. If the key has a value, this enters the contract's `allocate` like any
 /// other call, and `finish_read` does the rest once that returns. So it doesn't recurse.
 #[total]
-fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64) -> Result<(), u8>
+fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures starts {
         (s : _) (p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
         → (found : _) × Reads (p % 4294967296) inst.now.memory h.now.store found
@@ -607,7 +616,7 @@ fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64) -> Re
     }
 {
     let ptr = lo(pop(&mut m.stack)?);
-    let Some(value) = host::db_look_up(h, &inst.memory, ptr, fuel)? else { return push(&mut m.stack, 0) };
+    let Some(value) = host::db_look_up(h, &inst.memory, ptr, fuel, gas)? else { return push(&mut m.stack, 0) };
     give(m, inst, value, fuel)
 }
 
@@ -630,7 +639,7 @@ fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, fuel: &mut u64) -> Res
 
 /// Starts CosmWasm's `query_chain`, as `db_read` does.
 #[total]
-fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u64) -> Result<(), u8>
+fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures starts {
         (s : _) (p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
         → (v : _) × Reads (p % 4294967296) inst.now.memory h.old.answers (Some v)
@@ -638,17 +647,19 @@ fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u6
     }
     ensures store { h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
 {
     let ptr = lo(pop(&mut m.stack)?);
-    let answer = host::query_chain(h, &inst.memory, ptr, fuel)?;
+    let answer = host::query_chain(h, &inst.memory, ptr, fuel, gas)?;
     give(m, inst, answer, fuel)
 }
 
 /// Starts CosmWasm's `db_next`, `db_next_key` or `db_next_value`, as `db_read` does.
 #[total]
-fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &mut u64) -> Result<(), u8>
+fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures starts {
         (s : _) (p : ℕ) (it : _) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
         → get_elem? h.old.iterators (p % 4294967296 - 1) ≡ Some it
@@ -659,11 +670,13 @@ fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &
     }
     ensures store { h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
 {
     let id = lo(pop(&mut m.stack)?);
-    match host::db_next(h, id, what, fuel)? {
+    match host::db_next(h, id, what, fuel, gas)? {
         None => push(&mut m.stack, 0),
         Some(value) => give(m, inst, value, fuel),
     }
@@ -671,12 +684,13 @@ fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &
 
 /// CosmWasm's functions on addresses, which give 0, or a region with what is wrong.
 #[total]
-fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mut u64) -> Result<(), u8>
+fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
 {
-    match host::address(h, &mut inst.memory, id, &mut m.stack, fuel)? {
+    match host::address(h, &mut inst.memory, id, &mut m.stack, fuel, gas)? {
         None => push(&mut m.stack, 0),
         Some(why) => give(m, inst, host::copied(why), fuel),
     }
@@ -722,14 +736,31 @@ fn leave(m: &mut Machine, inst: &mut Instance, fuel: &mut u64) -> Result<bool, u
     Ok(false)
 }
 
+/// A branch, which returns if it goes out of the function's own block.
+#[total]
+fn go_out(m: &mut Machine, inst: &mut Instance, depth: usize, fuel: &mut u64) -> Result<bool, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+{
+    if m.labels.len() > m.label_base && depth == m.labels.len() - m.label_base - 1 {
+        return leave(m, inst, fuel);
+    }
+    branch(m, depth, fuel)?;
+    Ok(false)
+}
+
 /// Calls function f, imported or defined.
 #[total]
-fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: &mut u64) -> Result<(), u8>
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures own { length inst.old.module.imports ≤ f → gas.new ≡ gas.old }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
     ensures input { h.new.input ≡ h.old.input }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
     let nimports = inst.module.imports.len();
@@ -739,31 +770,46 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
             return Err(INVALID_CODE);
         }
         let np = inst.module.types[imp.ty].params.len();
+        if imp.host >= host::DB_READ {
+            gas::take(gas, gas::HOST_CALL)?;
+        }
         if imp.host == host::DB_READ {
-            return db_read(m, inst, h, fuel);
+            return db_read(m, inst, h, fuel, gas);
         }
         if imp.host == host::QUERY_CHAIN {
-            return query_chain(m, inst, h, fuel);
+            return query_chain(m, inst, h, fuel, gas);
         }
         if imp.host == host::DB_NEXT || imp.host == host::DB_NEXT_KEY || imp.host == host::DB_NEXT_VALUE {
-            return db_next(m, inst, h, imp.host, fuel);
+            return db_next(m, inst, h, imp.host, fuel, gas);
         }
         if imp.host == host::ADDR_VALIDATE || imp.host == host::ADDR_CANONICALIZE || imp.host == host::ADDR_HUMANIZE {
-            return address(m, inst, h, imp.host, fuel);
+            return address(m, inst, h, imp.host, fuel, gas);
         }
-        return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel);
+        return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel, gas);
     }
     enter(m, &inst.module, f - nimports, fuel)
 }
 
 /// One instruction. Gives true when the outermost call has returned.
 #[total]
-fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) -> Result<bool, u8>
+fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<bool, u8>
+    ensures pays {
+        (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
+        → get_elem? f.code m.old.pc ≡ Some ins → result ≡ Ok done → ins.op ≢ 16 → ins.op ≢ 17
+        → Pays ins.op (eqb m.old.pc 0) f.locals gas.old gas.new
+    }
+    ensures calls {
+        (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
+        → get_elem? f.code m.old.pc ≡ Some ins → result ≡ Ok done → ins.op ≡ 16
+        → length inst.old.module.imports ≤ ins.a → Pays ins.op (eqb m.old.pc 0) f.locals gas.old gas.new
+    }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
     ensures input { h.new.input ≡ h.old.input }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
     if m.fi >= inst.module.funcs.len() {
@@ -774,7 +820,26 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         return Err(INVALID_CODE);
     }
     let ins: Ins = code[m.pc];
+    let locals = inst.module.funcs[m.fi].locals;
+    gas::instruction(gas, ins.op, m.pc == 0, locals)?;
     m.pc += 1;
+    act(m, inst, h, ins, fuel, gas)
+}
+
+/// Runs an instruction that is paid for.
+#[total]
+fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &mut u64, gas: &mut Meter) -> Result<bool, u8>
+    ensures rest { ins.op ≢ 16 → ins.op ≢ 17 → gas.new ≡ gas.old }
+    ensures own { ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a → gas.new ≡ gas.old }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
     let op = ins.op;
     if is_numeric(op) {
         numeric(&mut m.stack, op)?;
@@ -880,16 +945,25 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
             return Err(INVALID_CODE);
         }
         let label = if op == 0x03 {
-            Label { cont: ins.x, height: len - np, arity: np }
+            Label { cont: ins.x.wrapping_add(1), height: len - np, arity: np, again: true }
         } else {
-            Label { cont: ins.x.wrapping_add(1), height: len - np, arity: ins.b as usize }
+            Label { cont: ins.x.wrapping_add(1), height: len - np, arity: ins.b as usize, again: false }
         };
+        // Without an else, a false `if` goes on after its end.
+        if !go && ins.v > ins.x as u64 {
+            jump(m, ins.v as usize, fuel)?;
+            return Ok(false);
+        }
         push_label(m, label)?;
         if !go {
             jump(m, ins.v as usize, fuel)?;
         }
     } else if op == 0x05 {
-        jump(m, ins.x, fuel)?;
+        if m.labels.len() <= m.label_base {
+            return Err(INVALID_CODE);
+        }
+        m.labels.pop();
+        jump(m, ins.x.wrapping_add(1), fuel)?;
     } else if op == 0x0b {
         if ins.a == 1 {
             return leave(m, inst, fuel);
@@ -899,15 +973,18 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         }
         m.labels.pop();
     } else if op == 0x0c {
-        branch(m, ins.a as usize, fuel)?;
+        return go_out(m, inst, ins.a as usize, fuel);
     } else if op == 0x0d {
         let c = lo(pop(&mut m.stack)?);
         if c != 0 {
-            branch(m, ins.a as usize, fuel)?;
+            return go_out(m, inst, ins.a as usize, fuel);
         }
     } else if op == 0x0e {
         let i = lo(pop(&mut m.stack)?);
         let pick = if i < ins.a { i as usize } else { ins.a as usize };
+        if m.fi >= inst.module.funcs.len() {
+            return Err(INVALID_CODE);
+        }
         let targets = &inst.module.funcs[m.fi].targets;
         if ins.x > usize::MAX - pick {
             return Err(INVALID_CODE);
@@ -918,11 +995,11 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         }
         let depth = targets[at] as usize;
         m.near.place(TARGET, ((m.fi as u64) << 24) ^ (at as u64 >> 10), FAR, fuel)?;
-        branch(m, depth, fuel)?;
+        return go_out(m, inst, depth, fuel);
     } else if op == 0x0f {
         return leave(m, inst, fuel);
     } else if op == 0x10 {
-        call(m, inst, h, ins.a as usize, fuel)?;
+        call(m, inst, h, ins.a as usize, fuel, gas)?;
     } else if op == 0x11 {
         let i = lo(pop(&mut m.stack)?) as usize;
         if i >= inst.table.len() {
@@ -939,7 +1016,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         if !same_type(&inst.module, t, ins.a as usize) {
             return Err(SIGNATURE);
         }
-        call(m, inst, h, f, fuel)?;
+        call(m, inst, h, f, fuel, gas)?;
     } else {
         return Err(INVALID_CODE);
     }
@@ -949,11 +1026,13 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
 /// Calls function f with these arguments, and runs at most `fuel` instructions. On success, gives
 /// the function's results.
 #[total]
-pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], fuel: u64) -> Result<Vec<u64>, u8>
+pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], fuel: u64, gas: &mut Meter) -> Result<Vec<u64>, u8>
+    ensures gas { gas.new.left ≤ gas.old.left }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
     ensures input { h.new.input ≡ h.old.input }
     ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
     ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
     let mut m = Machine {
@@ -975,8 +1054,9 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
     }
     let nimports = inst.module.imports.len();
     let mut left = fuel;
+    gas.pending = 0;
     if f < nimports {
-        call(&mut m, inst, h, f, &mut left)?;
+        call(&mut m, inst, h, f, &mut left, gas)?;
         // A `db_read` that isn't called from the contract's code has nothing to return to.
         if !m.frames.is_empty() {
             return Err(HOST);
@@ -987,7 +1067,7 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
     enter(&mut m, &inst.module, f - nimports, &mut left)?;
     while left > 0 {
         left -= 1;
-        if step(&mut m, inst, h, &mut left)? {
+        if step(&mut m, inst, h, &mut left, gas)? {
             let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
             return Ok(stack);
         }

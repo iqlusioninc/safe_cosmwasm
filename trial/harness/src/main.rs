@@ -342,6 +342,7 @@ fn probe(dir: &str) {
         let (mut options, _) = mock_instance_options();
         options.gas_limit = u64::MAX / 4;
         let mut i = Instance::from_code(&wasm, backend, options, None).unwrap();
+        let mut before = 0;
         for (entry, m) in some {
             let r = match *entry {
                 "instantiate" => call_instantiate_raw(&mut i, &env, &info, m),
@@ -352,7 +353,10 @@ fn probe(dir: &str) {
             let out = r
                 .map(|b| format!("ok:{}", hex::encode(b)))
                 .unwrap_or_else(|_| "error".into());
-            println!("{entry} :{} {out}", hex::encode(m));
+            let r = i.create_gas_report();
+            let used = r.used_internally + r.used_externally;
+            println!("{entry} :{} {out} {}", hex::encode(m), used - before);
+            before = used;
         }
         eprintln!("{}", pairs(said.borrow().iter()));
     }
@@ -538,6 +542,93 @@ where
 {
     let r = i.create_gas_report();
     format!("{} {}", r.used_internally, r.used_externally)
+}
+
+/// Runs each call in DIR/seq.txt again, just with the gas that it takes, with 1 less, and with `n` random amounts
+/// below. Prints the call with what it gave (`gas` if that ran out), and the gas that it used and that it had.
+fn limited(dir: &str, n: usize) {
+    use cosmwasm_std::Order;
+    use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
+    use cosmwasm_vm::{Backend, Instance, Storage, VmError, call_query_raw};
+    let text = fs::read_to_string(format!("{dir}/seq.txt")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let one = |at: usize, line: &str| -> String {
+        let f: Vec<&str> = line.split(' ').collect();
+        let wasm = fs::read(format!("{dir}/contracts/{}.wasm", f[0])).unwrap();
+        let args: Vec<Vec<u8>> = f[3].split(',').map(|a| hex::decode(a).unwrap()).collect();
+        let all = f[8].parse::<u64>().unwrap() + f[9].parse::<u64>().unwrap();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (at as u64 + 1).wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let mut limits = vec![all, all.saturating_sub(1)];
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            limits.push(x % all.max(1));
+        }
+        let mut out = String::new();
+        for limit in limits {
+            let mut storage = MockStorage::default();
+            if f[4] != "-" {
+                for e in f[4].split(',') {
+                    let (k, v) = e.split_once(':').unwrap();
+                    let (k, v) = (hex::decode(k).unwrap(), hex::decode(v).unwrap());
+                    storage.set(&k, &v).0.unwrap();
+                }
+            }
+            let backend = Backend {
+                api: MockApi::default(),
+                storage,
+                querier: chain().0,
+            };
+            let (mut options, memory) = mock_instance_options();
+            options.gas_limit = limit;
+            let mut i = Instance::from_code(&wasm, backend, options, memory).unwrap();
+            let r = match f[2] {
+                "instantiate" => call_instantiate_raw(&mut i, &args[0], &args[1], &args[2]),
+                "execute" => call_execute_raw(&mut i, &args[0], &args[1], &args[2]),
+                _ => call_query_raw(&mut i, &args[0], &args[1]),
+            };
+            let gave = match r {
+                Ok(b) => hex::encode(b),
+                Err(VmError::GasDepletion { .. }) => "gas".into(),
+                Err(x) => {
+                    let text = x.to_string();
+                    // Gas that runs out in a host function comes wrapped in another error.
+                    let gas = text.contains("Ran out of gas during contract execution");
+                    eprintln!("{}", text.chars().take(200).collect::<String>());
+                    if gas { "gas" } else { "error" }.into()
+                }
+            };
+            let left = i.create_gas_report().remaining;
+            let mut s = i.recycle().unwrap().storage;
+            let it = s.scan(None, None, Order::Ascending).0.unwrap();
+            let entries = s.all(it).0.unwrap();
+            let after = pairs(entries.iter().map(|(k, v)| (k, v)));
+            out += &format!(
+                "{} {} {} {} {} {after} {gave} {} {} {limit}\n",
+                f[0],
+                f[1],
+                f[2],
+                f[3],
+                f[4],
+                f[7],
+                limit - left
+            );
+        }
+        out
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                loop {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(line) = lines.get(at) else { break };
+                    print!("{}", one(at, line));
+                }
+            });
+        }
+    });
 }
 
 /// Runs a sequence of calls on each contract, each in a new instance over the same storage, and prints for
@@ -735,7 +826,9 @@ fn seq(dir: &str) {
 
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if a[1] == "drive" {
+    if a[1] == "limited" {
+        limited(&a[2], a[3].parse().unwrap())
+    } else if a[1] == "drive" {
         drive(&a[2])
     } else if a[1] == "probe" {
         probe(&a[2])

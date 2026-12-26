@@ -18,6 +18,8 @@ use crate::region;
 use crate::store::Store;
 use crate::text;
 
+ghost { from Rattle.wasm.specs.Database use Deletes, Reads, Writes };
+
 pub const PRINT: u8 = 1;
 pub const PRINT_I32: u8 = 2;
 pub const PRINT_I64: u8 = 3;
@@ -134,9 +136,11 @@ pub fn fits(id: u8, t: &FuncType) -> bool {
 }
 
 #[total]
-fn lo(v: Option<u64>) -> Result<u32, u8> {
+fn lo(v: Option<u64>) -> Result<u32, u8>
+    ensures { (p : _) (x : _) → result ≡ Ok p → v ≡ Some x → p ≡ x % 4294967296 }
+{
     match v {
-        Some(x) => Ok((x & 0xffff_ffff) as u32),
+        Some(x) => Ok((x % 4294967296) as u32),
         None => Err(INVALID_CODE),
     }
 }
@@ -158,12 +162,88 @@ fn room(h: &Host<'_>, n: usize) -> Result<(), u8> {
     Ok(())
 }
 
+/// The value of the key in the region at ptr, if it has one.
+#[total]
+pub fn db_look_up(h: &Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) -> Result<Option<Vec<u8>>, u8>
+    ensures { (found : _) → result ≡ Ok found → Reads ptr memory.now h.now.store found }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let key = region::read(memory, ptr, MAX_KEY)?;
+    charge_search(h, key.len(), fuel)?;
+    let Some(value) = h.store.get(key) else { return Ok(None) };
+    // It is copied here, and into the contract's memory later.
+    charge(fuel, for_bytes(value.len() as u64))?;
+    charge(fuel, for_bytes(value.len() as u64))?;
+    if value.len() > MAX_VALUE as usize {
+        return Err(HOST);
+    }
+    Ok(Some(copied(value)))
+}
+
+#[total]
+fn db_write(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, value_ptr: u32, fuel: &mut u64) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Writes key_ptr value_ptr memory.now h.old.store h.new.store }
+    ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
+    if h.read_only {
+        return Err(HOST);
+    }
+    let key = region::read(memory, key_ptr, MAX_KEY)?;
+    let value = region::read(memory, value_ptr, MAX_VALUE)?;
+    charge(fuel, for_bytes(key.len() as u64 + value.len() as u64))?;
+    charge_search(h, key.len(), fuel)?;
+    h.store.set(copied(key), copied(value));
+    Ok(())
+}
+
+#[total]
+fn db_remove(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, fuel: &mut u64) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Deletes key_ptr memory.now h.old.store h.new.store }
+    ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
+    if h.read_only {
+        return Err(HOST);
+    }
+    let key = region::read(memory, key_ptr, MAX_KEY)?;
+    charge_search(h, key.len(), fuel)?;
+    h.store.remove(key);
+    Ok(())
+}
+
 /// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
 #[total]
 pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
     ensures input { h.new.input ≡ h.old.input }
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures db_write {
+        (s : _) (k v : ℕ) → id ≡ 8 → result ≡ Ok tt → stack.old ≡ s ++ [ k ] ++ [ v ]
+        → Writes (k % 4294967296) (v % 4294967296) mem.old h.old.store h.new.store
+    }
+    ensures db_remove {
+        (s : _) (k : ℕ) → id ≡ 9 → result ≡ Ok tt → stack.old ≡ s ++ [ k ]
+        → Deletes (k % 4294967296) mem.old h.old.store h.new.store
+    }
+    ensures others { id ≢ 8 → id ≢ 9 → h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
 {
+    if id == DB_WRITE {
+        let value_ptr = lo(stack.pop())?;
+        let key_ptr = lo(stack.pop())?;
+        return db_write(h, mem, key_ptr, value_ptr, fuel);
+    }
+    if id == DB_REMOVE {
+        let key_ptr = lo(stack.pop())?;
+        return db_remove(h, mem, key_ptr, fuel);
+    }
     if id == PRINT {
         let len = lo(stack.pop())?;
         let ptr = lo(stack.pop())?;
@@ -215,27 +295,6 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
             return Err(OUT_OF_BOUNDS);
         }
         stack.push(n as u64);
-        Ok(())
-    } else if id == DB_WRITE {
-        let value_ptr = lo(stack.pop())?;
-        let key_ptr = lo(stack.pop())?;
-        if h.read_only {
-            return Err(HOST);
-        }
-        let key = region::read(mem, key_ptr, MAX_KEY)?;
-        let value = region::read(mem, value_ptr, MAX_VALUE)?;
-        charge(fuel, for_bytes(key.len() as u64 + value.len() as u64))?;
-        charge_search(h, key.len(), fuel)?;
-        h.store.set(copied(key), copied(value));
-        Ok(())
-    } else if id == DB_REMOVE {
-        let key_ptr = lo(stack.pop())?;
-        if h.read_only {
-            return Err(HOST);
-        }
-        let key = region::read(mem, key_ptr, MAX_KEY)?;
-        charge_search(h, key.len(), fuel)?;
-        h.store.remove(key);
         Ok(())
     } else if id == ADDR_VALIDATE {
         let ptr = lo(stack.pop())?;

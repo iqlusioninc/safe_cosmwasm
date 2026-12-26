@@ -7,6 +7,9 @@
 use crate::exec::{HOST, OUT_OF_BOUNDS};
 use crate::memory::Memory;
 
+ghost { from native.List use length };
+ghost { from Rattle.wasm.specs.Region use Fills, Holds, Valid, capacity, offset, size, word };
+
 #[derive(Clone, Copy)]
 struct Region {
     offset: u32,
@@ -15,15 +18,22 @@ struct Region {
 }
 
 #[total]
-fn u32_at(b: &[u8], i: usize) -> u32 {
+fn u32_at(b: &[u8], i: usize) -> u32
+    ensures { i + 4 ≤ length b.now → result ≡ word b.now i }
+{
     if b.len() < 4 || i > b.len() - 4 {
         return 0;
     }
-    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+    b[i] as u32 + 256 * (b[i + 1] as u32) + 65536 * (b[i + 2] as u32) + 16777216 * (b[i + 3] as u32)
 }
 
 #[total]
-fn region(memory: &Memory, ptr: u32) -> Result<Region, u8> {
+fn region(memory: &Memory, ptr: u32) -> Result<Region, u8>
+    ensures {
+        (r : _) → result ≡ Ok r → Valid memory.now ptr × (r.offset ≡ offset memory.now ptr)
+        × (r.capacity ≡ capacity memory.now ptr) × (r.length ≡ size memory.now ptr)
+    }
+{
     let Some(b) = memory.read(ptr, 0, 12) else { return Err(OUT_OF_BOUNDS) };
     let r = Region { offset: u32_at(b, 0), capacity: u32_at(b, 4), length: u32_at(b, 8) };
     if r.offset == 0 || r.length > r.capacity || r.capacity > u32::MAX - r.offset {
@@ -34,7 +44,9 @@ fn region(memory: &Memory, ptr: u32) -> Result<Region, u8> {
 
 /// The data of the region at ptr, if it has at most `max` bytes.
 #[total]
-pub fn read(memory: &Memory, ptr: u32, max: u32) -> Result<&[u8], u8> {
+pub fn read(memory: &Memory, ptr: u32, max: u32) -> Result<&[u8], u8>
+    ensures { (d : _) → result ≡ Ok d → Holds memory.now ptr d.now × (length d.now ≤ max) }
+{
     let r = region(memory, ptr)?;
     if r.length > max {
         return Err(HOST);
@@ -45,15 +57,18 @@ pub fn read(memory: &Memory, ptr: u32, max: u32) -> Result<&[u8], u8> {
     }
 }
 
-/// Fills the region at ptr with data, if it has room, and sets its length.
+/// Fills the region at ptr with data, if it has room, and sets its length. Otherwise it changes nothing.
 #[total]
-pub fn write(memory: &mut Memory, ptr: u32, data: &[u8]) -> Result<(), u8> {
+pub fn write(memory: &mut Memory, ptr: u32, data: &[u8]) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Fills ptr data.now memory.old memory.new }
+    ensures refused { (code : _) → result ≡ Err code → memory.new ≡ memory.old }
+{
     let r = region(memory, ptr)?;
     if data.len() > r.capacity as usize {
         return Err(HOST);
     }
     let n = data.len() as u32;
-    let length = [(n & 255) as u8, ((n >> 8) & 255) as u8, ((n >> 16) & 255) as u8, (n >> 24) as u8];
+    let length = [(n % 256) as u8, (n / 256 % 256) as u8, (n / 65536 % 256) as u8, (n / 16777216) as u8];
     if !memory.write(r.offset, 0, data) || !memory.write(ptr, 8, &length) {
         return Err(OUT_OF_BOUNDS);
     }

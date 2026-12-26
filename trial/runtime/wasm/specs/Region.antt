@@ -1,0 +1,47 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What CosmWasm's regions mean, in a contract's memory.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop, get_or, length, take
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+-- The little-endian u32 at i, and the bytes of one.
+abbrev pub word : Bytes → ℕ → ℕ
+word m i = get_or m i 0 + 256 * get_or m (i + 1) 0 + 65536 * get_or m (i + 2) 0 + 16777216 * get_or m (i + 3) 0
+
+abbrev pub word_bytes : ℕ → Bytes
+word_bytes n = (n % 256) ∷ ((n / 256) % 256) ∷ ((n / 65536) % 256) ∷ (n / 16777216) ∷ []
+
+-- The region at p: where its data is, how much fits there, and how much there is.
+abbrev pub offset : Bytes → ℕ → ℕ
+offset m p = word m p
+
+abbrev pub capacity : Bytes → ℕ → ℕ
+capacity m p = word m (p + 4)
+
+abbrev pub size : Bytes → ℕ → ℕ
+size m p = word m (p + 8)
+
+abbrev pub Valid : (memory : Bytes) (p : ℕ) → Type 0
+Valid m p = (p + 12 ≤ length m) × (offset m p ≢ 0) × (size m p ≤ capacity m p)
+    × (offset m p + capacity m p < 2 ^ 32)
+
+-- The region at p is valid, and its data is `d`.
+abbrev pub Holds : (memory : Bytes) (p : ℕ) (d : Bytes) → Type 0
+Holds m p d = Valid m p × (offset m p + size m p ≤ length m)
+    × (d ≡ drop (offset m p) (take (offset m p + size m p) m))
+
+-- The memory with `d` at i, and all else as it was.
+abbrev pub splice : ℕ → Bytes → Bytes → Bytes
+splice i d m = take i m ++ d ++ drop (i + length d) m
+
+-- The region at p was valid, `d` fits, and exactly two things changed: the data, and then the length.
+abbrev pub Fills : (p : ℕ) (d before after : Bytes) → Type 0
+Fills p d before after = Valid before p × (length d ≤ capacity before p)
+    × (offset before p + length d ≤ length before)
+    × (after ≡ splice (p + 8) (word_bytes (length d)) (splice (offset before p) d before))

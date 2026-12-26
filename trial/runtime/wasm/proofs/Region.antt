@@ -1,0 +1,161 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `region.rt`, and what a region holds once `write` has filled it.
+from RattleGenerated.Prelude use ThisTarget
+mod Region {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Some, [], drop, inl, inr, length, refl, take, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    ext_get_or, get_elem?, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length-take_of_le, lengths
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Region use Bytes, Fills, Holds, Valid, capacity, offset, size, splice, word, word_bytes
+
+is_there : (l : Bytes) (i v : ℕ) → get_elem? l i ≡ Some v → get_or l i 0 ≡ v
+is_there [] _ v at = absurd (grind_qf (at))
+is_there (x ∷ l) zero v at = grind_qf (at)
+is_there (x ∷ l) (suc i) v at = is_there l i v at
+
+pub region-u32_at-returns : needs.region-u32_at-returns-goal
+region-u32_at-returns known _ =
+    let b = known.args.b.now in
+    let i = known.args.i in
+    let v0 = is_there b i known.element-b.value known.element-b.is in
+    let v1 = is_there b (i + 1) known.element-b-2.value known.element-b-2.is in
+    let v2 = is_there b (i + 2) known.element-b-3.value known.element-b-3.is in
+    let v3 = is_there b (i + 3) known.element-b-4.value known.element-b-4.is in
+    grind_qf (v0, v1, v2, v3)
+
+-- Two memories have the same u32 where they have the same four bytes.
+word_same : (m n : Bytes) (i j : ℕ) → ((k : ℕ) → k < 4 → get_or m (i + k) 0 ≡ get_or n (j + k) 0)
+    → word m i ≡ word n j
+word_same m n i j same =
+    let s0 = same 0 omega in
+    let s1 = same 1 omega in
+    let s2 = same 2 omega in
+    let s3 = same 3 omega in
+    grind_qf (s0, s1, s2, s3)
+
+-- A u32 inside the 12 bytes at p.
+inside : (m : Bytes) (p i j : ℕ) → i + 4 ≤ 12 → p + i ≡ j → word (drop p (take (p + 12) m)) i ≡ word m j
+inside m p i j fits at = word_same (drop p (take (p + 12) m)) m i j λ k lt.
+    let same : p + (i + k) ≡ j + k = omega in
+    get_or-drop p (take (p + 12) m) (i + k) 0 ∙ get_or-take (p + 12) m (p + (i + k)) 0 omega
+    ∙ ap (λ j. get_or m j 0) same
+
+pub region-region-returns : needs.region-region-returns-goal
+region-region-returns known r is =
+    let m = known.args.memory.now in
+    let p = known.args.ptr in
+    let b = known.in-Some.field-0.now in
+    let read = known.read-b.ensures.inside known.in-Some.field-0 known.in-Some.is in
+    let fits : p + 12 ≤ length m = grind_qf (read.0) in
+    let bytes : b ≡ drop p (take (p + 12) m) = grind_qf (read.1) in
+    let len : length b ≡ 12 = grind (bytes, fits, lengths) in
+    let w0 : known.u32_at.result ≡ word m p = known.u32_at.ensures.value omega
+        ∙ ap (λ l. word l 0) bytes ∙ inside m p 0 p omega omega in
+    let w4 : known.u32_at-2.result ≡ word m (p + 4) = known.u32_at-2.ensures.value omega
+        ∙ ap (λ l. word l 4) bytes ∙ inside m p 4 (p + 4) omega omega in
+    let w8 : known.u32_at-3.result ≡ word m (p + 8) = known.u32_at-3.ensures.value omega
+        ∙ ap (λ l. word l 8) bytes ∙ inside m p 8 (p + 8) omega omega in
+    let r0 : r.offset ≡ known.u32_at.result = grind_qf (is) in
+    let r4 : r.capacity ≡ known.u32_at-2.result = grind_qf (is) in
+    let r8 : r.length ≡ known.u32_at-3.result = grind_qf (is) in
+    let o0 : known.u32_at.result ≢ 0 = grind_qf in
+    ((fits, λ z. o0 (w0 ∙ z), grind_qf (w4, w8), grind_qf (w0, w4)), r0 ∙ w0, r4 ∙ w4, r8 ∙ w8)
+
+-- ---- What `write` leaves in the region
+
+grouped : (i : ℕ) (d m : Bytes) → splice i d m ≡ take i m ++ (d ++ drop (i + length d) m)
+grouped i d m = grind (append_assoc)
+
+splice_length : (i : ℕ) (d m : Bytes) → i + length d ≤ length m → length (splice i d m) ≡ length m
+splice_length i d m fits = grind (lengths)
+
+splice_before : (i : ℕ) (d m : Bytes) (j : ℕ) → i + length d ≤ length m → j < i
+    → get_or (splice i d m) j 0 ≡ get_or m j 0
+splice_before i d m j fits lt =
+    let len = length-take_of_le i m omega in
+    ap (λ l. get_or l j 0) (grouped i d m)
+    ∙ get_or-append (take i m) (d ++ drop (i + length d) m) 0 j omega ∙ get_or-take i m j 0 lt
+
+splice_in : (i : ℕ) (d m : Bytes) (k : ℕ) → i + length d ≤ length m → k < length d
+    → get_or (splice i d m) (i + k) 0 ≡ get_or d k 0
+splice_in i d m k fits lt =
+    let len = length-take_of_le i m omega in
+    let at : i + k - length (take i m) ≡ k = omega in
+    ap (λ l. get_or l (i + k) 0) (grouped i d m)
+    ∙ get_or-append_right (take i m) (d ++ drop (i + length d) m) 0 (i + k) omega
+    ∙ ap (λ j. get_or (d ++ drop (i + length d) m) j 0) at ∙ get_or-append d (drop (i + length d) m) 0 k lt
+
+splice_after : (i : ℕ) (d m : Bytes) (j : ℕ) → i + length d ≤ length m → i + length d ≤ j
+    → get_or (splice i d m) j 0 ≡ get_or m j 0
+splice_after i d m j fits le =
+    let rest = drop (i + length d) m in
+    let len = length-take_of_le i m omega in
+    let at : j - length (take i m) ≡ j - i = omega in
+    let on : i + length d + (j - i - length d) ≡ j = omega in
+    ap (λ l. get_or l j 0) (grouped i d m)
+    ∙ get_or-append_right (take i m) (d ++ rest) 0 j omega ∙ ap (λ j. get_or (d ++ rest) j 0) at
+    ∙ get_or-append_right d rest 0 (j - i) omega ∙ get_or-drop (i + length d) m (j - i - length d) 0
+    ∙ ap (λ j. get_or m j 0) on
+
+-- What a splice leaves alone.
+pub splice_out : (i : ℕ) (d m : Bytes) (j : ℕ) → i + length d ≤ length m → (j < i) ⊎ (i + length d ≤ j)
+    → get_or (splice i d m) j 0 ≡ get_or m j 0
+splice_out i d m j fits (inl lt) = splice_before i d m j fits lt
+splice_out i d m j fits (inr le) = splice_after i d m j fits le
+
+word_of_bytes : (n : ℕ) → word (word_bytes n) 0 ≡ n
+word_of_bytes n = omega
+
+-- Unless the data covers part of the region's own 12 bytes, the region then holds just that data.
+pub fills_holds : (p : ℕ) (d before after : Bytes) → Fills p d before after
+    → (offset before p + length d ≤ p) ⊎ (p + 12 ≤ offset before p) → Holds after p d
+fills_holds p d before after fills apart = subst (λ m. Holds m p d) (sym fills.3)
+    ((head, (λ z. fills.0.1 (sym off ∙ z)), grind_qf (n_is, cap, fills.1), grind_qf (off, cap, fills.0.3)),
+        grind_qf (off, n_is, len2, fills.2), holds)
+  where
+    n : ℕ
+    n = length d
+    o : ℕ
+    o = offset before p
+    one : Bytes
+    one = splice o d before
+    two : Bytes
+    two = splice (p + 8) (word_bytes n) one
+    len1 : length one ≡ length before
+    len1 = splice_length o d before fills.2
+    room : p + 8 + length (word_bytes n) ≤ length one
+    room = let it = fills.0.0 in let l = len1 in omega
+    len2 : length two ≡ length before
+    len2 = splice_length (p + 8) (word_bytes n) one room ∙ len1
+    head : p + 12 ≤ length two
+    head = let it = fills.0.0 in let l = len2 in omega
+    side : (j : ℕ) → p ≤ j → j < p + 12 → (j < o) ⊎ (o + n ≤ j)
+    side j ge lt = elim apart [ inl a ↦ inr omega | inr a ↦ inl omega ]
+    early : (j : ℕ) → p ≤ j → j < p + 8 → get_or two j 0 ≡ get_or before j 0
+    early j ge lt = splice_out (p + 8) (word_bytes n) one j room (inl lt)
+        ∙ splice_out o d before j fills.2 (side j ge omega)
+    off : offset two p ≡ o
+    off = word_same two before p p λ k lt. early (p + k) omega omega
+    cap : capacity two p ≡ capacity before p
+    cap = word_same two before (p + 4) (p + 4) λ k lt. early (p + 4 + k) omega omega
+    n_is : size two p ≡ n
+    n_is = word_same two (word_bytes n) (p + 8) 0 (λ k lt.
+            splice_in (p + 8) (word_bytes n) one k room lt ∙ ap (λ j. get_or (word_bytes n) j 0) (let z : k ≡ 0 + k = omega in z))
+        ∙ word_of_bytes n
+    beyond : (k : ℕ) → k < n → (o + k < p + 8) ⊎ (p + 8 + 4 ≤ o + k)
+    beyond k lt = elim apart [ inl a ↦ inl omega | inr a ↦ inr omega ]
+    each : (k : ℕ) → k < n → get_or d k 0 ≡ get_or (drop o (take (o + n) two)) k 0
+    each k lt = sym (get_or-drop o (take (o + n) two) k 0 ∙ get_or-take (o + n) two (o + k) 0 omega
+        ∙ splice_out (p + 8) (word_bytes n) one (o + k) room (beyond k lt) ∙ splice_in o d before k fills.2 lt)
+    whole : d ≡ drop o (take (o + n) two)
+    whole = ext_get_or 0 d (drop o (take (o + n) two)) (let l = len2 in let f = fills.2 in grind (lengths)) each
+    holds : d ≡ drop (offset two p) (take (offset two p + size two p) two)
+    holds = whole ∙ ap (λ i. drop i (take (i + n) two)) (sym off)
+        ∙ ap (λ k. drop (offset two p) (take (offset two p + k) two)) (sym n_is)

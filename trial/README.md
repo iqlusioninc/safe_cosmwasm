@@ -33,9 +33,22 @@ WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 
   has none; both leave every other key as it was; and `get` gives what the mapping holds. `specs/Storage.antt` states
   this, and `proofs/Storage.antt` and `proofs/Store.antt` prove it.
 
-**Only tested:** that `db_read`, `db_write` and `db_remove` pass the right key and value between the contract's memory
-and the store, that regions are checked as in `cosmwasm-vm`, and that instructions compute the right values.
+- `region::read` gives just the bytes that a valid region describes. `region::write` changes just those bytes and the
+  region's length, or nothing. `fills_holds` in `proofs/Region.antt`: the region then holds the data, unless the
+  contract put the data over the region's own 12 bytes.
+- `db_write` and `db_remove` change the store at the key in the contract's memory, to the value there.
+- `db_read` looks up the key in the contract's memory. If it has a value, that waits for `allocate`, and the step that
+  finishes the read writes the waiting value to the region that `allocate` gave.
+- A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
-**Not done:** iterators, queries, cryptography, `addr_canonicalize`, `addr_humanize` and `abort`, which end the
+`specs/Region.antt` and `specs/Database.antt` state these.
+
+**Only tested:**
+
+- The two halves of `db_read` as one: no theorem follows the value through the run of `allocate` between them.
+- That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
+- That the limits and error cases are those of `cosmwasm-vm`, and that instructions compute the right values.
+
+**Not done:** chain queries (8 of the 11 calls that stop), iterators (the other 3), cryptography, `addr_canonicalize`, `addr_humanize` and `abort`, which end the
 run. `addr_validate` accepts every address. Fuel isn't CosmWasm's gas. A failed call's writes aren't rolled back;
 that is left to the caller, as it is by `cosmwasm-vm`.

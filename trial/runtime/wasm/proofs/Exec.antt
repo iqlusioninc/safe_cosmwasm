@@ -1,0 +1,49 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `exec.rt`: its stack, and the second half of `db_read`.
+from RattleGenerated.Prelude use ThisTarget
+mod Exec {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from RattleGenerated.Prelude use
+    None, Ok, Some, [], inl, inr, length, refl, take, ℕ, ◌%◌, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_elem?, length-append
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Region use Fills
+from Rattle.wasm.crate.proofs.Stack use last_is, rest_is
+
+pub exec-lo-returns : needs.exec-lo-returns-goal
+exec-lo-returns known = bit_and-two-pow-sub-one 32 known.args.v
+
+pub exec-pop-returns : needs.exec-pop-returns-goal
+exec-pop-returns known s x stack =
+    let top : known.pop.result ≡ Some x = known.pop.ensures.last
+        ∙ ap (λ l. get_elem? l (length l - 1)) stack ∙ last_is s x in
+    let rest = known.pop.ensures.rest ∙ ap (λ l. take (length l - 1) l) stack ∙ rest_is s x in
+    (elim known.match-pop.branch [ inl way ↦ grind_qf (top) | inr way ↦ absurd (grind_qf (top)) ], rest)
+
+pub exec-finish_read-returns-then-depth-len-clause-finishes : needs.exec-finish_read-returns-then-depth-len-clause-finishes-goal
+exec-finish_read-returns-then-depth-len-clause-finishes known rest w s p _ waiting depth stack =
+    let last = ap (λ l. get_elem? l (length l - 1)) waiting ∙ last_is rest w in
+    let some = ap length waiting ∙ length-append rest [ w ] in
+    absurd (elim known.after-if-n-eq0-2.branch [ inl way ↦ grind_qf (some) | inr way ↦ grind_qf (last, depth) ])
+
+pub exec-finish_read-returns-clause-finishes : needs.exec-finish_read-returns-clause-finishes-goal
+exec-finish_read-returns-clause-finishes known rest w s p is waiting depth stack =
+    let old = known.args.memory.old in
+    let new = known.args.memory.new in
+    let top : known.pop-w.result ≡ Some w = known.pop-w.ensures.last
+        ∙ ap (λ l. get_elem? l (length l - 1)) waiting ∙ last_is rest w in
+    let under : known.borrow-pop.new ≡ rest = known.pop-w.ensures.rest
+        ∙ ap (λ l. take (length l - 1) l) waiting ∙ rest_is rest w in
+    let value : known.deref-2.result.now ≡ w.value = grind_qf (top) in
+    let popped = known.pop.ensures.value s p stack in
+    let arg : known.in_ok-pop.field-0 ≡ p = grind_qf (popped.0) in
+    let ptr : known.lo-ptr.result ≡ p % 4294967296 = known.lo-ptr.ensures.value ∙ ap (λ p. p % 4294967296) arg in
+    let filled = known.write.ensures.done (grind_qf) in
+    let pushed : known.borrow-push.new ≡ s ++ [ p % 4294967296 ] = known.push.ensures.value is
+        ∙ ap (λ l. l ++ [ known.lo-ptr.result ]) popped.1 ∙ ap (λ p. s ++ [ p ]) ptr in
+    (subst (λ v. Fills (p % 4294967296) v old new) value
+        (subst (λ q. Fills q known.deref-2.result.now old new) ptr filled),
+     ap (λ m. m.waiting) known.end-m ∙ under, ap (λ m. m.stack) known.end-m ∙ pushed)

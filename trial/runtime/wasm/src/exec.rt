@@ -41,6 +41,8 @@ pub const OUTPUT_LIMIT: u8 = 13;
 pub const HOST: u8 = 14;
 /// A host function that we don't have yet.
 pub const NOT_YET: u8 = 15;
+/// The contract asked the chain something that the job has no answer to.
+pub const QUERY: u8 = 16;
 
 /// An empty slot of the table.
 pub const NULL: usize = usize::MAX;
@@ -57,7 +59,7 @@ pub struct Instance {
     pub allocate: usize,
 }
 
-/// A `db_read` that waits for the contract's `allocate` to give it a region for its value.
+/// A `db_read`, or another host function that gives the contract bytes, that waits for the contract's `allocate` to give it a region for them.
 #[derive(Drop)]
 struct Waiting {
     /// How many frames there are once `allocate` has returned.
@@ -605,6 +607,17 @@ fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64) -> Re
 {
     let ptr = lo(pop(&mut m.stack)?);
     let Some(value) = host::db_look_up(h, &inst.memory, ptr, fuel)? else { return push(&mut m.stack, 0) };
+    give(m, inst, value, fuel)
+}
+
+/// Starts to give the contract these bytes, in a region that its `allocate` makes.
+#[total]
+fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures waits {
+        result ≡ Ok tt → m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = value } ]
+    }
+{
     let nimports = inst.module.imports.len();
     if inst.allocate == NULL || inst.allocate < nimports {
         return Err(HOST);
@@ -614,8 +627,39 @@ fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64) -> Re
     enter(m, &inst.module, inst.allocate - nimports, fuel)
 }
 
-/// After a return: if that was `allocate` for a `db_read`, fills its region with the value. The region's
-/// address stays on the stack, as what `db_read` gives.
+/// Starts CosmWasm's `query_chain`, as `db_read` does.
+#[total]
+fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u64) -> Result<(), u8>
+    ensures starts {
+        (s : _) (p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
+        → (v : _) × Reads (p % 4294967296) inst.now.memory h.old.answers (Some v)
+        × (m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = v } ])
+    }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let ptr = lo(pop(&mut m.stack)?);
+    let answer = host::query_chain(h, &inst.memory, ptr, fuel)?;
+    give(m, inst, answer, fuel)
+}
+
+/// CosmWasm's functions on addresses, which give 0, or a region with what is wrong.
+#[total]
+fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+{
+    match host::address(h, &mut inst.memory, id, &mut m.stack, fuel)? {
+        None => push(&mut m.stack, 0),
+        Some(why) => give(m, inst, host::copied(why), fuel),
+    }
+}
+
+/// After a return: if that was `allocate` for a host function, fills its region with the value. The region's
+/// address stays on the stack, as what that function gives.
 #[total]
 fn finish_read(m: &mut Machine, memory: &mut Memory) -> Result<(), u8>
     ensures finishes {
@@ -673,6 +717,12 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
         let np = inst.module.types[imp.ty].params.len();
         if imp.host == host::DB_READ {
             return db_read(m, inst, h, fuel);
+        }
+        if imp.host == host::QUERY_CHAIN {
+            return query_chain(m, inst, h, fuel);
+        }
+        if imp.host == host::ADDR_VALIDATE || imp.host == host::ADDR_CANONICALIZE || imp.host == host::ADDR_HUMANIZE {
+            return address(m, inst, h, imp.host, fuel);
         }
         return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel);
     }

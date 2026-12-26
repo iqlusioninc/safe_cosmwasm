@@ -11,7 +11,8 @@
 //!   starting at byte `from`, into memory at dst, and gives how many it copied.
 //! - `spectest.print*` take any arguments and do nothing, for WebAssembly's own tests.
 
-use crate::exec::{HOST, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
+use crate::address;
+use crate::exec::{HOST, QUERY, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
 use crate::memory::Memory;
 use crate::module::{FuncType, I32, I64, same};
 use crate::region;
@@ -31,16 +32,23 @@ pub const SPECTEST_PRINT: u8 = 6;
 pub const DB_READ: u8 = 7;
 pub const DB_WRITE: u8 = 8;
 pub const DB_REMOVE: u8 = 9;
-/// Not done yet: it accepts every address.
 pub const ADDR_VALIDATE: u8 = 10;
 pub const DEBUG: u8 = 11;
 /// CosmWasm's other functions. A contract that imports them loads, and a call of one ends the run.
 pub const NOT_YET: u8 = 12;
+// These may also have to give the contract a region, so `exec` runs them too.
+pub const QUERY_CHAIN: u8 = 13;
+pub const ADDR_CANONICALIZE: u8 = 14;
+pub const ADDR_HUMANIZE: u8 = 15;
 
 /// The limits of cosmwasm-vm 2.3.7's imports.rs.
 pub const MAX_KEY: u32 = 65536;
 pub const MAX_VALUE: u32 = 131072;
+const MAX_REQUEST: u32 = 65536;
 const MAX_ADDRESS: u32 = 256;
+const MAX_CANONICAL: u32 = 64;
+/// What a conversion of an address costs. That takes at most 256 characters, each compared with 32.
+const ADDRESS_FUEL: u64 = 1000;
 const MAX_DEBUG: u32 = 2097152;
 
 /// The most output that a job may write.
@@ -56,6 +64,11 @@ pub struct Host<'a> {
     /// The contract's storage, and whether it may only read it, as in a query.
     pub store: Store,
     pub read_only: bool,
+    /// The prefix of the chain's addresses, or nothing if the job doesn't give one.
+    pub prefix: &'a [u8],
+    /// The chain's answers to queries, by request, and the request that stopped the run for lack of one.
+    pub answers: Store,
+    pub asked: Option<Vec<u8>>,
 }
 
 /// Pays for looking through the whole store for a key of n bytes.
@@ -70,8 +83,7 @@ pub fn charge_search(h: &Host<'_>, n: usize, fuel: &mut u64) -> Result<(), u8>
 
 #[total]
 fn is_cosmwasm(field: &[u8]) -> bool {
-    same(field, b"addr_canonicalize") || same(field, b"addr_humanize") || same(field, b"abort")
-        || same(field, b"query_chain") || same(field, b"db_scan") || same(field, b"db_next")
+    same(field, b"abort") || same(field, b"db_scan") || same(field, b"db_next")
         || same(field, b"db_next_key") || same(field, b"db_next_value")
         || same(field, b"secp256k1_verify") || same(field, b"secp256k1_recover_pubkey")
         || same(field, b"secp256r1_verify") || same(field, b"secp256r1_recover_pubkey")
@@ -95,6 +107,9 @@ pub fn find(module: &[u8], field: &[u8]) -> u8 {
         else if same(field, b"db_remove") { DB_REMOVE }
         else if same(field, b"addr_validate") { ADDR_VALIDATE }
         else if same(field, b"debug") { DEBUG }
+        else if same(field, b"query_chain") { QUERY_CHAIN }
+        else if same(field, b"addr_canonicalize") { ADDR_CANONICALIZE }
+        else if same(field, b"addr_humanize") { ADDR_HUMANIZE }
         else if is_cosmwasm(field) { NOT_YET }
         else { 0 }
     } else if same(module, b"spectest") {
@@ -128,7 +143,8 @@ pub fn fits(id: u8, t: &FuncType) -> bool {
     else if id == INPUT_LEN { p.is_empty() && types_are(r, I32, 0, 0, 1) }
     else if id == INPUT_READ { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
     else if id == SPECTEST_PRINT { r.is_empty() }
-    else if id == DB_READ || id == ADDR_VALIDATE { types_are(p, I32, 0, 0, 1) && types_are(r, I32, 0, 0, 1) }
+    else if id == DB_READ || id == ADDR_VALIDATE || id == QUERY_CHAIN { types_are(p, I32, 0, 0, 1) && types_are(r, I32, 0, 0, 1) }
+    else if id == ADDR_CANONICALIZE || id == ADDR_HUMANIZE { types_are(p, I32, I32, 0, 2) && types_are(r, I32, 0, 0, 1) }
     else if id == DB_WRITE { types_are(p, I32, I32, 0, 2) && r.is_empty() }
     else if id == DB_REMOVE || id == DEBUG { types_are(p, I32, 0, 0, 1) && r.is_empty() }
     else if id == NOT_YET { true }
@@ -218,6 +234,62 @@ fn db_remove(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, fuel: &mut u64) ->
     Ok(())
 }
 
+/// The chain's answer to the request in the region at ptr. If the job doesn't give one, this keeps the
+/// request, and the run stops, so that the job can be run again with the answer. A run is deterministic, and
+/// the chain doesn't change during it, so it then comes to the same request.
+#[total]
+pub fn query_chain(h: &mut Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64) -> Result<Vec<u8>, u8>
+    ensures { (v : _) → result ≡ Ok v → Reads ptr memory.now h.old.answers (Some v) }
+    ensures answers { h.new.answers ≡ h.old.answers }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let request = region::read(memory, ptr, MAX_REQUEST)?;
+    let entries = h.answers.entries().len() as u64;
+    let each = 1 + for_bytes(request.len() as u64);
+    charge(fuel, entries.saturating_mul(each))?;
+    let Some(answer) = h.answers.get(request) else {
+        h.asked = Some(copied(request));
+        return Err(QUERY);
+    };
+    charge(fuel, for_bytes(answer.len() as u64))?;
+    charge(fuel, for_bytes(answer.len() as u64))?;
+    Ok(copied(answer))
+}
+
+/// CosmWasm's functions on addresses. Gives the message for the contract if the address is wrong.
+#[total]
+pub fn address(h: &Host<'_>, memory: &mut Memory, id: u8, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<Option<&'static [u8]>, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures refused { (why : _) → result ≡ Ok (Some why) → memory.new ≡ memory.old }
+    ensures validate { id ≡ 10 → memory.new ≡ memory.old }
+{
+    if h.prefix.is_empty() {
+        return Err(HOST);
+    }
+    charge(fuel, ADDRESS_FUEL)?;
+    if id == ADDR_VALIDATE {
+        let ptr = lo(stack.pop())?;
+        return Ok(address::wrong(h.prefix, region::read(memory, ptr, MAX_ADDRESS)?));
+    }
+    let to = lo(stack.pop())?;
+    let from = lo(stack.pop())?;
+    let converted = if id == ADDR_CANONICALIZE {
+        address::canonical(h.prefix, region::read(memory, from, MAX_ADDRESS)?)
+    } else {
+        address::human(h.prefix, region::read(memory, from, MAX_CANONICAL)?)
+    };
+    match converted {
+        Ok(bytes) => {
+            region::write(memory, to, &bytes)?;
+            Ok(None)
+        }
+        Err(why) => Ok(Some(why)),
+    }
+}
+
 /// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
 #[total]
 pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), u8>
@@ -295,11 +367,6 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
             return Err(OUT_OF_BOUNDS);
         }
         stack.push(n as u64);
-        Ok(())
-    } else if id == ADDR_VALIDATE {
-        let ptr = lo(stack.pop())?;
-        let _ = region::read(mem, ptr, MAX_ADDRESS)?;
-        stack.push(0);
         Ok(())
     } else if id == DEBUG {
         let ptr = lo(stack.pop())?;

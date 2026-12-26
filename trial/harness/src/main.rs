@@ -141,12 +141,229 @@ fn mvp(dir: &str) {
     }
 }
 
+/// cosmwasm-vm's mock chain, which keeps what it was asked and what it answered.
+struct Chain {
+    mock: cosmwasm_vm::testing::MockQuerier,
+    said: Said,
+}
+type Said = std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<Vec<u8>, Vec<u8>>>>;
+
+impl cosmwasm_vm::Querier for Chain {
+    fn query_raw(
+        &self,
+        request: &[u8],
+        gas: u64,
+    ) -> cosmwasm_vm::BackendResult<
+        cosmwasm_std::SystemResult<cosmwasm_std::ContractResult<cosmwasm_std::Binary>>,
+    > {
+        let r = self.mock.query_raw(request, gas);
+        if let Ok(answer) = &r.0 {
+            let answer = cosmwasm_vm::to_vec(answer).unwrap();
+            self.said.borrow_mut().insert(request.to_vec(), answer);
+        }
+        r
+    }
+}
+
+/// A chain where the contract has a balance and alice is a validator.
+fn chain() -> (Chain, Said) {
+    use cosmwasm_std::{Decimal, Validator, coins};
+    let mut mock = cosmwasm_vm::testing::MockQuerier::new(&[(
+        mock_env().contract.address.as_str(),
+        &coins(1234, "earth")[..],
+    )]);
+    let p = Decimal::percent(5);
+    let alice = Validator::create(MockApi::default().addr_make("alice"), p, p, p);
+    mock.update_staking("ustake", &[alice], &[]);
+    let said = Said::default();
+    (
+        Chain {
+            mock,
+            said: said.clone(),
+        },
+        said,
+    )
+}
+
+fn pairs<'a>(all: impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>) -> String {
+    let all: Vec<_> = all
+        .map(|(k, v)| format!("{}:{}", hex::encode(k), hex::encode(v)))
+        .collect();
+    if all.is_empty() {
+        "-".into()
+    } else {
+        all.join(",")
+    }
+}
+
+/// A contract whose entry points hand their message to one host function each: `instantiate` to
+/// addr_validate, `execute` to addr_canonicalize, `query` to addr_humanize and `migrate` to query_chain.
+const PROBE: &str = r#"(module
+  (import "env" "addr_validate" (func $validate (param i32) (result i32)))
+  (import "env" "addr_canonicalize" (func $canonicalize (param i32 i32) (result i32)))
+  (import "env" "addr_humanize" (func $humanize (param i32 i32) (result i32)))
+  (import "env" "query_chain" (func $query_chain (param i32) (result i32)))
+  (memory (export "memory") 900)
+  (global $next (mut i32) (i32.const 1024))
+  (data (i32.const 16) "valid")
+  (func (export "interface_version_8"))
+  (func $allocate (export "allocate") (param $n i32) (result i32) (local $p i32)
+    (local.set $p (global.get $next))
+    (global.set $next (i32.add (i32.add (local.get $p) (i32.const 12)) (local.get $n)))
+    (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 12)))
+    (i32.store offset=4 (local.get $p) (local.get $n))
+    (i32.store offset=8 (local.get $p) (i32.const 0))
+    (local.get $p))
+  (func (export "deallocate") (param i32))
+  (func $or (param $r i32) (param $good i32) (result i32)
+    (select (local.get $r) (local.get $good) (local.get $r)))
+  (func (export "instantiate") (param i32 i32 i32) (result i32)
+    (local.set 0 (call $validate (local.get 2)))
+    (if (result i32) (local.get 0) (then (local.get 0))
+      (else (local.set 1 (call $allocate (i32.const 5)))
+        (i32.store (local.get 1) (i32.const 16)) (i32.store offset=8 (local.get 1) (i32.const 5)) (local.get 1))))
+  (func (export "execute") (param i32 i32 i32) (result i32)
+    (local.set 0 (call $allocate (i32.const 64)))
+    (call $or (call $canonicalize (local.get 2) (local.get 0)) (local.get 0)))
+  (func (export "query") (param i32 i32) (result i32)
+    (local.set 0 (call $allocate (i32.const 100)))
+    (call $or (call $humanize (local.get 1) (local.get 0)) (local.get 0)))
+  (func (export "migrate") (param i32 i32) (result i32) (call $query_chain (local.get 1))))"#;
+
+/// Writes DIR/probe.wasm, and prints what cosmwasm-vm gives for many addresses and requests, good and bad.
+fn probe(dir: &str) {
+    use bech32::primitives::iter::Fe32IterExt;
+    use bech32::{Bech32, Bech32m, Fe32, Hrp};
+    use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
+    use cosmwasm_vm::{Backend, Instance, call_migrate_raw, call_query_raw};
+    let wasm = wat::parse_str(PROBE).unwrap();
+    fs::write(format!("{dir}/probe.wasm"), &wasm).unwrap();
+    // xorshift, so that each run has the same cases.
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut roll = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) as usize % n
+    };
+    let mut cases: Vec<(&str, Vec<u8>)> = vec![];
+    for n in 0..4000usize {
+        // Random characters after the prefix, so what is over after the last whole byte is random too.
+        let hrp = [
+            "cosmwasm", "cosmwasm", "cosmwasm", "cosmwasm", "juno", "1", "a1b", "~!", "cosmwasn",
+        ][roll(9)];
+        let hrp = Hrp::parse(hrp).unwrap();
+        let len = if n % 4 == 0 {
+            52
+        } else if n % 4 == 1 {
+            32
+        } else {
+            roll(250)
+        };
+        let mut data: Vec<Fe32> = (0..len)
+            .map(|_| Fe32::try_from(roll(32) as u8).unwrap())
+            .collect();
+        if len == 52 && roll(3) > 0 {
+            data[51] = Fe32::try_from((roll(2) * 16) as u8).unwrap();
+        }
+        let mut s: String = if roll(12) == 0 {
+            data.into_iter()
+                .with_checksum::<Bech32m>(&hrp)
+                .chars()
+                .collect()
+        } else {
+            data.into_iter()
+                .with_checksum::<Bech32>(&hrp)
+                .chars()
+                .collect()
+        };
+        if roll(10) == 0 {
+            s = s.to_uppercase();
+        }
+        let mut s = s.into_bytes();
+        if roll(4) == 0 {
+            // Any byte: another letter, another case, a control character, or no UTF-8.
+            let at = roll(s.len());
+            s[at] = match roll(4) {
+                0 => roll(256) as u8,
+                1 => s[at] ^ 32,
+                2 => b'1',
+                _ => b"qpzry9x8gf2tvdw0s3jn54khce6mua7l"[roll(32)],
+            };
+        }
+        if roll(30) == 0 {
+            s.truncate(roll(16));
+        }
+        if roll(60) == 0 {
+            s.splice(0..0, "\u{e9}\u{20ac}\u{1f600}".bytes());
+        }
+        cases.push(("instantiate", s.clone()));
+        cases.push(("execute", s));
+        cases.push((
+            "query",
+            (0..if n < 80 { n } else { roll(66) })
+                .map(|_| roll(256) as u8)
+                .collect(),
+        ));
+    }
+    for s in ["cosmwasm1", "1", "", "cosmwasm", "cosmwasm1qqqqqq"] {
+        cases.push(("instantiate", s.into()));
+    }
+    for n in [83, 84, 255, 256, 257] {
+        let long: String = std::iter::repeat_n('a', n - 1).chain(['1']).collect();
+        cases.push(("instantiate", long.into()));
+        cases.push(("instantiate", vec![b'q'; n]));
+    }
+    let balance = format!(
+        r#"{{"bank":{{"all_balances":{{"address":"{}"}}}}}}"#,
+        mock_env().contract.address
+    );
+    for s in [
+        &balance,
+        "",
+        "{}",
+        "not json",
+        r#"{"wasm":{"raw":{"contract_addr":"x","key":""}}}"#,
+        r#"{"staking":{"bonded_denom":{}}}"#,
+    ] {
+        cases.push(("migrate", s.into()));
+    }
+    cases.push(("migrate", vec![b' '; 65536]));
+    cases.push(("migrate", vec![b' '; 65537]));
+    let env = serde_json::to_vec(&mock_env()).unwrap();
+    let info = serde_json::to_vec(&mock_info("a", &[])).unwrap();
+    for some in cases.chunks(500) {
+        let (querier, said) = chain();
+        let backend = Backend {
+            api: MockApi::default(),
+            storage: MockStorage::default(),
+            querier,
+        };
+        let (mut options, _) = mock_instance_options();
+        options.gas_limit = u64::MAX / 4;
+        let mut i = Instance::from_code(&wasm, backend, options, None).unwrap();
+        for (entry, m) in some {
+            let r = match *entry {
+                "instantiate" => call_instantiate_raw(&mut i, &env, &info, m),
+                "execute" => call_execute_raw(&mut i, &env, &info, m),
+                "query" => call_query_raw(&mut i, &env, m),
+                _ => call_migrate_raw(&mut i, &env, m),
+            };
+            let out = r
+                .map(|b| format!("ok:{}", hex::encode(b)))
+                .unwrap_or_else(|_| "error".into());
+            println!("{entry} :{} {out}", hex::encode(m));
+        }
+        eprintln!("{}", pairs(said.borrow().iter()));
+    }
+}
+
 /// Runs a sequence of calls on each contract, each in a new instance over the same storage, and prints for
-/// each call its arguments, the storage before and after it, and what it gave.
+/// each call its arguments, the storage before and after it, what it gave, and what the chain answered.
 fn seq(dir: &str) {
     use cosmwasm_std::Order;
-    use cosmwasm_vm::testing::{MockStorage, mock_backend, mock_instance_options};
-    use cosmwasm_vm::{Instance, Storage, call_query_raw};
+    use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
+    use cosmwasm_vm::{Backend, Instance, Storage, call_query_raw};
     let api = MockApi::default();
     let (a, b) = (api.addr_make("alice"), api.addr_make("bob"));
     let i = |m: String| ("instantiate", m);
@@ -172,6 +389,10 @@ fn seq(dir: &str) {
                 e(format!(
                     r#"{{"transfer":{{"recipient":"{b}","amount":"5000"}}}}"#
                 )),
+            e(format!(r#"{{"transfer":{{"recipient":"{}","amount":"1"}}}}"#, b.to_uppercase())),
+            e(format!(r#"{{"transfer":{{"recipient":"{}x","amount":"1"}}}}"#, b)),
+            e(r#"{"transfer":{"recipient":"juno1h34lmpywh4upnjdg90cjf4j70aee6z8qqfspugamjp42e4q28kqsksmtyp","amount":"1"}}"#.into()),
+            e(r#"{"transfer":{"recipient":"","amount":"1"}}"#.into()),
                 q(format!(r#"{{"balance":{{"address":"{b}"}}}}"#)),
                 q(r#"{"token_info":{}}"#.into()),
                 q(format!(
@@ -292,8 +513,12 @@ fn seq(dir: &str) {
         let mut storage = MockStorage::default();
         for (step, (entry, msg)) in plan.iter().enumerate() {
             let before = dump(&mut storage);
-            let mut backend = mock_backend(&[]);
-            backend.storage = storage;
+            let (querier, said) = chain();
+            let backend = Backend {
+                api: MockApi::default(),
+                storage,
+                querier,
+            };
             let (mut options, memory) = mock_instance_options();
             options.gas_limit = u64::MAX / 4;
             let mut inst = Instance::from_code(&wasm, backend, options, memory).unwrap();
@@ -317,8 +542,9 @@ fn seq(dir: &str) {
             storage = inst.recycle().unwrap().storage;
             let after = dump(&mut storage);
             println!(
-                "{name} {step} {entry} {} {before} {after} {out}",
-                args.iter().map(hex::encode).collect::<Vec<_>>().join(",")
+                "{name} {step} {entry} {} {before} {after} {out} {}",
+                args.iter().map(hex::encode).collect::<Vec<_>>().join(","),
+                pairs(said.borrow().iter())
             );
         }
     }
@@ -326,7 +552,9 @@ fn seq(dir: &str) {
 
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if a[1] == "seq" {
+    if a[1] == "probe" {
+        probe(&a[2])
+    } else if a[1] == "seq" {
         seq(&a[2])
     } else if a[1] == "mvp" {
         mvp(&a[2])

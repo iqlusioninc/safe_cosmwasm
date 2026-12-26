@@ -19,11 +19,25 @@ pushing an ordinary frame, so the interpreter still never recurses.
 
 - `harness seq DIR` makes sequences of calls in `cosmwasm-vm`, with the storage before and after each.
 - `tools/sequences.py WORK RUNNER` repeats each call in the runtime, and compares the response and every entry.
+- `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
 - `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
 
-WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 105 calls of 27 contracts,
-94 are equal and 11 stop at a host function that isn't done yet.
+WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
+110 are equal and 3 stop at an iterator, which isn't done yet.
+
+## Chain queries and addresses
+
+The runtime still only reads standard input and writes standard output, so it can't ask a chain. When a contract calls
+`query_chain` with a request that the job has no answer to, the run ends with `query REQUEST`. The caller asks the
+chain, and runs the job again with the answer. A run is deterministic, so it comes to the same request. The caller has
+to answer from one fixed state of the chain, and to drop what a run that ended this way wrote. A call with n different
+queries takes up to n + 1 runs, and nothing here limits n.
+
+`addr_validate`, `addr_canonicalize` and `addr_humanize` do bech32 with the prefix that the job gives, and give the
+contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use other messages or allow other lengths.
+
+## What is proved
 
 **Proved**, for every contract:
 
@@ -39,16 +53,18 @@ WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 
 - `db_write` and `db_remove` change the store at the key in the contract's memory, to the value there.
 - `db_read` looks up the key in the contract's memory. If it has a value, that waits for `allocate`, and the step that
   finishes the read writes the waiting value to the region that `allocate` gave.
+- `query_chain` gives the contract the job's answer to the request in the contract's memory, or stops the run. It
+  doesn't change the store.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
 `specs/Region.antt` and `specs/Database.antt` state these.
 
 **Only tested:**
 
-- The two halves of `db_read` as one: no theorem follows the value through the run of `allocate` between them.
+- That `address.rt` is bech32.
+- The two halves of `db_read`, and of `query_chain`, as one: no theorem follows the value through the run of `allocate` between them.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that instructions compute the right values.
 
-**Not done:** chain queries (8 of the 11 calls that stop), iterators (the other 3), cryptography, `addr_canonicalize`, `addr_humanize` and `abort`, which end the
-run. `addr_validate` accepts every address. Fuel isn't CosmWasm's gas. A failed call's writes aren't rolled back;
-that is left to the caller, as it is by `cosmwasm-vm`.
+**Not done:** iterators, cryptography and `abort`, which end the run. Fuel isn't CosmWasm's gas. A failed call's
+writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

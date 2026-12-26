@@ -5,11 +5,12 @@
 //!
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
-//! through; 2: a module size limit follows; 4: a storage follows; 8: the calls may only read the storage; any
-//! other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
+//! through; 2: a module size limit follows; 4: a storage follows; 8: the calls may only read the storage;
+//! 16: a chain follows; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
 //! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), with flag 4 a u32
-//! count of storage entries, each a u32 length and the key, and a u32 length and the value, a u32 count of
-//! calls, and then each call:
+//! count of storage entries, each a u32 length and the key, and a u32 length and the value, with flag 16 a
+//! u32 length and the prefix of the chain's addresses, and the chain's answers to queries in the way of a
+//! storage, by request, a u32 count of calls, and then each call:
 //! a u8 kind (1: call an export, 2: read an exported global, 3: write out the storage, with nothing more
 //! after the kind, 4: call a CosmWasm entry point), a u32 length and the export's name,
 //! and for a call, a u32 count of arguments, each a u8 type (0x7f i32, 0x7e i64) and its u64 bits,
@@ -20,8 +21,11 @@
 //! then a line for each call: `ok`, followed by each result as ` i32:N` or ` i64:N` (N the bits as an
 //! unsigned decimal), or `trap: ...`, or `error: ...`. A plugin's prints come between.
 //! An entry point gives `ok` and its result in hexadecimal. The storage is a line `entry KEY VALUE` for
-//! each entry, in hexadecimal and in no particular order, and then `ok`.
+//! each entry, in hexadecimal and in no particular order, and then `ok`. If a contract asks the
+//! chain something that the job has no answer to, the output ends with a line `query REQUEST`, in hexadecimal:
+//! run the job again with the answer.
 
+use crate::address;
 use crate::exec;
 use crate::exec::Instance;
 use crate::host::{Host, copied};
@@ -72,6 +76,7 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
     else if code == exec::HOST { b"refused by the host" }
     else if code == exec::NOT_YET { b"host function not done yet" }
+    else if code == exec::QUERY { b"no answer from the chain" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
     else if code == crate::float::BAD_CONVERSION { b"invalid conversion to integer" }
     else { b"invalid code" }
@@ -222,6 +227,8 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) 
             push_hex(&mut h.out, &data);
             h.out.push(b'\n');
         }
+        // `run` writes the request.
+        Err(exec::QUERY) => {}
         Err(code) => trap(&mut h.out, code),
     }
     true
@@ -299,7 +306,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    if flags & !15 != 0 {
+    if flags & !31 != 0 {
         push_str(&mut out, b"error: bad job\n");
         return out;
     }
@@ -312,6 +319,18 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     if flags & 4 != 0 {
         let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
         store = given;
+    }
+    let mut prefix: &[u8] = b"";
+    let mut answers = Store::new();
+    if flags & 16 != 0 {
+        let Some(p) = sized(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+        let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+        if !address::is_prefix(p) {
+            push_str(&mut out, b"error: bad job\n");
+            return out;
+        }
+        prefix = p;
+        answers = given;
     }
     let Some(count) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
 
@@ -331,12 +350,12 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0 };
+    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None };
     if let Some(f) = start {
         if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
-            let Host { input: _, out, echo: _, store: _, read_only: _ } = h;
+            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _ } = h;
             return out;
         }
     }
@@ -355,11 +374,17 @@ pub fn run(job: &[u8]) -> Vec<u8> {
         } else {
             false
         };
+        if let Some(request) = &h.asked {
+            push_str(&mut h.out, b"query ");
+            push_hex(&mut h.out, request);
+            h.out.push(b'\n');
+            break;
+        }
         if !ok {
             push_str(&mut h.out, b"error: bad job\n");
             break;
         }
     }
-    let Host { input: _, out, echo: _, store: _, read_only: _ } = h;
+    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _ } = h;
     out
 }

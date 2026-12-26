@@ -6,13 +6,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod Storage ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌&&◌,
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌&&◌,
     ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.Bool use eqb-eq-true_iff
+from native.Bool use eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use get_elem?
 from std.Bool use false≢true
 from std.Path use ap, sym, ◌∙◌
-from Rattle.wasm.specs.Storage use Bytes, Unique, lookup, same_key
+from Rattle.wasm.specs.Storage use Above, AllBelow, Bytes, NoneBelow, Sorted, below, lookup, same_key
 from Rattle.wasm.types use store-Entry
 
 both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
@@ -39,7 +39,7 @@ same_apart a b apart = go (same_key a b) refl
     go true is = absurd (apart (same_is a b is))
     go false is = is
 
-decide : (a b : Bytes) → (a ≡ b) ⊎ (a ≢ b)
+pub decide : (a b : Bytes) → (a ≡ b) ⊎ (a ≢ b)
 decide a b = go (same_key a b) refl
   where
     go : (it : Bool) → same_key a b ≡ it → (a ≡ b) ⊎ (a ≢ b)
@@ -57,11 +57,11 @@ take_next (y ∷ l) zero x at = let same : y ≡ x = cc in ap (λ it. [ it ]) sa
 take_next (y ∷ l) (suc i) x at = ap (λ it. y ∷ it) (take_next l i x at)
 
 -- The first entry, if it has the key and if it hasn't.
-here : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → e.key ≡ k → lookup k (e ∷ rest) ≡ Some e.value
+pub here : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → e.key ≡ k → lookup k (e ∷ rest) ≡ Some e.value
 here k e rest is =
     ap (λ it. cond it (Some e.value) (lookup k rest)) (ap (same_key k) is ∙ same_refl k)
 
-past : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → k ≢ e.key → lookup k (e ∷ rest) ≡ lookup k rest
+pub past : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → k ≢ e.key → lookup k (e ∷ rest) ≡ lookup k rest
 past k e rest apart = ap (λ it. cond it (Some e.value) (lookup k rest)) (same_apart k e.key apart)
 
 -- If a list lacks k, its first entry has another key, and the rest lacks k.
@@ -96,6 +96,164 @@ finds_next k (suc i) (x ∷ rest) e none at apart =
 abbrev pub without : ℕ → List store-Entry → List store-Entry
 without i all = take i all ++ drop (suc i) all
 
+-- ---- The order of keys
+
+numbers : (x y : ℕ) → (x < y) ⊎ ((x ≡ y) ⊎ (y < x))
+numbers x y = omega
+
+head_below : (x y : ℕ) (a b : Bytes) → x < y → below (x ∷ a) (y ∷ b) ≡ true
+head_below x y a b lt = ap (λ t. cond t true (cond (eqb x y) (below a b) false)) ((ltb-eq-true_iff x y).1 lt)
+
+head_same : (x y : ℕ) (a b : Bytes) → x ≡ y → below (x ∷ a) (y ∷ b) ≡ below a b
+head_same x y a b is =
+    let not_below : ltb x y ≡ false = (ltb-eq-false_iff x y).1 omega in
+    ap (λ t. cond t true (cond (eqb x y) (below a b) false)) not_below
+    ∙ ap (λ t. cond t (below a b) false) ((eqb-eq-true_iff x y).1 is)
+
+head_above : (x y : ℕ) (a b : Bytes) → y < x → below (x ∷ a) (y ∷ b) ≡ false
+head_above x y a b gt = grind (ltb-eq-false_iff, eqb-eq-true_iff, gt)
+
+-- Why one key with a first byte is below another.
+why : (x y : ℕ) (a b : Bytes) → below (x ∷ a) (y ∷ b) ≡ true → (x < y) ⊎ ((x ≡ y) × (below a b ≡ true))
+why x y a b is = elim (numbers x y) [
+    inl lt ↦ inl lt
+    | inr rest ↦ elim rest [
+        inl same ↦ inr (same, sym (head_same x y a b same) ∙ is)
+        | inr gt ↦ absurd (false≢true (sym (head_above x y a b gt) ∙ is)) ] ]
+
+pub not_itself : (a : Bytes) → below a a ≡ false
+not_itself [] = refl
+not_itself (x ∷ a) = head_same x x a a refl ∙ not_itself a
+
+pub through : (a b c : Bytes) → below a b ≡ true → below b c ≡ true → below a c ≡ true
+through [] [] _ ab _ = absurd (false≢true ab)
+through [] (_ ∷ _) [] _ bc = absurd (false≢true bc)
+through [] (_ ∷ _) (_ ∷ _) _ _ = refl
+through (_ ∷ _) [] _ ab _ = absurd (false≢true ab)
+through (_ ∷ _) (_ ∷ _) [] _ bc = absurd (false≢true bc)
+through (x ∷ a) (y ∷ b) (z ∷ c) ab bc = elim (why x y a b ab) [
+    inl xy ↦ elim (why y z b c bc) [
+        inl yz ↦ head_below x z a c omega
+        | inr both ↦ head_below x z a c (let it = both.0 in omega) ]
+    | inr one ↦ elim (why y z b c bc) [
+        inl yz ↦ head_below x z a c (let it = one.0 in omega)
+        | inr both ↦ head_same x z a c (one.0 ∙ both.0) ∙ through a b c one.1 both.1 ] ]
+
+pub other_way : (a b : Bytes) → below a b ≡ false → a ≢ b → below b a ≡ true
+other_way [] [] _ apart = absurd (apart refl)
+other_way [] (_ ∷ _) not_below _ = absurd (false≢true (sym not_below))
+other_way (_ ∷ _) [] _ _ = refl
+other_way (x ∷ a) (y ∷ b) not_below apart = elim (numbers x y) [
+    inl lt ↦ absurd (false≢true (sym not_below ∙ head_below x y a b lt))
+    | inr rest ↦ elim rest [
+        inl same ↦ head_same y x b a (sym same) ∙ other_way a b (sym (head_same x y a b same) ∙ not_below)
+            (λ is. apart (ap (λ h. h ∷ a) same ∙ ap (λ t. y ∷ t) is))
+        | inr gt ↦ head_below y x b a gt ] ]
+
+below_apart : (a b : Bytes) → below a b ≡ true → a ≢ b
+below_apart a b lt is = false≢true (sym (not_itself b) ∙ ap (λ k. below k b) (sym is) ∙ lt)
+
+-- What `is_below` finds: the first byte that differs, or the end of one of the two.
+pub differ : (i : ℕ) (a b : Bytes) (x y : ℕ) → take i a ≡ take i b → get_elem? a i ≡ Some x → get_elem? b i ≡ Some y
+    → x ≢ y → below a b ≡ ltb x y
+differ _ [] _ x _ _ at _ _ = absurd (some_apart x (sym at))
+differ _ (_ ∷ _) [] _ y _ _ at _ = absurd (some_apart y (sym at))
+differ zero (p ∷ a) (q ∷ b) x y _ px qy apart =
+    let p_is : p ≡ x = cc in
+    let q_is : q ≡ y = cc in
+    elim (numbers x y) [
+        inl lt ↦ head_below p q a b omega ∙ sym ((ltb-eq-true_iff x y).1 lt)
+        | inr rest ↦ elim rest [
+            inl same ↦ absurd (apart same)
+            | inr gt ↦ head_above p q a b omega ∙ sym ((ltb-eq-false_iff x y).1 omega) ] ]
+differ (suc i) (p ∷ a) (q ∷ b) x y same px qy apart =
+    let head : p ≡ q = cc in
+    let tail : take i a ≡ take i b = cc in
+    head_same p q a b head ∙ differ i a b x y tail px qy apart
+
+pub one_ends : (i : ℕ) (a b : Bytes) → take i a ≡ take i b → i ≤ length a → i ≤ length b
+    → (length a ≤ i) ⊎ (length b ≤ i) → below a b ≡ ltb (length a) (length b)
+one_ends _ [] [] _ _ _ _ = refl
+one_ends _ [] (_ ∷ b) _ _ _ _ = sym ((ltb-eq-true_iff 0 (suc (length b))).1 omega)
+one_ends _ (_ ∷ a) [] _ _ _ _ = sym ((ltb-eq-false_iff (suc (length a)) 0).1 omega)
+one_ends zero (p ∷ a) (q ∷ b) _ _ _ end = absurd (elim end [ inl z ↦ grind_qf (z) | inr z ↦ grind_qf (z) ])
+one_ends (suc i) (p ∷ a) (q ∷ b) same ia ib end =
+    let head : p ≡ q = cc in
+    let tail : take i a ≡ take i b = cc in
+    let rest : (length a ≤ i) ⊎ (length b ≤ i) = elim end [ inl z ↦ inl (grind_qf (z)) | inr z ↦ inr (grind_qf (z)) ] in
+    let both : ltb (length a) (length b) ≡ ltb (suc (length a)) (suc (length b)) = grind (ltb-eq-true_iff) in
+    head_same p q a b head ∙ one_ends i a b tail (grind_qf (ia)) (grind_qf (ib)) rest ∙ both
+
+-- ---- Entries in order
+
+pub above_lacks : (k : Bytes) (all : List store-Entry) → Above k all → lookup k all ≡ None
+above_lacks _ [] _ = refl
+above_lacks k (e ∷ rest) above =
+    past k e rest (below_apart k e.key above.0) ∙ above_lacks k rest above.1
+
+above_through : (j k : Bytes) (all : List store-Entry) → below j k ≡ true → Above k all → Above j all
+above_through _ _ [] _ _ = tt
+above_through j k (e ∷ rest) jk above = (through j k e.key jk above.0, above_through j k rest jk above.1)
+
+pub below_lacks : (k : Bytes) (all : List store-Entry) → AllBelow k all → lookup k all ≡ None
+below_lacks _ [] _ = refl
+below_lacks k (e ∷ rest) under =
+    past k e rest (λ is. below_apart e.key k under.0 (sym is)) ∙ below_lacks k rest under.1
+
+-- The two steps of the search.
+pub all_below : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → Sorted all
+    → get_elem? all i ≡ Some e → below e.key k ≡ true → AllBelow k (take (suc i) all)
+all_below _ _ [] e _ at _ = absurd (some_apart e (sym at))
+all_below k zero (x ∷ rest) e _ at lt = let same : e ≡ x = cc in (ap (λ it. below it.key k) (sym same) ∙ lt, tt)
+all_below k (suc i) (x ∷ rest) e sorted at lt =
+    (through x.key e.key k (above_at x.key i rest e sorted.0 at) lt, all_below k i rest e sorted.1 at lt)
+  where
+    above_at : (j : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → Above j all
+        → get_elem? all i ≡ Some e → below j e.key ≡ true
+    above_at _ _ [] e _ at = absurd (some_apart e (sym at))
+    above_at j zero (y ∷ _) e above at = let same : e ≡ y = cc in ap (λ it. below j it.key) same ∙ above.0
+    above_at j (suc i) (_ ∷ rest) e above at = above_at j i rest e above.1 at
+
+pub none_below : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → Sorted all
+    → get_elem? all i ≡ Some e → below e.key k ≡ false → NoneBelow k (drop i all)
+none_below _ _ [] e _ at _ = absurd (some_apart e (sym at))
+none_below k zero (x ∷ rest) e sorted at not_below =
+    let same : e ≡ x = cc in
+    let head = ap (λ it. below it.key k) (sym same) ∙ not_below in
+    (head, onward rest sorted.0 head)
+  where
+    onward : (all : List store-Entry) → Above x.key all → below x.key k ≡ false → NoneBelow k all
+    onward [] _ _ = tt
+    onward (y ∷ all) above lies = (go (below y.key k) refl, onward all above.1 lies)
+      where
+        go : (it : Bool) → below y.key k ≡ it → below y.key k ≡ false
+        go false is = is
+        go true is = absurd (false≢true (sym lies ∙ through x.key y.key k above.0 is))
+none_below k (suc i) (x ∷ rest) e sorted at not_below = none_below k i rest e sorted.1 at not_below
+
+-- If the entry at the place of k has another key, nothing has k.
+pub not_there : (k : Bytes) (i : ℕ) (all : List store-Entry) → Sorted all → AllBelow k (take i all)
+    → NoneBelow k (drop i all) → ((e : store-Entry) → get_elem? all i ≡ Some e → e.key ≢ k) → lookup k all ≡ None
+not_there _ _ [] _ _ _ _ = refl
+not_there k zero (x ∷ rest) sorted _ over apart =
+    let up : below k x.key ≡ true = other_way x.key k over.0 (apart x refl) in
+    past k x rest (below_apart k x.key up) ∙ above_lacks k rest (above_through k x.key rest up sorted.0)
+not_there k (suc i) (x ∷ rest) sorted under over apart =
+    past k x rest (λ is. below_apart x.key k under.0 (sym is)) ∙ not_there k i rest sorted.1 under.1 over apart
+
+above_without : (k : Bytes) (i : ℕ) (all : List store-Entry) → Above k all → Above k (without i all)
+above_without _ zero [] _ = tt
+above_without _ (suc _) [] _ = tt
+above_without _ zero (_ ∷ _) above = above.1
+above_without k (suc i) (_ ∷ rest) above = (above.0, above_without k i rest above.1)
+
+pub removes_sorted : (i : ℕ) (all : List store-Entry) → Sorted all → Sorted (without i all)
+removes_sorted zero [] _ = tt
+removes_sorted (suc _) [] _ = tt
+removes_sorted zero (_ ∷ _) sorted = sorted.1
+removes_sorted (suc i) (x ∷ rest) sorted = (above_without x.key i rest sorted.0, removes_sorted i rest sorted.1)
+
+
 has : (i : ℕ) (all : List store-Entry) (e : store-Entry) → get_elem? all i ≡ Some e → lookup e.key all ≢ None
 has _ [] e at _ = some_apart e (sym at)
 has zero (x ∷ rest) e at none = (lacks e.key x rest none).0 (ap (λ it. it.key) (let same : e ≡ x = cc in same))
@@ -109,21 +267,14 @@ still_lacks k (suc i) (x ∷ rest) none =
     let first = lacks k x rest none in
     past k x (without i rest) first.0 ∙ still_lacks k i rest first.1
 
-pub removes_unique : (i : ℕ) (all : List store-Entry) → Unique all → Unique (without i all)
-removes_unique zero [] _ = tt
-removes_unique (suc _) [] _ = tt
-removes_unique zero (_ ∷ _) unique = unique.1
-removes_unique (suc i) (x ∷ rest) unique =
-    (still_lacks x.key i rest unique.0, removes_unique i rest unique.1)
-
-pub removes_it : (i : ℕ) (all : List store-Entry) (e : store-Entry) → Unique all → get_elem? all i ≡ Some e
+pub removes_it : (i : ℕ) (all : List store-Entry) (e : store-Entry) → Sorted all → get_elem? all i ≡ Some e
     → lookup e.key (without i all) ≡ None
 removes_it _ [] e _ at = absurd (some_apart e (sym at))
-removes_it zero (x ∷ rest) e unique at =
-    let same : e ≡ x = cc in ap (λ it. lookup it.key rest) same ∙ unique.0
-removes_it (suc i) (x ∷ rest) e unique at =
-    let apart : e.key ≢ x.key = λ is. has i rest e at (ap (λ k. lookup k rest) is ∙ unique.0) in
-    past e.key x (without i rest) apart ∙ removes_it i rest e unique.1 at
+removes_it zero (x ∷ rest) e sorted at =
+    let same : e ≡ x = cc in ap (λ it. lookup it.key rest) same ∙ above_lacks x.key rest sorted.0
+removes_it (suc i) (x ∷ rest) e sorted at =
+    let apart : e.key ≢ x.key = λ is. has i rest e at (ap (λ k. lookup k rest) is ∙ above_lacks x.key rest sorted.0) in
+    past e.key x (without i rest) apart ∙ removes_it i rest e sorted.1 at
 
 pub removes_no_other : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → get_elem? all i ≡ Some e
     → k ≢ e.key → lookup k (without i all) ≡ lookup k all
@@ -134,23 +285,38 @@ removes_no_other k zero (x ∷ rest) e at apart =
 removes_no_other k (suc i) (x ∷ rest) e at apart =
     ap (λ it. cond (same_key k x.key) (Some x.value) it) (removes_no_other k i rest e at apart)
 
--- Adding an entry at the end, whose key wasn't there.
-pub adds_it : (all : List store-Entry) (e : store-Entry) → lookup e.key all ≡ None
-    → lookup e.key (all ++ [ e ]) ≡ Some e.value
-adds_it [] e _ = here e.key e [] refl
-adds_it (x ∷ rest) e none =
-    let first = lacks e.key x rest none in
-    past e.key x (rest ++ [ e ]) first.0 ∙ adds_it rest e first.1
+-- Adding an entry at its place.
+abbrev pub with : ℕ → store-Entry → List store-Entry → List store-Entry
+with i e all = take i all ++ (e ∷ drop i all)
 
-pub adds_no_other : (k : Bytes) (all : List store-Entry) (e : store-Entry) → k ≢ e.key
-    → lookup k (all ++ [ e ]) ≡ lookup k all
-adds_no_other k [] e apart = past k e [] apart
-adds_no_other k (x ∷ rest) e apart =
-    ap (λ it. cond (same_key k x.key) (Some x.value) it) (adds_no_other k rest e apart)
+pub adds_it : (i : ℕ) (all : List store-Entry) (e : store-Entry) → AllBelow e.key (take i all)
+    → lookup e.key (with i e all) ≡ Some e.value
+adds_it zero all e _ = here e.key e all refl
+adds_it (suc _) [] e _ = here e.key e [] refl
+adds_it (suc i) (x ∷ rest) e under =
+    past e.key x (with i e rest) (λ is. below_apart x.key e.key under.0 (sym is)) ∙ adds_it i rest e under.1
 
-pub adds_unique : (all : List store-Entry) (e : store-Entry) → Unique all → lookup e.key all ≡ None
-    → Unique (all ++ [ e ])
-adds_unique [] _ _ _ = (refl, tt)
-adds_unique (x ∷ rest) e unique none =
+pub adds_no_other : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → k ≢ e.key
+    → lookup k (with i e all) ≡ lookup k all
+adds_no_other k zero all e apart = past k e all apart
+adds_no_other k (suc _) [] e apart = past k e [] apart
+adds_no_other k (suc i) (x ∷ rest) e apart =
+    ap (λ it. cond (same_key k x.key) (Some x.value) it) (adds_no_other k i rest e apart)
+
+above_with : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → Above k all → below k e.key ≡ true
+    → Above k (with i e all)
+above_with _ zero _ _ above lt = (lt, above)
+above_with _ (suc _) [] _ _ lt = (lt, tt)
+above_with k (suc i) (_ ∷ rest) e above lt = (above.0, above_with k i rest e above.1 lt)
+
+pub adds_sorted : (i : ℕ) (all : List store-Entry) (e : store-Entry) → Sorted all → lookup e.key all ≡ None
+    → AllBelow e.key (take i all) → NoneBelow e.key (drop i all) → Sorted (with i e all)
+adds_sorted zero [] _ _ _ _ _ = (tt, tt)
+adds_sorted (suc _) [] _ _ _ _ _ = (tt, tt)
+adds_sorted zero (x ∷ rest) e sorted none _ over =
     let first = lacks e.key x rest none in
-    (adds_no_other x.key rest e (λ is. first.0 (sym is)) ∙ unique.0, adds_unique rest e unique.1 first.1)
+    let up : below e.key x.key ≡ true = other_way x.key e.key over.0 (λ is. first.0 (sym is)) in
+    ((up, above_through e.key x.key rest up sorted.0), sorted)
+adds_sorted (suc i) (x ∷ rest) e sorted none under over =
+    let first = lacks e.key x rest none in
+    (above_with x.key i rest e sorted.0 under.0, adds_sorted i rest e sorted.1 first.1 under.1 over)

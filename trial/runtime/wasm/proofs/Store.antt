@@ -9,13 +9,13 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], drop, false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌,
     ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
-from native.List use elements, get_elem?, lengths, take_of_length-le
+from native.List use elements, get_elem?, take_of_length-le
 from std.Path use ap, subst, sym, ◌∙◌
-from Rattle.wasm.specs.Storage use Bytes, Removes, Sets, Storage, Unique, lookup
+from Rattle.wasm.specs.Storage use AllBelow, Bytes, NoneBelow, Removes, Sets, Sorted, Storage, below, lookup
 from Rattle.wasm.types use store-Entry
 from Rattle.wasm.crate.proofs.Storage use
-    adds_it, adds_no_other, adds_unique, finds, finds_next, removes_it, removes_no_other, removes_unique, take_next,
-    without
+    adds_it, adds_no_other, adds_sorted, all_below, below_lacks, differ, finds, none_below, not_there, one_ends, removes_it,
+    removes_no_other, removes_sorted, take_next, with, without
 
 pub module-same-loop-i-preserved : needs.module-same-loop-i-preserved-goal
 module-same-loop-i-preserved known =
@@ -31,15 +31,74 @@ module-same-loop-i-preserved known =
 pub module-same-returns-clause-yes : needs.module-same-returns-clause-yes-goal
 module-same-returns-clause-yes known _ = grind (take_of_length-le)
 
-pub store-find-loop-i-preserved : needs.store-find-loop-i-preserved-goal
-store-find-loop-i-preserved known =
-    let apart : known.args.key.now ≢ known.element-entries.value.key = grind_qf in
-    let none = finds_next known.args.key.now known.loop-i.i known.args.entries.now known.element-entries.value
-        known.loop-i.invariant.1 known.element-entries.is apart in
-    (grind_qf, grind_qf (none))
+pub store-is_below-returns-then-a-b : needs.store-is_below-returns-then-a-b-goal
+store-is_below-returns-then-a-b known =
+    sym (differ known.loop-i.i known.args.a.now known.args.b.now known.element-a.value known.element-b.value
+        known.loop-i.invariant.2 known.element-a.is known.element-b.is known.if-a-b.is)
+
+pub store-is_below-loop-i-preserved : needs.store-is_below-loop-i-preserved-goal
+store-is_below-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let a = take_next known.args.a.now i known.element-a.value known.element-a.is in
+    let b = take_next known.args.b.now i known.element-b.value known.element-b.is in
+    let next : known.i.result ≡ suc i = grind_qf in
+    let same : take (suc i) known.args.a.now ≡ take (suc i) known.args.b.now =
+        a ∙ ap (λ l. l ++ [ known.element-a.value ]) known.loop-i.invariant.2
+        ∙ ap (λ x. take i known.args.b.now ++ [ x ]) known.if-a-b.is ∙ sym b in
+    (grind_qf, grind_qf, subst (λ n. take n known.args.a.now ≡ take n known.args.b.now) (sym next) same)
+
+pub store-is_below-returns : needs.store-is_below-returns-goal
+store-is_below-returns known =
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    let i = known.loop-i.i in
+    let ends : (length a ≤ i) ⊎ (length b ≤ i) = elim known.not-then-i-len.branch [
+        inl way ↦ inl (grind_qf (way.if-i-len.is, known.len.ensures.value))
+        | inr way ↦ inr (grind_qf (way.if-i-len-then-i-len.is, way.len-then-i-len.ensures.value)) ] in
+    let inv = known.loop-i.invariant in
+    grind_qf (one_ends i a b inv.2 inv.0 inv.1 ends)
+
+-- A step of the search: the entry in the middle is below the key, and so are all before it; or it isn't,
+-- and none after it is.
+pub store-place-loop-low-preserved : needs.store-place-loop-low-preserved-goal
+store-place-loop-low-preserved known =
+    let k = known.args.key.now in
+    let all = known.args.entries.now in
+    let e = known.element-entries.value in
+    let inv = known.loop-low.invariant in
+    let mid = known.mid.result in
+    let inside : (known.loop-low.low ≤ mid) × (mid < known.loop-low.high) =
+        let is = known.mid.is in let test = known.loop-low-test.is in omega in
+    let compared : known.is_below.result ≡ below e.key k = grind_qf in
+    elim known.if-is_below.branch [
+        inl way ↦
+            let low : known.if-is_below.low ≡ suc mid = grind_qf (way.low-is, way.low.is) in
+            let high = way.high-is in
+            (grind_qf (low, high, inside.1), grind_qf (high, inv.1),
+             subst (λ n. AllBelow k (take n all)) (sym low)
+                (all_below k mid all e known.requires known.element-entries.is (sym compared ∙ way.if-is_below.is)),
+             subst (λ n. NoneBelow k (drop n all)) (sym high) inv.3)
+        | inr way ↦
+            let low = way.low-is in
+            let high = way.high-is in
+            (grind_qf (low, high, inside.0), grind_qf (high, inside.1, inv.1),
+             subst (λ n. AllBelow k (take n all)) (sym low) inv.2,
+             subst (λ n. NoneBelow k (drop n all)) (sym high)
+                (none_below k mid all e known.requires known.element-entries.is (sym compared ∙ way.if-is_below.is))) ]
+
+pub store-find-returns-then-same-clause-first : needs.store-find-returns-then-same-clause-first-goal
+store-find-returns-then-same-clause-first known i is =
+    let same : known.place-at.result ≡ i = grind_qf (is) in
+    subst (λ i. lookup known.args.key.now (take i known.args.entries.now) ≡ None) same
+        (below_lacks known.args.key.now (take known.place-at.result known.args.entries.now) known.place-at.ensures.under)
 
 pub store-find-returns-clause-none : needs.store-find-returns-clause-none-goal
-store-find-returns-clause-none known _ = grind (take_of_length-le)
+store-find-returns-clause-none known _ =
+    let place = known.place-at.ensures in
+    not_there known.args.key.now known.place-at.result known.args.entries.now known.requires place.under place.over
+        λ e at is. elim known.not-then-at-len.branch [
+            inl way ↦ grind (at, way.if-at-len.is, known.len.ensures.value, elements)
+            | inr way ↦ grind_qf (at, is) ]
 
 pub store-impl-Store-get-returns-clause-some : needs.store-impl-Store-get-returns-clause-some-goal
 store-impl-Store-get-returns-clause-some known v is =
@@ -57,10 +116,10 @@ store-impl-Store-get-returns-clause-some known v is =
     ap (λ s. s k) known.fields_of-self.is ∙ found ∙ ap Some value
 
 -- What `remove` did, whichever way it went.
-removed : (k : Bytes) (all : List store-Entry) (i : ℕ) (e : store-Entry) → Unique all → get_elem? all i ≡ Some e
+removed : (k : Bytes) (all : List store-Entry) (i : ℕ) (e : store-Entry) → Sorted all → get_elem? all i ≡ Some e
     → e.key ≡ k → Removes k (λ j. lookup j all) (λ j. lookup j (without i all))
-removed k all i e unique at same =
-    (subst (λ j. lookup j (without i all) ≡ None) same (removes_it i all e unique at),
+removed k all i e sorted at same =
+    (subst (λ j. lookup j (without i all) ≡ None) same (removes_it i all e sorted at),
      λ j apart. removes_no_other j i all e at (λ is. apart (is ∙ same)))
 
 pub store-impl-Store-remove-invariant_of-self : needs.store-impl-Store-remove-invariant_of-self-goal
@@ -69,8 +128,8 @@ store-impl-Store-remove-invariant_of-self known = elim known.after-match-find.br
         let all = known.fields_of-self.entries in
         let i = way.in-Some.field-0 in
         let is : known.after-match-find.self-entries ≡ without i all = grind_qf in
-        record { unique = subst Unique (sym is) (removes_unique i all known.invariant_of-self.unique) }
-    | inr way ↦ record { unique = subst Unique (sym way.self-entries-is) known.invariant_of-self.unique }
+        record { sorted = subst Sorted (sym is) (removes_sorted i all known.invariant_of-self.sorted) }
+    | inr way ↦ record { sorted = subst Sorted (sym way.self-entries-is) known.invariant_of-self.sorted }
     ]
 
 pub store-impl-Store-remove-returns : needs.store-impl-Store-remove-returns-goal
@@ -87,7 +146,7 @@ store-impl-Store-remove-returns known = elim known.after-match-find.branch [
         let new = known.end-self ∙ ap (λ l j. lookup j l) is in
         subst (λ s. Removes k known.args.self.old s) (sym new)
             (subst (λ s. Removes k s (λ j. lookup j (without i all))) (sym old)
-                (removed k all i e known.invariant_of-self.unique at same))
+                (removed k all i e known.invariant_of-self.sorted at same))
     | inr way ↦
         let k = known.args.key.now in
         let new = known.end-self ∙ ap (λ l j. lookup j l) way.self-entries-is ∙ sym known.fields_of-self.is in
@@ -97,25 +156,40 @@ store-impl-Store-remove-returns known = elim known.after-match-find.branch [
         subst (λ s. Removes k known.args.self.old s) (sym new) (none, λ _ _. refl)
     ]
 
--- After `set` has removed the key, nothing has it.
+-- What `set` adds the entry to: the entries without the key, and the place that it goes to.
 pub store-impl-Store-set-invariant_of-self : needs.store-impl-Store-set-invariant_of-self-goal
 store-impl-Store-set-invariant_of-self known =
+    let k = known.args.key in
+    let i = known.place-at.result in
     let all = known.fields_of-self.entries in
-    let e : store-Entry = record { key = known.args.key; value = known.args.value } in
-    let key_is : known.deref.result.now ≡ known.args.key = grind_qf in
-    let none : lookup known.args.key all ≡ None = ap (λ s. s known.args.key) (sym known.fields_of-self.is)
-        ∙ subst (λ k. known.borrow-remove.new k ≡ None) key_is known.remove.ensures.value.0 in
-    record { unique = subst Unique (sym known.push.ensures.value)
-        (adds_unique all e known.invariant_of-self.unique none) }
+    let e : store-Entry = record { key = k; value = known.args.value } in
+    let removed_is : known.deref.result.now ≡ k = grind_qf in
+    let whole : known.deref-2.result.now ≡ all = grind_qf in
+    let key_is : known.deref-3.result.now ≡ k = grind_qf in
+    let none : lookup k all ≡ None = ap (λ s. s k) (sym known.fields_of-self.is)
+        ∙ subst (λ k. known.borrow-remove.new k ≡ None) removed_is known.remove.ensures.value.0 in
+    let under = subst (λ l. AllBelow k (take i l)) whole
+        (subst (λ k. AllBelow k (take i known.deref-2.result.now)) key_is known.place-at.ensures.under) in
+    let over = subst (λ l. NoneBelow k (drop i l)) whole
+        (subst (λ k. NoneBelow k (drop i known.deref-2.result.now)) key_is known.place-at.ensures.over) in
+    record { sorted = subst Sorted (sym known.insert.ensures.value)
+        (adds_sorted i all e known.invariant_of-self.sorted none under over) }
 
 pub store-impl-Store-set-returns : needs.store-impl-Store-set-returns-goal
 store-impl-Store-set-returns known =
+    let k = known.args.key in
+    let i = known.place-at.result in
     let all = known.fields_of-self.entries in
-    let e : store-Entry = record { key = known.args.key; value = known.args.value } in
-    let key_is : known.deref.result.now ≡ known.args.key = grind_qf in
-    let mid : (k : Bytes) → known.borrow-remove.new k ≡ lookup k all = λ k. ap (λ s. s k) known.fields_of-self.is in
-    let gone = subst (λ k. Removes k known.args.self.old known.borrow-remove.new) key_is known.remove.ensures.value in
-    let new : (k : Bytes) → known.args.self.new k ≡ lookup k (all ++ [ e ]) =
-        λ k. ap (λ s. s k) known.end-self ∙ ap (lookup k) known.push.ensures.value in
-    (new e.key ∙ adds_it all e (sym (mid e.key) ∙ gone.0),
-     λ k apart. new k ∙ adds_no_other k all e apart ∙ sym (mid k) ∙ gone.1 k apart)
+    let e : store-Entry = record { key = k; value = known.args.value } in
+    let removed_is : known.deref.result.now ≡ k = grind_qf in
+    let whole : known.deref-2.result.now ≡ all = grind_qf in
+    let key_is : known.deref-3.result.now ≡ k = grind_qf in
+    let mid : (j : Bytes) → known.borrow-remove.new j ≡ lookup j all = λ j. ap (λ s. s j) known.fields_of-self.is in
+    let gone = subst (λ k. Removes k known.args.self.old known.borrow-remove.new) removed_is
+        known.remove.ensures.value in
+    let under = subst (λ l. AllBelow k (take i l)) whole
+        (subst (λ k. AllBelow k (take i known.deref-2.result.now)) key_is known.place-at.ensures.under) in
+    let new : (j : Bytes) → known.args.self.new j ≡ lookup j (with i e all) =
+        λ j. ap (λ s. s j) known.end-self ∙ ap (lookup j) known.insert.ensures.value in
+    (new k ∙ adds_it i all e under,
+     λ j apart. new j ∙ adds_no_other j i all e apart ∙ sym (mid j) ∙ gone.1 j apart)

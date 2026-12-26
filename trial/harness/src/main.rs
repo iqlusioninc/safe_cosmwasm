@@ -358,6 +358,176 @@ fn probe(dir: &str) {
     }
 }
 
+/// A contract that runs a program, its message, on its storage. Each step is a byte and what goes with it:
+/// 1 which, order, start, end: db_scan, where `which` has 1 if there is a start and 2 if there is an end;
+/// 2, 3 or 4 and a number: db_next, db_next_key or db_next_value; 5 key, value: db_write; 6 key: db_remove;
+/// 7 key: db_read. Keys and values have their length in a byte before them. It gives all that it got.
+const DRIVER: &str = r#"(module
+  (import "env" "db_scan" (func $scan (param i32 i32 i32) (result i32)))
+  (import "env" "db_next" (func $next (param i32) (result i32)))
+  (import "env" "db_next_key" (func $next_key (param i32) (result i32)))
+  (import "env" "db_next_value" (func $next_value (param i32) (result i32)))
+  (import "env" "db_write" (func $write (param i32 i32)))
+  (import "env" "db_remove" (func $remove (param i32)))
+  (import "env" "db_read" (func $read (param i32) (result i32)))
+  (memory (export "memory") 40)
+  (global $heap (mut i32) (i32.const 1024))
+  (global $pc (mut i32) (i32.const 0))
+  (global $out (mut i32) (i32.const 1500000))
+  (func (export "interface_version_8"))
+  (func $region (param $at i32) (param $n i32) (result i32) (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.add (local.get $p) (i32.const 12)))
+    (i32.store (local.get $p) (local.get $at))
+    (i32.store offset=4 (local.get $p) (local.get $n))
+    (i32.store offset=8 (local.get $p) (local.get $n))
+    (local.get $p))
+  (func $allocate (export "allocate") (param $n i32) (result i32) (local $p i32)
+    (local.set $p (call $region (i32.add (global.get $heap) (i32.const 12)) (local.get $n)))
+    (global.set $heap (i32.add (global.get $heap) (local.get $n)))
+    (i32.store offset=8 (local.get $p) (i32.const 0))
+    (local.get $p))
+  (func (export "deallocate") (param i32))
+  (func $byte (result i32)
+    (global.set $pc (i32.add (global.get $pc) (i32.const 1)))
+    (i32.load8_u (i32.sub (global.get $pc) (i32.const 1))))
+  (func $bytes (result i32) (local $n i32)
+    (local.set $n (call $byte))
+    (global.set $pc (i32.add (global.get $pc) (local.get $n)))
+    (call $region (i32.sub (global.get $pc) (local.get $n)) (local.get $n)))
+  (func $put (param $b i32)
+    (i32.store8 (global.get $out) (local.get $b))
+    (global.set $out (i32.add (global.get $out) (i32.const 1))))
+  (func $got (param $r i32) (local $i i32) (local $n i32)
+    (if (i32.eqz (local.get $r)) (then (call $put (i32.const 0)) (return)))
+    (call $put (i32.const 1))
+    (local.set $n (i32.load offset=8 (local.get $r)))
+    (call $put (local.get $n))
+    (block $end (loop $more
+      (br_if $end (i32.ge_u (local.get $i) (local.get $n)))
+      (call $put (i32.load8_u (i32.add (i32.load (local.get $r)) (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $more))))
+  (func (export "instantiate") (param i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "execute") (param i32 i32 i32) (result i32)
+    (local $end i32) (local $op i32) (local $a i32) (local $b i32) (local $c i32)
+    (global.set $pc (i32.load (local.get 2)))
+    (local.set $end (i32.add (global.get $pc) (i32.load offset=8 (local.get 2))))
+    (block $done (loop $more
+      (br_if $done (i32.ge_u (global.get $pc) (local.get $end)))
+      (local.set $op (call $byte))
+      (if (i32.eq (local.get $op) (i32.const 1)) (then
+        (local.set $op (call $byte)) (local.set $c (call $byte))
+        (local.set $a (call $bytes)) (local.set $b (call $bytes))
+        (call $put (call $scan
+          (select (local.get $a) (i32.const 0) (i32.and (local.get $op) (i32.const 1)))
+          (select (local.get $b) (i32.const 0) (i32.and (local.get $op) (i32.const 2)))
+          (local.get $c)))
+        (br $more)))
+      (if (i32.eq (local.get $op) (i32.const 2)) (then (call $got (call $next (call $byte))) (br $more)))
+      (if (i32.eq (local.get $op) (i32.const 3)) (then (call $got (call $next_key (call $byte))) (br $more)))
+      (if (i32.eq (local.get $op) (i32.const 4)) (then (call $got (call $next_value (call $byte))) (br $more)))
+      (if (i32.eq (local.get $op) (i32.const 5)) (then
+        (local.set $a (call $bytes)) (call $write (local.get $a) (call $bytes)) (br $more)))
+      (if (i32.eq (local.get $op) (i32.const 6)) (then (call $remove (call $bytes)) (br $more)))
+      (if (i32.eq (local.get $op) (i32.const 7)) (then (call $got (call $read (call $bytes))) (br $more)))
+      unreachable))
+    (call $region (i32.const 1500000) (i32.sub (global.get $out) (i32.const 1500000)))))"#;
+
+/// Writes DIR/contracts/driver.wasm, and prints random runs of it in cosmwasm-vm as `seq` does.
+fn drive(dir: &str) {
+    use cosmwasm_std::Order;
+    use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
+    use cosmwasm_vm::{Backend, Instance, Storage};
+    let wasm = wat::parse_str(DRIVER).unwrap();
+    fs::create_dir_all(format!("{dir}/contracts")).unwrap();
+    fs::write(format!("{dir}/contracts/driver.wasm"), &wasm).unwrap();
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut roll = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) as usize % n
+    };
+    // Few letters and short keys, so that many keys are equal or start others.
+    fn key(roll: &mut impl FnMut(usize) -> usize) -> Vec<u8> {
+        (0..roll(5))
+            .map(|_| [0, 1, 127, 128, 255][roll(5)])
+            .collect()
+    }
+    let sized = |b: Vec<u8>| [vec![b.len() as u8], b].concat();
+    let dump = |s: &mut MockStorage| {
+        let it = s.scan(None, None, Order::Ascending).0.unwrap();
+        let all = s.all(it).0.unwrap();
+        pairs(all.iter().map(|(k, v)| (k, v)))
+    };
+    let env = b"{}".to_vec();
+    for step in 0..3000 {
+        let mut storage = MockStorage::default();
+        for _ in 0..roll(40) {
+            let v: Vec<u8> = (0..roll(6)).map(|_| roll(256) as u8).collect();
+            storage.set(&key(&mut roll), &v).0.unwrap();
+        }
+        let before = dump(&mut storage);
+        // `dump` took a number, and the runtime's numbers start from 1 in each call.
+        let mut fresh = MockStorage::default();
+        let it = storage.scan(None, None, Order::Ascending).0.unwrap();
+        for (k, v) in storage.all(it).0.unwrap() {
+            fresh.set(&k, &v).0.unwrap();
+        }
+        let mut made = 0;
+        let mut m: Vec<u8> = vec![];
+        for _ in 0..roll(60) + 1 {
+            let wild = roll(400) == 0;
+            match roll(10) {
+                0 | 1 => {
+                    m.extend([
+                        1,
+                        roll(4) as u8,
+                        if wild {
+                            roll(2) as u8 * 3
+                        } else {
+                            1 + roll(2) as u8
+                        },
+                    ]);
+                    m.extend(sized(key(&mut roll)));
+                    m.extend(sized(key(&mut roll)));
+                    made += 1;
+                }
+                2..=6 if made > 0 || wild => {
+                    let id = if wild { made + 1 } else { 1 + roll(made) };
+                    m.extend([2 + roll(3) as u8, id as u8]);
+                }
+                7 => {
+                    m.push(5);
+                    m.extend(sized(key(&mut roll)));
+                    let v: Vec<u8> = (0..roll(6)).map(|_| roll(256) as u8).collect();
+                    m.extend(sized(v));
+                }
+                n => {
+                    m.push(if n == 8 { 6 } else { 7 });
+                    m.extend(sized(key(&mut roll)));
+                }
+            }
+        }
+        let backend = Backend {
+            api: MockApi::default(),
+            storage: fresh,
+            querier: chain().0,
+        };
+        let (mut options, memory) = mock_instance_options();
+        options.gas_limit = u64::MAX / 4;
+        let mut i = Instance::from_code(&wasm, backend, options, memory).unwrap();
+        let r = call_execute_raw(&mut i, &env, &env, &m);
+        let out = r.map(hex::encode).unwrap_or_else(|_| "error".into());
+        let after = dump(&mut i.recycle().unwrap().storage);
+        println!(
+            "driver {step} execute 7b7d,7b7d,{} {before} {after} {out} -",
+            hex::encode(&m)
+        );
+    }
+}
+
 /// Runs a sequence of calls on each contract, each in a new instance over the same storage, and prints for
 /// each call its arguments, the storage before and after it, what it gave, and what the chain answered.
 fn seq(dir: &str) {
@@ -552,7 +722,9 @@ fn seq(dir: &str) {
 
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if a[1] == "probe" {
+    if a[1] == "drive" {
+        drive(&a[2])
+    } else if a[1] == "probe" {
         probe(&a[2])
     } else if a[1] == "seq" {
         seq(&a[2])

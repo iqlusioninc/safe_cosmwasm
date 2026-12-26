@@ -24,7 +24,20 @@ pushing an ordinary frame, so the interpreter still never recurses.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
 
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
-110 are equal and 3 stop at an iterator, which isn't done yet.
+all are equal.
+
+## Iterators
+
+`db_scan` copies the entries in the range, so later writes don't change what an iterator gives, as in `cosmwasm-vm`'s
+`MockStorage`. A chain's own storage may behave differently there. The store is kept in the order of its keys.
+
+- `harness drive WORK/drive` makes a contract that does what its message says, and 3,000 random messages with scans in
+  both directions, writes and removals between steps, unknown iterators and bad orders. It prints them as `seq` does.
+- `tools/iterators.py WORK/drive RUNNER` tries the limits.
+
+Two limits are the runtime's own, since it has no gas: a call can make 65,536 iterators, and they can hold 64 MiB
+together, counting 64 bytes more for each entry. A call that goes over stops, where `cosmwasm-vm` would go on until its
+gas ends. A scan pays fuel for every entry in the storage, also those out of its range.
 
 ## Chain queries and addresses
 
@@ -46,7 +59,9 @@ contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use ot
 - The store in `store.rt` is a mapping from keys to values. After `set`, the key has the new value; after `remove`, it
   has none; both leave every other key as it was; and `get` gives what the mapping holds. `specs/Storage.antt` states
   this, and `proofs/Storage.antt` and `proofs/Store.antt` prove it.
-
+- `db_scan` makes an iterator over just the storage's entries with keys from the start on and below the end, in order.
+  Each `db_next`, `db_next_key` or `db_next_value` gives the next one from the front or the back, in CosmWasm's
+  encoding, moves that iterator by one and changes no other. `specs/Iterator.antt` states this.
 - `region::read` gives just the bytes that a valid region describes. `region::write` changes just those bytes and the
   region's length, or nothing. `fills_holds` in `proofs/Region.antt`: the region then holds the data, unless the
   contract put the data over the region's own 12 bytes.
@@ -62,9 +77,10 @@ contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use ot
 **Only tested:**
 
 - That `address.rt` is bech32.
-- The two halves of `db_read`, and of `query_chain`, as one: no theorem follows the value through the run of `allocate` between them.
+- The two halves of `db_read`, `query_chain` and `db_next`, as one: no theorem follows the value through the run of `allocate` between them.
+- That each call of a contract starts without iterators.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that instructions compute the right values.
 
-**Not done:** iterators, cryptography and `abort`, which end the run. Fuel isn't CosmWasm's gas. A failed call's
+**Not done:** cryptography and `abort`, which end the run. Fuel isn't CosmWasm's gas. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

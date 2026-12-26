@@ -4,7 +4,7 @@
 -- What a contract's storage means: for each key, its value, if it has one.
 
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌
 from Rattle.wasm.types use store-Entry
 
 abbrev pub Bytes : Type 0
@@ -31,7 +31,27 @@ abbrev pub lookup : Bytes → List store-Entry → Option Bytes
 lookup _ [] = None
 lookup k (e ∷ rest) = cond (same_key k e.key) (Some e.value) (lookup k rest)
 
--- No two entries have the same key.
-abbrev pub Unique : List store-Entry → Type 0
-Unique [] = ⊤
-Unique (e ∷ rest) = (lookup e.key rest ≡ None) × Unique rest
+-- The order of keys: by the first byte that differs, and a key comes before the longer ones that it starts.
+abbrev pub below : Bytes → Bytes → Bool
+below [] [] = false
+below [] (_ ∷ _) = true
+below (_ ∷ _) [] = false
+below (x ∷ a) (y ∷ b) = cond (ltb x y) true (cond (eqb x y) (below a b) false)
+
+-- The entries are in the order of their keys, so no two have the same.
+abbrev pub Above : Bytes → List store-Entry → Type 0
+Above _ [] = ⊤
+Above k (e ∷ rest) = (below k e.key ≡ true) × Above k rest
+
+abbrev pub Sorted : List store-Entry → Type 0
+Sorted [] = ⊤
+Sorted (e ∷ rest) = Above e.key rest × Sorted rest
+
+-- All keys are below k, or none is.
+abbrev pub AllBelow : Bytes → List store-Entry → Type 0
+AllBelow _ [] = ⊤
+AllBelow k (e ∷ rest) = (below e.key k ≡ true) × AllBelow k rest
+
+abbrev pub NoneBelow : Bytes → List store-Entry → Type 0
+NoneBelow _ [] = ⊤
+NoneBelow k (e ∷ rest) = (below e.key k ≡ false) × NoneBelow k rest

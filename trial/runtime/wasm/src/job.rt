@@ -21,14 +21,14 @@
 //! then a line for each call: `ok`, followed by each result as ` i32:N` or ` i64:N` (N the bits as an
 //! unsigned decimal), or `trap: ...`, or `error: ...`. A plugin's prints come between.
 //! An entry point gives `ok` and its result in hexadecimal. The storage is a line `entry KEY VALUE` for
-//! each entry, in hexadecimal and in no particular order, and then `ok`. If a contract asks the
+//! each entry, in hexadecimal and in the order of the keys, and then `ok`. If a contract asks the
 //! chain something that the job has no answer to, the output ends with a line `query REQUEST`, in hexadecimal:
 //! run the job again with the answer.
 
 use crate::address;
 use crate::exec;
 use crate::exec::Instance;
-use crate::host::{Host, copied};
+use crate::host::{Host, ITERATOR_ROOM, copied};
 use crate::module;
 use crate::module::{F32, F64, I32, I64};
 use crate::region;
@@ -221,6 +221,8 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) 
         push_str(&mut h.out, b"error: no such function\n");
         return true;
     };
+    h.iterators = Vec::new();
+    h.room = ITERATOR_ROOM;
     match enter(inst, h, f, &args, fuel) {
         Ok(data) => {
             push_str(&mut h.out, b"ok ");
@@ -350,12 +352,12 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None };
+    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, iterators: Vec::new(), room: ITERATOR_ROOM };
     if let Some(f) = start {
         if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
-            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _ } = h;
+            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _ } = h;
             return out;
         }
     }
@@ -385,6 +387,6 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _ } = h;
+    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _ } = h;
     out
 }

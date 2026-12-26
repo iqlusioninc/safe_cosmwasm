@@ -8,8 +8,8 @@ use core::marker::Model;
 
 use crate::module::same;
 
-ghost { from native.List use get_elem?, length, take };
-ghost { from Rattle.wasm.specs.Storage use Removes, Sets, Storage, Unique, lookup };
+ghost { from native.List use drop, get_elem?, length, take };
+ghost { from Rattle.wasm.specs.Storage use AllBelow, NoneBelow, Removes, Sets, Sorted, Storage, below, lookup };
 
 #[derive(Drop)]
 pub struct Entry {
@@ -20,7 +20,7 @@ pub struct Entry {
 #[derive(Drop)]
 pub struct Store {
     entries: Vec<Entry>,
-    ghost unique: { Unique entries },
+    ghost sorted: { Sorted entries },
 }
 
 impl Model for Store {
@@ -36,11 +36,11 @@ impl Store {
         Store { entries: Vec::new() }
     }
 
-    /// All entries, in no particular order.
+    /// All entries, in the order of their keys.
     #[total]
     pub fn entries(&self) -> &[Entry]
         ensures all { (k : _) → self.now k ≡ lookup k result.now }
-        ensures once { Unique result.now }
+        ensures sorted { Sorted result.now }
     {
         &self.entries
     }
@@ -68,24 +68,59 @@ impl Store {
         ensures { Sets key value self.old self.new }
     {
         self.remove(&key);
-        self.entries.push(Entry { key, value });
+        let at = place(&self.entries, &key);
+        self.entries.insert(at, Entry { key, value });
     }
 }
 
-/// Where the first entry with this key is.
+/// Whether a comes before b: by the first byte that differs, and before all longer ones that it starts.
+#[total]
+pub fn is_below(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ below a.now b.now }
+{
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+/// How many entries have keys below this one.
+#[total]
+fn place(entries: &[Entry], key: &[u8]) -> usize
+    requires { Sorted entries.now }
+    ensures inside { result ≤ length entries.now }
+    ensures under { AllBelow key.now (take result entries.now) }
+    ensures over { NoneBelow key.now (drop result entries.now) }
+{
+    let mut low = 0;
+    let mut high = entries.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if is_below(&entries[mid].key, key) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// Where the entry with this key is.
 #[total]
 fn find(entries: &[Entry], key: &[u8]) -> Option<usize>
+    requires { Sorted entries.now }
     ensures inside { (i : _) → result ≡ Some i → i < length entries.now }
     ensures first { (i : _) → result ≡ Some i → lookup key.now (take i entries.now) ≡ None }
     ensures is { (i : _) (e : _) → result ≡ Some i → get_elem? entries.now i ≡ Some e → e.key ≡ key.now }
     ensures none { result ≡ None → lookup key.now entries.now ≡ None }
 {
-    let mut i = 0;
-    while i < entries.len() {
-        if same(&entries[i].key, key) {
-            return Some(i);
-        }
-        i += 1;
+    let at = place(entries, key);
+    if at < entries.len() && same(&entries[at].key, key) {
+        return Some(at);
     }
     None
 }

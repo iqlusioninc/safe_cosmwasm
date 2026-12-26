@@ -1,0 +1,46 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What CosmWasm's iterators over a contract's storage give.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+from Rattle.wasm.specs.Region use Holds
+from Rattle.wasm.specs.Storage use Bytes, Sorted, Storage, below, lookup
+from Rattle.wasm.types use store-Entry
+
+-- The keys from `start` on, and if it `ends`, those below `end`.
+abbrev pub within : (start end : Bytes) (ends : Bool) (k : Bytes) → Bool
+within start end ends k = cond (below k start) false (cond ends (below k end) true)
+
+abbrev pub select : (start end : Bytes) (ends : Bool) → List store-Entry → List store-Entry
+select _ _ _ [] = []
+select start end ends (e ∷ rest) =
+    cond (within start end ends e.key) (e ∷ select start end ends rest) (select start end ends rest)
+
+-- The entries are in order, and they are just the storage's entries with keys within the bounds. There is only
+-- one such list.
+abbrev pub Scans : (start end : Bytes) (ends : Bool) (store : Storage) (entries : List store-Entry) → Type 0
+Scans start end ends store entries =
+    Sorted entries × ((k : Bytes) → lookup k entries ≡ cond (within start end ends k) (store k) None)
+
+-- A bound that a contract gives: nothing, or the key in the region at p.
+abbrev pub Bound : (p : ℕ) (memory bound : Bytes) → Type 0
+Bound p memory bound = ((p ≡ 0) × (bound ≡ [])) ⊎ ((p ≢ 0) × Holds memory p bound)
+
+-- What an iterator gives after `at` entries, from the front or from the back.
+abbrev pub item : (entries : List store-Entry) (back : Bool) (at : ℕ) → Option store-Entry
+item entries back at =
+    cond (ltb at (length entries)) (get_elem? entries (cond back (length entries - 1 - at) at)) None
+
+-- Bytes and their length, as a big-endian u32. A job can't have longer ones.
+abbrev pub section : Bytes → Bytes
+section d = d ++ (length d / 16777216 % 256 ∷ length d / 65536 % 256 ∷ length d / 256 % 256 ∷ length d % 256 ∷ [])
+
+-- What the contract gets of an entry: from `db_next` (17) both parts, and nothing twice at the end; from
+-- `db_next_key` (18) or `db_next_value` one part, and no region at the end.
+abbrev pub shown : (what : ℕ) (entry : Option store-Entry) → Option Bytes
+shown what None = cond (eqb what 17) (Some (section [] ++ section [])) None
+shown what (Some e) = Some (cond (eqb what 17) (section e.key ++ section e.value) (cond (eqb what 18) e.key e.value))

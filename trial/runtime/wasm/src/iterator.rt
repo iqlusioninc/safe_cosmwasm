@@ -1,0 +1,102 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! CosmWasm's iterators. As in cosmwasm-vm 2.3.7's `MockStorage`, one keeps the entries that were in its range
+//! when it was made, so later writes don't change what it gives.
+
+use crate::exec::{HOST, charge, for_bytes};
+use crate::host::copied;
+use crate::store::{Entry, Store, is_below};
+
+ghost { from native.List use length };
+ghost { from Rattle.wasm.specs.Iterator use Scans, section, select, within };
+
+#[derive(Drop)]
+pub struct Iter {
+    pub entries: Vec<Entry>,
+    /// Whether it goes from the last entry to the first.
+    pub back: bool,
+    /// How many entries it has given.
+    pub at: usize,
+}
+
+#[total]
+fn is_within(start: &[u8], end: &[u8], ends: bool, key: &[u8]) -> bool
+    ensures { result ≡ within start.now end.now ends key.now }
+{
+    if is_below(key, start) {
+        return false;
+    }
+    if ends { is_below(key, end) } else { true }
+}
+
+/// Takes n bytes of the room that iterators have.
+#[total]
+pub fn take_room(room: &mut usize, n: usize) -> Result<(), u8> {
+    if *room < n {
+        return Err(HOST);
+    }
+    *room -= n;
+    Ok(())
+}
+
+/// Pays for comparing the entry's key with two bounds.
+#[total]
+fn charge_compare(e: &Entry, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    charge(fuel, 1)?;
+    charge(fuel, for_bytes(e.key.len() as u64))?;
+    charge(fuel, for_bytes(e.key.len() as u64))
+}
+
+#[total]
+fn copy(e: &Entry, room: &mut usize, fuel: &mut u64) -> Result<Entry, u8>
+    ensures { (c : _) → result ≡ Ok c → c ≡ e.now }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    charge(fuel, for_bytes(e.key.len() as u64))?;
+    charge(fuel, for_bytes(e.value.len() as u64))?;
+    take_room(room, 64)?;
+    take_room(room, e.key.len())?;
+    take_room(room, e.value.len())?;
+    Ok(Entry { key: copied(&e.key), value: copied(&e.value) })
+}
+
+/// Copies the entries from `start` on, and if it `ends`, below `end`.
+#[total]
+pub fn scan(store: &Store, start: &[u8], end: &[u8], ends: bool, room: &mut usize, fuel: &mut u64) -> Result<Vec<Entry>, u8>
+    ensures { (entries : _) → result ≡ Ok entries → Scans start.now end.now ends store.now entries }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let all = store.entries();
+    let mut out: Vec<Entry> = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        charge_compare(&all[i], fuel)?;
+        if is_within(start, end, ends, &all[i].key) {
+            let e = copy(&all[i], room, fuel)?;
+            out.push(e);
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+#[total]
+fn append(out: &mut Vec<u8>, d: &[u8])
+    ensures { out.new ≡ out.old ++ d.now }
+{
+    out.extend_from_slice(d);
+}
+
+/// Adds d and its length, as a big-endian u32.
+#[total]
+pub fn push_section(out: &mut Vec<u8>, d: &[u8])
+    ensures { out.new ≡ out.old ++ section d.now }
+{
+    let n = d.len();
+    append(out, d);
+    let size = [(n / 16777216 % 256) as u8, (n / 65536 % 256) as u8, (n / 256 % 256) as u8, (n % 256) as u8];
+    append(out, &size);
+}

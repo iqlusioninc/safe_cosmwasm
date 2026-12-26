@@ -1,0 +1,76 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `iterator.rt`, and those of `host.rt` on iterators.
+from RattleGenerated.Prelude use ThisTarget
+mod Scan {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Some, [], cond, eqb, false, inl, inr, length, refl, take, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌,
+    ◌≡◌,
+    ◌≤◌
+from native.List use take_of_length-le
+from std.List use append_assoc, append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Iterator use Scans, select, within
+from Rattle.wasm.specs.Storage use Bytes, Sorted, lookup
+from Rattle.wasm.types use store-Entry
+from Rattle.wasm.crate.proofs.Iterator use lookup_select, select_next, sorted_select
+from Rattle.wasm.crate.proofs.Storage use take_next
+
+pub iterator-push_section-returns : needs.iterator-push_section-returns-goal
+iterator-push_section-returns known =
+    let d = known.args.d.now in
+    let n = length d in
+    let size = n / 16777216 % 256 ∷ n / 65536 % 256 ∷ n / 256 % 256 ∷ n % 256 ∷ [] in
+    let both : known.args.out.new ≡ known.args.out.old ++ d ++ size = grind_qf in
+    both ∙ append_assoc known.args.out.old d size
+
+pub iterator-scan-loop-i-preserved : needs.iterator-scan-loop-i-preserved-goal
+iterator-scan-loop-i-preserved known =
+    let s = known.args.start.now in
+    let e = known.args.end.now in
+    let ends = known.args.ends in
+    let all = known.entries-all.result.now in
+    let i = known.loop-i.i in
+    let x = known.element-all.value in
+    let inv = known.loop-i.invariant in
+    let next : known.i.result ≡ suc i = grind_qf in
+    let grown : select s e ends (take known.i.result all)
+            ≡ select s e ends (take i all) ++ cond (within s e ends x.key) [ x ] [] =
+        ap (λ n. select s e ends (take n all)) next
+        ∙ ap (select s e ends) (take_next all i x known.element-all.is) ∙ select_next s e ends (take i all) x in
+    let tested : known.is_within.result ≡ within s e ends x.key = grind_qf in
+    elim known.if-is_within.branch [
+        inl way ↦
+            let one = grown ∙ ap (λ b. select s e ends (take i all) ++ cond b [ x ] []) (sym tested ∙ way.if-is_within.is) in
+            let same : way.in_ok-e.field-0 ≡ x = way.copy-e.ensures.value way.in_ok-e.field-0 way.in_ok-e.is in
+            let pushed = way.push.ensures.value ∙ ap (λ c. known.loop-i.out ++ [ c ]) same
+                ∙ ap (λ l. l ++ [ x ]) inv.1 in
+            (grind_qf, way.out-is ∙ pushed ∙ sym one, grind_qf (inv.2, way))
+        | inr way ↦
+            let none = grown ∙ ap (λ b. select s e ends (take i all) ++ cond b [ x ] []) (sym tested ∙ way.if-is_within.is)
+                ∙ append-nil (select s e ends (take i all)) in
+            (grind_qf, grind_qf (none, inv.1, way), grind_qf (inv.2, way)) ]
+
+pub iterator-scan-returns : needs.iterator-scan-returns-goal
+iterator-scan-returns known entries is =
+    let s = known.args.start.now in
+    let e = known.args.end.now in
+    let ends = known.args.ends in
+    let all = known.entries-all.result.now in
+    let whole : take known.loop-i.i all ≡ all = take_of_length-le all (grind_qf) in
+    let out : entries ≡ select s e ends all = grind_qf (is, known.loop-i.invariant.1, ap (select s e ends) whole) in
+    (subst Sorted (sym out) (sorted_select s e ends all known.entries-all.ensures.sorted),
+     λ k. ap (lookup k) out ∙ lookup_select s e ends k all
+        ∙ ap (λ v. cond (within s e ends k) v None) (sym (known.entries-all.ensures.all k)))
+
+pub host-db_scan-returns-clause-scans : needs.host-db_scan-returns-clause-scans-goal
+host-db_scan-returns-clause-scans known id is =
+    (record { entries = known.in_ok-entries.field-0; back = eqb known.args.order 2; at = 0 },
+     known.in_ok-start.field-0.now, known.in_ok-end.field-0.now,
+     ap (λ h. h.iterators) known.end-h ∙ known.push.ensures.value, grind_qf (is),
+     known.bound-start.ensures.value known.in_ok-start.field-0 known.in_ok-start.is,
+     known.bound-end.ensures.value known.in_ok-end.field-0 known.in_ok-end.is,
+     known.scan-entries.ensures.value known.in_ok-entries.field-0 known.in_ok-entries.is, refl, refl)

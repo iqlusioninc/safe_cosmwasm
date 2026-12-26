@@ -1,4 +1,5 @@
-"""sequences.py WORK RUNNER: runs WORK/seq.txt (from `harness seq WORK/contracts`) in the Rattle runtime. For each
+"""sequences.py WORK RUNNER: runs WORK/seq.txt (from `harness seq WORK/contracts`, or `harness drive WORK`) in the
+Rattle runtime. For each
 call, from the same storage, the response and every entry of the storage after it have to equal cosmwasm-vm's.
 RUNNER is a static binary, which gets an empty root and no network."""
 import collections, concurrent.futures as cf, os, shutil, struct, subprocess, sys, tempfile
@@ -35,7 +36,7 @@ def main(work, runner):
     jail = tempfile.mkdtemp()
     shutil.copy(runner, jail + '/run'); os.chmod(jail + '/run', 0o755)
     def one(line):
-        name, step, entry, args, before, after, want, chain = line.split()
+        name, step, entry, args, before, after, want, chain = line.split(' ')
         wasm = open(f'{work}/contracts/{name}.wasm', 'rb').read()
         chain, answers = parse(chain), {}
         # As a caller does it: run, and run again with the answer whenever the contract asks something.
@@ -47,7 +48,8 @@ def main(work, runner):
             answers[request] = chain[request]
         if answers != chain: return name, step, entry, 'DIFF', 'asked the chain something else', before != after
         if got.startswith('trap: host function not done yet'): return name, step, entry, 'NOT YET', '', before != after
-        if got == 'ok ' + want and store == parse(after): return name, step, entry, 'MATCH', '', before != after
+        fits = got.startswith('trap: refused by the host') if want == 'error' else got == 'ok ' + want
+        if fits and store == parse(after): return name, step, entry, 'MATCH', '', before != after
         return name, step, entry, 'DIFF', f'{got[:200]} storage {"equal" if store == parse(after) else "differs"}', before != after
     count = collections.Counter()
     with cf.ThreadPoolExecutor(6) as pool:

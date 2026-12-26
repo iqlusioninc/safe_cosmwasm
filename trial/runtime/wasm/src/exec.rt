@@ -14,9 +14,10 @@ use crate::memory::Memory;
 use crate::module::{I32, Ins, Module};
 use crate::region;
 
-ghost { from native.List use length };
+ghost { from native.List use get_elem?, length };
 ghost { from Rattle.wasm.specs.Database use Reads };
 ghost { from Rattle.wasm.specs.Region use Fills };
+ghost { from Rattle.wasm.specs.Iterator use item, shown };
 
 /// How many values, calls and open blocks a run may hold at once.
 pub const MAX_STACK: usize = 1 << 20;
@@ -645,6 +646,29 @@ fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u6
     give(m, inst, answer, fuel)
 }
 
+/// Starts CosmWasm's `db_next`, `db_next_key` or `db_next_value`, as `db_read` does.
+#[total]
+fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &mut u64) -> Result<(), u8>
+    ensures starts {
+        (s : _) (p : ℕ) (it : _) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
+        → get_elem? h.old.iterators (p % 4294967296 - 1) ≡ Some it
+        → elim (shown what (item it.entries it.back it.at)) [
+            None ↦ (m.new.stack ≡ s ++ [ 0 ]) × (m.new.waiting ≡ m.old.waiting)
+          | Some v ↦ m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = v } ]
+          ]
+    }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let id = lo(pop(&mut m.stack)?);
+    match host::db_next(h, id, what, fuel)? {
+        None => push(&mut m.stack, 0),
+        Some(value) => give(m, inst, value, fuel),
+    }
+}
+
 /// CosmWasm's functions on addresses, which give 0, or a region with what is wrong.
 #[total]
 fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mut u64) -> Result<(), u8>
@@ -720,6 +744,9 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
         }
         if imp.host == host::QUERY_CHAIN {
             return query_chain(m, inst, h, fuel);
+        }
+        if imp.host == host::DB_NEXT || imp.host == host::DB_NEXT_KEY || imp.host == host::DB_NEXT_VALUE {
+            return db_next(m, inst, h, imp.host, fuel);
         }
         if imp.host == host::ADDR_VALIDATE || imp.host == host::ADDR_CANONICALIZE || imp.host == host::ADDR_HUMANIZE {
             return address(m, inst, h, imp.host, fuel);

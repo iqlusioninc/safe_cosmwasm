@@ -1,0 +1,156 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What changes to a list of entries do to the storage that it stands for. No lemma here cites a goal.
+from RattleGenerated.Prelude use ThisTarget
+mod Storage ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌&&◌,
+    ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bool use eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use false≢true
+from std.Path use ap, sym, ◌∙◌
+from Rattle.wasm.specs.Storage use Bytes, Unique, lookup, same_key
+from Rattle.wasm.types use store-Entry
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true _ is = (refl, is)
+both false _ is = absurd (false≢true is)
+
+-- `same_key` is equality.
+pub same_is : (a b : Bytes) → same_key a b ≡ true → a ≡ b
+same_is [] [] _ = refl
+same_is [] (_ ∷ _) is = absurd (false≢true is)
+same_is (_ ∷ _) [] is = absurd (false≢true is)
+same_is (x ∷ a) (y ∷ b) is =
+    let parts = both (eqb x y) (same_key a b) is in
+    ap (λ h. h ∷ a) ((eqb-eq-true_iff x y).0 parts.0) ∙ ap (λ t. y ∷ t) (same_is a b parts.1)
+
+same_refl : (a : Bytes) → same_key a a ≡ true
+same_refl [] = refl
+same_refl (x ∷ a) = ap (λ b. b && same_key a a) ((eqb-eq-true_iff x x).1 refl) ∙ same_refl a
+
+same_apart : (a b : Bytes) → a ≢ b → same_key a b ≡ false
+same_apart a b apart = go (same_key a b) refl
+  where
+    go : (it : Bool) → same_key a b ≡ it → same_key a b ≡ false
+    go true is = absurd (apart (same_is a b is))
+    go false is = is
+
+decide : (a b : Bytes) → (a ≡ b) ⊎ (a ≢ b)
+decide a b = go (same_key a b) refl
+  where
+    go : (it : Bool) → same_key a b ≡ it → (a ≡ b) ⊎ (a ≢ b)
+    go true is = inl (same_is a b is)
+    go false is = inr λ equal. false≢true (sym is ∙ ap (same_key a) (sym equal) ∙ same_refl a)
+
+some_apart : {A : Type 0} (v : A) → Some v ≡ None → ⊥
+some_apart _ is = grind_qf (is)
+
+-- Taking one element more.
+pub take_next : {A : Type 0} (l : List A) (i : ℕ) (x : A) → get_elem? l i ≡ Some x
+    → take (suc i) l ≡ take i l ++ [ x ]
+take_next [] _ x at = absurd (some_apart x (sym at))
+take_next (y ∷ l) zero x at = let same : y ≡ x = cc in ap (λ it. [ it ]) same
+take_next (y ∷ l) (suc i) x at = ap (λ it. y ∷ it) (take_next l i x at)
+
+-- The first entry, if it has the key and if it hasn't.
+here : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → e.key ≡ k → lookup k (e ∷ rest) ≡ Some e.value
+here k e rest is =
+    ap (λ it. cond it (Some e.value) (lookup k rest)) (ap (same_key k) is ∙ same_refl k)
+
+past : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → k ≢ e.key → lookup k (e ∷ rest) ≡ lookup k rest
+past k e rest apart = ap (λ it. cond it (Some e.value) (lookup k rest)) (same_apart k e.key apart)
+
+-- If a list lacks k, its first entry has another key, and the rest lacks k.
+lacks : (k : Bytes) (e : store-Entry) (rest : List store-Entry) → lookup k (e ∷ rest) ≡ None
+    → (k ≢ e.key) × (lookup k rest ≡ None)
+lacks k e rest none =
+    let apart : k ≢ e.key = λ is. some_apart e.value (sym (here k e rest (sym is)) ∙ none) in
+    (apart, sym (past k e rest apart) ∙ none)
+
+-- What `find` finds.
+pub finds : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → lookup k (take i all) ≡ None
+    → get_elem? all i ≡ Some e → e.key ≡ k → lookup k all ≡ Some e.value
+finds _ _ [] e _ at _ = absurd (some_apart e (sym at))
+finds k zero (x ∷ rest) e _ at is =
+    let same : x ≡ e = cc in
+    here k x rest (ap (λ it. it.key) same ∙ is) ∙ ap (λ it. Some it.value) same
+finds k (suc i) (x ∷ rest) e none at is =
+    let first = lacks k x (take i rest) none in
+    past k x rest first.0 ∙ finds k i rest e first.1 at is
+
+pub finds_next : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → lookup k (take i all) ≡ None
+    → get_elem? all i ≡ Some e → k ≢ e.key → lookup k (take (suc i) all) ≡ None
+finds_next _ _ [] e _ at _ = absurd (some_apart e (sym at))
+finds_next k zero (x ∷ rest) e _ at apart =
+    let same : x ≡ e = cc in
+    past k x [] (λ is. apart (is ∙ ap (λ it. it.key) same))
+finds_next k (suc i) (x ∷ rest) e none at apart =
+    let first = lacks k x (take i rest) none in
+    past k x (take (suc i) rest) first.0 ∙ finds_next k i rest e first.1 at apart
+
+-- Removing the entry at i.
+abbrev pub without : ℕ → List store-Entry → List store-Entry
+without i all = take i all ++ drop (suc i) all
+
+has : (i : ℕ) (all : List store-Entry) (e : store-Entry) → get_elem? all i ≡ Some e → lookup e.key all ≢ None
+has _ [] e at _ = some_apart e (sym at)
+has zero (x ∷ rest) e at none = (lacks e.key x rest none).0 (ap (λ it. it.key) (let same : e ≡ x = cc in same))
+has (suc i) (x ∷ rest) e at none = has i rest e at (lacks e.key x rest none).1
+
+still_lacks : (k : Bytes) (i : ℕ) (all : List store-Entry) → lookup k all ≡ None → lookup k (without i all) ≡ None
+still_lacks _ zero [] _ = refl
+still_lacks _ (suc _) [] _ = refl
+still_lacks k zero (x ∷ rest) none = (lacks k x rest none).1
+still_lacks k (suc i) (x ∷ rest) none =
+    let first = lacks k x rest none in
+    past k x (without i rest) first.0 ∙ still_lacks k i rest first.1
+
+pub removes_unique : (i : ℕ) (all : List store-Entry) → Unique all → Unique (without i all)
+removes_unique zero [] _ = tt
+removes_unique (suc _) [] _ = tt
+removes_unique zero (_ ∷ _) unique = unique.1
+removes_unique (suc i) (x ∷ rest) unique =
+    (still_lacks x.key i rest unique.0, removes_unique i rest unique.1)
+
+pub removes_it : (i : ℕ) (all : List store-Entry) (e : store-Entry) → Unique all → get_elem? all i ≡ Some e
+    → lookup e.key (without i all) ≡ None
+removes_it _ [] e _ at = absurd (some_apart e (sym at))
+removes_it zero (x ∷ rest) e unique at =
+    let same : e ≡ x = cc in ap (λ it. lookup it.key rest) same ∙ unique.0
+removes_it (suc i) (x ∷ rest) e unique at =
+    let apart : e.key ≢ x.key = λ is. has i rest e at (ap (λ k. lookup k rest) is ∙ unique.0) in
+    past e.key x (without i rest) apart ∙ removes_it i rest e unique.1 at
+
+pub removes_no_other : (k : Bytes) (i : ℕ) (all : List store-Entry) (e : store-Entry) → get_elem? all i ≡ Some e
+    → k ≢ e.key → lookup k (without i all) ≡ lookup k all
+removes_no_other _ _ [] e at _ = absurd (some_apart e (sym at))
+removes_no_other k zero (x ∷ rest) e at apart =
+    let same : e ≡ x = cc in
+    sym (past k x rest (λ is. apart (is ∙ ap (λ it. it.key) (sym same))))
+removes_no_other k (suc i) (x ∷ rest) e at apart =
+    ap (λ it. cond (same_key k x.key) (Some x.value) it) (removes_no_other k i rest e at apart)
+
+-- Adding an entry at the end, whose key wasn't there.
+pub adds_it : (all : List store-Entry) (e : store-Entry) → lookup e.key all ≡ None
+    → lookup e.key (all ++ [ e ]) ≡ Some e.value
+adds_it [] e _ = here e.key e [] refl
+adds_it (x ∷ rest) e none =
+    let first = lacks e.key x rest none in
+    past e.key x (rest ++ [ e ]) first.0 ∙ adds_it rest e first.1
+
+pub adds_no_other : (k : Bytes) (all : List store-Entry) (e : store-Entry) → k ≢ e.key
+    → lookup k (all ++ [ e ]) ≡ lookup k all
+adds_no_other k [] e apart = past k e [] apart
+adds_no_other k (x ∷ rest) e apart =
+    ap (λ it. cond (same_key k x.key) (Some x.value) it) (adds_no_other k rest e apart)
+
+pub adds_unique : (all : List store-Entry) (e : store-Entry) → Unique all → lookup e.key all ≡ None
+    → Unique (all ++ [ e ])
+adds_unique [] _ _ _ = (refl, tt)
+adds_unique (x ∷ rest) e unique none =
+    let first = lacks e.key x rest none in
+    (adds_no_other x.key rest e (λ is. first.0 (sym is)) ∙ unique.0, adds_unique rest e unique.1 first.1)

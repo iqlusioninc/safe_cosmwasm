@@ -25,9 +25,16 @@ pushing an ordinary frame, so the interpreter still never recurses.
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 105 calls of 27 contracts,
 94 are equal and 11 stop at a host function that isn't done yet.
 
-**Proved**, for every contract: no undefined behaviour, no panic, every call ends within its fuel, and the only
-system calls read standard input and write standard output. **Only tested:** that the storage gives back what was
-written, that regions are checked as in `cosmwasm-vm`, and that instructions compute the right values.
+**Proved**, for every contract:
+
+- No undefined behaviour and no panic, every call ends within its fuel, and the only system calls read standard
+  input and write standard output.
+- The store in `store.rt` is a mapping from keys to values. After `set`, the key has the new value; after `remove`, it
+  has none; both leave every other key as it was; and `get` gives what the mapping holds. `specs/Storage.antt` states
+  this, and `proofs/Storage.antt` and `proofs/Store.antt` prove it.
+
+**Only tested:** that `db_read`, `db_write` and `db_remove` pass the right key and value between the contract's memory
+and the store, that regions are checked as in `cosmwasm-vm`, and that instructions compute the right values.
 
 **Not done:** iterators, queries, cryptography, `addr_canonicalize`, `addr_humanize` and `abort`, which end the
 run. `addr_validate` accepts every address. Fuel isn't CosmWasm's gas. A failed call's writes aren't rolled back;

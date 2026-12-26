@@ -1,0 +1,37 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a contract's storage means: for each key, its value, if it has one.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Rattle.wasm.types use store-Entry
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+abbrev pub Storage : Type 0
+Storage = Bytes → Option Bytes
+
+-- The two changes, as a contract's author thinks of them.
+abbrev pub Sets : (key value : Bytes) (before after : Storage) → Type 0
+Sets key value before after = (after key ≡ Some value) × ((k : Bytes) → k ≢ key → after k ≡ before k)
+
+abbrev pub Removes : (key : Bytes) (before after : Storage) → Type 0
+Removes key before after = (after key ≡ None) × ((k : Bytes) → k ≢ key → after k ≡ before k)
+
+-- How a list of entries stands for a storage: by the first entry with the key.
+abbrev pub same_key : Bytes → Bytes → Bool
+same_key [] [] = true
+same_key [] (_ ∷ _) = false
+same_key (_ ∷ _) [] = false
+same_key (x ∷ a) (y ∷ b) = eqb x y && same_key a b
+
+abbrev pub lookup : Bytes → List store-Entry → Option Bytes
+lookup _ [] = None
+lookup k (e ∷ rest) = cond (same_key k e.key) (Some e.value) (lookup k rest)
+
+-- No two entries have the same key.
+abbrev pub Unique : List store-Entry → Type 0
+Unique [] = ⊤
+Unique (e ∷ rest) = (lookup e.key rest ≡ None) × Unique rest

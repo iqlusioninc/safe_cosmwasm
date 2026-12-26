@@ -1,9 +1,15 @@
 // Copyright 2026 iqlusion
 // SPDX-License-Identifier: Apache-2.0
 
-//! A contract's storage: a list of entries, no two with the same key.
+//! A contract's storage. Other modules see it as a function from keys to values, which `get` reads, and
+//! `set` and `remove` change at one key only. `specs/Storage.antt` says what these claims mean.
+
+use core::marker::Model;
 
 use crate::module::same;
+
+ghost { from native.List use get_elem?, length, take };
+ghost { from Rattle.wasm.specs.Storage use Removes, Sets, Storage, Unique, lookup };
 
 #[derive(Drop)]
 pub struct Entry {
@@ -14,52 +20,72 @@ pub struct Entry {
 #[derive(Drop)]
 pub struct Store {
     entries: Vec<Entry>,
+    ghost unique: { Unique entries },
+}
+
+impl Model for Store {
+    ghost Value = { Storage };
+    ghost Store = { λ entries key. lookup key entries };
 }
 
 impl Store {
     #[total]
-    pub fn new() -> Store {
+    pub fn new() -> Store
+        ensures { (k : _) → result k ≡ None }
+    {
         Store { entries: Vec::new() }
     }
 
+    /// All entries, in no particular order.
     #[total]
-    pub fn entries(&self) -> &[Entry] {
+    pub fn entries(&self) -> &[Entry]
+        ensures all { (k : _) → self.now k ≡ lookup k result.now }
+        ensures once { Unique result.now }
+    {
         &self.entries
     }
 
     #[total]
-    fn find(&self, key: &[u8]) -> Option<usize> {
-        let mut i = 0;
-        while i < self.entries.len() {
-            if same(&self.entries[i].key, key) {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    #[total]
-    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        let Some(i) = self.find(key) else { return None };
-        if i >= self.entries.len() {
-            return None;
-        }
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]>
+        ensures some { (v : _) → result ≡ Some v → self.now key.now ≡ Some v.now }
+        ensures none { result ≡ None → self.now key.now ≡ None }
+    {
+        let Some(i) = find(&self.entries, key) else { return None };
         Some(&self.entries[i].value)
     }
 
     #[total]
-    pub fn remove(&mut self, key: &[u8]) {
-        if let Some(i) = self.find(key) {
-            if i < self.entries.len() {
-                let _ = self.entries.swap_remove(i);
-            }
+    pub fn remove(&mut self, key: &[u8])
+        ensures { Removes key.now self.old self.new }
+    {
+        if let Some(i) = find(&self.entries, key) {
+            let _ = self.entries.remove(i);
         }
     }
 
     #[total]
-    pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) {
+    pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>)
+        ensures { Sets key value self.old self.new }
+    {
         self.remove(&key);
         self.entries.push(Entry { key, value });
     }
+}
+
+/// Where the first entry with this key is.
+#[total]
+fn find(entries: &[Entry], key: &[u8]) -> Option<usize>
+    ensures inside { (i : _) → result ≡ Some i → i < length entries.now }
+    ensures first { (i : _) → result ≡ Some i → lookup key.now (take i entries.now) ≡ None }
+    ensures is { (i : _) (e : _) → result ≡ Some i → get_elem? entries.now i ≡ Some e → e.key ≡ key.now }
+    ensures none { result ≡ None → lookup key.now entries.now ≡ None }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        if same(&entries[i].key, key) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }

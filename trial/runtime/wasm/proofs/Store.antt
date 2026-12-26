@@ -1,0 +1,121 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `store.rt`, and those of `same`, which it compares keys with.
+from RattleGenerated.Prelude use ThisTarget
+mod Store {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], drop, false, inl, inr, length, refl, take, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌<◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Storage use Bytes, Removes, Sets, Storage, Unique, lookup
+from Rattle.wasm.types use store-Entry
+from Rattle.wasm.crate.proofs.Storage use
+    adds_it, adds_no_other, adds_unique, finds, finds_next, removes_it, removes_no_other, removes_unique, take_next,
+    without
+
+pub module-same-loop-i-preserved : needs.module-same-loop-i-preserved-goal
+module-same-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let a = take_next known.args.a.now i known.element-a.value known.element-a.is in
+    let b = take_next known.args.b.now i known.element-b.value known.element-b.is in
+    let next : known.i.result ≡ suc i = grind_qf in
+    let same : take (suc i) known.args.a.now ≡ take (suc i) known.args.b.now =
+        a ∙ ap (λ l. l ++ [ known.element-a.value ]) known.loop-i.invariant.1
+        ∙ ap (λ x. take i known.args.b.now ++ [ x ]) known.if-a-b.is ∙ sym b in
+    (grind_qf, subst (λ n. take n known.args.a.now ≡ take n known.args.b.now) (sym next) same)
+
+pub module-same-returns-clause-yes : needs.module-same-returns-clause-yes-goal
+module-same-returns-clause-yes known _ = grind (take_of_length-le)
+
+pub store-find-loop-i-preserved : needs.store-find-loop-i-preserved-goal
+store-find-loop-i-preserved known =
+    let apart : known.args.key.now ≢ known.element-entries.value.key = grind_qf in
+    let none = finds_next known.args.key.now known.loop-i.i known.args.entries.now known.element-entries.value
+        known.loop-i.invariant.1 known.element-entries.is apart in
+    (grind_qf, grind_qf (none))
+
+pub store-find-returns-clause-none : needs.store-find-returns-clause-none-goal
+store-find-returns-clause-none known _ = grind (take_of_length-le)
+
+pub store-impl-Store-get-returns-clause-some : needs.store-impl-Store-get-returns-clause-some-goal
+store-impl-Store-get-returns-clause-some known v is =
+    let all = known.fields_of-self.entries in
+    let i = known.in-Some.field-0 in
+    let e = known.element-value.value in
+    let k = known.args.key.now in
+    let whole : known.deref.result.now ≡ all = grind_qf in
+    let at : get_elem? all i ≡ Some e = grind_qf in
+    let none : lookup k (take i all) ≡ None =
+        subst (λ l. lookup k (take i l) ≡ None) whole (known.find-i.ensures.first i known.in-Some.is) in
+    let same : e.key ≡ k = known.find-i.ensures.is i e known.in-Some.is (grind_qf) in
+    let found : lookup k all ≡ Some e.value = finds k i all e none at same in
+    let value : e.value ≡ v.now = grind_qf in
+    ap (λ s. s k) known.fields_of-self.is ∙ found ∙ ap Some value
+
+-- What `remove` did, whichever way it went.
+removed : (k : Bytes) (all : List store-Entry) (i : ℕ) (e : store-Entry) → Unique all → get_elem? all i ≡ Some e
+    → e.key ≡ k → Removes k (λ j. lookup j all) (λ j. lookup j (without i all))
+removed k all i e unique at same =
+    (subst (λ j. lookup j (without i all) ≡ None) same (removes_it i all e unique at),
+     λ j apart. removes_no_other j i all e at (λ is. apart (is ∙ same)))
+
+pub store-impl-Store-remove-invariant_of-self : needs.store-impl-Store-remove-invariant_of-self-goal
+store-impl-Store-remove-invariant_of-self known = elim known.after-match-find.branch [
+    inl way ↦
+        let all = known.fields_of-self.entries in
+        let i = way.in-Some.field-0 in
+        let is : known.after-match-find.self-entries ≡ without i all = grind_qf in
+        record { unique = subst Unique (sym is) (removes_unique i all known.invariant_of-self.unique) }
+    | inr way ↦ record { unique = subst Unique (sym way.self-entries-is) known.invariant_of-self.unique }
+    ]
+
+pub store-impl-Store-remove-returns : needs.store-impl-Store-remove-returns-goal
+store-impl-Store-remove-returns known = elim known.after-match-find.branch [
+    inl way ↦
+        let all = known.fields_of-self.entries in
+        let i = way.in-Some.field-0 in
+        let e = way.remove.result in
+        let k = known.args.key.now in
+        let at : get_elem? all i ≡ Some e = way.remove.ensures.value in
+        let same : e.key ≡ k = known.find.ensures.is i e way.in-Some.is (grind_qf) in
+        let is : known.after-match-find.self-entries ≡ without i all = grind_qf in
+        let old = known.fields_of-self.is in
+        let new = known.end-self ∙ ap (λ l j. lookup j l) is in
+        subst (λ s. Removes k known.args.self.old s) (sym new)
+            (subst (λ s. Removes k s (λ j. lookup j (without i all))) (sym old)
+                (removed k all i e known.invariant_of-self.unique at same))
+    | inr way ↦
+        let k = known.args.key.now in
+        let new = known.end-self ∙ ap (λ l j. lookup j l) way.self-entries-is ∙ sym known.fields_of-self.is in
+        let whole : known.deref.result.now ≡ known.fields_of-self.entries = grind_qf in
+        let none : known.args.self.old k ≡ None = ap (λ s. s k) known.fields_of-self.is
+            ∙ sym (ap (lookup k) whole) ∙ known.find.ensures.none way.in-None.is in
+        subst (λ s. Removes k known.args.self.old s) (sym new) (none, λ _ _. refl)
+    ]
+
+-- After `set` has removed the key, nothing has it.
+pub store-impl-Store-set-invariant_of-self : needs.store-impl-Store-set-invariant_of-self-goal
+store-impl-Store-set-invariant_of-self known =
+    let all = known.fields_of-self.entries in
+    let e : store-Entry = record { key = known.args.key; value = known.args.value } in
+    let key_is : known.deref.result.now ≡ known.args.key = grind_qf in
+    let none : lookup known.args.key all ≡ None = ap (λ s. s known.args.key) (sym known.fields_of-self.is)
+        ∙ subst (λ k. known.borrow-remove.new k ≡ None) key_is known.remove.ensures.value.0 in
+    record { unique = subst Unique (sym known.push.ensures.value)
+        (adds_unique all e known.invariant_of-self.unique none) }
+
+pub store-impl-Store-set-returns : needs.store-impl-Store-set-returns-goal
+store-impl-Store-set-returns known =
+    let all = known.fields_of-self.entries in
+    let e : store-Entry = record { key = known.args.key; value = known.args.value } in
+    let key_is : known.deref.result.now ≡ known.args.key = grind_qf in
+    let mid : (k : Bytes) → known.borrow-remove.new k ≡ lookup k all = λ k. ap (λ s. s k) known.fields_of-self.is in
+    let gone = subst (λ k. Removes k known.args.self.old known.borrow-remove.new) key_is known.remove.ensures.value in
+    let new : (k : Bytes) → known.args.self.new k ≡ lookup k (all ++ [ e ]) =
+        λ k. ap (λ s. s k) known.end-self ∙ ap (lookup k) known.push.ensures.value in
+    (new e.key ∙ adds_it all e (sym (mid e.key) ∙ gone.0),
+     λ k apart. new k ∙ adds_no_other k all e apart ∙ sym (mid k) ∙ gone.1 k apart)

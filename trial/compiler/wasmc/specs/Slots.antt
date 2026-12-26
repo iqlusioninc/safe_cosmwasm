@@ -1,0 +1,54 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What operations on slots do, and how a frame shows in the slots.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌<◌
+from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Straight use step
+from Rattle.wasmc.types use slots-Op as Op
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ◌∷◌, ◌≡◌
+from native.List use get_or, length
+
+-- What each slot holds.
+abbrev pub Slots : Type 0
+Slots = ℕ → ℕ
+
+unfoldable pub with : Slots → (k v : ℕ) → Slots
+with e k v = λ other. cond (eqb other k) v (e other)
+
+abbrev pub given : Slots → ℕ → Option ℕ → Option Slots
+given e to it = elim it [ Some r ↦ Some (with e to r) | None ↦ None ]
+
+abbrev pub does : Op → Slots → Option Slots
+does Op.Keep e = Some e
+does (Op.Const to v) e = Some (with e to v)
+does (Op.Move to from) e = Some (with e to (e from))
+does (Op.Un op to from) e = given e to (unop op (e from))
+does (Op.Bin op to a b) e = given e to (binop op (e a) (e b))
+does (Op.Select to a b c) e = Some (with e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)))
+
+-- What slot `at` holds in the end, or `None` for a trap.
+abbrev pub results : List Op → Slots → (at : ℕ) → Option ℕ
+results [] e at = Some (e at)
+results (op ∷ rest) e at = elim (does op e) [ Some after ↦ results rest after at | None ↦ None ]
+
+abbrev pub Follows : List ℕ → Slots → Type 0
+Follows s e = (k : ℕ) → k < length s → get_or s k 0 ≡ e k
+
+-- The operation does to the slots what the instruction does to a frame of `depth` numbers.
+abbrev pub Alike : (next : ℕ) → Option (List ℕ) → Option Slots → Type 0
+Alike next one other = elim one [
+  | Some s ↦ elim other [ Some e ↦ (length s ≡ next) × Follows s e | None ↦ ⊥ ]
+  | None ↦ other ≡ None
+]
+
+abbrev pub Simulates : module-Ins → (depth : ℕ) → Op → (next : ℕ) → Type 0
+Simulates i depth op next =
+    (s : List ℕ) (e : Slots) → length s ≡ depth → Follows s e → Alike next (step i s) (does op e)
+
+-- The operations that fill the slots from `at` on.
+abbrev pub setting : (at : ℕ) → List ℕ → List Op
+setting at [] = []
+setting at (v ∷ rest) = Op.Const at v ∷ setting (suc at) rest

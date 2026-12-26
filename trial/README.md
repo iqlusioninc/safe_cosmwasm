@@ -12,6 +12,9 @@ First result, with stubbed host functions, for VarunChopra261/rattle-wasm at 369
 34 of them successes and 15 of them the contract refusing the message. An argon2 call took about 1,150 ms,
 against 208 ms in wasmi and 39 ms in Wasmer's singlepass.
 
+`compiler/` is a small compiler to machine code, proved against the same rules as the interpreter in `runtime/`. So far
+it takes straight-line integer code. See its README.
+
 ## Storage
 
 The runtime has CosmWasm's `db_read`, `db_write` and `db_remove`. `db_read` calls the contract's `allocate` by

@@ -1,0 +1,121 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Between the two views of a process with nothing on its stack: the registers that `link` works with, and the
+-- numeric core that compiled code works on.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.wasmc.crate.proofs.Machine.Cores use AtCore
+from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_after, toNat-pointer
+from Rattle.wasmc.specs.Machine use
+    Code, IsAt, Process, Registers, Setting, State, pointer, rax, unsigned
+from Rattle.wasmc.specs.Process use Trace
+from Rattle.wasmc.types use elf-STACK_TOP
+from Rattle.x64.specs.Flags use undefined
+from Rattle.x64.specs.State use Core
+from WasmThread.Cores use enabled_bits
+from WasmThread.Setup use Setup
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+use X86.State.Regs
+use WasmThread.Thread
+from RattleX86Execution.Environment use to_physical
+from X86.Init use refl, ◌≡◌
+from X86.State.Regs use Gpr, Gpr-ofNumber, UserRegs
+use X86.Std.BitVec
+from std.List use []
+from std.Path use ap, sym, ◌∙◌
+
+core_of : Setup → UserRegs → (ℕ → ℕ) → Core
+core_of setup user memory = record {
+  gpr = λ n. toNat (Table.get user.gpr (Gpr-ofNumber n));
+  vec = λ n. toNat (Table.get user.vec (ofNat 5 n)) % 2 ^ 128;
+  high = λ n. toNat (Table.get user.vec (ofNat 5 n)) / 2 ^ 128;
+  mask = λ n. toNat (Table.get user.mask (record { number = ofNat 3 n }));
+  flags = undefined;
+  mem = λ a. memory a % 256;
+  perm = setup.permissions;
+}
+
+-- The stack pointer is where the file's stack ends, and stays there.
+abbrev pub AtTop : Core → Type 0
+AtTop c = c.gpr 4 ≡ elf-STACK_TOP
+
+joins : (v k : ℕ) → v ≡ v % 2 ^ 128 + 2 ^ 128 * (v / 2 ^ 128)
+joins v k = omega
+
+below : (v : ℕ) → v % 2 ^ 128 < 2 ^ 128
+below v = omega
+
+twice : (b : ℕ) → b % 256 % 256 ≡ b % 256
+twice b = omega
+
+pub enter : (x : Setting) (process : Process) (code : Code) (g : Registers) (trace : Trace)
+    → IsAt x process code g [] trace
+    → Table.get g Gpr.rsp ≡ pointer []
+    → (c : Core) × AtCore x trace code c process × AtTop c
+unfolding core_of Gpr-ofNumber pointer X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat
+enter x process code g trace at at_top =
+    let user = at.user in
+    let ends : EndsWith x code = (at.earlier, at.ends_file) in
+    (core_of x.setup user at.memory, record {
+      ends = ends;
+      has_file = λ index byte found. ap (λ b. b % 256) (at.has_file index byte found) ∙ twice byte;
+      perm = refl;
+      fits = (λ n. BitVec.toNat_lt (Table.get user.gpr (Gpr-ofNumber n)),
+          λ n. below (toNat (Table.get user.vec (ofNat 5 n))), λ a. omega);
+      is = record {
+        is_alone = at.is_ready.is_alone;
+        kernel = at.is_ready.kernel;
+        user = user;
+        thread = at.is_ready.thread;
+        seen = (at.is_ready.is_plain, record {
+          rip = ap toNat (at.rip ∙ sym (address_after x code ends));
+          flags = record { cf = tt; pf = tt; zf = tt; sf = tt; of = tt };
+          gpr = λ _ _. refl;
+          vec = λ n _. ap (λ v. v % 2 ^ enabled_bits x.setup) (joins (toNat (Table.get user.vec (ofNat 5 n))) 0);
+          vec_fits = λ _ _. omega;
+          mask = λ n _. omega (BitVec.toNat_lt (Table.get user.mask (record { number = ofNat 3 n })));
+          shows = λ address used.
+              let same = at.is_ready.shows address used in
+              same ∙ omega (same, BitVec.toNat_lt (Table.get (Thread.view process.mem) (to_physical x.setup.frame_of address)));
+          perm = refl;
+        }, at.traced);
+      };
+    }, ap toNat (ap (λ t. Table.get t Gpr.rsp) at.gpr ∙ at_top) ∙ toNat-pointer [])
+
+pub leave : (x : Setting) (process : Process) (code : Code) (d : Core) (trace : Trace)
+    → AtCore x trace code d process
+    → AtTop d
+    → (after : State) × IsAt x process code after.registers after.stack after.trace
+      × (unsigned (rax after) ≡ d.gpr 0)
+      × (after.stack ≡ [])
+      × (after.trace ≡ trace)
+unfolding Gpr-ofNumber pointer X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat
+leave x process code d trace at top =
+    let (plain, stands, traced) = at.is.seen in
+    let user = at.is.user in
+    (record {
+      registers = user.gpr;
+      stack = [];
+      trace = trace;
+      at_top = BitVec.ext _ _ (stands.gpr 4 omega ∙ top ∙ sym (toNat-pointer []));
+    }, record {
+      user = user;
+      memory = d.mem;
+      is_ready = record {
+        is_alone = at.is.is_alone;
+        kernel = at.is.kernel;
+        thread = at.is.thread;
+        is_plain = plain;
+        shows = stands.shows;
+      };
+      earlier = at.ends.0;
+      ends_file = at.ends.1;
+      rip = BitVec.ext _ _ (stands.rip ∙ ap toNat (address_after x code at.ends));
+      gpr = refl;
+      has_file = at.has_file;
+      has_stack = tt;
+      stack_fits = omega;
+      traced = traced;
+    }, stands.gpr 0 omega, refl, refl)

@@ -1,0 +1,323 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! Machine code for operations on slots. Each loads what it needs into `rax`, `rcx` and `rdx`, works there, and puts
+//! the result in its slot.
+
+use crate::slots::Op;
+use machine::{Reg, Size, Width};
+use x64::{AluOp, Coding, Cond, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp};
+
+ghost { use Rattle.wasmc.specs.Pieces as model };
+ghost { from Rattle.wasm.specs.Numerics use binop, unop };
+
+/// What compiled code is made of.
+#[derive(Clone, Copy)]
+pub enum Piece {
+    Do { inst: Inst },
+    /// The program ends with the trap's status if `rcx` is zero.
+    NonZero { s: Size },
+}
+
+#[derive(Clone, Copy)]
+pub enum Test {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
+#[derive(Clone, Copy)]
+pub enum Arith {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+/// What this compiler can do to two numbers.
+#[derive(Clone, Copy)]
+pub enum Calc {
+    Alu { op: Arith },
+    Mul,
+    Shift { op: ShiftOp },
+    RotateRight,
+    Is { test: Test },
+    Div,
+    Rem,
+}
+
+/// And to one.
+#[derive(Clone, Copy)]
+pub enum Change {
+    IsZero { s: Size },
+    Low,
+    Sign { from: Narrow, s: Size },
+    SignLow,
+}
+
+/// Slots past these are in memory.
+const HELD: usize = 12;
+
+/// Slots past this are refused, so that each displacement fits.
+pub const MOST_SLOTS: usize = 1_000_000;
+
+fn place(slot: usize) -> Rm
+    requires { slot < 1000000 }
+    ensures { result ≡ model.place slot }
+{
+    if slot == 0 {
+        Rm::Reg { reg: Reg { n: 3 } }
+    } else if slot < HELD {
+        Rm::Reg { reg: Reg { n: slot as u32 + 4 } }
+    } else {
+        Rm::Mem { mem: Mem::Base { base: RSP, disp: -(8 * (slot as i32 - 11)) } }
+    }
+}
+
+fn act(op: Does) -> Piece
+    ensures { result ≡ model.act op }
+{
+    Piece::Do { inst: Inst::Op { coding: Coding::Plain, op } }
+}
+
+pub fn load(reg: Reg, slot: usize) -> Piece
+    requires { slot < 1000000 }
+    ensures { result ≡ model.load reg slot }
+{
+    act(Does::Mov { s: Size::S64, dst: reg, src: place(slot) })
+}
+
+/// Puts `rax` in a slot.
+fn keep(slot: usize) -> Piece
+    requires { slot < 1000000 }
+    ensures { result ≡ model.keep slot }
+{
+    act(match place(slot) {
+        Rm::Reg { reg } => Does::Mov { s: Size::S64, dst: reg, src: Rm::Reg { reg: RAX } },
+        Rm::Mem { mem } => Does::Store { w: Width::W64, dst: mem, src: RAX },
+    })
+}
+
+/// Adds the code of an operation on the first `limit` slots, or gives false if there is none.
+pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures { result ≡ true → (ps : _) × (out.new ≡ out.old ++ ps) × model.Codes limit op ps }
+{
+    match op {
+        Op::Keep => true,
+        Op::Const { to, value } => {
+            if to >= limit {
+                return false;
+            }
+            out.push(act(Does::Const { dst: RAX, value }));
+            out.push(keep(to));
+            true
+        }
+        Op::Move { to, from } => {
+            if to >= limit || from >= limit {
+                return false;
+            }
+            out.push(load(RAX, from));
+            out.push(keep(to));
+            true
+        }
+        Op::Un { op, to, from } => {
+            if to >= limit || from >= limit {
+                return false;
+            }
+            let Some(how) = change(op) else {
+                return false
+            };
+            out.push(load(RAX, from));
+            push_change(out, how);
+            out.push(keep(to));
+            true
+        }
+        Op::Bin { op, to, a, b } => {
+            if to >= limit || a >= limit || b >= limit {
+                return false;
+            }
+            let Some((s, how)) = calc(op) else {
+                return false
+            };
+            out.push(load(RAX, a));
+            out.push(load(RCX, b));
+            push_calc(out, s, how);
+            out.push(keep(to));
+            true
+        }
+        Op::Select { to, a, b, c } => {
+            if to >= limit || a >= limit || b >= limit || c >= limit {
+                return false;
+            }
+            out.push(load(RAX, a));
+            out.push(load(RDX, b));
+            out.push(load(RCX, c));
+            out.push(act(Does::Test { w: Width::W32, a: Rm::Reg { reg: RCX }, b: RCX }));
+            out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+            out.push(keep(to));
+            true
+        }
+    }
+}
+
+fn change(op: u8) -> Option<Change>
+    ensures { (how : _) → result ≡ Option.some how → (a : ℕ) → unop op a ≡ Some (model.changed how a) }
+{
+    Some(match op {
+        69 => Change::IsZero { s: Size::S32 },
+        80 => Change::IsZero { s: Size::S64 },
+        167 | 173 => Change::Low,
+        172 | 196 => Change::SignLow,
+        192 => Change::Sign { from: Narrow::N8, s: Size::S32 },
+        193 => Change::Sign { from: Narrow::N16, s: Size::S32 },
+        194 => Change::Sign { from: Narrow::N8, s: Size::S64 },
+        195 => Change::Sign { from: Narrow::N16, s: Size::S64 },
+        _ => return None,
+    })
+}
+
+fn calc(op: u8) -> Option<(Size, Calc)>
+    ensures {
+        (s : _) (how : _) → result ≡ Option.some (s, how)
+        → (a b : ℕ) → binop op a b ≡ model.calculated how s (model.cut s a) (model.cut s b)
+    }
+{
+    let (s, base) = match op {
+        70..=79 => (Size::S32, op - 70),
+        106..=120 => (Size::S32, op - 106 + 10),
+        81..=90 => (Size::S64, op - 81),
+        124..=138 => (Size::S64, op - 124 + 10),
+        _ => return None,
+    };
+    let how = match base {
+        0 => Calc::Is { test: Test::Eq },
+        1 => Calc::Is { test: Test::Ne },
+        2 => Calc::Is { test: Test::LtS },
+        3 => Calc::Is { test: Test::LtU },
+        4 => Calc::Is { test: Test::GtS },
+        5 => Calc::Is { test: Test::GtU },
+        6 => Calc::Is { test: Test::LeS },
+        7 => Calc::Is { test: Test::LeU },
+        8 => Calc::Is { test: Test::GeS },
+        9 => Calc::Is { test: Test::GeU },
+        10 => Calc::Alu { op: Arith::Add },
+        11 => Calc::Alu { op: Arith::Sub },
+        12 => Calc::Mul,
+        14 => Calc::Div,
+        16 => Calc::Rem,
+        17 => Calc::Alu { op: Arith::And },
+        18 => Calc::Alu { op: Arith::Or },
+        19 => Calc::Alu { op: Arith::Xor },
+        20 => Calc::Shift { op: ShiftOp::Shl },
+        21 => Calc::Shift { op: ShiftOp::Sar },
+        22 => Calc::Shift { op: ShiftOp::Shr },
+        23 => Calc::Shift { op: ShiftOp::Rol },
+        24 => Calc::RotateRight,
+        _ => return None,
+    };
+    Some((s, how))
+}
+
+fn wide(s: Size) -> Width
+    ensures { result ≡ model.wide s }
+{
+    match s {
+        Size::S32 => Width::W32,
+        Size::S64 => Width::W64,
+    }
+}
+
+fn alu(op: Arith) -> AluOp
+    ensures { result ≡ model.alu_of op }
+{
+    match op {
+        Arith::Add => AluOp::Add,
+        Arith::Sub => AluOp::Sub,
+        Arith::And => AluOp::And,
+        Arith::Or => AluOp::Or,
+        Arith::Xor => AluOp::Xor,
+    }
+}
+
+fn cond(test: Test) -> Cond
+    ensures { result ≡ model.cond_of test }
+{
+    match test {
+        Test::Eq => Cond::E,
+        Test::Ne => Cond::Ne,
+        Test::LtS => Cond::L,
+        Test::LtU => Cond::B,
+        Test::GtS => Cond::G,
+        Test::GtU => Cond::A,
+        Test::LeS => Cond::Le,
+        Test::LeU => Cond::Be,
+        Test::GeS => Cond::Ge,
+        Test::GeU => Cond::Ae,
+    }
+}
+
+/// `rax` becomes 1 or 0.
+fn push_flag(out: &mut Vec<Piece>, k: Cond)
+    ensures { out.new ≡ out.old ++ model.flag k }
+{
+    out.push(act(Does::Set { cond: k, dst: Rm::Reg { reg: RAX } }));
+    out.push(act(Does::Movzx { from: Narrow::N8, dst: RAX, src: Rm::Reg { reg: RAX } }));
+}
+
+fn push_change(out: &mut Vec<Piece>, how: Change)
+    ensures { out.new ≡ out.old ++ model.changing how }
+{
+    let rax = Rm::Reg { reg: RAX };
+    match how {
+        Change::IsZero { s } => {
+            out.push(act(Does::Test { w: wide(s), a: rax, b: RAX }));
+            push_flag(out, Cond::E);
+        }
+        Change::Low => out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax })),
+        Change::Sign { from, s } => out.push(act(Does::Movsx { from, to: s, dst: RAX, src: rax })),
+        Change::SignLow => out.push(act(Does::Movsxd { dst: RAX, src: rax })),
+    }
+}
+
+/// From `rax` and `rcx` to `rax`.
+fn push_calc(out: &mut Vec<Piece>, s: Size, how: Calc)
+    ensures { out.new ≡ out.old ++ model.calculating how s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    match how {
+        Calc::Alu { op } => out.push(act(Does::Alu { op: alu(op), w: wide(s), dst: RAX, src: rcx })),
+        Calc::Mul => out.push(act(Does::Imul { s, dst: RAX, src: rcx })),
+        Calc::Shift { op } => out.push(act(Does::ShiftCl { op, s, dst: rax })),
+        Calc::RotateRight => {
+            out.push(act(Does::Unary { op: UnaryOp::Neg, w: wide(s), dst: rcx }));
+            out.push(act(Does::ShiftCl { op: ShiftOp::Rol, s, dst: rax }));
+        }
+        Calc::Is { test } => {
+            out.push(act(Does::Alu { op: AluOp::Cmp, w: wide(s), dst: RAX, src: rcx }));
+            push_flag(out, cond(test));
+        }
+        Calc::Div => push_divide(out, s),
+        Calc::Rem => {
+            push_divide(out, s);
+            out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+        }
+    }
+}
+
+fn push_divide(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.dividing s }
+{
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Const { dst: RDX, value: 0 }));
+    out.push(act(Does::Wide { op: WideOp::Div, s, src: Rm::Reg { reg: RCX } }));
+}

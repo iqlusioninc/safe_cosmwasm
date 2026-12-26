@@ -1,0 +1,92 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the machine code of a body, on a numeric core, to what its bytes do in any process.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Machine.Cores use AtCore, Runs
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop, enter, leave
+from Rattle.wasmc.crate.proofs.Machine.Operations use Acts_to, all, returns
+from Rattle.wasmc.crate.proofs.Machine.Places use Holds, held
+from Rattle.wasmc.crate.proofs.Machine.Running use goes
+from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
+from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
+from Rattle.wasmc.specs.Machine use
+    Code, Computes, Fails, IsAt, Process, Setting, State, U64, layout, rax, slot, unsigned
+from Rattle.wasmc.specs.Pieces use CodesAll, load, reg
+from Rattle.wasmc.specs.Process use ExitStatus, Trace, exited, writes_succeed
+from Rattle.wasmc.specs.Slots use Slots, results
+from Rattle.wasmc.types use pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.specs.State use Core
+from WasmThread.Proofs.Reaches use here, total
+use X86.Std.BitVec
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a body's bytes do, by what it gives.
+abbrev pub Behaves : Code → Option ℕ → Type 0
+Behaves code (some r) = Computes code (slot r)
+Behaves code none = Fails code TrapStatus
+
+mod _ (limit : ℕ) (few : limit ≤ 1000000) (ops : List Op) (ps : List Piece) (at : ℕ) (inside : at < limit)
+    (code : Code) (long : limit ≤ length code)
+    (codes : CodesAll limit ops ps) (spells : Spells code (ps ++ [ load (reg 0) at ])) where
+  same_word : (v : U64) (r : ℕ) → unsigned v ≡ r → v ≡ slot r
+  same_word v r is =
+      let small : r < 2 ^ 64 = subst (λ n. n < 2 ^ 64) is (BitVec.toNat_lt v) in
+      BitVec.ext _ _ (is ∙ sym (BitVec.toNat_ofNat 64 r ∙ mod-eq_of_lt small))
+
+  -- The slots as the program finds them.
+  starts : (x : Setting) (rest : Code) (before : State) (start : Process)
+      → IsAt x start (code ++ rest) before.registers before.stack before.trace
+      → before.stack ≡ []
+      → length code ≤ length x.file
+      → (c : Core) × AtCore x before.trace (code ++ rest) c start
+        × Acts_to (ps ++ [ load (reg 0) at ]) c (results ops (held c) at)
+  starts x rest before start is_at empty room =
+      let (c, at_core, top) =
+        enter x start (code ++ rest) before.registers before.trace (rw empty at is_at) (before.at_top ∙ rw empty refl) in
+      let size = length x.file in
+      let holds : Holds limit size (held c) c = record {
+        formed = at_core.fits;
+        top = top;
+        perm = at_core.perm ∙ x.laid_out;
+        values = λ k below. refl;
+      } in
+      let fit : limit ≤ size = omega in
+      (c, at_core, returns limit size few fit x.fits ps c at _ inside
+        (all limit size few fit x.fits ops ps (held c) c at codes holds))
+
+  pub behaves : (it : Option ℕ)
+      → ((e : Slots) → results ops e at ≡ it)
+      → Behaves code it
+  unfolding Acts_to Runs
+  behaves (some r) same = λ x rest before start is_at empty room.
+      let (c, at_core, acts) = starts x rest before start is_at empty (omega room) in
+      let (d, acts, top, is) = rw (same (held c)) at acts in
+      let Goal : Process → Type 0 = λ end. (after : State)
+          × IsAt x end rest after.registers after.stack after.trace
+          × ((rax after ≡ slot r) × (after.stack ≡ before.stack) × (after.trace ≡ before.trace)) in
+      goes x Goal before.trace (ps ++ [ load (reg 0) at ]) code rest c (some d) spells acts
+        (λ d' same_core process there.
+          let equal : d ≡ d' = one_core same_core in
+          let (after, is_after, value, no_stack, quiet) =
+            leave x process rest d' before.trace there (subst AtTop equal top) in
+          here _ _ process Goal (after, is_after,
+            (same_word (rax after) r (value ∙ ap (λ c. c.gpr 0) (sym equal) ∙ is),
+            no_stack ∙ sym empty, quiet)))
+        (λ never. absurd cc) start at_core
+    where
+      one_core : {a b : Core} → some a ≡ some b → a ≡ b
+      one_core e = cc
+  behaves none same = λ x rest before start is_at empty room.
+      let (c, at_core, acts) = starts x rest before start is_at empty room in
+      let acts = rw (same (held c)) at acts in
+      let post : Trace → ExitStatus → Type 0 = λ trace ended. (trace ≡ before.trace) × (ended ≡ exited TrapStatus) in
+      total _ _ start (Ends x post) post
+        (goes x (Ends x post) before.trace (ps ++ [ load (reg 0) at ]) code rest c none spells acts
+          (λ d never. absurd cc) (λ _ process ends. ends) start at_core)
+        λ _ it. it

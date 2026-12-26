@@ -1,0 +1,184 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of each operation, and of a list of them, does to the machine what the operation does to the slots.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Size, Width
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.crate.proofs.Machine.Calculations use
+    Gives, calculates, changes, chooses, constant, zero_answer, zero_test
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
+from Rattle.wasmc.crate.proofs.Machine.Places use Holds, fits_word, flagged, keeps, loads, scratch
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, acts_then, acts_trap
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, calculated, calculating, changed, changing, cut, load, keep, rcx, reg
+from Rattle.wasmc.specs.Slots use Slots, does, given, results, with
+from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, Op-Type as Inst, Rm
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use w32
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a whole body does: it leaves the result in `rax`, with an empty stack, or traps.
+unfoldable pub Acts_to : List Piece → Core → Option ℕ → Type 0
+Acts_to ps c (some r) = (d : Core) × Acts ps c (some d) × AtTop d × (d.gpr 0 ≡ r)
+Acts_to ps c none = Acts ps c none
+
+mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP) where
+  -- Where the slots are after some code. Without any, it traps.
+  abbrev pub Leaves : List Piece → Core → Option Slots → Type 0
+  Leaves ps c (some e) = (d : Core) × Acts ps c (some d) × Holds limit size e d
+  Leaves ps c none = Acts ps c none
+
+  fetch : (r k : ℕ) (e : Slots) (c : Core) → Holds limit size e c → r < 3 → k < limit
+      → Acts [ load (reg r) k ] c (some (set_gpr c r (e k))) × Holds limit size e (set_gpr c r (e k)) × (e k < 2 ^ 64)
+  fetch r k e c holds low inside =
+      let does = loads limit size few room fits (reg r) k e c holds inside in
+      let small = fits_word limit size few room fits k e c holds inside in
+      ((_, does, refl), scratch limit size few room fits e c r (e k) holds low small, small)
+
+  -- What `rax` has goes to its slot, after code that leaves it there.
+  stores : (ps : List Piece) (to : ℕ) (e : Slots) (c : Core) (it : Option ℕ)
+      → to < limit
+      → Gives limit size e ps c it
+      → Leaves (ps ++ [ keep to ]) c (given e to it)
+  stores ps to e c none inside acts = acts_trap ps _ c acts
+  stores ps to e c (some v) inside (d, acts, holds, is) =
+      let (after, does, kept) = keeps limit size few room fits to e d holds inside in
+      (after, acts_then ps _ c d _ acts (_, does, refl),
+        subst (λ v. Holds limit size (with e to v) after) is kept)
+
+  -- ---- Two numbers in `rax` and `rcx`
+
+  both : (a b : ℕ) (e : Slots) (c : Core) → Holds limit size e c → a < limit → b < limit
+      → (d : Core) × Acts [ load (reg 0) a, load (reg 1) b ] c (some d) × Holds limit size e d
+        × (d.gpr 0 ≡ e a) × (d.gpr 1 ≡ e b)
+  both a b e c holds near_a near_b =
+      let (first, holds₁, small_a) = fetch 0 a e c holds omega near_a in
+      let c₁ = set_gpr c 0 (e a) in
+      let (second, holds₂, small_b) = fetch 1 b e c₁ holds₁ omega near_b in
+      (set_gpr c₁ 1 (e b), acts_then [ load (reg 0) a ] [ load (reg 1) b ] c c₁ _ first second, holds₂,
+        update_other c₁.gpr 1 (e b) 0 (λ same. omega) ∙ update_same c.gpr 0 (e a),
+        update_same c₁.gpr 1 (e b))
+
+  follows_on : (first ps : List Piece) (e : Slots) (c d : Core) (it : Option ℕ)
+      → Acts first c (some d) → Gives limit size e ps d it → Gives limit size e (first ++ ps) c it
+  follows_on first ps e c d none acts more = acts_then first ps c d none acts more
+  follows_on first ps e c d (some v) acts (after, more, holds, is) =
+      (after, acts_then first ps c d _ acts more, holds, is)
+
+  pub one : (op : Op) (ps : List Piece) (e : Slots) (c : Core)
+      → Codes limit op ps
+      → Holds limit size e c
+      → Leaves ps c (does op e)
+  one Op.Keep ps e c codes holds = rw codes (c, refl, holds)
+  one (Op.Const to v) ps e c (near, small, is) holds =
+      let word : v % 2 ^ 64 ≡ v = mod-eq_of_lt small in
+      rw is (stores [ act (Inst.Const (reg 0) v) ] to e c (some v) near
+        (set_gpr c 0 (v % 2 ^ 64), (_, constant c 0 v, refl),
+          scratch limit size few room fits e c 0 (v % 2 ^ 64) holds omega omega,
+          update_same c.gpr 0 (v % 2 ^ 64) ∙ word))
+  one (Op.Move to from) ps e c (near, near_from, is) holds =
+      let (acts, kept, small) = fetch 0 from e c holds omega near_from in
+      rw is (stores [ load (reg 0) from ] to e c (some (e from)) near
+        (_, acts, kept, update_same c.gpr 0 (e from)))
+  one (Op.Un op to from) ps e c (near, near_from, how, same, is) holds =
+      let (acts, kept, small) = fetch 0 from e c holds omega near_from in
+      let c₁ = set_gpr c 0 (e from) in
+      let gives = follows_on [ load (reg 0) from ] (changing how) e c c₁ (some (changed how (c₁.gpr 0))) acts (changes limit size few room fits e how c₁ kept) in
+      rw (is, same (e from)) (stores (load (reg 0) from ∷ changing how) to e c (some (changed how (e from))) near
+        (rw (update_same c.gpr 0 (e from)) at gives))
+  one (Op.Bin op to a b) ps e c (near, near_a, near_b, s, how, same, is) holds =
+      let (d, acts, kept, a_is, b_is) = both a b e c holds near_a near_b in
+      let gives = follows_on [ load (reg 0) a, load (reg 1) b ] (calculating how s) e c d
+          (calculated how s (cut s (d.gpr 0)) (cut s (d.gpr 1))) acts
+          (calculates limit size few room fits e how s d kept) in
+      rw (is, same (e a) (e b)) (stores (load (reg 0) a ∷ load (reg 1) b ∷ calculating how s) to e c
+        (calculated how s (cut s (e a)) (cut s (e b))) near (rw (a_is, b_is) at gives))
+  one (Op.Select to a b c') ps e c (near, near_a, near_b, near_c, is) holds =
+      let (first, holds₁, small_a) = fetch 0 a e c holds omega near_a in
+      let c₁ = set_gpr c 0 (e a) in
+      let (second, holds₂, small_b) = fetch 2 b e c₁ holds₁ omega near_b in
+      let c₂ = set_gpr c₁ 2 (e b) in
+      let (third, holds₃, small_c) = fetch 1 c' e c₂ holds₂ omega near_c in
+      let c₃ = set_gpr c₂ 1 (e c') in
+      let one_is : c₃.gpr 1 ≡ e c' = update_same c₂.gpr 1 (e c') in
+      let two_is : c₃.gpr 2 ≡ e b =
+        update_other c₂.gpr 1 (e c') 2 (λ same. omega) ∙ update_same c₁.gpr 2 (e b) in
+      let zero_is : c₃.gpr 0 ≡ e a =
+        update_other c₂.gpr 1 (e c') 0 (λ same. omega) ∙ update_other c₁.gpr 2 (e b) 0 (λ same. omega)
+        ∙ update_same c.gpr 0 (e a) in
+      let f = alu_flags AluOp.And 0 w32 (cut Size.S32 (c₃.gpr 1)) (cut Size.S32 (c₃.gpr 1)) in
+      let v = eqb (e c' % 4294967296) 0 in
+      let answer : f.zf ≡ some v =
+        zero_answer limit size few room fits e Size.S32 1 c₃ (rw one_is small_c)
+        ∙ ap (λ n. some (eqb (n % 4294967296) 0)) one_is in
+      let c₄ = set_flags c₃ f in
+      let r = cond v (c₄.gpr 2) (c₄.gpr 0) in
+      let result : r ≡ cond v (e b) (e a) = rw (two_is, zero_is) refl in
+      let loaded = acts_then [ load (reg 0) a ] [ load (reg 2) b, load (reg 1) c' ] c c₁ (some c₃) first
+          (acts_then [ load (reg 2) b ] [ load (reg 1) c' ] c₁ c₂ (some c₃) second third) in
+      rw is (stores
+        [ load (reg 0) a, load (reg 2) b, load (reg 1) c', act (Inst.Test Width.W32 rcx (reg 1)),
+          act (Inst.Cmov Cond.E Size.S64 (reg 0) (Rm.Reg (reg 2))) ] to e c (some _) near
+        (set_gpr c₄ 0 r,
+          acts_then [ load (reg 0) a, load (reg 2) b, load (reg 1) c' ]
+            [ act (Inst.Test Width.W32 rcx (reg 1)), act (Inst.Cmov Cond.E Size.S64 (reg 0) (Rm.Reg (reg 2))) ]
+            c c₃ _ loaded
+            (c₄, zero_test c₃ Size.S32 1, (_, chooses c₄ v (holds_is Cond.E f ∙ answer), refl)),
+          scratch limit size few room fits e c₄ 0 r (flagged limit size few room fits e c₃ f holds₃) omega
+            (rw result (either v small_b small_a)),
+          update_same c₄.gpr 0 r ∙ result))
+    where
+      either : (v : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond v x y < 2 ^ 64
+      either true first second = first
+      either false first second = second
+
+  -- ---- Many operations
+
+  unfoldable pub Ends_at : (ps : List Piece) (c : Core) (at : ℕ) → Option ℕ → Type 0
+  Ends_at ps c at (some r) = (e : Slots) × (d : Core) × Acts ps c (some d) × Holds limit size e d × (e at ≡ r)
+  Ends_at ps c at none = Acts ps c none
+
+  pub all : (ops : List Op) (ps : List Piece) (e : Slots) (c : Core) (at : ℕ)
+      → CodesAll limit ops ps
+      → Holds limit size e c
+      → Ends_at ps c at (results ops e at)
+  unfolding Ends_at
+  all [] ps e c at is holds = rw is (e, c, refl, holds, refl)
+  all (op ∷ ops) ps e c at (first, after, is, codes, more) holds =
+      rw is (joined (does op e) (one op first e c codes holds) λ e' d. all ops after e' d at more)
+    where
+      later : (d : Core) (it : Option ℕ) → Acts first c (some d) → Ends_at after d at it
+          → Ends_at (first ++ after) c at it
+      later d none acts ends = acts_then first after c d none acts ends
+      later d (some r) acts (e', d', ends, holds', is') =
+          (e', d', acts_then first after c d _ acts ends, holds', is')
+
+      joined : (it : Option Slots) → Leaves first c it
+          → ((e' : Slots) (d : Core) → Holds limit size e' d → Ends_at after d at (results ops e' at))
+          → Ends_at (first ++ after) c at (elim it [ some e' ↦ results ops e' at | none ↦ none ])
+      joined none acts rest = acts_trap first after c acts
+      joined (some e') (d, acts, holds') rest = later d (results ops e' at) acts (rest e' d holds')
+
+  -- The last of a body: slot `at` goes to `rax`.
+  pub returns : (ps : List Piece) (c : Core) (at : ℕ) (it : Option ℕ)
+      → at < limit
+      → Ends_at ps c at it
+      → Acts_to (ps ++ [ load (reg 0) at ]) c it
+  unfolding Ends_at Acts_to
+  returns ps c at none inside acts = acts_trap ps _ c acts
+  returns ps c at (some r) inside (e, d, acts, holds, is) =
+      let (last, kept, small) = fetch 0 at e d holds omega inside in
+      (set_gpr d 0 (e at), acts_then ps _ c d _ acts last, kept.top, update_same d.gpr 0 (e at) ∙ is)

@@ -1,0 +1,111 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program does what the WebAssembly does.
+from RattleGenerated.Prelude use ThisTarget
+mod Body {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Lists use drop_at
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Whole use Behaves
+use Rattle.wasmc.crate.proofs.Machine.Whole
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll
+from Rattle.wasmc.specs.Machine use slot
+from Rattle.wasmc.specs.Numbers use line
+from Rattle.wasmc.specs.Process use Prints, Traps
+from Rattle.wasmc.specs.Slots use Slots, results, setting, with
+from Rattle.wasmc.specs.Straight use run
+from Rattle.wasmc.types use slots-Op as Op
+from native.List use drop, drop_of_length-le, get_or, length
+from native.Nat use zero-add
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub body-generate_all-loop-k-preserved : needs.body-generate_all-loop-k-preserved-goal
+body-generate_all-loop-k-preserved it =
+    let (inside, all) = it.loop-k.invariant in
+    let next = drop_at _ _ _ _ it.element-frame.is it.k.is in
+    let (ps, added, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let after : suc it.loop-k.k ≡ it.k.result = omega it.k.is in
+    (omega (it.k.is, it.loop-k-test.is, it.len.ensures.value), λ later rest.
+      let rest' = subst (λ n. CodesAll it.args.limit
+          (setting n (drop it.k.result it.args.frame.now) ++ it.args.ops.now) later) (sym after) rest in
+      rw (added, append_assoc) (all _ (rw next (ps, later, refl, codes, rest'))))
+
+pub body-generate_all-loop-next-preserved : needs.body-generate_all-loop-next-preserved-goal
+body-generate_all-loop-next-preserved it =
+    let (inside, all) = it.loop-next.invariant in
+    let next = drop_at _ _ _ _ it.element-ops.is it.next.is in
+    let (ps, added, codes) = it.generate-2.ensures.value it.if-not-generate-2.is in
+    (omega (it.next.is, it.loop-next-test.is, it.len-2.ensures.value), λ later rest.
+      rw (added, append_assoc) (all _ (rw next (ps, later, refl, codes, rest))))
+
+pub body-generate_all-returns : needs.body-generate_all-returns-goal
+body-generate_all-returns it ps is =
+    let (_, all) = it.loop-next.invariant in
+    let past : length it.args.ops.now ≤ it.loop-next.next =
+      omega (it.loop-next-test.is, it.len-2.ensures.value) in
+    let over : drop it.loop-next.next it.args.ops.now ≡ [] = drop_of_length-le it.args.ops.now past in
+    (it.loop-next.pieces, same is ∙ it.push.ensures.value
+        ∙ rw (it.load.ensures.value, it.len-3.ensures.value) refl,
+      rw append-nil at (all [] (rw over refl)))
+  where
+    same : {A : Type 0} {a b : A} → some a ≡ some b → b ≡ a
+    same e = cc
+
+-- ---- A whole program
+
+-- The operations that fill the frame leave it in the slots.
+filled : (rest : List ℕ) (ops : List Op) (at result : ℕ) (e : Slots)
+    → (f : Slots) × (results (setting at rest ++ ops) e result ≡ results ops f result)
+      × ((k : ℕ) → k < length rest → get_or rest k 0 ≡ f (at + k))
+      × ((k : ℕ) → k < at → f k ≡ e k)
+filled [] ops at result e = (e, refl, (λ k never. absurd omega), λ k _. refl)
+filled (v ∷ rest) ops at result e =
+    let (f, same, mine, kept) = filled rest ops (suc at) result (with e at v) in
+    (f, same,
+      (λ k below. mine_too f (kept at omega ∙ with_same e at v) mine k below),
+      λ k below. kept k omega ∙ with_other e at v k (λ is. omega))
+  where
+    mine_too : (f : Slots) → f at ≡ v → ((k : ℕ) → k < length rest → get_or rest k 0 ≡ f (suc at + k))
+        → (k : ℕ) → k < length (v ∷ rest) → get_or (v ∷ rest) k 0 ≡ f (at + k)
+    mine_too f here mine zero below = let same : at + 0 ≡ at = omega in rw same (sym here)
+    mine_too f here mine (suc k) below =
+        let same : at + suc k ≡ suc at + k = omega in rw same (mine k omega)
+
+pub body-compile-returns : needs.body-compile-returns-goal
+body-compile-returns it exe is =
+    let frame = it.args.frame.now in
+    let limit = it.max-limit.result in
+    let count : it.len-else-limit-gt1000000.result ≡ length frame = it.len-else-limit-gt1000000.ensures.value in
+    let inside : length frame < limit = omega (it.if-len-limit.is, count) in
+    let (qs, pieces_are, codes) = it.generate_all-pieces.ensures.value _ it.in-Some-generate_all.is in
+    let spells = it.assemble-body.ensures.value _ it.in-Some-assemble.is in
+    let translated = it.translate-ops.ensures.value _ it.in-Some.is in
+    let body = it.deref-4.result.now in
+    let same_body : body ≡ it.in-Some-assemble.field-0 = it.deref-4.ensures.value in
+    let long : limit ≤ length body =
+      omega (it.if-len-limit-2.is, it.len-3.ensures.value, ap length same_body) in
+    let gives : (e : Slots) → results (setting 0 frame ++ it.deref-2.result.now) e (length frame)
+        ≡ run it.args.code.now frame = λ e.
+      let (f, same, mine, _) = filled frame it.in-Some.field-0 0 (length frame) e in
+      rw it.deref-2.ensures.value (same ∙ sym (rw it.len.ensures.value at
+        (translated frame f (sym it.len.ensures.value) λ k below. from_start f (mine k below)))) in
+    let behaves : Behaves body (run it.args.code.now frame) =
+      Whole.behaves limit it.if-limit-gt1000000.is (setting 0 frame ++ it.deref-2.result.now) qs (length frame) inside
+        body long codes (rw (same_body, ← pieces_are) (rw it.deref-3.ensures.value at spells)) _ gives in
+    subst (λ exe. elim (run it.args.code.now frame) [ some r ↦ Prints exe (line (slot r)) | none ↦ Traps exe ])
+      (same is) (ends (run it.args.code.now frame) behaves)
+  where
+    from_start : (f : Slots) {k v : ℕ} → v ≡ f (0 + k) → v ≡ f k
+    from_start f {k} is = is ∙ ap f (zero-add k)
+
+    same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+    same e = cc
+
+    ends : (result : Option ℕ) → Behaves it.deref-4.result.now result
+        → elim result [ some r ↦ Prints it.link.result (line (slot r)) | none ↦ Traps it.link.result ]
+    ends none fails = it.link.ensures.fails 2 fails
+    ends (some r) computes = it.link.ensures.prints (slot r) computes

@@ -1,0 +1,75 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bytes of machine code, by the encoder of Rattle's own backend.
+
+use crate::link::exit;
+use crate::pieces::Piece;
+use machine::{Reg, Size, Width};
+use x64::{Cond, Inst, RCX, Rel, Rm};
+use x64::{Coding, Op as Does};
+use x64_encode::{MAX_LENGTH, try_encode};
+
+ghost { from Rattle.wasmc.specs.Assembled use Adds, Spells, TrapStatus, check, skip };
+ghost { from Rattle.wasmc.specs.Machine use Exits };
+
+/// What a program exits with when its code traps. It prints nothing then.
+pub const TRAPPED: u64 = 2;
+
+pub fn assemble(pieces: &[Piece]) -> Option<Vec<u8>>
+    ensures { (code : _) → result ≡ Option.some code → Spells code pieces.now }
+{
+    let mut code = Vec::new();
+    let mut next = 0;
+    while next < pieces.len() {
+        match pieces[next] {
+            Piece::Do { inst } => {
+                if !add(&mut code, inst) {
+                    return None;
+                }
+            }
+            Piece::NonZero { s } => {
+                if !add_check(&mut code, s) {
+                    return None;
+                }
+            }
+        }
+        next += 1;
+    }
+    Some(code)
+}
+
+fn add_check(code: &mut Vec<u8>, s: Size) -> bool
+    ensures {
+        result ≡ true
+        → (out : List ℕ) × Exits out TrapStatus × (length out < 128)
+          × Adds code.old [ check s, skip (length out) ] out code.new
+    }
+{
+    let w = match s {
+        Size::S32 => Width::W32,
+        Size::S64 => Width::W64,
+    };
+    let stop = exit(TRAPPED);
+    let test = Does::Test { w, a: Rm::Reg { reg: RCX }, b: RCX };
+    if !add(code, Inst::Op { coding: Coding::Plain, op: test }) {
+        return false;
+    }
+    if !add(code, Inst::Jcc { cond: Cond::Ne, to: Rel::Short { by: stop.len() as i8 } }) {
+        return false;
+    }
+    code.extend_from_slice(&stop);
+    true
+}
+
+/// Adds an instruction's bytes, if it has any.
+fn add(code: &mut Vec<u8>, inst: Inst) -> bool
+    ensures { result ≡ true → Adds code.old [ inst ] [] code.new }
+{
+    let mut bytes = [0u8; MAX_LENGTH];
+    let Some(end) = try_encode(&inst, &mut bytes, 0) else {
+        return false
+    };
+    code.extend_from_slice(&bytes[..end]);
+    true
+}

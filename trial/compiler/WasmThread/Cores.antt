@@ -1,0 +1,45 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread whose registers and memory stand for a numeric core, as the compiler's own lemmas on
+-- instructions see it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from RattleLemmas.Processor use Core
+from RattleX86Execution.Representation use View
+from WasmThread.Plan use IsPoised
+from WasmThread.Setup use Process, Setup, Trace
+from WasmThread.Thread use IsPlain, Shows
+from X86.Base.Address use Contents
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Init use if◌then◌else◌, ◌≡◌
+from X86.State.Regs use Gpr-ofNumber, UserRegs
+
+-- How many bits of each vector register Linux has turned on.
+abbrev pub enabled_bits : Setup → ℕ
+enabled_bits setup = if setup.config.xcr0.zmmHi256 then 512 else 256
+
+-- These registers and this memory stand for the core, about to run the instruction at `pc`.
+pub record Stands (view : View) (setup : Setup) (core : Core view.isa) (pc : ℕ) (user : UserRegs)
+    (memory : Contents) : Type 0 where
+  pub rip : toNat user.rip ≡ pc
+  pub flags : view.Known user.flags core.flags
+  pub gpr : (n : ℕ) → n < 16 → toNat (Table.get user.gpr (Gpr-ofNumber n)) ≡ core.gpr n
+  pub vec : (n : ℕ)
+      → n < 32
+      → let size = 2 ^ enabled_bits setup in
+        toNat (Table.get user.vec (ofNat 5 n)) % size ≡ (core.vec n + 2 ^ 128 * core.high n) % size
+  pub vec_fits : (n : ℕ) → n < 32 → core.vec n < 2 ^ 128
+  pub mask : (n : ℕ)
+      → n < 8
+      → toNat (Table.get user.mask (record { number = ofNat 3 n })) ≡ core.mask n % 2 ^ 64
+  pub shows : Shows setup memory core.mem
+  pub perm : core.perm ≡ setup.permissions
+
+-- The process has one thread, between instructions, that stands for the core.
+abbrev pub IsCore :
+    (view : View) (setup : Setup) (trace : Trace) → Core view.isa → (pc : ℕ) → Process → Type 0
+IsCore view setup trace core pc =
+    IsPoised setup λ user memory seen.
+      IsPlain user × Stands view setup core pc user memory × (seen ≡ trace)

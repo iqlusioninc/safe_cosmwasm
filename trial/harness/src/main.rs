@@ -1,4 +1,4 @@
-//! `vm DIR`: runs cases in cosmwasm-vm and prints test vectors. `wasmi FILE`: runs a rewritten module.
+//! `singlepass FILE CALLS ARG..`: times one export. `vm DIR`: runs cases in cosmwasm-vm and prints test vectors. `wasmi FILE`: runs a rewritten module.
 use cosmwasm_vm::testing::{
     MockApi, MockInstanceOptions, mock_env, mock_info, mock_instance_with_options,
 };
@@ -824,9 +824,35 @@ fn seq(dir: &str) {
     }
 }
 
+/// Calls the export `f` again and again in Wasmer's singlepass, without gas. Prints its result and the best of 9
+/// times for one call, in nanoseconds.
+fn singlepass(file: &str, calls: u32, args: &[String]) {
+    use wasmer::{Instance, Module, Store, Value, imports, sys::Singlepass};
+    let mut store = Store::new(Singlepass::default());
+    let module = Module::new(&store, fs::read(file).unwrap()).unwrap();
+    let i = Instance::new(&mut store, &module, &imports! {}).unwrap();
+    let f = i.exports.get_function("f").unwrap();
+    let args: Vec<_> = args
+        .iter()
+        .map(|a| Value::I64(a.parse::<u64>().unwrap() as i64))
+        .collect();
+    let mut best = f64::MAX;
+    let mut result = None;
+    for _ in 0..9 {
+        let t = Instant::now();
+        for _ in 0..calls {
+            result = Some(f.call(&mut store, &args).unwrap());
+        }
+        best = best.min(t.elapsed().as_nanos() as f64 / calls as f64);
+    }
+    println!("{} {best}", result.unwrap()[0].unwrap_i64());
+}
+
 fn main() {
     let a: Vec<String> = env::args().collect();
-    if a[1] == "limited" {
+    if a[1] == "singlepass" {
+        singlepass(&a[2], a[3].parse().unwrap(), &a[4..])
+    } else if a[1] == "limited" {
         limited(&a[2], a[3].parse().unwrap())
     } else if a[1] == "drive" {
         drive(&a[2])

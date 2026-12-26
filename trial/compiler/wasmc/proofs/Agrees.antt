@@ -1,0 +1,128 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler and the interpreter are proved against the same rules. `Plain` is what the interpreter's theorems say of
+-- one instruction, and `step` is what the compiler's say. Where the operands are there, they agree.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use Leaves, Plain, on_i32, on_i64, takes_one
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Frames use step_binary, step_constant, step_unary
+from Rattle.wasmc.specs.Straight use step, top, under
+from RattleGenerated.Prelude use Bool, List, Result, Some, [], cond, eqb, false, true, ⊤, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use drop, drop_of_length-le, get_elem?, get_or, length, length-take_of_le, set, take
+from std.List use append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+split : (s : List ℕ) (n : ℕ) → n < length s → s ≡ take n s ++ (get_or s n 0 ∷ drop (suc n) s)
+split [] n inside = absurd omega
+split (x ∷ s) zero inside = refl
+split (x ∷ s) (suc n) inside = ap (x ∷◌) (split s n omega)
+
+drop_get : (s : List ℕ) (n : ℕ) → n < length s → drop n s ≡ get_or s n 0 ∷ drop (suc n) s
+drop_get [] n inside = absurd omega
+drop_get (x ∷ s) zero inside = refl
+drop_get (x ∷ s) (suc n) inside = drop_get s n omega
+
+ends : (s : List ℕ) → 1 ≤ length s → s ≡ under 1 s ++ [ top 0 s ]
+ends s some_there =
+    let at : length s - 1 - 0 ≡ length s - 1 = omega in
+    let over : length s ≤ suc (length s - 1) = omega in
+    rw at (split s (length s - 1) omega ∙ rw (drop_of_length-le s over) refl)
+
+ends_two : (s : List ℕ) → 2 ≤ length s → s ≡ under 2 s ++ (top 1 s ∷ [ top 0 s ])
+ends_two s some_there =
+    let first : length s - 1 - 1 ≡ length s - 2 = omega in
+    let next : suc (length s - 2) ≡ length s - 1 = omega in
+    let at : length s - 1 - 0 ≡ length s - 1 = omega in
+    let over : length s ≤ suc (length s - 1) = omega in
+    rw (first, at) (split s (length s - 2) omega
+      ∙ rw (next, drop_get s (length s - 1) omega, drop_of_length-le s over) refl)
+
+ends_three : (s : List ℕ) → 3 ≤ length s → s ≡ under 3 s ++ (top 2 s ∷ top 1 s ∷ [ top 0 s ])
+ends_three s some_there =
+    let first : length s - 1 - 2 ≡ length s - 3 = omega in
+    let next : suc (length s - 3) ≡ length s - 2 = omega in
+    let second : length s - 1 - 1 ≡ length s - 2 = omega in
+    let last : suc (length s - 2) ≡ length s - 1 = omega in
+    let at : length s - 1 - 0 ≡ length s - 1 = omega in
+    let over : length s ≤ suc (length s - 1) = omega in
+    rw (first, second, at) (split s (length s - 3) omega
+      ∙ rw (next, drop_get s (length s - 2) omega, last, drop_get s (length s - 1) omega,
+          drop_of_length-le s over) refl)
+
+pair : (s : List ℕ) (a b : ℕ) → s ++ (a ∷ [ b ]) ≡ (s ++ [ a ]) ++ [ b ]
+pair s a b = sym (append_assoc s [ a ] [ b ])
+
+three : (s : List ℕ) (a b c : ℕ) → s ++ (a ∷ b ∷ [ c ]) ≡ ((s ++ [ a ]) ++ [ b ]) ++ [ c ]
+three s a b c = sym (append_assoc s [ a ] (b ∷ [ c ])) ∙ pair (s ++ [ a ]) b c
+
+set_front : (s more : List ℕ) (k v : ℕ) → k < length s → set (s ++ more) k v ≡ set s k v ++ more
+set_front [] more k v inside = absurd omega
+set_front (x ∷ s) more zero v inside = refl
+set_front (x ∷ s) more (suc k) v inside = ap (x ∷◌) (set_front s more k v omega)
+
+found : (s : List ℕ) (k : ℕ) → k < length s → get_elem? s k ≡ Some (get_or s k 0)
+found [] k inside = absurd omega
+found (x ∷ s) zero inside = refl
+found (x ∷ s) (suc k) inside = found s k omega
+
+-- The instructions that the compiler takes, with their operands there above the `count` locals.
+pub Ready : module-Ins → (count size : ℕ) → Type 0
+Ready i count size =
+    (i.op ≡ 1)
+    ⊎ ((i.op ≡ 26) × (count + 1 ≤ size))
+    ⊎ ((i.op ≡ 27) × (count + 3 ≤ size))
+    ⊎ ((i.op ≡ 32) × (i.a < count) × (count ≤ size))
+    ⊎ ((i.op ≡ 33) × (i.a < count) × (count + 1 ≤ size))
+    ⊎ ((i.op ≡ 34) × (i.a < count) × (count + 1 ≤ size))
+    ⊎ ((65 ≤ i.op) × (i.op ≤ 68))
+    ⊎ ((takes_one i.op ≡ true) × (count + 1 ≤ size))
+    ⊎ ((takes_one i.op ≡ false) × ((on_i32 i.op || on_i64 i.op) ≡ true) × (count + 2 ≤ size))
+
+pub agrees : (i : module-Ins) (count : ℕ) (before after : List ℕ) (result : Result ⊤ ℕ)
+    → Plain i 0 count before after result
+    → Ready i count (length before)
+    → Leaves result after (step i before)
+unfolding Ready
+agrees i count s after result plain ready =
+    let P = Leaves result after in
+    let zeroth : 0 + i.a ≡ i.a = omega in
+    elim ready [
+      | inl is ↦ rw is (plain.nop is)
+      | inr (inl (is, enough)) ↦ rw is (plain.drops (under 1 s) (top 0 s) is (ends s omega))
+      | inr (inr (inl (is, enough))) ↦
+          rw is (plain.select (under 3 s) (top 2 s) (top 1 s) (top 0 s) is (ends_three s omega ∙ three (under 3 s) (top 2 s) (top 1 s) (top 0 s)))
+      | inr (inr (inr (inl (is, inside, enough)))) ↦
+          rw is (plain.get (get_or s i.a 0) is inside (rw zeroth (found s i.a omega)))
+      | inr (inr (inr (inr (inl (is, inside, enough))))) ↦
+          rw is (rw zeroth at (plain.put (under 1 s) (top 0 s) is inside (ends s omega) (room enough inside)))
+      | inr (inr (inr (inr (inr (inl (is, inside, enough)))))) ↦
+          rw is (subst (λ t. P (Some t)) (teed enough inside)
+            (rw zeroth at (plain.tee (under 1 s) (top 0 s) is inside (ends s omega) (room enough inside))))
+      | inr (inr (inr (inr (inr (inr (inl (low, high))))))) ↦
+          rw (step_constant i s low high) (plain.constant (grind_qf only low) (grind_qf only high))
+      | inr (inr (inr (inr (inr (inr (inr (inl (one, enough)))))))) ↦
+          rw (step_unary i s one) (plain.one (under 1 s) (top 0 s) one (ends s omega))
+      | inr (inr (inr (inr (inr (inr (inr (inr (one, two, enough)))))))) ↦
+          rw (step_binary i s one two)
+            (plain.two (under 2 s) (top 1 s) (top 0 s) (which (on_i32 i.op) (on_i64 i.op) two)
+              (ends_two s omega ∙ pair (under 2 s) (top 1 s) (top 0 s)))
+    ]
+  where
+    size : 1 ≤ length s → length (under 1 s) ≡ length s - 1
+    size some_there = length-take_of_le (length s - 1) s omega
+
+    room : count + 1 ≤ length s → i.a < count → 0 + i.a < length (under 1 s)
+    room enough inside = omega (size omega)
+
+    teed : count + 1 ≤ length s → i.a < count
+        → set (under 1 s) i.a (top 0 s) ++ [ top 0 s ] ≡ set s i.a (top 0 s)
+    teed enough inside =
+        sym (ap (λ t. set t i.a (top 0 s)) (ends s omega)
+          ∙ set_front (under 1 s) [ top 0 s ] i.a (top 0 s) (omega (size omega)))
+
+    which : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+    which true b is = inl refl
+    which false b is = inr is

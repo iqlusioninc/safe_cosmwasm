@@ -1,0 +1,44 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes that spell machine code.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.machine.types use Size
+from Rattle.wasmc.specs.Machine use Exits
+from Rattle.wasmc.specs.Pieces use act, rcx, reg, wide
+from Rattle.wasmc.types use pieces-Piece as Piece
+from Rattle.x64.types use Coding, Cond, Inst, Op-Type as Does, Rel
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌, ◌≡◌
+from RattleIntegers.Integer use pos
+from native.List use length
+
+abbrev pub TrapStatus : ℕ
+TrapStatus = 2
+
+-- The instructions that find a zero in `rcx`, and jump over so many bytes where it isn't one.
+abbrev pub check : Size → Inst
+check s = Inst.Op Coding.Plain (Does.Test (wide s) rcx (reg 1))
+
+abbrev pub skip : ℕ → Inst
+skip size = Inst.Jcc Cond.Ne (Rel.Short (pos size))
+
+-- `new` is `old` with the bytes of these instructions, each of which has some, and then `last`.
+abbrev pub Adds : (old : List ℕ) → List Inst → (last new : List ℕ) → Type 0
+Adds old [] last new = new ≡ old ++ last
+Adds old (i ∷ rest) last new = Fit i × Encodable i × Adds (old ++ bytes_of i) rest last new
+
+abbrev pub Spells : (code : List ℕ) → List Piece → Type 0
+Spells code [] = code ≡ []
+Spells code (Piece.Do i ∷ rest) =
+    (after : List ℕ) × (code ≡ bytes_of i ++ after) × Fit i × Encodable i × Spells after rest
+Spells code (Piece.NonZero s ∷ rest) =
+    (out : List ℕ) × (after : List ℕ)
+    × (code ≡ bytes_of (check s) ++ bytes_of (skip (length out)) ++ out ++ after)
+    × Exits out TrapStatus
+    × (length out < 128)
+    × (Fit (check s) × Encodable (check s))
+    × (Fit (skip (length out)) × Encodable (skip (length out)))
+    × Spells after rest

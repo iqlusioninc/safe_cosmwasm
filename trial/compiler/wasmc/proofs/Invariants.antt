@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Adapted from Rattle's examples/exprc (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+use Rattle.wasmc.crate.given {𝓁} as given
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.wasmc.specs.Assembler use EncodesAll, bytes_of
+from Rattle.wasmc.specs.Elf use flatMap
+from Rattle.wasmc.specs.Machine use is_negative, low_bytes, rax, rbx, slots, unsigned
+from Rattle.wasmc.specs.Process use Wrote, as_bytes
+from Rattle.wasmc.specs.Assembled use Spells
+from Rattle.wasmc.specs.Pieces use CodesAll
+from Rattle.wasmc.specs.Slots use Follows, results, setting
+from Rattle.wasmc.specs.Straight use run
+from native.List use drop, length
+from std.Bool use cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub link-push_number : given.link-push_number-given
+link-push_number = record {
+  if_negative-ghosts = record {
+    pre = λ s. rbx s ≡ rax s;
+    depth = 0;
+    post = λ before after.
+        let n = unsigned (rax before) in
+        (unsigned (rax after) ≡ cond (is_negative (rax before)) (2 ^ 64 - n) n)
+        × (rbx after ≡ rbx before)
+        × (after.stack ≡ before.stack)
+        × (after.trace ≡ before.trace);
+  };
+  repeat_until_zero-ghosts = record {
+    invariant = λ start now.
+        (length (of_natural (unsigned (rax start))) ≤ 19)
+        × (slots (of_natural (unsigned (rax now))) ++ now.stack
+            ≡ slots (of_natural (unsigned (rax start))) ++ start.stack)
+        × (rbx now ≡ rbx start)
+        × (now.trace ≡ start.trace);
+    measure = λ s. unsigned (rax s);
+    need = 1;
+    depth = 19;
+    post = λ start end.
+        (end.stack ≡ slots (of_natural (unsigned (rax start))) ++ start.stack)
+        × (rbx end ≡ rbx start)
+        × (end.trace ≡ start.trace);
+  };
+  if_negative-2-ghosts = record {
+    pre = λ _. Unit {0};
+    depth = 1;
+    post = λ before after.
+        (after.stack ≡ slots (cond (is_negative (rbx before)) [ 45 ] []) ++ before.stack)
+        × (after.trace ≡ before.trace);
+  };
+}
+
+abbrev pub link-print_and_pop : given.link-print_and_pop-given
+link-print_and_pop = record {
+  if_negative-ghosts = record {
+    pre = λ s. is_negative (rax s) ≡ false;
+    depth = 0;
+    post = λ before after. (after.stack ≡ before.stack) × (after.trace ≡ before.trace);
+  };
+}
+
+abbrev pub link-print_stack : given.link-print_stack-given
+link-print_stack = record {
+  repeat_until_zero-ghosts = record {
+    invariant = λ start now.
+        (now.stack ≢ [])
+        × ((done : List ℕ) × (done ++ low_bytes now.stack ≡ low_bytes start.stack)
+            × Wrote done now.trace)
+        × (length now.stack ≤ length start.stack);
+    measure = λ s. length s.stack;
+    need = 0;
+    depth = 0;
+    post = λ start end. Wrote (low_bytes start.stack) end.trace;
+  };
+}
+
+abbrev pub assembler-little_endian : given.assembler-little_endian-given
+assembler-little_endian = record {
+  loop-width = λ now.
+      (bytes : List ℕ) × (now.out.old ≡ now.args.out.old ++ bytes)
+      × (as_bytes bytes ++ bytes_of now.width now.value ≡ bytes_of now.args.width now.args.value);
+  loop-width-measure = λ now. now.width;
+}
+
+abbrev pub assembler-assemble : given.assembler-assemble-given
+assembler-assemble = record {
+  loop-instrs = λ now.
+      (later : List ℕ)
+      → EncodesAll later now.instrs.now
+      → EncodesAll (now.code ++ later) now.args.instrs.now;
+  loop-instrs-measure = λ now. length now.instrs;
+}
+
+abbrev pub elf-fields : given.elf-fields-given
+elf-fields = record {
+  loop-values = λ now.
+      (bytes : List ℕ) × (now.out.old ≡ now.args.out.old ++ bytes)
+      × (as_bytes bytes ++ flatMap (bytes_of now.width) now.values.now
+          ≡ flatMap (bytes_of now.width) now.args.values.now);
+  loop-values-measure = λ now. length now.values;
+}
+
+-- The operations so far lead to the frame that the code so far does, or both have trapped.
+abbrev pub slots-translate : given.slots-translate-given
+slots-translate = record {
+  loop-pc = λ now.
+      (now.count ≤ now.depth)
+      × ((s : List ℕ) (e : ℕ → ℕ) → length s ≡ now.count → Follows s e
+        → ((run now.code.now s ≡ none) × ((more : _) → results (now.ops ++ more) e now.count ≡ none))
+          ⊎ ((t : List ℕ) × (f : ℕ → ℕ)
+            × (run now.code.now s ≡ run (drop now.pc now.code.now) t)
+            × ((more : _) → results (now.ops ++ more) e now.count ≡ results more f now.count)
+            × (length t ≡ now.depth) × Follows t f));
+  loop-pc-measure = λ now. length now.code - now.pc;
+}
+
+abbrev pub body-generate_all : given.body-generate_all-given
+body-generate_all = record {
+  loop-k = λ now.
+      (now.k ≤ length now.frame.now)
+      × ((later : _) → CodesAll now.limit (setting now.k (drop now.k now.frame.now) ++ now.ops.now) later
+        → CodesAll now.limit (setting 0 now.frame.now ++ now.ops.now) (now.pieces ++ later));
+  loop-k-measure = λ now. length now.frame - now.k;
+  loop-next = λ now.
+      (now.next ≤ length now.ops.now)
+      × ((later : _) → CodesAll now.limit (drop now.next now.ops.now) later
+        → CodesAll now.limit (setting 0 now.frame.now ++ now.ops.now) (now.pieces ++ later));
+  loop-next-measure = λ now. length now.ops - now.next;
+}
+
+abbrev pub body-reach : given.body-reach-given
+body-reach = record {
+  loop-next = λ now. Unit {0};
+  loop-next-measure = λ now. length now.ops - now.next;
+}
+
+abbrev pub assemble-assemble : given.assemble-assemble-given
+assemble-assemble = record {
+  loop-next = λ now.
+      (now.next ≤ length now.pieces.now)
+      × ((later : List ℕ) → Spells later (drop now.next now.pieces.now) → Spells (now.code ++ later) now.pieces.now);
+  loop-next-measure = λ now. length now.pieces - now.next;
+}
+
+abbrev pub job-build : given.job-build-given
+job-build = record {
+  loop-at = λ now. now.at ≤ length now.input.now;
+  loop-at-measure = λ now. length now.input - now.at;
+  loop-at-2 = λ now. now.at ≤ length now.input.now;
+  loop-at-2-measure = λ now. length now.input - now.at;
+  loop-at-then-input-eq32 = λ now. (now.at ≤ length now.input.now) × (now.at-initial ≤ now.at);
+  loop-at-then-input-eq32-measure = λ now. length now.input - now.at;
+  loop-k = λ now. now.k ≤ now.f.now.locals;
+  loop-k-measure = λ now. now.f.locals - now.k;
+}

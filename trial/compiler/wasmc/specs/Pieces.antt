@@ -1,0 +1,165 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code of each operation on slots, and what this compiler's calculations give.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Reg, Size, Width
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.types use
+    pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Piece as Piece, pieces-Test as Test, slots-Op as Op
+from Rattle.x64.types use
+    AluOp, Coding, Cond, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from RattleIntegers.Integer use neg_ℤ, pos
+
+-- ---- Where a slot is
+
+abbrev pub reg : ℕ → Reg
+reg n = record { n = n }
+
+abbrev pub in_memory : ℕ → Mem
+in_memory slot = Mem.Base (reg 4) (neg_ℤ (pos (8 * (slot - 11))))
+
+abbrev pub place : ℕ → Rm
+place slot =
+    cond (eqb slot 0) (Rm.Reg (reg 3)) (cond (ltb slot 12) (Rm.Reg (reg (slot + 4))) (Rm.Mem (in_memory slot)))
+
+abbrev pub act : Does → Piece
+act op = Piece.Do (Inst.Op Coding.Plain op)
+
+abbrev pub load : Reg → ℕ → Piece
+load r slot = act (Does.Mov Size.S64 r (place slot))
+
+abbrev pub keep : ℕ → Piece
+keep slot = act (elim (place slot) [
+  | Rm.Reg r ↦ Does.Mov Size.S64 r (Rm.Reg (reg 0))
+  | Rm.Mem m ↦ Does.Store Width.W64 m (reg 0)
+])
+
+-- ---- What is calculated
+
+abbrev pub bits_of : Size → ℕ
+bits_of Size.S32 = 32
+bits_of Size.S64 = 64
+
+abbrev pub cut : Size → ℕ → ℕ
+cut Size.S32 a = a % 4294967296
+cut Size.S64 a = a
+
+abbrev pub tested : Test → (n a b : ℕ) → ℕ
+tested Test.Eq = N.ieq_
+tested Test.Ne = N.ine_
+tested Test.LtS = N.ilt_s
+tested Test.LtU = N.ilt_u
+tested Test.GtS = N.igt_s
+tested Test.GtU = N.igt_u
+tested Test.LeS = N.ile_s
+tested Test.LeU = N.ile_u
+tested Test.GeS = N.ige_s
+tested Test.GeU = N.ige_u
+
+abbrev pub calculated : Calc → Size → (a b : ℕ) → Option ℕ
+calculated (Calc.Alu Arith.Add) s a b = Some (N.iadd_ (bits_of s) a b)
+calculated (Calc.Alu Arith.Sub) s a b = Some (N.isub_ (bits_of s) a b)
+calculated (Calc.Alu Arith.And) s a b = Some (N.iand_ (bits_of s) a b)
+calculated (Calc.Alu Arith.Or) s a b = Some (N.ior_ (bits_of s) a b)
+calculated (Calc.Alu Arith.Xor) s a b = Some (N.ixor_ (bits_of s) a b)
+calculated Calc.Mul s a b = Some (N.imul_ (bits_of s) a b)
+calculated (Calc.Shift ShiftOp.Shl) s a b = Some (N.ishl_ (bits_of s) a b)
+calculated (Calc.Shift ShiftOp.Shr) s a b = Some (N.ishr_u (bits_of s) a b)
+calculated (Calc.Shift ShiftOp.Sar) s a b = Some (N.ishr_s (bits_of s) a b)
+calculated (Calc.Shift ShiftOp.Rol) s a b = Some (N.irotl_ (bits_of s) a b)
+calculated Calc.RotateRight s a b = Some (N.irotr_ (bits_of s) a b)
+calculated (Calc.Is t) s a b = Some (tested t (bits_of s) a b)
+calculated Calc.Div s a b = N.idiv_u (bits_of s) a b
+calculated Calc.Rem s a b = N.irem_u (bits_of s) a b
+
+abbrev pub narrow_bits : Narrow → ℕ
+narrow_bits Narrow.N8 = 8
+narrow_bits Narrow.N16 = 16
+
+abbrev pub changed : Change → ℕ → ℕ
+changed (Change.IsZero s) a = N.ieqz_ (bits_of s) (cut s a)
+changed Change.Low a = a % 4294967296
+changed (Change.Sign n s) a = N.extend_s (narrow_bits n) (bits_of s) (N.wrap__ (bits_of s) (narrow_bits n) (cut s a))
+changed Change.SignLow a = N.extend_s 32 64 (a % 4294967296)
+
+-- ---- The code
+
+abbrev pub rax : Rm
+rax = Rm.Reg (reg 0)
+
+abbrev pub rcx : Rm
+rcx = Rm.Reg (reg 1)
+
+abbrev pub wide : Size → Width
+wide Size.S32 = Width.W32
+wide Size.S64 = Width.W64
+
+abbrev pub alu_of : Arith → AluOp
+alu_of Arith.Add = AluOp.Add
+alu_of Arith.Sub = AluOp.Sub
+alu_of Arith.And = AluOp.And
+alu_of Arith.Or = AluOp.Or
+alu_of Arith.Xor = AluOp.Xor
+
+abbrev pub cond_of : Test → Cond
+cond_of Test.Eq = Cond.E
+cond_of Test.Ne = Cond.Ne
+cond_of Test.LtS = Cond.L
+cond_of Test.LtU = Cond.B
+cond_of Test.GtS = Cond.G
+cond_of Test.GtU = Cond.A
+cond_of Test.LeS = Cond.Le
+cond_of Test.LeU = Cond.Be
+cond_of Test.GeS = Cond.Ge
+cond_of Test.GeU = Cond.Ae
+
+abbrev pub flag : Cond → List Piece
+flag k = [ act (Does.Set k rax), act (Does.Movzx Narrow.N8 (reg 0) rax) ]
+
+abbrev pub changing : Change → List Piece
+changing (Change.IsZero s) = act (Does.Test (wide s) rax (reg 0)) ∷ flag Cond.E
+changing Change.Low = [ act (Does.Mov Size.S32 (reg 0) rax) ]
+changing (Change.Sign n s) = [ act (Does.Movsx n s (reg 0) rax) ]
+changing Change.SignLow = [ act (Does.Movsxd (reg 0) rax) ]
+
+abbrev pub dividing : Size → List Piece
+dividing s = [ Piece.NonZero s, act (Does.Const (reg 2) 0), act (Does.Wide WideOp.Div s rcx) ]
+
+abbrev pub calculating : Calc → Size → List Piece
+calculating (Calc.Alu op) s = [ act (Does.Alu (alu_of op) (wide s) (reg 0) rcx) ]
+calculating Calc.Mul s = [ act (Does.Imul s (reg 0) rcx) ]
+calculating (Calc.Shift op) s = [ act (Does.ShiftCl op s rax) ]
+calculating Calc.RotateRight s =
+    [ act (Does.Unary UnaryOp.Neg (wide s) rcx), act (Does.ShiftCl ShiftOp.Rol s rax) ]
+calculating (Calc.Is t) s = act (Does.Alu AluOp.Cmp (wide s) (reg 0) rcx) ∷ flag (cond_of t)
+calculating Calc.Div s = dividing s
+calculating Calc.Rem s = dividing s ++ [ act (Does.Mov Size.S64 (reg 0) (Rm.Reg (reg 2))) ]
+
+-- This is code for the operation, on the first `limit` slots.
+abbrev pub Codes : (limit : ℕ) → Op → List Piece → Type 0
+Codes limit Op.Keep ps = ps ≡ []
+Codes limit (Op.Const to v) ps = (to < limit) × (v < 2 ^ 64) × (ps ≡ [ act (Does.Const (reg 0) v), keep to ])
+Codes limit (Op.Move to from) ps = (to < limit) × (from < limit) × (ps ≡ [ load (reg 0) from, keep to ])
+Codes limit (Op.Un op to from) ps =
+    (to < limit) × (from < limit)
+    × (how : Change) × ((a : ℕ) → N.unop op a ≡ Some (changed how a))
+    × (ps ≡ load (reg 0) from ∷ changing how ++ [ keep to ])
+Codes limit (Op.Bin op to a b) ps =
+    (to < limit) × (a < limit) × (b < limit)
+    × (s : Size) × (how : Calc) × ((x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y))
+    × (ps ≡ load (reg 0) a ∷ load (reg 1) b ∷ calculating how s ++ [ keep to ])
+Codes limit (Op.Select to a b c) ps =
+    (to < limit) × (a < limit) × (b < limit) × (c < limit)
+    × (ps ≡ [ load (reg 0) a, load (reg 2) b, load (reg 1) c, act (Does.Test Width.W32 rcx (reg 1)),
+              act (Does.Cmov Cond.E Size.S64 (reg 0) (Rm.Reg (reg 2))), keep to ])
+
+-- Code for one operation after another.
+abbrev pub CodesAll : (limit : ℕ) → List Op → List Piece → Type 0
+CodesAll limit [] ps = ps ≡ []
+CodesAll limit (op ∷ rest) ps =
+    (first : List Piece) × (after : List Piece) × (ps ≡ first ++ after)
+    × Codes limit op first
+    × CodesAll limit rest after

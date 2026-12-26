@@ -1,0 +1,17 @@
+#!/bin/bash
+# jail TOOLCHAIN WORK COMMAND...: runs COMMAND with no network, seeing only /usr and TOOLCHAIN (read-only, as
+# /tc) and WORK (writable, as /w). For compilers and binaries that we didn't build ourselves.
+set -euo pipefail
+tc=$(realpath "$1") work=$(realpath "$2"); shift 2
+root=$(mktemp -d); trap 'rmdir "$root"' EXIT
+unshare -Urnmpif --kill-child bash -c '
+  set -e; root=$1 tc=$2 work=$3; shift 3
+  mount -t tmpfs none "$root"; mkdir -p "$root"/{usr,tc,w,proc,dev,tmp,old}
+  for d in usr:/usr tc:"$tc"; do mount --bind "${d#*:}" "$root/${d%%:*}"; mount -o remount,bind,ro "$root/${d%%:*}" 2>/dev/null ||
+    mount -o remount,bind,ro,nosuid,nodev "$root/${d%%:*}"; done
+  mount --bind "$work" "$root/w"; mount -t proc none "$root/proc"
+  for d in null zero urandom random; do touch "$root/dev/$d"; mount --bind /dev/$d "$root/dev/$d"; done
+  ln -s /proc/self/fd "$root/dev/fd"; for d in bin lib lib64 sbin; do ln -s usr/$d "$root/$d"; done
+  cd "$root"; /usr/sbin/pivot_root . old; /usr/bin/umount -l /old; cd /w
+  exec env -i PATH=/usr/bin:/bin HOME=/tmp TMPDIR=/tmp LC_ALL=C TOOLCHAIN=/tc THREADS="${THREADS:-12}" "$@"
+' jail "$root" "$tc" "$work" "$@"

@@ -4,7 +4,9 @@
 use cosmwasm_crypto as crypto;
 use cosmwasm_vm::{Backend, BackendApi, BackendError, BackendResult, Querier, Storage};
 use crypto::CryptoError;
-use rir::{Host, Instance, Limits, Program, Trap};
+use rir::{Host, Instance, Limits, Program, Trap, Vm};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+use rir_native::{NativeInstance, NativeModule};
 use std::sync::Arc;
 
 const KI: usize = 1024;
@@ -84,21 +86,28 @@ pub fn load(wasm: &[u8], limits: &Limits) -> Result<Arc<Program>, String> {
 }
 
 pub struct Contract<A: BackendApi, S: Storage, Q: Querier> {
-    vm: Instance,
+    vm: Box<dyn Vm>,
     host: CosmWasmHost<A, S, Q>,
 }
 
 impl<A: BackendApi, S: Storage, Q: Querier> Contract<A, S, Q> {
     pub fn new(program: Arc<Program>, backend: Backend<A, S, Q>, gas: u64) -> Self {
-        Self::with(Instance::new(program, gas), backend)
+        Self::with(Box::new(Instance::new(program, gas)), backend)
     }
 
     /// Like [`Contract::new`], but runs the slow reference interpreter.
     pub fn new_reference(program: Arc<Program>, backend: Backend<A, S, Q>, gas: u64) -> Self {
-        Self::with(Instance::new_reference(program, gas), backend)
+        Self::with(Box::new(Instance::new_reference(program, gas)), backend)
     }
 
-    fn with(vm: Instance, backend: Backend<A, S, Q>) -> Self {
+    /// Like [`Contract::new`], but runs native code. An error comes from the operating system and
+    /// says nothing about the contract.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    pub fn new_native(module: Arc<NativeModule>, backend: Backend<A, S, Q>, gas: u64) -> std::io::Result<Self> {
+        Ok(Self::with(Box::new(NativeInstance::new(module, gas)?), backend))
+    }
+
+    fn with(vm: Box<dyn Vm>, backend: Backend<A, S, Q>) -> Self {
         let m = vm.program().module();
         let imports = m.imports.iter().map(|i| resolve(&i.name, i.params, i.results).expect("checked by load"));
         let host = CosmWasmHost {
@@ -113,7 +122,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> Contract<A, S, Q> {
     }
 
     pub fn gas(&self) -> u64 {
-        self.vm.gas
+        self.vm.gas()
     }
 
     pub fn backend(&mut self) -> &mut Backend<A, S, Q> {
@@ -139,6 +148,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> Contract<A, S, Q> {
 
     fn call_inner(&mut self, name: &str, args: &[&[u8]], max_result: usize) -> Result<Vec<u8>, Trap> {
         let Contract { vm, host } = self;
+        let vm = &mut **vm;
         let allocate = host.allocate;
         let mut ptrs = vec![];
         for a in args {
@@ -193,7 +203,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
         Err(Trap::HostFailed)
     }
 
-    fn region(&mut self, vm: &Instance, ptr: u32) -> Result<Region, Trap> {
+    fn region(&mut self, vm: &dyn Vm, ptr: u32) -> Result<Region, Trap> {
         let p = ptr as usize;
         let Some(b) = vm.memory().get(p..p + 12) else { return self.fail("region pointer out of bounds") };
         let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
@@ -204,7 +214,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
         Ok(r)
     }
 
-    fn read(&mut self, vm: &mut Instance, ptr: u32, max: usize) -> Result<Vec<u8>, Trap> {
+    fn read(&mut self, vm: &mut dyn Vm, ptr: u32, max: usize) -> Result<Vec<u8>, Trap> {
         let r = self.region(vm, ptr)?;
         if r.length as usize > max {
             return self.fail("region too long");
@@ -217,14 +227,14 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
         }
     }
 
-    fn read_optional(&mut self, vm: &mut Instance, ptr: u32, max: usize) -> Result<Option<Vec<u8>>, Trap> {
+    fn read_optional(&mut self, vm: &mut dyn Vm, ptr: u32, max: usize) -> Result<Option<Vec<u8>>, Trap> {
         if ptr == 0 {
             return Ok(None);
         }
         self.read(vm, ptr, max).map(Some)
     }
 
-    fn write(&mut self, vm: &mut Instance, ptr: u32, data: &[u8]) -> Result<(), Trap> {
+    fn write(&mut self, vm: &mut dyn Vm, ptr: u32, data: &[u8]) -> Result<(), Trap> {
         let r = self.region(vm, ptr)?;
         if data.len() > r.capacity as usize {
             return self.fail("region too small");
@@ -239,7 +249,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
     }
 
     /// Allocates a region in the contract, which re-enters the guest, and fills it.
-    fn give(&mut self, vm: &mut Instance, data: &[u8]) -> Result<u64, Trap> {
+    fn give(&mut self, vm: &mut dyn Vm, data: &[u8]) -> Result<u64, Trap> {
         if self.depth >= MAX_CALL_DEPTH {
             return self.fail("host call depth exceeded");
         }
@@ -256,13 +266,13 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
     }
 
     /// Accounts for the gas of a backend call and turns its error into a trap.
-    fn settle<T>(&mut self, vm: &mut Instance, (r, gas): BackendResult<T>) -> Result<T, Trap> {
+    fn settle<T>(&mut self, vm: &mut dyn Vm, (r, gas): BackendResult<T>) -> Result<T, Trap> {
         vm.charge(gas.cost.saturating_add(gas.externally_used))?;
         r.or_else(|e| self.fail(e))
     }
 
     /// Like `settle`, but user errors go back to the contract as a message.
-    fn settle_user<T>(&mut self, vm: &mut Instance, (r, gas): BackendResult<T>) -> Result<Result<T, u64>, Trap> {
+    fn settle_user<T>(&mut self, vm: &mut dyn Vm, (r, gas): BackendResult<T>) -> Result<Result<T, u64>, Trap> {
         vm.charge(gas.cost.saturating_add(gas.externally_used))?;
         match r {
             Ok(v) => Ok(Ok(v)),
@@ -271,7 +281,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
         }
     }
 
-    fn address(&mut self, vm: &mut Instance, ptr: u32) -> Result<Result<String, u64>, Trap> {
+    fn address(&mut self, vm: &mut dyn Vm, ptr: u32) -> Result<Result<String, u64>, Trap> {
         let b = self.read(vm, ptr, MAX_HUMAN_ADDRESS)?;
         if b.is_empty() {
             return Ok(Err(self.give(vm, b"Input is empty")?));
@@ -289,7 +299,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> CosmWasmHost<A, S, Q> {
         Ok(())
     }
 
-    fn recovered(&mut self, vm: &mut Instance, r: Result<impl AsRef<[u8]>, CryptoError>) -> Result<u64, Trap> {
+    fn recovered(&mut self, vm: &mut dyn Vm, r: Result<impl AsRef<[u8]>, CryptoError>) -> Result<u64, Trap> {
         match r {
             Ok(key) => self.give(vm, key.as_ref()),
             Err(e) => Ok((e.code() as u64) << 32),
@@ -329,7 +339,7 @@ fn decode_sections(mut data: &[u8]) -> Option<Vec<&[u8]>> {
 }
 
 impl<A: BackendApi, S: Storage, Q: Querier> Host for CosmWasmHost<A, S, Q> {
-    fn call(&mut self, vm: &mut Instance, import: u32, args: [u64; 6]) -> Result<u64, Trap> {
+    fn call(&mut self, vm: &mut dyn Vm, import: u32, args: [u64; 6]) -> Result<u64, Trap> {
         let [a, b, c, d, ..] = args.map(|x| x as u32);
         Ok(match self.imports[import as usize] {
             Import::abort => {
@@ -391,7 +401,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> Host for CosmWasmHost<A, S, Q> {
             }
             Import::query_chain => {
                 let q = self.read(vm, a, MAX_QUERY)?;
-                let r = self.backend.querier.query_raw(&q, vm.gas);
+                let r = self.backend.querier.query_raw(&q, vm.gas());
                 let r = self.settle(vm, r)?;
                 match serde_json::to_vec(&r) {
                     Ok(v) => self.give(vm, &v)?,

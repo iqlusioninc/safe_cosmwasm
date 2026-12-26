@@ -11,7 +11,7 @@ pub mod module;
 pub mod translate;
 pub mod validate;
 
-pub use interp::{Host, Instance, NoHost, Trap};
+pub use interp::{Host, Instance, NoHost, Trap, Vm};
 pub use isa::{Inst, Op};
 pub use module::{Limits, Module};
 pub use translate::translate;

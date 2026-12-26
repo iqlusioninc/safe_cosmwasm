@@ -2,6 +2,7 @@
 //! Run `scripts/fetch-testsuite.sh` first.
 
 use rir::*;
+use rir_native::{NativeInstance, NativeModule};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wast::core::{NanPattern, WastArgCore, WastRetCore};
@@ -22,7 +23,7 @@ const FILES: &[&str] = &[
 
 struct Printer;
 impl Host for Printer {
-    fn call(&mut self, _: &mut Instance, _: u32, _: [u64; 6]) -> Result<u64, Trap> {
+    fn call(&mut self, _: &mut dyn Vm, _: u32, _: [u64; 6]) -> Result<u64, Trap> {
         Ok(0)
     }
 }
@@ -39,7 +40,7 @@ fn limits() -> Limits {
     Limits { results: 100, functions: 100_000, jump_entries: 1 << 20, ..Default::default() }
 }
 
-fn build(wasm: &[u8]) -> Result<Instance, String> {
+fn build(wasm: &[u8]) -> Result<Box<dyn Vm>, String> {
     if let Err(e) = wasmparser::Validator::new_with_features(rir::translate::wasm_features()).validate_all(wasm) {
         return Err(format!("validation: {}", e.message()));
     }
@@ -51,9 +52,16 @@ fn build(wasm: &[u8]) -> Result<Instance, String> {
     // Every translated module must survive a round trip and pass the validator.
     let m = Module::decode(&m.encode()).unwrap();
     let p = validate(m, &limits, &CostTable::default()).unwrap_or_else(|e| panic!("translator output invalid: {e}"));
-    // `SPEC_REFERENCE=1` checks the reference interpreter instead of the fast one.
-    let new = if std::env::var_os("SPEC_REFERENCE").is_some() { Instance::new_reference } else { Instance::new };
-    Ok(new(Arc::new(p), u64::MAX))
+    // `SPEC_ENGINE` can choose `reference` or `native` instead of the fast interpreter.
+    let p = Arc::new(p);
+    Ok(match std::env::var("SPEC_ENGINE").as_deref() {
+        Ok("reference") => Box::new(Instance::new_reference(p, u64::MAX)),
+        Ok("native") => {
+            let native = Arc::new(NativeModule::new(p).unwrap_or_else(|e| panic!("native code: {e}")));
+            Box::new(NativeInstance::new(native, u64::MAX).unwrap())
+        }
+        _ => Box::new(Instance::new(p, u64::MAX)),
+    })
 }
 
 fn arg(a: &WastArg) -> Option<u64> {
@@ -96,7 +104,7 @@ fn trap_matches(message: &str, t: Trap) -> bool {
     }
 }
 
-fn execute(vms: &mut BTreeMap<String, Instance>, e: WastExecute) -> Result<Result<Vec<u64>, Trap>, String> {
+fn execute(vms: &mut BTreeMap<String, Box<dyn Vm>>, e: WastExecute) -> Result<Result<Vec<u64>, Trap>, String> {
     match e {
         WastExecute::Invoke(i) => {
             let vm = vms.get_mut(i.module.map_or("", |m| m.name())).ok_or("module was skipped")?;
@@ -116,7 +124,7 @@ fn run_file(name: &str, t: &mut Tally) {
     lexer.allow_confusing_unicode(true);
     let buf = ParseBuffer::new_with_lexer(lexer).unwrap();
     let wast = parser::parse::<wast::Wast>(&buf).unwrap();
-    let mut vms: BTreeMap<String, Instance> = BTreeMap::new();
+    let mut vms: BTreeMap<String, Box<dyn Vm>> = BTreeMap::new();
     let mut registered = false;
     for d in wast.directives {
         let at = format!("{name}.wast:{}", d.span().linecol_in(&text).0 + 1);

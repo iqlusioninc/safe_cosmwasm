@@ -6,7 +6,9 @@ use cosmwasm_vm::testing::*;
 use cosmwasm_vm::{Size, Storage};
 use rir::Limits;
 use rir_cosmwasm::{load, Contract};
+use rir_native::NativeModule;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 type Reference = cosmwasm_vm::Instance<MockApi, MockStorage, MockQuerier>;
 type Rir = Contract<MockApi, MockStorage, MockQuerier>;
@@ -30,6 +32,7 @@ struct Pair {
     rir: Rir,
     /// RIR's own reference interpreter, which must also use the same gas.
     slow: Rir,
+    native: Rir,
 }
 
 /// What both engines agreed on.
@@ -65,8 +68,10 @@ impl Pair {
         );
         let program = load(&code, &Limits::default()).unwrap();
         let rir = Contract::new(program.clone(), mock_backend(&[]), 10_000_000_000);
-        let slow = Contract::new_reference(program, mock_backend(&[]), 10_000_000_000);
-        Pair { name: name.into(), reference, rir, slow }
+        let slow = Contract::new_reference(program.clone(), mock_backend(&[]), 10_000_000_000);
+        let module = Arc::new(NativeModule::new(program).unwrap());
+        let native = Contract::new_native(module, mock_backend(&[]), 10_000_000_000).unwrap();
+        Pair { name: name.into(), reference, rir, slow, native }
     }
 
     #[track_caller]
@@ -97,6 +102,13 @@ impl Pair {
             "{} {entry} {text}: the interpreters differ",
             self.name
         );
+        let native = self.native.call(entry, &args, read_only, MAX);
+        assert_eq!(
+            (native.as_ref().map_err(|e| e.trap), self.native.gas()),
+            (slow.as_ref().map_err(|e| e.trap), self.slow.gas()),
+            "{} {entry} {text}: native code differs",
+            self.name
+        );
         let outcome = match (got, want) {
             (Ok(g), Ok(w)) => {
                 assert_eq!(String::from_utf8_lossy(&g), String::from_utf8_lossy(&w), "{} {entry} {text}", self.name);
@@ -119,6 +131,7 @@ impl Pair {
         let got = records(&mut self.rir.backend().storage);
         assert_eq!(got, want, "{} {entry} {text}: storage differs", self.name);
         assert_eq!(records(&mut self.slow.backend().storage), want);
+        assert_eq!(records(&mut self.native.backend().storage), want);
         outcome
     }
 

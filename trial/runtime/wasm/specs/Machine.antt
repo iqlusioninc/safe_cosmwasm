@@ -3,10 +3,11 @@
 
 -- What an instruction leaves alone in the machine that runs it.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
-from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, ⊤, ◌++◌, ◌∷◌, ◌≡◌
-from native.List use length
-from Rattle.wasm.types use exec-Label, exec-Machine
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, Some, [], cond, false, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from std.Logic use ◌⊎◌
+from native.List use get_elem?, length
+from Rattle.wasm.types use exec-Label, exec-Machine, module-Ins
 
 -- All but the stack, the place in the code, and `near`, which only fuel depends on.
 abbrev pub Same : (before after : exec-Machine) → Type 0
@@ -34,3 +35,36 @@ Branches depth before after result =
 -- An instruction's result without whether the outermost call has returned.
 abbrev pub stopped : Result Bool ℕ → Result ⊤ ℕ
 stopped result = elim result [ Ok _ ↦ Ok tt | Err code ↦ Err code ]
+
+abbrev pub with_stack : exec-Machine → List ℕ → exec-Machine
+with_stack m stack = record {
+  stack = stack; frames = m.frames; labels = m.labels; fi = m.fi; pc = m.pc; locals = m.locals; nlocals = m.nlocals;
+  label_base = m.label_base; near = m.near; waiting = m.waiting;
+}
+
+-- `Branches`, where the label isn't the function's own, the first one from `label_base` on: a branch to that returns.
+abbrev pub Goes : (depth : ℕ) (before after : exec-Machine) (result : Result Bool ℕ) → Type 0
+Goes depth before after result =
+    before.label_base + depth + 1 < length before.labels → Branches depth before after (stopped result) × (result ≢ Ok true)
+
+-- `br`, `br_if` and `br_table`, after the rules of those names. `targets` holds the labels of all the function's
+-- `br_table`s: those of this one from `i.x` on, `i.a` of them, and then its default.
+pub record Chooses (i : module-Ins) (targets : List ℕ) (before after : exec-Machine) (result : Result Bool ℕ) : Type 0 where
+  pub br : i.op ≡ 12 → Goes i.a before after result
+  pub br_if : (s : List ℕ) (c : ℕ) → i.op ≡ 13 → before.stack ≡ s ++ [ c ] → c % 4294967296 ≢ 0
+      → Goes i.a (with_stack before s) after result
+  pub stays : (s : List ℕ) (c : ℕ) → i.op ≡ 13 → before.stack ≡ s ++ [ c ] → c % 4294967296 ≡ 0
+      → (after ≡ with_stack before s) × (result ≡ Ok false)
+  pub br_table : (s : List ℕ) (c depth : ℕ) → i.op ≡ 14 → before.stack ≡ s ++ [ c ]
+      → get_elem? targets (i.x + min (c % 4294967296) i.a) ≡ Some depth → result ≢ Err 11
+      → Goes depth (with_stack before s) after result
+
+abbrev pub is_branch : ℕ → Type 0
+is_branch op = (op ≡ 12) ⊎ (op ≡ 13) ⊎ (op ≡ 14)
+
+-- The machine once it has read an instruction.
+abbrev pub past : exec-Machine → exec-Machine
+past m = record {
+  stack = m.stack; frames = m.frames; labels = m.labels; fi = m.fi; pc = m.pc + 1; locals = m.locals;
+  nlocals = m.nlocals; label_base = m.label_base; near = m.near; waiting = m.waiting;
+}

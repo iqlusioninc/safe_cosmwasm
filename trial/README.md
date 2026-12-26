@@ -104,7 +104,8 @@ agree.
   So do loads and stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `global.get` and `global.set`.
   A step may instead stop where the stack is full or the fuel or gas is gone.
 - A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
-  label, and goes on where the label says.
+  label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. This is
+  for labels of blocks, not for a branch to the function's own label, which returns.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
 `specs/Region.antt` and `specs/Database.antt` state these, and for the instructions `specs/Numerics.antt`,
@@ -121,8 +122,8 @@ the integer definitions, in `proofs/Standard.antt`.
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
-  floats, blocks, calls, tables, `memory.init` and `data.drop`. For branches, that the place which a label holds is the right
-  one, and that `br`, `br_if` and `br_table` choose the right label.
+  floats, blocks, calls, tables, `memory.init` and `data.drop`. For branches, that the place
+  which a label holds is the right one.
 
 **Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

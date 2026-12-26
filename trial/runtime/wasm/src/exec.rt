@@ -20,7 +20,7 @@ ghost { from Rattle.wasm.specs.Database use Reads };
 ghost { from std.List use map };
 ghost { from Rattle.wasm.specs.Gas use AllPriced, bare, due };
 ghost { from Rattle.wasm.specs.Numerics use Gives, Leaves, Plain, is_plain as known_plain, bool, binop, binop_i32, binop_i64, extend_s as sign_extend, iclz_, ictz_, ipopcnt_, irotl_, irotr_, on_i32, on_i64, on_top, takes_one, unop, wrap__ };
-ghost { from Rattle.wasm.specs.Machine use Branches, Same, stopped };
+ghost { from Rattle.wasm.specs.Machine use Branches, Chooses, Goes, Same, is_branch, past, stopped };
 ghost { from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian };
 ghost { from Rattle.wasm.specs.Access use Globals, Loads, Or_stops, Stores, Wholes, is_global, is_whole, loaded, size, slice, with_mem };
 ghost { from Rattle.wasm.specs.Region use Fills };
@@ -1143,6 +1143,7 @@ fn leave(m: &mut Machine, inst: &mut Instance, fuel: &mut u64) -> Result<bool, u
 /// A branch, which returns if it goes out of the function's own block.
 #[total]
 fn go_out(m: &mut Machine, inst: &mut Instance, depth: usize, fuel: &mut u64) -> Result<bool, u8>
+    ensures goes { Goes depth m.old m.new result }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures code { inst.new.module ≡ inst.old.module }
     ensures table { inst.new.table ≡ inst.old.table }
@@ -1239,6 +1240,10 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64, 
     ensures global {
         (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
         → result ≢ Err 17 → is_global ins.op → Same m.old m.new × (inst.new.memory ≡ inst.old.memory) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc + 1) × (result ≢ Ok true) }
+    ensures chooses {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → is_branch ins.op → Chooses ins f.targets (past m.old) m.new result
+    }
     ensures calls {
         (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
         → get_elem? f.code m.old.pc ≡ Some ins
@@ -1269,6 +1274,43 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64, 
     act(m, inst, h, ins, fuel, gas)
 }
 
+/// `br`, `br_if` and `br_table`.
+#[total]
+fn choose(m: &mut Machine, inst: &mut Instance, ins: Ins, fuel: &mut u64) -> Result<bool, u8>
+    ensures chooses {
+        (f : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → Chooses ins f.targets m.old m.new result
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+{
+    if ins.op == 0x0c {
+        return go_out(m, inst, ins.a as usize, fuel);
+    }
+    let c = lo(pop(&mut m.stack)?);
+    if ins.op == 0x0d {
+        if c != 0 {
+            return go_out(m, inst, ins.a as usize, fuel);
+        }
+        return Ok(false);
+    }
+    let pick = if c < ins.a { c as usize } else { ins.a as usize };
+    if m.fi >= inst.module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let targets = &inst.module.funcs[m.fi].targets;
+    if ins.x > usize::MAX - pick {
+        return Err(INVALID_CODE);
+    }
+    let at = ins.x + pick;
+    if at >= targets.len() {
+        return Err(INVALID_CODE);
+    }
+    let depth = targets[at] as usize;
+    m.near.place(TARGET, ((m.fi as u64) << 24) ^ (at as u64 >> 10), FAR, fuel)?;
+    go_out(m, inst, depth, fuel)
+}
+
 /// Runs an instruction that is paid for.
 #[total]
 #[inline(always)]
@@ -1284,6 +1326,9 @@ fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &
     ensures whole { is_whole ins.op → Same m.old m.new × (inst.new.globals ≡ inst.old.globals) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
     ensures globals { is_global ins.op → Globals ins inst.old.globals inst.new.globals m.old.stack m.new.stack (stopped result) }
     ensures global { is_global ins.op → Same m.old m.new × (inst.new.memory ≡ inst.old.memory) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures chooses {
+        (f : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → is_branch ins.op → Chooses ins f.targets m.old m.new result
+    }
     ensures own { ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a → gas.new ≡ gas.old }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures gas { gas.new.left ≤ gas.old.left }
@@ -1390,32 +1435,8 @@ fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &
                 }
                 m.labels.pop();
             }
-            0x0c => {
-                return go_out(m, inst, ins.a as usize, fuel);
-            }
-            0x0d => {
-                let c = lo(pop(&mut m.stack)?);
-                if c != 0 {
-                    return go_out(m, inst, ins.a as usize, fuel);
-                }
-            }
-            0x0e => {
-                let i = lo(pop(&mut m.stack)?);
-                let pick = if i < ins.a { i as usize } else { ins.a as usize };
-                if m.fi >= inst.module.funcs.len() {
-                    return Err(INVALID_CODE);
-                }
-                let targets = &inst.module.funcs[m.fi].targets;
-                if ins.x > usize::MAX - pick {
-                    return Err(INVALID_CODE);
-                }
-                let at = ins.x + pick;
-                if at >= targets.len() {
-                    return Err(INVALID_CODE);
-                }
-                let depth = targets[at] as usize;
-                m.near.place(TARGET, ((m.fi as u64) << 24) ^ (at as u64 >> 10), FAR, fuel)?;
-                return go_out(m, inst, depth, fuel);
+            0x0c..=0x0e => {
+                return choose(m, inst, ins, fuel);
             }
             0x0f => {
                 return leave(m, inst, fuel);

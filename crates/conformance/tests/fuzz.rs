@@ -3,6 +3,7 @@
 //! `FUZZ_MODULES=100000 FUZZ_SEED=7 cargo test --release -p conformance --test fuzz`
 
 use rir::*;
+use rir_native::{NativeInstance, NativeModule};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wasmtime as wt;
@@ -114,6 +115,8 @@ fn compare(engine: &wt::Engine, wasm: &[u8], rng: &mut Rng, tally: &mut BTreeMap
     let prog = Arc::new(validate(m, &limits, &CostTable::default()).map_err(|e| format!("translator output invalid: {e}"))?);
     let mut vm = Instance::new(prog.clone(), u64::MAX);
     let mut slow = Instance::new_reference(prog.clone(), u64::MAX);
+    let native = Arc::new(NativeModule::new(prog.clone()).map_err(|e| format!("native code: {e}"))?);
+    let mut native = NativeInstance::new(native, u64::MAX).map_err(|e| e.to_string())?;
     let wm = wt::Module::new(engine, wasm).map_err(|e| e.to_string())?;
     let mut store = wt::Store::new(engine, wt::StoreLimitsBuilder::new().memory_size(512 << 16).build());
     store.limiter(|l| l);
@@ -139,6 +142,12 @@ fn compare(engine: &wt::Engine, wasm: &[u8], rng: &mut Rng, tally: &mut BTreeMap
             let reference = slow.call(&mut NoHost, func, &args);
             if (&got, vm.gas, vm.globals()) != (&reference, slow.gas, slow.globals()) || vm.memory() != slow.memory() {
                 return Err(format!("{name}{args:x?}: interpreters differ: {got:x?}, reference {reference:x?}"));
+            }
+            let r = native.call(&mut NoHost, func, &args);
+            if (&r, native.gas(), native.globals()) != (&reference, slow.gas, slow.globals())
+                || native.memory() != slow.memory()
+            {
+                return Err(format!("{name}{args:x?}: native code differs: {r:x?}, reference {reference:x?}"));
             }
             if matches!(got, Err(Trap::CallDepth | Trap::SlotStack)) {
                 // Recursion limits differ by design, and state differs from here on.

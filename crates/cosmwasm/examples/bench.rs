@@ -2,6 +2,8 @@
 use cosmwasm_vm::testing::*;
 use cosmwasm_vm::{call_execute_raw, Size};
 use rir::Limits;
+use rir_native::NativeModule;
+use std::sync::Arc;
 use rir_cosmwasm::{load, Contract};
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -28,7 +30,7 @@ fn main() {
     let nothing = json!({});
     let argon = json!({"argon2": {"mem_cost": 256, "time_cost": 4}});
     let noop = json!({"noop": {}});
-    println!("{:<26}{:>14}{:>16}{:>8}{:>14}{:>14}", "median per call", "rir interp us", "singlepass us", "ratio", "rir gas", "gas per ns");
+    println!("{:<26}{:>14}{:>14}{:>16}{:>10}{:>14}{:>14}", "median per call", "rir interp us", "rir native us", "singlepass us", "nat/sp", "rir gas", "gas per ns");
     for (label, file, init, msg, n) in [
         ("cyberpunk noop", "cyberpunk", &nothing, &noop, 2000),
         ("cw20 transfer", "cw20_base", &token, &transfer, 2000),
@@ -41,7 +43,22 @@ fn main() {
     wasmi_baseline("cyberpunk noop", &noop, 2000);
     wasmi_baseline("argon2 256 KiB x4", &argon, 15);
     println!();
-    println!("{:<26}{:>14}{:>16}", "store a contract", "rir ms", "singlepass ms");
+    println!("{:<26}{:>14}{:>14}", "new instance, small call", "rir interp us", "rir native us");
+    for file in ["cyberpunk", "cw20_base"] {
+        let program = load(&read(file), &Limits::default()).unwrap();
+        let module = Arc::new(NativeModule::new(program.clone()).unwrap());
+        let (env, info) = (serde_json::to_vec(&mock_env()).unwrap(), serde_json::to_vec(&mock_info("x", &[])).unwrap());
+        // An unknown message, which the contract parses and rejects.
+        let once = |mut c: Contract<_, _, _>| drop(c.call("execute", &[&env, &info, b"{\"x\":{}}"], false, 1 << 20).unwrap());
+        let interp = median(500, || once(Contract::new(program.clone(), mock_backend(&[]), u64::MAX)));
+        let native = median(500, || once(Contract::new_native(module.clone(), mock_backend(&[]), u64::MAX).unwrap()));
+        println!("{file:<26}{interp:>14.1}{native:>14.1}");
+    }
+    println!();
+    println!(
+        "{:<26}{:>14}{:>14}{:>14}{:>16}{:>12}{:>12}",
+        "store a contract", "to rir ms", "compile ms", "check ms", "singlepass ms", "wasm KiB", "native KiB"
+    );
     for file in ["cw20_base", "cyberpunk", "ibc_reflect"] {
         let wasm = read(file);
         let rir = median(15, || drop(load(&wasm, &Limits::default()).unwrap()));
@@ -50,7 +67,14 @@ fn main() {
             let engine = cosmwasm_vm::internals::make_compiling_engine(Some(Size::mebi(32)), None);
             drop(cosmwasm_vm::internals::compile(&engine, &wasm).unwrap())
         });
-        println!("{file:<26}{:>14.1}{:>16.1}", rir / 1e3, sp / 1e3);
+        let program = load(&wasm, &Limits::default()).unwrap();
+        let compile = median(15, || drop(rir_native::compile(&program).unwrap()));
+        let code = rir_native::compile(&program).unwrap();
+        let check = median(15, || drop(rir_check::check(&program, &code).unwrap()));
+        println!(
+            "{file:<26}{:>14.1}{:>14.1}{:>14.1}{:>16.1}{:>12}{:>12}",
+            rir / 1e3, compile / 1e3, check / 1e3, sp / 1e3, wasm.len() / 1024, code.len() / 1024
+        );
     }
 }
 
@@ -78,7 +102,8 @@ fn run(label: &str, file: &str, sender: &str, init: &Value, msg: &Value, n: usiz
     let info = serde_json::to_vec(&mock_info(sender, &[])).unwrap();
     let (init, msg) = (serde_json::to_vec(init).unwrap(), serde_json::to_vec(msg).unwrap());
 
-    let mut c = Contract::new(load(&wasm, &Limits::default()).unwrap(), mock_backend(&[]), u64::MAX);
+    let program = load(&wasm, &Limits::default()).unwrap();
+    let mut c = Contract::new(program.clone(), mock_backend(&[]), u64::MAX);
     c.call("instantiate", &[&env, &info, &init], false, 1 << 20).unwrap();
     let before = c.gas();
     let first = c.call("execute", &[&env, &info, &msg], false, 1 << 20).unwrap();
@@ -90,7 +115,11 @@ fn run(label: &str, file: &str, sender: &str, init: &Value, msg: &Value, n: usiz
     let mut r = mock_instance_with_options(&wasm, o);
     cosmwasm_vm::call_instantiate_raw(&mut r, &env, &info, &init).unwrap();
     let sp = median(n, || drop(call_execute_raw(&mut r, &env, &info, &msg).unwrap()));
-    println!("{label:<26}{rir:>14.1}{sp:>16.1}{:>8.1}{gas:>14}{:>14.2}", rir / sp, gas as f64 / rir / 1e3);
+    let module = Arc::new(NativeModule::new(program).unwrap());
+    let mut c = Contract::new_native(module, mock_backend(&[]), u64::MAX).unwrap();
+    c.call("instantiate", &[&env, &info, &init], false, 1 << 20).unwrap();
+    let native = median(n, || drop(c.call("execute", &[&env, &info, &msg], false, 1 << 20).unwrap()));
+    println!("{label:<26}{rir:>14.1}{native:>14.1}{sp:>16.1}{:>10.2}{gas:>14}{:>14.2}", native / sp, gas as f64 / native / 1e3);
 }
 
 /// Interpreting the Wasm directly, with wasmi and fuel metering.

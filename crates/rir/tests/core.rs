@@ -248,7 +248,7 @@ fn memory_growth_stops_at_the_limit() {
 fn host_reentry_preserves_the_caller() {
     struct Reenter(u32);
     impl Host for Reenter {
-        fn call(&mut self, vm: &mut Instance, _: u32, args: [u64; 6]) -> Result<u64, Trap> {
+        fn call(&mut self, vm: &mut dyn Vm, _: u32, args: [u64; 6]) -> Result<u64, Trap> {
             if args[0] == 0 {
                 return Ok(0);
             }

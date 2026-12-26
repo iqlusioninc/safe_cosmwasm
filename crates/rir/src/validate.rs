@@ -62,18 +62,20 @@ impl CostTable {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Block {
+pub struct Block {
+    /// Position of the first instruction.
     pub start: u32,
     pub cost: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FuncInfo {
+pub struct FuncInfo {
     pub ty: u32,
     pub params: u32,
     pub results: u32,
     pub slots: u32,
     pub outs: u32,
+    /// Index of the first block. The blocks of a function are consecutive.
     pub entry: u32,
 }
 
@@ -112,6 +114,39 @@ impl Program {
 
     pub fn module(&self) -> &Module {
         &self.module
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub fn costs(&self) -> &CostTable {
+        &self.costs
+    }
+
+    pub fn funcs(&self) -> &[FuncInfo] {
+        &self.funcs
+    }
+
+    /// Range of block indexes of a function.
+    pub fn func_blocks(&self, func: usize) -> std::ops::Range<usize> {
+        let end = self.funcs.get(func + 1).map_or(self.blocks.len(), |f| f.entry as usize);
+        self.funcs[func].entry as usize..end
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    /// Instructions of a block. Branch targets are block indexes in the whole program.
+    pub fn block_code(&self, block: usize) -> &[Inst] {
+        let end = self.blocks.get(block + 1).map_or(self.code.len(), |b| b.start as usize);
+        &self.code[self.blocks[block].start as usize..end]
+    }
+
+    /// Jump tables, with targets as block indexes in the whole program.
+    pub fn jump_tables(&self) -> &[Vec<u32>] {
+        &self.jump_tables
     }
 }
 

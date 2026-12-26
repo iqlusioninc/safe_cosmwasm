@@ -5,5 +5,6 @@ cd "$(dirname "$0")/.."
 scripts/fetch-testsuite.sh
 scripts/fetch-contracts.sh
 cargo test --release -p conformance -p rir-cosmwasm "$@" -- --nocapture
-# The spec suite again, on the reference interpreter.
-SPEC_REFERENCE=1 cargo test --release -p conformance --test spec -- --nocapture
+# The spec suite again, on the other engines.
+SPEC_ENGINE=reference cargo test --release -p conformance --test spec -- --nocapture
+SPEC_ENGINE=native cargo test --release -p conformance --test spec -- --nocapture

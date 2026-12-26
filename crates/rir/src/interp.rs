@@ -37,18 +37,65 @@ impl std::fmt::Display for Trap {
 
 impl std::error::Error for Trap {}
 
-/// Host functions. A host may call back into the guest with [`Instance::call`].
+/// A running contract, as its host sees it. The interpreters and native code all implement this.
+pub trait Vm {
+    fn program(&self) -> &Arc<Program>;
+    fn memory(&self) -> &[u8];
+    fn memory_mut(&mut self) -> &mut [u8];
+    fn globals(&self) -> &[u64];
+    fn gas(&self) -> u64;
+    fn set_gas(&mut self, gas: u64);
+    /// Calls a function by index. Used by the embedder, and by hosts for re-entry.
+    ///
+    /// # Panics
+    /// If the function does not exist or the argument count is wrong.
+    fn call(&mut self, host: &mut dyn Host, func: u32, args: &[u64]) -> Result<Vec<u64>, Trap>;
+
+    /// Deducts gas, or takes all that is left and traps.
+    fn charge(&mut self, amount: u64) -> Result<(), Trap> {
+        let mut gas = self.gas();
+        let r = charge(&mut gas, amount);
+        self.set_gas(gas);
+        r
+    }
+}
+
+impl Vm for Instance {
+    fn program(&self) -> &Arc<Program> {
+        self.program()
+    }
+    fn memory(&self) -> &[u8] {
+        self.memory()
+    }
+    fn memory_mut(&mut self) -> &mut [u8] {
+        self.memory_mut()
+    }
+    fn globals(&self) -> &[u64] {
+        self.globals()
+    }
+    fn gas(&self) -> u64 {
+        self.gas
+    }
+    fn set_gas(&mut self, gas: u64) {
+        self.gas = gas;
+    }
+    fn call(&mut self, host: &mut dyn Host, func: u32, args: &[u64]) -> Result<Vec<u64>, Trap> {
+        self.call(host, func, args)
+    }
+}
+
+/// Host functions. A host may call back into the guest with [`Vm::call`].
 pub trait Host {
     /// `args` holds the declared parameters, then zeros.
     /// Returns the value for r0. Ignored if the import declares no result.
-    fn call(&mut self, vm: &mut Instance, import: u32, args: [u64; 6]) -> Result<u64, Trap>;
+    fn call(&mut self, vm: &mut dyn Vm, import: u32, args: [u64; 6]) -> Result<u64, Trap>;
 }
 
 /// A host for modules without imports.
 pub struct NoHost;
 
 impl Host for NoHost {
-    fn call(&mut self, _: &mut Instance, _: u32, _: [u64; 6]) -> Result<u64, Trap> {
+    fn call(&mut self, _: &mut dyn Vm, _: u32, _: [u64; 6]) -> Result<u64, Trap> {
         Err(Trap::HostFailed)
     }
 }

@@ -1,0 +1,55 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The labels of the machine that runs. Each function that has been called has one label for its own body, and then
+-- one for each block that is open where it stands in its code. A label goes just past the block's `end`, or, for a
+-- loop, to the loop's first instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleGenerated.Prelude use List, Some, [], false, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
+from Rattle.wasm.specs.Blocks use EndOf, open_at, opener
+from Rattle.wasm.types use exec-Frame, exec-Label, exec-Machine, module-Func, module-Ins
+
+-- l is the label of the block whose first instruction is at o.
+pub record Stands (code : List module-Ins) (o : ℕ) (l : exec-Label) : Type 0 where
+  pub begins : (j : module-Ins) × (get_elem? code o ≡ Some j) × (opener j.op ≡ true)
+      × (((j.op ≡ 3) × (l.again ≡ true) × (l.cont ≡ o + 1))
+         ⊎ ((j.op ≢ 3) × (l.again ≡ false)
+            × ((e : ℕ) × (i : module-Ins) × (get_elem? code e ≡ Some i) × (i.op ≡ 11) × EndOf code e i o × (l.cont ≡ e + 1))))
+
+-- One label for each open block. The labels have the innermost last, and the blocks have it first.
+abbrev pub Labelled : (code : List module-Ins) (labels : List exec-Label) (blocks : List ℕ) → Type 0
+Labelled code labels [] = labels ≡ []
+Labelled code labels (o ∷ rest) =
+    (outside : List exec-Label) × (l : exec-Label) × (labels ≡ outside ++ [ l ]) × Stands code o l × Labelled code outside rest
+
+-- A function that is about to run its instruction at pc, with its labels.
+abbrev pub Good : (funcs : List module-Func) (fi pc : ℕ) (own : List exec-Label) → Type 0
+Good funcs fi pc own =
+    (f : module-Func) × (get_elem? funcs fi ≡ Some f)
+    × (body : exec-Label) × (inner : List exec-Label) × (own ≡ body ∷ inner)
+    × (body.again ≡ false) × (body.cont + 1 ≡ length f.code) × Labelled f.code inner (open_at f.code pc)
+
+-- The callers that wait, n of them, and their labels. The first frame is the one that `invoke` starts from.
+abbrev pub Saved : (n : ℕ) (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) → Type 0
+Saved zero funcs frames labels = (first : exec-Frame) × (frames ≡ [ first ]) × (labels ≡ [])
+Saved (suc n) funcs frames labels =
+    (before : List exec-Frame) × (last : exec-Frame) × (below own : List exec-Label)
+    × (frames ≡ before ++ [ last ]) × (labels ≡ below ++ own) × (last.labels ≡ length below)
+    × Good funcs last.fi last.pc own × Saved n funcs before below
+
+abbrev pub RunsOn : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi pc : ℕ) → Type 0
+RunsOn funcs frames labels base fi pc =
+    (n : ℕ) × (below own : List exec-Label) × (labels ≡ below ++ own) × (base ≡ length below)
+    × Saved n funcs frames below × Good funcs fi pc own
+
+abbrev pub Runs : List module-Func → exec-Machine → Type 0
+Runs funcs m = RunsOn funcs m.frames m.labels m.label_base m.fi m.pc
+
+-- The instruction before m's place is i, and the machine was right to run it.
+abbrev pub Ran : List module-Func → exec-Machine → module-Ins → Type 0
+Ran funcs m i =
+    (p : ℕ) × (f : module-Func) × (m.pc ≡ p + 1) × (get_elem? funcs m.fi ≡ Some f) × (get_elem? f.code p ≡ Some i)
+    × RunsOn funcs m.frames m.labels m.label_base m.fi p

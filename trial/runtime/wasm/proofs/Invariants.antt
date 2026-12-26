@@ -7,6 +7,8 @@ from RattleGenerated.Prelude use ThisTarget, true, ⊤
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌≤◌, ◌<◌, ◌+◌, ◌-◌, ◌*◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.wasm.specs.Blocks use AllWhole, Building
+from Rattle.wasm.specs.Frames use Runs
 from Rattle.wasm.specs.Filter use Moved, ReadAll
 from Rattle.std.specs.System.Io use bytes_in, bytes_out
 use Rattle.wasm.crate.given {𝓁} as given
@@ -62,18 +64,19 @@ module-data_section = record {
 }
 
 abbrev pub module-decode : given.module-decode-given
-module-decode = record { loop-pos = λ _. ⊤; loop-pos-measure = λ now. length now.b - now.pos }
+module-decode = record { loop-pos = λ now. AllWhole now.funcs; loop-pos-measure = λ now. length now.b - now.pos }
 
 abbrev pub compile-function : given.compile-function-given
 compile-function = record {
   loop-s = λ now. now.locals ≤ 50000;
-  loop-pos = λ _. ⊤;
+  loop-pos = λ now. Building now.b.code now.b.open now.b.ended;
   loop-pos-measure = λ now. length now.s - now.pos;
 }
 
 abbrev pub compile-instruction : given.compile-instruction-given
 compile-instruction = record {
-  loop-s = λ now. now.args.pos.old ≤ now.pos.old;
+  loop-s = λ now. (now.args.pos.old ≤ now.pos.old) × (now.b.old.code ≡ now.args.b.old.code) × (now.b.old.open ≡ now.args.b.old.open)
+      × (now.b.old.ended ≡ now.args.b.old.ended);
   loop-i = λ now. now.i ≤ length now.raw.now;
   loop-i-measure = λ now. now.i;
 }
@@ -119,7 +122,8 @@ gas-price = record {
 
 abbrev pub gas-price_all : given.gas-price_all-given
 gas-price_all = record {
-  loop-k = λ now. (now.k ≤ length now.funcs.old) × AllPricedTo now.k now.funcs.old;
+  loop-k = λ now. (now.k ≤ length now.funcs.old) × AllPricedTo now.k now.funcs.old
+      × (AllWhole now.args.funcs.old → AllWhole now.funcs.old);
   loop-k-measure = λ now. length now.funcs - now.k;
 }
 
@@ -131,7 +135,8 @@ exec-invoke = record {
       × (now.inst.old.table ≡ now.args.inst.old.table) × (now.h.old.input ≡ now.args.h.old.input)
       × (now.h.old.read_only ≡ now.args.h.old.read_only)
       × (now.args.h.old.read_only ≡ true → now.h.old.store ≡ now.args.h.old.store)
-      × (now.h.old.prices ≡ now.args.h.old.prices) × (now.gas.old.left ≤ now.args.gas.old.left);
+      × (now.h.old.prices ≡ now.args.h.old.prices) × (now.gas.old.left ≤ now.args.gas.old.left)
+      × Runs now.args.inst.old.module.funcs now.m;
   loop-left-measure = λ now. now.left;
 }
 
@@ -192,7 +197,16 @@ abbrev pub job-invoke : given.job-invoke-given
 job-invoke = record { loop-job = λ _. ⊤; loop-i = λ _. ⊤; loop-i-measure = λ now. length now.results - now.i }
 
 abbrev pub job-run : given.job-run-given
-job-run = record { loop-job = λ now. AllPriced now.inst.module.funcs }
+job-run = record { loop-job = λ now. AllPriced now.inst.module.funcs × AllWhole now.inst.module.funcs }
 
 abbrev pub job-enter : given.job-enter-given
 job-enter = record { loop-i = λ now. now.inst.old.module ≡ now.args.inst.old.module }
+
+abbrev pub module-exact_code : given.module-exact_code-given
+module-exact_code = record {
+  loop-i = λ now. (now.copy ≡ take now.i now.items.now) × (now.i ≤ length now.items.now);
+  loop-i-measure = λ now. length now.items - now.i;
+}
+
+abbrev pub module-code_section : given.module-code_section-given
+module-code_section = record { loop-k = λ now. AllWhole now.funcs }

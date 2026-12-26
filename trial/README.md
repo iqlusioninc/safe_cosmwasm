@@ -106,6 +106,11 @@ agree.
 - A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
   label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. This is
   for labels of blocks, not for a branch to the function's own label, which returns.
+- In every module that `decode` accepts, each `block`, `if` and `else` has the place of its own `end`, each `loop` that of
+  its start, and each `if` that of its `else`. Which blocks are open at an instruction is defined by the opcodes before it alone.
+- While a contract runs, each call that is under way has one label for its body and one for each block that is open where
+  it stands. Each of those goes just past that block's `end`, or for a loop to its first instruction. So a branch lands
+  where the standard says. `specs/Blocks.antt` and `specs/Frames.antt` state these two.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
 `specs/Region.antt` and `specs/Database.antt` state these, and for the instructions `specs/Numerics.antt`,
@@ -122,8 +127,9 @@ the integer definitions, in `proofs/Standard.antt`.
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
-  floats, blocks, calls, tables, `memory.init` and `data.drop`. For branches, that the place
-  which a label holds is the right one.
+  floats, tables, `memory.init` and `data.drop`, and of blocks and calls all but where their labels go: which arm an
+  `if` takes, which function a call enters with which arguments, and what a block, a call or a return leaves on the
+  stack.
 
 **Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

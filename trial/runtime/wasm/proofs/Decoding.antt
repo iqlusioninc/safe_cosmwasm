@@ -1,0 +1,339 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `compile.rt` on blocks.
+from RattleGenerated.Prelude use ThisTarget
+mod Decoding {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, List, None, Some, [], cond, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or, length, length-append, length-set, set, take, take_left, take_of_length-le
+from std.List use map
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, take_next
+from Rattle.wasm.crate.proofs.Open {𝓁} use below_top, blocks_same
+from Rattle.wasm.crate.proofs.Building {𝓁} use Told, adds, at_front, closes, else_stays, finishes, same_or_not, starts, stays_at, turns
+from Rattle.wasm.specs.Blocks use AllWhole, Building, Closed, Whole, ElseAt, Within, op_of, open_at, opener, outward
+from Rattle.wasm.types use module-Func, module-Ins
+
+-- ---- Changing one instruction, but not its opcode
+
+ops_set : (code : List module-Ins) (o : ℕ) (j j' : module-Ins) → get_elem? code o ≡ Some j → j'.op ≡ j.op
+    → (k : ℕ) → get_or (map op_of (set code o j')) k 1 ≡ get_or (map op_of code) k 1
+ops_set [] o j j' is same k = refl
+ops_set (x ∷ rest) zero j j' is same zero = grind_qf (is, same)
+ops_set (x ∷ rest) zero j j' is same (suc k) = refl
+ops_set (x ∷ rest) (suc o) j j' is same zero = refl
+ops_set (x ∷ rest) (suc o) j j' is same (suc k) = ops_set rest o j j' is same k
+
+open_set : (code : List module-Ins) (o : ℕ) (j j' : module-Ins) → get_elem? code o ≡ Some j → j'.op ≡ j.op
+    → (p : ℕ) → open_at (set code o j') p ≡ open_at code p
+open_set code o j j' is same p =
+    blocks_same (map op_of (set code o j')) (map op_of code) p (λ k _. ops_set code o j j' is same k)
+
+there_is : (code : List module-Ins) (p : ℕ) → p < length code → (k : module-Ins) × (get_elem? code p ≡ Some k)
+there_is [] p low = absurd omega
+there_is (x ∷ rest) zero low = (x, refl)
+there_is (x ∷ rest) (suc p) low = there_is rest p (omega (low))
+
+told_one : (E : List module-Ins) (o : ℕ) (j j' : module-Ins) → get_elem? E o ≡ Some j → j'.op ≡ j.op → j'.a ≡ j.a
+    → Told E (set E o j') o
+told_one E o j j' is op a = record {
+  on = λ p k there. elim (same_or_not p o) [
+    | inl here ↦
+        let same : k ≡ j = grind_qf (ap (get_elem? E) here, there, is) in
+        (j', ap (get_elem? (set E o j')) here ∙ at_set_same E o j' (at_bound E o is), op ∙ ap op_of (sym same),
+          a ∙ ap (λ k. k.a) (sym same), λ differs. absurd (differs here), λ differs _. absurd (differs here))
+    | inr differs ↦ (k, at_set_other E o p j' differs ∙ there, refl, refl, λ _. refl, λ _ _. refl)
+  ];
+  back = λ p k' there.
+      there_is E p (subst (λ n. p < n) (length-set E o j') (at_bound (set E o j') p there));
+  ops = open_set E o j j' is op;
+  long = length-set E o j';
+}
+
+-- And then the `else` of the block at o as well.
+told_two : (E F : List module-Ins) (o h : ℕ) (k k1 k' : module-Ins) (rest : List ℕ) → Told E F o → h ≢ o
+    → get_elem? E h ≡ Some k → k.op ≡ 5 → open_at E h ≡ o ∷ rest → get_elem? F h ≡ Some k1
+    → k'.op ≡ k1.op → k'.a ≡ k1.a → k'.v ≡ k1.v
+    → Told E (set F h k') o
+told_two E F o h k k1 k' rest told apart was is_else within is op a v = record {
+  on = λ p q there.
+    let one = told.on p q there in
+    elim (same_or_not p h) [
+      | inl here ↦
+          let same : one.0 ≡ k1 = grind_qf (ap (get_elem? F) here, one.1, is) in
+          let first : q ≡ k = grind_qf (ap (get_elem? E) here, there, was) in
+          (k', ap (get_elem? (set F h k')) here ∙ at_set_same F h k' (at_bound F h is),
+            op ∙ ap op_of (sym same) ∙ one.2, a ∙ ap (λ k. k.a) (sym same) ∙ one.3,
+            λ differs. v ∙ ap (λ k. k.v) (sym same) ∙ one.4 differs,
+            λ _ other. absurd (other (ap op_of first ∙ is_else) (rest, ap (open_at E) here ∙ within)))
+      | inr differs ↦ (one.0, at_set_other F h p k' differs ∙ one.1, one.2, one.3, one.4, one.5)
+    ];
+  back = λ p q there.
+      let low : p < length F = subst (λ n. p < n) (length-set F h k') (at_bound (set F h k') p there) in
+      told.back p (there_is F p low).0 (there_is F p low).1;
+  ops = λ p. open_set F h k1 k' is op p ∙ told.ops p;
+  long = length-set F h k' ∙ told.long;
+}
+
+-- ---- The innermost block, which `open` has last
+
+last_of : (l : List ℕ) (x : ℕ) → get_elem? (l ++ [ x ]) (length l) ≡ Some x
+last_of [] x = refl
+last_of (y ∷ rest) x = last_of rest x
+
+pub popped : (l blocks : List ℕ) (o : ℕ) → blocks ≡ outward l → get_elem? blocks (length blocks - 1) ≡ Some o
+    → (rest : List ℕ) × (l ≡ o ∷ rest) × (take (length blocks - 1) blocks ≡ outward rest)
+popped [] blocks o same is = absurd (grind_qf (is, same))
+popped (x ∷ rest) blocks o same is =
+    let all = outward rest ++ [ x ] in
+    let place : length all - 1 ≡ length (outward rest) = ap (λ n. n - 1) (length-append (outward rest) [ x ]) ∙ omega in
+    let found : Some o ≡ Some x =
+        sym is ∙ ap (λ b. get_elem? b (length b - 1)) same ∙ ap (get_elem? all) place ∙ last_of (outward rest) x in
+    let top : x ≡ o = grind_qf (found) in
+    (rest, ap (λ o. o ∷ rest) top, ap (λ b. take (length b - 1) b) same ∙ ap (λ n. take n all) place ∙ take_left (outward rest) [ x ])
+
+-- The block that `open` has last, and its first instruction.
+innermost : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) (o : ℕ) (j : module-Ins)
+    → Building code blocks false → get_elem? blocks (length blocks - 1) ≡ Some o → get_elem? (code ++ [ i ]) o ≡ Some j
+    → (rest : List ℕ) × (open_at code (length code) ≡ o ∷ rest) × (take (length blocks - 1) blocks ≡ outward rest)
+        × (get_elem? code o ≡ Some j)
+innermost code blocks i o j it last there =
+    let top = popped (open_at code (length code)) blocks o it.open_now last in
+    let low = (below_top (map op_of code) (length code) o top.0 top.1).0 in
+    (top.0, top.1, top.2, sym (at_front code i o low) ∙ there)
+
+end_plain : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) (o : ℕ) (j j' : module-Ins)
+    → Building code blocks false → i.op ≡ 11 → i.a ≡ 0 → get_elem? blocks (length blocks - 1) ≡ Some o
+    → get_elem? (code ++ [ i ]) o ≡ Some j → j'.op ≡ j.op → j'.a ≡ j.a
+    → (j.op ≢ 3 → j'.x ≡ length code) → (j.op ≡ 3 → j'.x ≡ j.x)
+    → (j.op ≡ 4 → (j.v ≡ 0) × (j'.v ≡ length code + 1)) → (j.op ≢ 4 → j'.v ≡ j.v)
+    → Building (set (code ++ [ i ]) o j') (take (length blocks - 1) blocks) false
+end_plain code blocks i o j j' it is_end inner last there op a to_end loop arm no_arm =
+    let E = code ++ [ i ] in
+    let top = innermost code blocks i o j it last there in
+    let new : get_elem? (set E o j') o ≡ Some j' = at_set_same E o j' (at_bound E o there) in
+    subst (λ b. Building (set E o j') b false) (sym top.2)
+        (closes code blocks i o top.0 (set E o j') j j' it is_end inner top.1 top.3 new (told_one E o j j' there op a)
+            (record {
+              to_end = λ not_loop. to_end (λ is. not_loop (op ∙ is));
+              false_arm = λ is_if. inl (arm (sym op ∙ is_if)).1;
+            })
+            loop
+            (λ some. elim (same_or_not j.op 4) [
+              | inl is ↦ absurd (some (arm is).0)
+              | inr not ↦ no_arm not
+            ]))
+
+end_else : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) (o h : ℕ) (j j' k1 k' : module-Ins)
+    → Building code blocks false → i.op ≡ 11 → i.a ≡ 0 → get_elem? blocks (length blocks - 1) ≡ Some o
+    → get_elem? (code ++ [ i ]) o ≡ Some j → j.op ≡ 4 → j.v ≢ 0 → h ≡ j.v - 1
+    → j'.op ≡ j.op → j'.a ≡ j.a → j'.v ≡ j.v → j'.x ≡ length code
+    → get_elem? (set (code ++ [ i ]) o j') h ≡ Some k1 → k'.op ≡ k1.op → k'.a ≡ k1.a → k'.v ≡ k1.v → k'.x ≡ length code
+    → Building (set (set (code ++ [ i ]) o j') h k') (take (length blocks - 1) blocks) false
+end_else code blocks i o h j j' k1 k' it is_end inner last there is_if some place op a v x there_h op_h a_h v_h x_h =
+    let E = code ++ [ i ] in
+    let F = set E o j' in
+    let G = set F h k' in
+    let top = innermost code blocks i o j it last there in
+    let one = told_one E o j j' there op a in
+    let wait = it.waiting o (subst (Within o) (sym top.1) (inl refl)) in
+    let same : wait.0 ≡ j = grind_qf (wait.1, top.3) in
+    let arm : (h0 : ℕ) × (k : module-Ins) × ElseAt code o j h0 k = elim wait.3 [
+      | inl none ↦ absurd (some (ap (λ j. j.v) (sym same) ∙ none))
+      | inr arm ↦ (arm.0, arm.1, subst (λ j. ElseAt code o j arm.0 arm.1) same arm.2)
+    ] in
+    let is_h : arm.0 ≡ h = omega (arm.2.told, place) in
+    let was : ElseAt E o j h arm.1 =
+        subst (λ h. ElseAt E o j h arm.1) is_h (else_stays code i o j arm.0 arm.1 arm.2) in
+    let apart : h ≢ o = λ is. absurd (grind_qf (ap (get_elem? E) is, was.there, there, was.is_else, is_if)) in
+    let two = told_two E F o h arm.1 k1 k' was.within.0 one apart was.there was.is_else was.within.1 there_h op_h a_h v_h in
+    let new : get_elem? G o ≡ Some j' =
+        at_set_other F h o k' (λ is. apart (sym is)) ∙ at_set_same E o j' (at_bound E o there) in
+    subst (λ b. Building G b false) (sym top.2)
+        (closes code blocks i o top.0 G j j' it is_end inner top.1 top.3 new two
+            (record {
+              to_end = λ _. x;
+              false_arm = λ _. inr (h, k', record {
+                there = at_set_same F h k' (at_bound F h there_h);
+                is_else = op_h ∙ grind_qf ((one.on h arm.1 was.there).1, (one.on h arm.1 was.there).2, there_h, was.is_else);
+                within = (was.within.0, two.ops h ∙ was.within.1);
+                told = v ∙ was.told;
+              }, x_h);
+            })
+            (λ is. absurd (grind_qf (is, is_if)))
+            (λ _. v))
+
+else_here : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) (o : ℕ) (j j' : module-Ins)
+    → Building code blocks false → i.op ≡ 5 → get_elem? blocks (length blocks - 1) ≡ Some o
+    → get_elem? (code ++ [ i ]) o ≡ Some j → j.op ≡ 4 → j.v ≡ 0 → j'.op ≡ j.op → j'.a ≡ j.a → j'.v ≡ length code + 1
+    → Building (set (code ++ [ i ]) o j') blocks false
+else_here code blocks i o j j' it is_else last there is_if none op a arm =
+    let E = code ++ [ i ] in
+    let top = innermost code blocks i o j it last there in
+    turns code blocks i o top.0 (set E o j') j j' it is_else is_if none top.1 top.3
+        (at_set_same E o j' (at_bound E o there)) (told_one E o j j' there op a) arm
+
+-- ---- The goals
+
+built : {code code' : List module-Ins} {blocks blocks' : List ℕ} {ended ended' : Bool}
+    → code' ≡ code → blocks' ≡ blocks → ended' ≡ ended → Building code blocks ended → Building code' blocks' ended'
+built {code} {code'} {blocks} {blocks'} {ended} {ended'} is_code is_blocks is_ended it =
+    subst (λ c. Building c blocks' ended') (sym is_code)
+        (subst (λ b. Building code b ended') (sym is_blocks) (subst (Building code blocks) (sym is_ended) it))
+
+nil_of : (l : List ℕ) → length l ≡ 0 → l ≡ []
+nil_of [] _ = refl
+nil_of (_ ∷ _) is = absurd (omega (is))
+
+pub compile-add-returns : needs.compile-add-returns-goal
+compile-add-returns known simple it going =
+    let b = known.args.b.old in
+    let i = known.args.i in
+    let start : Building b.code b.open false = subst (Building b.code b.open) going it in
+    let new = adds b.code b.open i (grind_qf (simple)) (grind_qf (simple)) (grind_qf (simple)) start in
+    let code : known.args.b.new.code ≡ b.code ++ [ i ] = ap (λ b. b.code) known.end-b ∙ known.push.ensures.value in
+    let blocks : known.args.b.new.open ≡ b.open = ap (λ b. b.open) known.end-b in
+    let ended : known.args.b.new.ended ≡ false = ap (λ b. b.ended) known.end-b ∙ going in
+    (subst (λ c. Building c known.args.b.new.open known.args.b.new.ended) (sym code)
+        (subst (λ o. Building (b.code ++ [ i ]) o known.args.b.new.ended) (sym blocks)
+            (subst (Building (b.code ++ [ i ]) b.open) (sym ended) new)), ended)
+
+pub compile-start-returns : needs.compile-start-returns-goal
+compile-start-returns known opens it going =
+    let b = known.args.b.old in
+    let n = length b.code in
+    let i : module-Ins = record { op = known.args.op; a = known.args.takes; b = known.args.gives; x = known.if-op-eq3.x; v = 0; cost = 0 } in
+    let begin_ : Building b.code b.open false = subst (Building b.code b.open) going it in
+    let loop : known.args.op ≡ 3 → known.if-op-eq3.x ≡ n = λ is. elim known.if-op-eq3.branch [
+      | inl way ↦ way.x-is ∙ known.len-here.ensures.value
+      | inr way ↦ absurd (way.if-op-eq3.is is)
+    ] in
+    let new = starts b.code b.open i opens refl loop begin_ in
+    let code : known.args.b.new.code ≡ b.code ++ [ i ] = ap (λ b. b.code) known.end-b ∙ known.push.ensures.value in
+    let blocks : known.args.b.new.open ≡ b.open ++ [ n ] =
+        ap (λ b. b.open) known.end-b ∙ known.push-2.ensures.value ∙ ap (λ n. b.open ++ [ n ]) known.len-here.ensures.value in
+    let ended : known.args.b.new.ended ≡ false = ap (λ b. b.ended) known.end-b ∙ going in
+    (subst (λ c. Building c known.args.b.new.open known.args.b.new.ended) (sym code)
+        (subst (λ o. Building (b.code ++ [ i ]) o known.args.b.new.ended) (sym blocks)
+            (subst (Building (b.code ++ [ i ]) (b.open ++ [ n ])) (sym ended) new)), ended)
+
+pub compile-turn-returns : needs.compile-turn-returns-goal
+compile-turn-returns known _ it going =
+    let b = known.args.b.old in
+    let o = known.in-Some.field-0.now in
+    let j = known.element-value-3.value in
+    let i = known.ins.result in
+    let n = known.len-here.result in
+    let new : module-Ins = record { op = j.op; a = j.a; b = j.b; x = j.x; v = n + 1; cost = j.cost } in
+    let start : Building b.code b.open false = subst (Building b.code b.open) going it in
+    let last : get_elem? b.open (length b.open - 1) ≡ Some o =
+        grind_qf (known.deref.ensures.value, known.last-o.ensures.value, known.in-Some.is) in
+    let pushed : known.borrow-push.new ≡ b.code ++ [ i ] = known.push.ensures.value in
+    let first : get_elem? b.code o ≡ Some j = grind_qf (known.deref-first.ensures.value, known.element-value-3.is) in
+    let one : known.element-value.value ≡ j =
+        grind_qf (known.deref-else-o-len.ensures.value, known.element-value.is, first) in
+    let two : known.element-value-2.value ≡ j =
+        grind_qf (known.deref-else-op-ne4.ensures.value, known.element-value-2.is, first) in
+    let done = else_here b.code b.open i o j new start (ap op_of known.ins.ensures.value) last (stays_at b.code i o j first)
+        (ap op_of (sym one) ∙ known.if-op-ne4.is) (ap (λ j. j.v) (sym two) ∙ known.if-v-ne0.is) refl refl
+        (ap (λ n. n + 1) known.len-here.ensures.value) in
+    let code : known.args.b.new.code ≡ set (b.code ++ [ i ]) o new = ap (λ b. b.code) known.end-b
+        ∙ grind_qf (known.deref_mut.ensures.after, known.deref_mut.ensures.before, known.end-value, pushed) in
+    let blocks : known.args.b.new.open ≡ b.open = ap (λ b. b.open) known.end-b in
+    let ended : known.args.b.new.ended ≡ false = ap (λ b. b.ended) known.end-b ∙ going in
+    (built code blocks ended done, ended)
+
+pub compile-finish-returns-else-pop : needs.compile-finish-returns-else-pop-goal
+compile-finish-returns-else-pop known _ it going =
+    let b = known.args.b.old in
+    let i : module-Ins = record { op = 11; a = 1; b = 0; x = 0; v = 0; cost = 0 } in
+    let start : Building b.code b.open false = subst (Building b.code b.open) going it in
+    let empty : b.open ≡ [] = nil_of b.open (known.pop-o.ensures.some known.in-None.is) in
+    let new = finishes b.code i refl refl (subst (λ o. Building b.code o false) empty start) in
+    built (ap (λ b. b.code) known.end-b ∙ known.push.ensures.value)
+        (ap (λ b. b.open) known.end-b ∙ known.pop-o.ensures.rest ∙ ap (λ o. take (length o - 1) o) empty)
+        (ap (λ b. b.ended) known.end-b) new
+
+pub compile-finish-returns-then-v-eq0 : needs.compile-finish-returns-then-v-eq0-goal
+compile-finish-returns-then-v-eq0 known _ it going =
+    let b = known.args.b.old in
+    let o = known.in-Some.field-0 in
+    let j = known.element-value.value in
+    let i = known.ins.result in
+    let n = known.len-here.ensures.value in
+    let new : module-Ins = record { op = j.op; a = j.a; b = j.b; x = known.if-op-ne3.x; v = known.if-op-eq4.v; cost = j.cost } in
+    let start : Building b.code b.open false = subst (Building b.code b.open) going it in
+    let pushed : known.borrow-push-2.new ≡ b.code ++ [ i ] = known.push-2.ensures.value in
+    let first : get_elem? (b.code ++ [ i ]) o ≡ Some j =
+        grind_qf (known.deref-first.ensures.value, known.element-value.is, pushed) in
+    let done = end_plain b.code b.open i o j new start (ap op_of known.ins.ensures.value) (ap (λ i. i.a) known.ins.ensures.value)
+        (sym known.pop-o.ensures.last ∙ known.in-Some.is) first refl refl
+        (λ not. elim known.if-op-ne3.branch [ inl way ↦ way.x-is ∙ n | inr way ↦ absurd (not way.if-op-ne3.is) ])
+        (λ is. elim known.if-op-ne3.branch [ inl way ↦ absurd (way.if-op-ne3.is is) | inr way ↦ way.x-is ])
+        (λ is. (elim known.after-if-op-ne4-2.branch [ inl way ↦ absurd (way.if-op-ne4.is is) | inr way ↦ way.if-v-eq0.is ],
+          elim known.if-op-eq4.branch [ inl way ↦ way.v-is ∙ way.v.is ∙ ap (λ n. n + 1) n | inr way ↦ absurd (way.if-op-eq4.is is) ]))
+        (λ not. elim known.if-op-eq4.branch [ inl way ↦ absurd (not way.if-op-eq4.is) | inr way ↦ way.v-is ]) in
+    built (ap (λ b. b.code) known.end-b
+            ∙ grind_qf (known.deref_mut.ensures.after, known.deref_mut.ensures.before, known.end-value, pushed))
+        (ap (λ b. b.open) known.end-b ∙ known.pop-o.ensures.rest) (ap (λ b. b.ended) known.end-b ∙ going) done
+
+pub compile-finish-returns : needs.compile-finish-returns-goal
+compile-finish-returns known _ it going =
+    let b = known.args.b.old in
+    let o = known.in-Some.field-0 in
+    let h = known.h.result in
+    let j = known.element-value.value in
+    let k = known.element-value-3.value in
+    let i = known.ins.result in
+    let n = known.len-here.ensures.value in
+    let new : module-Ins = record { op = j.op; a = j.a; b = j.b; x = known.if-op-ne3.x; v = j.v; cost = j.cost } in
+    let new_h : module-Ins = record { op = k.op; a = k.a; b = k.b; x = known.len-here.result; v = k.v; cost = k.cost } in
+    let start : Building b.code b.open false = subst (Building b.code b.open) going it in
+    let pushed : known.borrow-push-2.new ≡ b.code ++ [ i ] = known.push-2.ensures.value in
+    let first : get_elem? (b.code ++ [ i ]) o ≡ Some j =
+        grind_qf (known.deref-first.ensures.value, known.element-value.is, pushed) in
+    let once : known.borrow-deref_mut-2.new ≡ set (b.code ++ [ i ]) o new =
+        grind_qf (known.deref_mut-2.ensures.after, known.deref_mut-2.ensures.before, known.end-value, pushed) in
+    let second : get_elem? (set (b.code ++ [ i ]) o new) h ≡ Some k =
+        grind_qf (known.deref-it.ensures.value, known.element-value-3.is, once) in
+    let done = end_else b.code b.open i o h j new k new_h start (ap op_of known.ins.ensures.value)
+        (ap (λ i. i.a) known.ins.ensures.value) (sym known.pop-o.ensures.last ∙ known.in-Some.is) first
+        known.if-op-ne4.is known.if-v-eq0.is known.h.is refl refl refl
+        (elim known.if-op-ne3.branch [
+          | inl way ↦ way.x-is ∙ n
+          | inr way ↦ absurd (grind_qf (way.if-op-ne3.is, known.if-op-ne4.is))
+        ])
+        second refl refl refl n in
+    built (ap (λ b. b.code) known.end-b
+            ∙ grind_qf (known.deref_mut-3.ensures.after, known.deref_mut-3.ensures.before, known.end-value-2, once))
+        (ap (λ b. b.open) known.end-b ∙ known.pop-o.ensures.rest) (ap (λ b. b.ended) known.end-b ∙ going) done
+
+pub module-exact_code-loop-i-preserved : needs.module-exact_code-loop-i-preserved-goal
+module-exact_code-loop-i-preserved known =
+    let all = known.args.items.now in
+    let at = known.loop-i.i in
+    let low : at < length all = at_bound all at known.element-items.is in
+    (known.push.ensures.value ∙ ap (λ l. l ++ [ known.element-items.value ]) known.loop-i.invariant.0
+        ∙ sym (take_next all at known.element-items.is) ∙ ap (λ n. take n all) (sym known.i.is),
+      omega (low, known.i.is))
+
+pub module-exact_code-returns : needs.module-exact_code-returns-goal
+module-exact_code-returns known =
+    let all = known.args.items.now in
+    known.loop-i.invariant.0 ∙ take_of_length-le all
+        (subst (λ n. n ≤ known.loop-i.i) known.len-2.ensures.value known.loop-i-test.is)
+
+all_more : (funcs : List module-Func) (f : module-Func) → AllWhole funcs → Whole f.code → AllWhole (funcs ++ [ f ])
+all_more [] f before this zero g is = let same : f ≡ g = grind_qf (is) in subst (λ (g : module-Func). Whole g.code) same this
+all_more [] f before this (suc k) g is = absurd (grind_qf (is))
+all_more (x ∷ rest) f before this zero g is = before zero g is
+all_more (x ∷ rest) f before this (suc k) g is = all_more rest f (λ k g is. before (suc k) g is) this k g is
+
+pub module-code_section-loop-k-preserved : needs.module-code_section-loop-k-preserved-goal
+module-code_section-loop-k-preserved known =
+    let f = known.in_ok-f.field-0 in
+    subst AllWhole (sym known.push.ensures.value)
+        (all_more known.loop-k.funcs f known.loop-k.invariant (known.function-f.ensures.whole f known.in_ok-f.is))

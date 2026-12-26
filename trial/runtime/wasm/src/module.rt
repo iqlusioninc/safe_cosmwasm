@@ -10,6 +10,7 @@ use crate::gas;
 use crate::host;
 use crate::reader::{byte, bytes, name, s32_leb, s64_leb, u32_leb};
 
+ghost { from Rattle.wasm.specs.Blocks use AllWhole };
 ghost { from Rattle.wasm.specs.Gas use AllPriced };
 
 pub const I32: u8 = 0x7f;
@@ -90,6 +91,20 @@ pub fn block(n: usize) -> usize {
 pub fn exact<T: Copy + Drop>(items: &[T]) -> Vec<T> {
     let mut copy = Vec::with_capacity(items.len());
     copy.extend_from_slice(items);
+    copy
+}
+
+/// The same for instructions.
+#[total]
+pub fn exact_code(items: &[Ins]) -> Vec<Ins>
+    ensures { result ≡ items.now }
+{
+    let mut copy = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        copy.push(items[i]);
+        i += 1;
+    }
     copy
 }
 
@@ -610,7 +625,9 @@ fn element_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u
 
 /// Section 10.
 #[total]
-fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>, memory: &mut usize) -> Result<(), u8> {
+fn code_section(s: &[u8], m: &Module, data_count: Option<u32>, memory: &mut usize) -> Result<Vec<Func>, u8>
+    ensures whole { (funcs : _) → result ≡ Ok funcs → AllWhole funcs }
+{
     let mut pos = 0;
     let mut left = MAX_INSTRUCTIONS;
     let n = count(s, &mut pos)?;
@@ -618,7 +635,7 @@ fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>, memory: &mut 
         return Err(MALFORMED);
     }
     take_items(memory, n, FUNC_BYTES)?;
-    m.funcs = Vec::with_capacity(n);
+    let mut funcs: Vec<Func> = Vec::with_capacity(n);
     for k in 0..n {
         let Some(size) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
         let Some(body) = bytes(s, &mut pos, size as usize) else { return Err(MALFORMED) };
@@ -628,9 +645,9 @@ fn code_section(s: &[u8], m: &mut Module, data_count: Option<u32>, memory: &mut 
             return Err(TOO_LARGE);
         }
         left -= n;
-        m.funcs.push(f);
+        funcs.push(f);
     }
-    if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
+    if pos != s.len() { Err(MALFORMED) } else { Ok(funcs) }
 }
 
 /// Section 11.
@@ -679,6 +696,7 @@ fn rank(id: u8) -> u8 {
 #[total]
 pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8>
     ensures priced { (m : _) → result ≡ Ok m → AllPriced m.funcs }
+    ensures whole { (m : _) → result ≡ Ok m → AllWhole m.funcs }
 {
     let mut m = Module {
         types: Vec::new(),
@@ -706,6 +724,7 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8>
     let mut pos: usize = 8;
     let mut last: u8 = 0;
     let mut saw_code = false;
+    let mut funcs: Vec<Func> = Vec::new();
     let mut data_count: Option<u32> = None;
     while pos < b.len() {
         let Some(id) = byte(b, &mut pos) else { return Err(MALFORMED) };
@@ -754,7 +773,7 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8>
         } else if id == 9 {
             element_section(s, &mut m, &mut memory)?;
         } else if id == 10 {
-            code_section(s, &mut m, data_count, &mut memory)?;
+            funcs = code_section(s, &m, data_count, &mut memory)?;
             saw_code = true;
         } else if id == 11 {
             data_section(s, &mut m, &mut memory)?;
@@ -776,6 +795,7 @@ pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8>
     if !saw_code && !m.func_types.is_empty() {
         return Err(MALFORMED);
     }
-    gas::price_all(&mut m.funcs)?;
+    gas::price_all(&mut funcs)?;
+    m.funcs = funcs;
     Ok(m)
 }

@@ -12,14 +12,17 @@
 //! - call: `a` is the function. call_indirect: `a` is the type.
 //! - local.*, global.*: `a` is the index. Loads and stores: `a` is the offset. Constants: `v`.
 
-use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INS_BYTES, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED, block, exact, take};
+use crate::module::{FuncType, Func, Ins, Module, I32, I64, F32, F64, INS_BYTES, INVALID, MALFORMED, MAX_LOCALS, TOO_LARGE, UNSUPPORTED, block, exact, exact_code, take};
 
 ghost { from Rattle.wasm.specs.Numerics use is_integer };
+ghost { from Rattle.wasm.specs.Blocks use Building, Placed, Whole, is_simple, opener };
 use crate::float::is_float;
 use crate::reader::{byte, bytes, s32_leb, s64_leb, u32_leb};
 
 #[total]
-fn ins(op: u8) -> Ins {
+fn ins(op: u8) -> Ins
+    ensures { result ≡ record { op = op; a = 0; b = 0; x = 0; v = 0; cost = 0; } }
+{
     Ins { op, a: 0, b: 0, x: 0, v: 0, cost: 0 }
 }
 
@@ -129,62 +132,109 @@ fn growing(room: usize, targets: usize) -> usize {
     room.saturating_mul(INS_BYTES + 8).saturating_add(targets.saturating_mul(8))
 }
 
+/// Adds an instruction that opens no block and closes none.
+#[total]
+fn add(b: &mut Builder, i: Ins)
+    ensures {
+        is_simple i.op ≡ true → Building b.old.code b.old.open b.old.ended → b.old.ended ≡ false
+        → Building b.new.code b.new.open b.new.ended × (b.new.ended ≡ false)
+    }
+{
+    b.code.push(i);
+}
+
+/// `block`, `loop` or `if`, which takes and gives so many values.
+#[total]
+fn start(b: &mut Builder, op: u8, takes: u32, gives: u32)
+    ensures {
+        opener op ≡ true → Building b.old.code b.old.open b.old.ended → b.old.ended ≡ false
+        → Building b.new.code b.new.open b.new.ended × (b.new.ended ≡ false)
+    }
+{
+    let here = b.code.len();
+    let x = if op == 0x03 { here } else { 0 };
+    b.code.push(Ins { op, a: takes, b: gives, x, v: 0, cost: 0 });
+    b.open.push(here);
+}
+
+/// `else`.
+#[total]
+fn turn(b: &mut Builder) -> Result<(), u8>
+    ensures {
+        result ≡ Ok tt → Building b.old.code b.old.open b.old.ended → b.old.ended ≡ false
+        → Building b.new.code b.new.open b.new.ended × (b.new.ended ≡ false)
+    }
+{
+    let Some(&o) = b.open.last() else { return Err(MALFORMED) };
+    if o >= b.code.len() || b.code[o].op != 0x04 || b.code[o].v != 0 {
+        return Err(MALFORMED);
+    }
+    let here = b.code.len();
+    let first: Ins = b.code[o];
+    b.code.push(ins(0x05));
+    b.code[o] = Ins { op: first.op, a: first.a, b: first.b, x: first.x, v: here as u64 + 1, cost: first.cost };
+    Ok(())
+}
+
+/// `end`.
+#[total]
+fn finish(b: &mut Builder) -> Result<(), u8>
+    ensures {
+        result ≡ Ok tt → Building b.old.code b.old.open b.old.ended → b.old.ended ≡ false
+        → Building b.new.code b.new.open b.new.ended
+    }
+{
+    let here = b.code.len();
+    let Some(o) = b.open.pop() else {
+        b.code.push(Ins { op: 0x0b, a: 1, b: 0, x: 0, v: 0, cost: 0 });
+        b.ended = true;
+        return Ok(());
+    };
+    b.code.push(ins(0x0b));
+    if o >= b.code.len() {
+        return Err(MALFORMED);
+    }
+    let first: Ins = b.code[o];
+    let x = if first.op != 0x03 { here } else { first.x };
+    if first.op != 0x04 || first.v == 0 {
+        let v = if first.op == 0x04 { here as u64 + 1 } else { first.v };
+        b.code[o] = Ins { op: first.op, a: first.a, b: first.b, x, v, cost: first.cost };
+        return Ok(());
+    }
+    b.code[o] = Ins { op: first.op, a: first.a, b: first.b, x, v: first.v, cost: first.cost };
+    let h = first.v as usize - 1;
+    if h >= b.code.len() {
+        return Err(MALFORMED);
+    }
+    let it: Ins = b.code[h];
+    b.code[h] = Ins { op: it.op, a: it.a, b: it.b, x: here, v: it.v, cost: it.cost };
+    Ok(())
+}
+
 /// One instruction, whose opcode `op` was just read.
 #[total]
 fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &mut Builder) -> Result<(), u8>
     ensures stays { pos.old ≤ pos.new }
+    ensures builds {
+        result ≡ Ok tt → Building b.old.code b.old.open b.old.ended → b.old.ended ≡ false
+        → Building b.new.code b.new.open b.new.ended
+    }
 {
     if is_numeric(op) || op == 0x00 || op == 0x01 || op == 0x0f || op == 0x1a || op == 0x1b {
-        b.code.push(ins(op));
+        add(b, ins(op));
     } else if op == 0x02 || op == 0x03 || op == 0x04 {
         let (np, nr) = block_type(s, pos, &m.types)?;
-        let here = b.code.len();
-        let x = if op == 0x03 { here } else { 0 };
-        b.code.push(Ins { op, a: np, b: nr, x, v: 0, cost: 0 });
-        b.open.push(here);
+        start(b, op, np, nr);
     } else if op == 0x05 {
-        let Some(&o) = b.open.last() else { return Err(MALFORMED) };
-        if o >= b.code.len() || b.code[o].op != 0x04 || b.code[o].v != 0 {
-            return Err(MALFORMED);
-        }
-        let here = b.code.len();
-        b.code[o].v = (here + 1) as u64;
-        b.code.push(ins(0x05));
+        turn(b)?;
     } else if op == 0x0b {
-        let here = b.code.len();
-        match b.open.pop() {
-            None => {
-                b.code.push(Ins { op, a: 1, b: 0, x: 0, v: 0, cost: 0 });
-                b.ended = true;
-            }
-            Some(o) => {
-                b.code.push(ins(op));
-                if o >= b.code.len() {
-                    return Err(MALFORMED);
-                }
-                let opener = b.code[o];
-                if opener.op != 0x03 {
-                    b.code[o].x = here;
-                }
-                if opener.op == 0x04 {
-                    if opener.v == 0 {
-                        b.code[o].v = here as u64 + 1;
-                    } else {
-                        let e = opener.v as usize;
-                        if e == 0 || e > b.code.len() {
-                            return Err(MALFORMED);
-                        }
-                        b.code[e - 1].x = here;
-                    }
-                }
-            }
-        }
+        finish(b)?;
     } else if op == 0x0c || op == 0x0d {
         let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if d as usize > b.open.len() {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: d, b: 0, x: 0, v: 0, cost: 0 });
+        add(b, Ins { op, a: d, b: 0, x: 0, v: 0, cost: 0 });
     } else if op == 0x0e {
         let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if *pos > s.len() || n as usize > s.len() - *pos {
@@ -206,20 +256,20 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             return Err(INVALID);
         }
         b.targets.push(d);
-        b.code.push(Ins { op, a: n, b: 0, x: start, v: 0, cost: 0 });
+        add(b, Ins { op, a: n, b: 0, x: start, v: 0, cost: 0 });
     } else if op == 0x10 {
         let Some(f) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if f as usize >= cx.funcs {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: f, b: 0, x: 0, v: 0, cost: 0 });
+        add(b, Ins { op, a: f, b: 0, x: 0, v: 0, cost: 0 });
     } else if op == 0x11 {
         let Some(t) = u32_leb(s, pos) else { return Err(MALFORMED) };
         let Some(table) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if t as usize >= m.types.len() || table != 0 || !cx.has_table {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: t, b: 0, x: 0, v: 0, cost: 0 });
+        add(b, Ins { op, a: t, b: 0, x: 0, v: 0, cost: 0 });
     } else if op == 0x1c {
         let Some(n) = u32_leb(s, pos) else { return Err(MALFORMED) };
         let Some(t) = byte(s, pos) else { return Err(MALFORMED) };
@@ -229,13 +279,13 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         if t != I32 && t != I64 && t != F32 && t != F64 {
             return Err(UNSUPPORTED);
         }
-        b.code.push(ins(0x1b));
+        add(b, ins(0x1b));
     } else if op == 0x20 || op == 0x21 || op == 0x22 {
         let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if i as usize >= cx.all_locals {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: i, b: 0, x: 0, v: 0, cost: 0 });
+        add(b, Ins { op, a: i, b: 0, x: 0, v: 0, cost: 0 });
     } else if op == 0x23 || op == 0x24 {
         let Some(i) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if i as usize >= m.globals.len() {
@@ -244,13 +294,13 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         if op == 0x24 && !m.globals[i as usize].mutable {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: i, b: 0, x: 0, v: 0, cost: 0 });
+        add(b, Ins { op, a: i, b: 0, x: 0, v: 0, cost: 0 });
     } else if op >= 0x28 && op <= 0x3e {
         let offset = memarg(s, pos, natural(op))?;
         if !cx.has_memory {
             return Err(INVALID);
         }
-        b.code.push(Ins { op, a: offset, b: 0, x: 0, v: 0, cost: 0 });
+        add(b, Ins { op, a: offset, b: 0, x: 0, v: 0, cost: 0 });
     } else if op == 0x3f || op == 0x40 {
         let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
         if z != 0 {
@@ -259,13 +309,13 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         if !cx.has_memory {
             return Err(INVALID);
         }
-        b.code.push(ins(op));
+        add(b, ins(op));
     } else if op == 0x41 {
         let Some(v) = s32_leb(s, pos) else { return Err(MALFORMED) };
-        b.code.push(Ins { op, a: 0, b: 0, x: 0, v: v as u64, cost: 0 });
+        add(b, Ins { op, a: 0, b: 0, x: 0, v: v as u64, cost: 0 });
     } else if op == 0x42 {
         let Some(v) = s64_leb(s, pos) else { return Err(MALFORMED) };
-        b.code.push(Ins { op, a: 0, b: 0, x: 0, v, cost: 0 });
+        add(b, Ins { op, a: 0, b: 0, x: 0, v, cost: 0 });
     } else if op == 0x43 || op == 0x44 {
         let n = if op == 0x43 { 4 } else { 8 };
         let Some(raw) = bytes(s, pos, n) else { return Err(MALFORMED) };
@@ -275,13 +325,13 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             i -= 1;
             v = (v << 8) | (raw[i] as u64);
         }
-        b.code.push(Ins { op, a: 0, b: 0, x: 0, v, cost: 0 });
+        add(b, Ins { op, a: 0, b: 0, x: 0, v, cost: 0 });
     } else if is_float(op) {
-        b.code.push(ins(op));
+        add(b, ins(op));
     } else if op == 0xfc {
         let Some(sub) = u32_leb(s, pos) else { return Err(MALFORMED) };
         if sub < 8 {
-            b.code.push(ins(0xE0 + sub as u8));
+            add(b, ins(0xE0 + sub as u8));
         } else if sub == 8 || sub == 9 {
             let Some(d) = u32_leb(s, pos) else { return Err(MALFORMED) };
             // Both need the data count section, and a segment that it counts.
@@ -298,7 +348,7 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
                     return Err(INVALID);
                 }
             }
-            b.code.push(Ins { op: if sub == 8 { 0xF2 } else { 0xF3 }, a: d, b: 0, x: 0, v: 0, cost: 0 });
+            add(b, Ins { op: if sub == 8 { 0xF2 } else { 0xF3 }, a: d, b: 0, x: 0, v: 0, cost: 0 });
         } else if sub == 10 {
             let Some(z1) = byte(s, pos) else { return Err(MALFORMED) };
             let Some(z2) = byte(s, pos) else { return Err(MALFORMED) };
@@ -308,7 +358,7 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             if !cx.has_memory {
                 return Err(INVALID);
             }
-            b.code.push(ins(0xF0));
+            add(b, ins(0xF0));
         } else if sub == 11 {
             let Some(z) = byte(s, pos) else { return Err(MALFORMED) };
             if z != 0 {
@@ -317,7 +367,7 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
             if !cx.has_memory {
                 return Err(INVALID);
             }
-            b.code.push(ins(0xF1));
+            add(b, ins(0xF1));
         } else {
             return Err(UNSUPPORTED);
         }
@@ -337,6 +387,7 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
 #[total]
 pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Option<u32>, memory: &mut usize) -> Result<Func, u8>
     ensures falls { memory.new ≤ memory.old }
+    ensures whole { (f : _) → result ≡ Ok f → Whole f.code }
 {
     if k >= m.func_types.len() {
         return Err(MALFORMED);
@@ -404,7 +455,7 @@ pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Optio
     if room <= SHORT && growing(room.saturating_mul(2), slots) > *memory {
         return Err(TOO_LARGE);
     }
-    let code = if room <= SHORT { exact(&code) } else { code };
+    let code = if room <= SHORT { exact_code(&code) } else { code };
     let targets = if slots <= SHORT { exact(&targets) } else { targets };
     Ok(Func { ty, locals, code, targets })
 }

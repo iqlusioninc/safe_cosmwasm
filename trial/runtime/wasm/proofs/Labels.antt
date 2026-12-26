@@ -1,0 +1,433 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What instructions do to the labels that fit the open blocks. No lemma here cites a goal.
+from RattleGenerated.Prelude use ThisTarget
+mod Labels {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, None, Some, [], cond, eqb, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or, length, length-append, take, take_left
+from std.List use append-nil, append_assoc, map
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.wasm.crate.proofs.Building {𝓁} use op_at, same_or_not
+from Rattle.wasm.crate.proofs.Open {𝓁} use Absent, Stacked, after_is, around, gone, stacked
+from Rattle.wasm.specs.Blocks use AllWhole, ElseAt, EndOf, Whole, Within, after, op_of, open_at, opener, outer
+from Rattle.wasm.specs.Frames use Good, Labelled, Ran, Runs, RunsOn, Saved, Stands
+from Rattle.wasm.types use exec-Frame, exec-Label, exec-Machine, module-Func, module-Ins
+
+-- ---- Lists
+
+mid : {A : Type 0} (xs : List A) (x : A) (ys : List A) → get_elem? (xs ++ (x ∷ ys)) (length xs) ≡ Some x
+mid [] x ys = refl
+mid (y ∷ xs) x ys = mid xs x ys
+
+pub snoc_cut : {A : Type 0} (xs ys : List A) (x y : A) → xs ++ [ x ] ≡ ys ++ [ y ] → (xs ≡ ys) × (x ≡ y)
+snoc_cut xs ys x y is =
+    let long : length xs ≡ length ys =
+        omega (sym (length-append xs [ x ]) ∙ ap length is ∙ length-append ys [ y ]) in
+    let fronts : xs ≡ ys =
+        sym (take_left xs [ x ]) ∙ ap (λ n. take n (xs ++ [ x ])) long ∙ ap (take (length ys)) is ∙ take_left ys [ y ] in
+    let lasts : Some x ≡ Some y =
+        sym (mid xs x []) ∙ ap (λ l. get_elem? l (length xs)) is ∙ ap (get_elem? (ys ++ [ y ])) long ∙ mid ys y [] in
+    (fronts, grind_qf (lasts))
+
+no_snoc : {A : Type 0} (xs : List A) (x : A) → xs ++ [ x ] ≢ []
+no_snoc [] x is = absurd (grind_qf (is))
+no_snoc (_ ∷ _) x is = absurd (grind_qf (is))
+
+short : {A : Type 0} (xs ys : List A) (n : ℕ) → n ≤ length xs → take n (xs ++ ys) ≡ take n xs
+short [] ys zero low = refl
+short [] ys (suc n) low = absurd omega
+short (x ∷ xs) ys zero low = refl
+short (x ∷ xs) ys (suc n) low = ap (λ l. x ∷ l) (short xs ys n (omega (low)))
+
+early : {A : Type 0} (xs ys : List A) (n : ℕ) → n < length xs → get_elem? (xs ++ ys) n ≡ get_elem? xs n
+early [] ys n low = absurd omega
+early (x ∷ xs) ys zero low = refl
+early (x ∷ xs) ys (suc n) low = early xs ys n (omega (low))
+
+-- The same place, counted from the function's first label on.
+past_take : {A : Type 0} (below : List A) (x : A) (inner : List A) (k : ℕ)
+    → take (suc (length below + k)) (below ++ (x ∷ inner)) ≡ below ++ (x ∷ take k inner)
+past_take [] x inner k = let none : 0 + k ≡ k = omega in ap (λ n. x ∷ take n inner) none
+past_take (y ∷ below) x inner k =
+    let one : suc (length below) + k ≡ suc (length below + k) = omega in
+    ap (λ n. y ∷ take n (below ++ (x ∷ inner))) one ∙ ap (λ l. y ∷ l) (past_take below x inner k)
+
+past_at : {A : Type 0} (below : List A) (x : A) (inner : List A) (k : ℕ)
+    → get_elem? (below ++ (x ∷ inner)) (suc (length below + k)) ≡ get_elem? inner k
+past_at [] x inner k = let none : 0 + k ≡ k = omega in ap (get_elem? inner) none
+past_at (y ∷ below) x inner k =
+    let one : suc (length below) + k ≡ suc (length below + k) = omega in
+    ap (get_elem? (below ++ (x ∷ inner))) one ∙ past_at below x inner k
+
+-- ---- Where blocks are open
+
+next_open : (code : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i
+    → open_at code (p + 1) ≡ after i.op p (open_at code p)
+next_open code p i is =
+    let one : p + 1 ≡ suc p = omega in
+    ap (open_at code) one ∙ ap (λ op. after op p (open_at code p)) (op_at code p i is)
+
+pub plain_open : (code : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i
+    → opener i.op ≡ false → i.op ≢ 11 → open_at code (p + 1) ≡ open_at code p
+plain_open code p i is no_open no_end = next_open code p i is ∙ grind_qf (no_open, no_end)
+
+more_open : (code : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i
+    → opener i.op ≡ true → open_at code (p + 1) ≡ p ∷ open_at code p
+more_open code p i is opens = next_open code p i is ∙ grind_qf (opens)
+
+less_open : (code : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i
+    → i.op ≡ 11 → open_at code (p + 1) ≡ outer (open_at code p)
+less_open code p i is ends = next_open code p i is ∙ grind_qf (ends)
+
+-- Each block that is open somewhere has its `end` further on.
+at_end : (code : List module-Ins) → Whole code → (o p : ℕ) (rest : List ℕ) (i : module-Ins)
+    → get_elem? code p ≡ Some i → i.op ≡ 11 → open_at code p ≡ o ∷ rest → EndOf code p i o
+at_end code it o p rest i there is_end opens = elim (it.placed.ends p i there is_end) [
+    | inl one ↦
+        let same : one.0 ≡ o = grind_qf (one.1.within.1, opens) in subst (EndOf code p i) same one.1
+    | inr own ↦ absurd (grind_qf (own.0, opens))
+]
+
+there_is : (code : List module-Ins) (p : ℕ) → p < length code → (k : module-Ins) × (get_elem? code p ≡ Some k)
+there_is [] p low = absurd omega
+there_is (x ∷ rest) zero low = (x, refl)
+there_is (x ∷ rest) (suc p) low = there_is rest p (omega (low))
+
+has_end : (code : List module-Ins) → Whole code → (n o p : ℕ) → p + n ≡ length code → Within o (open_at code p)
+    → (e : ℕ) × (i : module-Ins) × (p ≤ e) × (get_elem? code e ≡ Some i) × (i.op ≡ 11) × EndOf code e i o
+has_end code it zero o p far within =
+    let here : p ≡ length code = omega (far) in
+    absurd (subst (Within o) (ap (open_at code) here ∙ it.none_open) within)
+has_end code it (suc n) o p far within =
+    let here = there_is code p (omega (far)) in
+    let i = here.0 in
+    let further : Within o (open_at code (p + 1))
+        → (e : ℕ) × (i : module-Ins) × (p ≤ e) × (get_elem? code e ≡ Some i) × (i.op ≡ 11) × EndOf code e i o =
+        λ w. let it = has_end code it n o (p + 1) (omega (far)) w in
+          (it.0, it.1, omega (it.2), it.3, it.4, it.5) in
+    let next = next_open code p i here.1 in
+    elim (after_is i.op p (open_at code p)) [
+      | inl way ↦ further (subst (Within o) (sym (next ∙ way.1)) (inr within))
+      | inr (inr way) ↦ further (subst (Within o) (sym (next ∙ way.2)) within)
+      | inr (inl way) ↦ ending code it o p i here.1 way.0 (open_at code p) refl within (next ∙ way.1) further
+    ]
+  where
+    ending : (code : List module-Ins) → Whole code → (o p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i → i.op ≡ 11
+        → (blocks : List ℕ) → open_at code p ≡ blocks → Within o blocks → open_at code (p + 1) ≡ outer blocks
+        → (Within o (open_at code (p + 1))
+            → (e : ℕ) × (i : module-Ins) × (p ≤ e) × (get_elem? code e ≡ Some i) × (i.op ≡ 11) × EndOf code e i o)
+        → (e : ℕ) × (i : module-Ins) × (p ≤ e) × (get_elem? code e ≡ Some i) × (i.op ≡ 11) × EndOf code e i o
+    ending code it o p i there is_end [] opens within next further = absurd within
+    ending code it o p i there is_end (x ∷ rest) opens within next further = elim within [
+      | inl is ↦ (p, i, omega, there, is_end, at_end code it o p rest i there is_end (opens ∙ ap (λ x. x ∷ rest) (sym is)))
+      | inr inside ↦ further (subst (Within o) (sym next) inside)
+    ]
+
+-- The `end` of the block that starts at p.
+its_end : (code : List module-Ins) → Whole code → (p : ℕ) (j : module-Ins) → get_elem? code p ≡ Some j → opener j.op ≡ true
+    → (e : ℕ) × (i : module-Ins) × (p < e) × (get_elem? code e ≡ Some i) × (i.op ≡ 11) × EndOf code e i p
+its_end code it p j there opens =
+    let low = at_bound code p there in
+    let e = has_end code it (length code - (p + 1)) p (p + 1) (omega (low)) (subst (Within p) (sym (more_open code p j there opens)) (inl refl)) in
+    (e.0, e.1, omega (e.2), e.3, e.4, e.5)
+
+-- What the first instruction says of its `end`.
+says : (code : List module-Ins) (p e : ℕ) (i j : module-Ins) (end_ : EndOf code e i p) → get_elem? code p ≡ Some j → j ≡ end_.closed.0
+says code p e i j end_ there = grind_qf (there, end_.closed.1)
+
+-- The label that the runtime makes for a block is right.
+pub stands : (code : List module-Ins) → Whole code → (p : ℕ) (j : module-Ins) (l : exec-Label) → get_elem? code p ≡ Some j
+    → opener j.op ≡ true → l.again ≡ eqb j.op 3 → l.cont ≡ j.x + 1 → Stands code p l
+stands code it p j l there opens again cont = record {
+  begins = (j, there, opens, elim (same_or_not j.op 3) [
+    | inl loop ↦ inl (loop, grind_qf (again, loop), cont ∙ ap (λ n. n + 1) (it.placed.loops p j there loop))
+    | inr block ↦
+        let e = its_end code it p j there opens in
+        let same = says code p e.0 e.1 j e.5 there in
+        let to : j.x ≡ e.0 = ap (λ j. j.x) same ∙ e.5.closed.3.to_end (λ is. block (ap op_of same ∙ is)) in
+        inr (block, grind_qf (again, block), (e.0, e.1, e.3, e.4, e.5, cont ∙ ap (λ n. n + 1) to))
+  ]);
+}
+
+-- Just past a block's `end`, what was open around the block is.
+past_end : (code : List module-Ins) (o e : ℕ) (i : module-Ins) → get_elem? code e ≡ Some i → i.op ≡ 11 → EndOf code e i o
+    → open_at code (e + 1) ≡ open_at code o
+past_end code o e i there is_end end_ =
+    less_open code e i there is_end ∙ ap outer end_.within.1 ∙ sym (around (map op_of code) o e end_.within.0 end_.within.1)
+
+before : (m n : ℕ) → m ≢ n → (n < m → ⊥) → m < n
+before zero zero differs no_more = absurd (differs refl)
+before zero (suc n) differs no_more = omega
+before (suc m) zero differs no_more = absurd (no_more omega)
+before (suc m) (suc n) differs no_more =
+    let less = before m n (λ is. differs (ap suc is)) (λ more. no_more (omega (more))) in omega (less)
+
+-- Where a false `if` goes: into its `else`, or past its `end`.
+arms : (code : List module-Ins) → Whole code → (p : ℕ) (j : module-Ins) → get_elem? code p ≡ Some j → j.op ≡ 4
+    → ((j.x < j.v) × (open_at code j.v ≡ open_at code p)) ⊎ ((j.v ≤ j.x) × (open_at code j.v ≡ p ∷ open_at code p))
+arms code it p j there is_if =
+    let opens : opener j.op ≡ true = grind_qf (is_if) in
+    let e = its_end code it p j there opens in
+    let same = says code p e.0 e.1 j e.5 there in
+    let to : j.x ≡ e.0 = ap (λ j. j.x) same ∙ e.5.closed.3.to_end (λ is. absurd (grind_qf (ap op_of same ∙ is, is_if))) in
+    elim (e.5.closed.3.false_arm (sym (ap op_of same) ∙ is_if)) [
+      | inl past ↦
+          let v : j.v ≡ e.0 + 1 = ap (λ j. j.v) same ∙ past in
+          inl (omega (v, to), ap (open_at code) v ∙ past_end code p e.0 e.1 e.3 e.4 e.5)
+      | inr arm ↦
+          let h = arm.0 in
+          let v : j.v ≡ h + 1 = ap (λ j. j.v) same ∙ arm.2.told in
+          let not_end : h ≢ e.0 = λ is.
+              absurd (grind_qf (sym arm.2.there ∙ ap (get_elem? code) is ∙ e.3, arm.2.is_else, e.4)) in
+          let not_past : e.0 < h → ⊥ = λ late.
+              (subst (Absent p) arm.2.within.1
+                (gone (map op_of code) p e.0 h e.5.within.0 (op_at code e.0 e.1 e.3 ∙ e.4) e.5.within.1 late)).0 refl in
+          let low : h < e.0 = before h e.0 not_end not_past in
+          inr (omega (v, to, low),
+            ap (open_at code) v ∙ plain_open code h arm.1 arm.2.there (grind_qf (arm.2.is_else)) (λ is. absurd (grind_qf (is, arm.2.is_else)))
+            ∙ arm.2.within.1 ∙ ap (λ l. p ∷ l) (sym (around (map op_of code) p h arm.2.within.0 arm.2.within.1)))
+    ]
+
+-- An `else` that is reached goes past the block's `end`.
+skips : (code : List module-Ins) → Whole code → (h : ℕ) (k : module-Ins) → get_elem? code h ≡ Some k → k.op ≡ 5
+    → (o : ℕ) × (open_at code h ≡ o ∷ open_at code o) × (open_at code (k.x + 1) ≡ open_at code o)
+skips code it h k there is_else =
+    let one = it.placed.elses h k there is_else in
+    let o = one.0 in
+    let j = one.1 in
+    let e = its_end code it o j one.2 (grind_qf (one.3)) in
+    let same = says code o e.0 e.1 j e.5 one.2 in
+    let to : k.x ≡ e.0 = elim (e.5.closed.3.false_arm (sym (ap op_of same) ∙ one.3)) [
+      | inl past ↦
+          let is : h ≡ e.0 = omega (one.4.told, ap (λ j. j.v) same ∙ past) in
+          absurd (grind_qf (sym there ∙ ap (get_elem? code) is ∙ e.3, is_else, e.4))
+      | inr arm ↦
+          let is : arm.0 ≡ h = omega (one.4.told, ap (λ j. j.v) same ∙ arm.2.told) in
+          let same_k : arm.1 ≡ k = grind_qf (sym arm.2.there ∙ ap (get_elem? code) is ∙ there) in
+          ap (λ k. k.x) (sym same_k) ∙ arm.3
+    ] in
+    (o, one.4.within.1 ∙ ap (λ l. o ∷ l) (sym (around (map op_of code) o h one.4.within.0 one.4.within.1)),
+     ap (λ x. open_at code (x + 1)) to ∙ past_end code o e.0 e.1 e.3 e.4 e.5)
+
+-- ---- Labels and blocks
+
+-- The label at k, and those outside it.
+cut : (code : List module-Ins) (blocks : List ℕ) (labels : List exec-Label) (k : ℕ) (l : exec-Label)
+    → Stacked (map op_of code) blocks → Labelled code labels blocks → get_elem? labels k ≡ Some l
+    → (o : ℕ) × Stands code o l × Labelled code (take k labels) (open_at code o)
+cut code [] labels k l so fit is = absurd (grind_qf (is, fit))
+cut code (o ∷ rest) labels k l so fit is =
+    let outside = fit.0 in
+    let last = fit.1 in
+    let low : k < length outside + 1 =
+        subst (λ n. k < n) (ap length fit.2 ∙ length-append outside [ last ]) (at_bound labels k is) in
+    elim (same_or_not k (length outside)) [
+      | inl here ↦
+          let found : Some l ≡ Some last =
+              sym is ∙ ap (get_elem? labels) here ∙ ap (λ x. get_elem? x (length outside)) fit.2 ∙ mid outside last [] in
+          let kept : take k labels ≡ outside = ap (λ n. take n labels) here ∙ ap (take (length outside)) fit.2 ∙ take_left outside [ last ] in
+          (o, subst (Stands code o) (sym (grind_qf (found))) fit.3,
+           subst (λ x. Labelled code x (open_at code o)) (sym kept) (subst (Labelled code outside) (sym so.0) fit.4))
+      | inr differs ↦
+          let less : k < length outside = omega (low, differs) in
+          let there : get_elem? outside k ≡ Some l = sym (early outside [ last ] k less) ∙ ap (λ x. get_elem? x k) (sym fit.2) ∙ is in
+          let kept : take k labels ≡ take k outside = ap (take k) fit.2 ∙ short outside [ last ] k (omega (less)) in
+          let further = cut code rest outside k l so.1 fit.4 there in
+          (further.0, further.1, subst (λ x. Labelled code x (open_at code further.0)) (sym kept) further.2)
+    ]
+
+-- Going to a label.
+lands : (code : List module-Ins) (o : ℕ) (l : exec-Label) (outside : List exec-Label) → Stands code o l
+    → Labelled code outside (open_at code o) → Labelled code (outside ++ cond l.again [ l ] []) (open_at code l.cont)
+lands code o l outside it fit = elim it.begins.3 [
+    | inl loop ↦
+        let opens : open_at code l.cont ≡ o ∷ open_at code o =
+            ap (open_at code) loop.2 ∙ more_open code o it.begins.0 it.begins.1 it.begins.2 in
+        subst (Labelled code (outside ++ cond l.again [ l ] [])) (sym opens)
+            (outside, l, ap (λ b. outside ++ cond b [ l ] []) loop.1, it, fit)
+    | inr block ↦
+        let e = block.2 in
+        let opens : open_at code l.cont ≡ open_at code o =
+            ap (open_at code) e.5 ∙ past_end code o e.0 e.1 e.2 e.3 e.4 in
+        subst (Labelled code (outside ++ cond l.again [ l ] [])) (sym opens)
+            (subst (λ x. Labelled code x (open_at code o))
+                (sym (append-nil outside) ∙ ap (λ b. outside ++ cond b [ l ] []) (sym block.1)) fit)
+]
+
+-- ---- The function that runs
+
+-- It goes from p to q, and its blocks' labels become `inner'`.
+moves : (funcs : List module-Func) (fi p q : ℕ) (body : exec-Label) (f : module-Func) (inner' : List exec-Label)
+    → get_elem? funcs fi ≡ Some f → body.again ≡ false → body.cont + 1 ≡ length f.code
+    → Labelled f.code inner' (open_at f.code q) → Good funcs fi q (body ∷ inner')
+moves funcs fi p q body f inner' is again cont fit = (f, is, body, inner', refl, again, cont, fit)
+
+-- What an instruction at p is told: the function, and that its labels fit.
+abbrev At : (funcs : List module-Func) (fi p : ℕ) (f : module-Func) (i : module-Ins) → Type 0
+At funcs fi p f i = (get_elem? funcs fi ≡ Some f) × (get_elem? f.code p ≡ Some i)
+
+fits : (funcs : List module-Func) (fi p : ℕ) (f : module-Func) (own : List exec-Label) → get_elem? funcs fi ≡ Some f
+    → Good funcs fi p own
+    → (body : exec-Label) × (inner : List exec-Label) × (own ≡ body ∷ inner) × (body.again ≡ false)
+        × (body.cont + 1 ≡ length f.code) × Labelled f.code inner (open_at f.code p)
+fits funcs fi p f own is good =
+    let same : good.0 ≡ f = grind_qf (good.1, is) in
+    (good.2, good.3, good.4, good.5, good.6 ∙ ap (λ f. length f.code) same,
+     subst (λ f. Labelled f.code good.3 (open_at f.code p)) same good.7)
+
+-- An instruction that opens no block and closes none.
+pub plain_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p : ℕ)
+    (f : module-Func) (i : module-Ins) → At funcs fi p f i → opener i.op ≡ false → i.op ≢ 11
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames labels base fi (p + 1)
+plain_on funcs frames labels base fi p f i at no_open no_end it =
+    let own = fits funcs fi p f it.2 at.0 it.6 in
+    (it.0, it.1, it.2, it.3, it.4, it.5,
+     subst (Good funcs fi (p + 1)) (sym own.2)
+        (moves funcs fi p (p + 1) own.0 f own.1 at.0 own.3 own.4
+            (subst (Labelled f.code own.1) (sym (plain_open f.code p i at.1 no_open no_end)) own.5)))
+
+-- One label more, for the block that starts at p, and on to q, where that block is open.
+pushed : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p q : ℕ)
+    (f : module-Func) (l : exec-Label) → get_elem? funcs fi ≡ Some f → Stands f.code p l → open_at f.code q ≡ p ∷ open_at f.code p
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (labels ++ [ l ]) base fi q
+pushed funcs frames labels base fi p q f l is block opens it =
+    let own = fits funcs fi p f it.2 is it.6 in
+    (it.0, it.1, it.2 ++ [ l ], ap (λ x. x ++ [ l ]) it.3 ∙ append_assoc it.1 it.2 [ l ], it.4, it.5,
+     subst (Good funcs fi q) (sym (ap (λ x. x ++ [ l ]) own.2))
+        (moves funcs fi p q own.0 f (own.1 ++ [ l ]) is own.3 own.4
+            (subst (Labelled f.code (own.1 ++ [ l ])) (sym opens) (own.1, l, refl, block, own.5))))
+
+-- The same labels, on to q, where the same blocks are open.
+kept_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p q : ℕ)
+    (f : module-Func) → get_elem? funcs fi ≡ Some f → open_at f.code q ≡ open_at f.code p
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames labels base fi q
+kept_on funcs frames labels base fi p q f is opens it =
+    let own = fits funcs fi p f it.2 is it.6 in
+    (it.0, it.1, it.2, it.3, it.4, it.5,
+     subst (Good funcs fi q) (sym own.2)
+        (moves funcs fi p q own.0 f own.1 is own.3 own.4 (subst (Labelled f.code own.1) (sym opens) own.5)))
+
+-- One label less, on to q, where the innermost block is closed.
+popped_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p q o : ℕ)
+    (rest : List ℕ) (f : module-Func) → get_elem? funcs fi ≡ Some f → open_at f.code p ≡ o ∷ rest → open_at f.code q ≡ rest
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (take (length labels - 1) labels) base fi q
+popped_on funcs frames labels base fi p q o rest f is here there it =
+    let own = fits funcs fi p f it.2 is it.6 in
+    let fit : Labelled f.code own.1 (o ∷ rest) = subst (Labelled f.code own.1) here own.5 in
+    let front = it.1 ++ (own.0 ∷ fit.0) in
+    let all : labels ≡ front ++ [ fit.1 ] =
+        it.3 ∙ ap (λ x. it.1 ++ x) (own.2 ∙ ap (λ x. own.0 ∷ x) fit.2) ∙ sym (append_assoc it.1 (own.0 ∷ fit.0) [ fit.1 ]) in
+    let less : length labels - 1 ≡ length front = omega (ap length all ∙ length-append front [ fit.1 ]) in
+    let left : take (length labels - 1) labels ≡ front =
+        ap (λ n. take n labels) less ∙ ap (take (length front)) all ∙ take_left front [ fit.1 ] in
+    (it.0, it.1, own.0 ∷ fit.0, left, it.4, it.5,
+     moves funcs fi p q own.0 f fit.0 is own.3 own.4 (subst (Labelled f.code fit.0) (sym there) fit.4))
+
+pub block_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p : ℕ)
+    (f : module-Func) (i : module-Ins) (l : exec-Label) → AllWhole funcs → At funcs fi p f i → opener i.op ≡ true
+    → l.again ≡ eqb i.op 3 → l.cont ≡ i.x + 1
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (labels ++ [ l ]) base fi (p + 1)
+block_on funcs frames labels base fi p f i l good at opens again cont it =
+    pushed funcs frames labels base fi p (p + 1) f l at.0 (stands f.code (good fi f at.0) p i l at.1 opens again cont)
+        (more_open f.code p i at.1 opens) it
+
+pub else_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p : ℕ)
+    (f : module-Func) (i : module-Ins) (l : exec-Label) → AllWhole funcs → At funcs fi p f i → i.op ≡ 4 → i.v ≤ i.x
+    → l.again ≡ false → l.cont ≡ i.x + 1
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (labels ++ [ l ]) base fi i.v
+else_on funcs frames labels base fi p f i l good at is_if low again cont it =
+    elim (arms f.code (good fi f at.0) p i at.1 is_if) [
+      | inl way ↦ absurd (omega (low, way.0))
+      | inr way ↦ pushed funcs frames labels base fi p i.v f l at.0
+          (stands f.code (good fi f at.0) p i l at.1 (grind_qf (is_if)) (grind_qf (is_if, again)) cont) way.1 it
+    ]
+
+pub past_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p : ℕ)
+    (f : module-Func) (i : module-Ins) → AllWhole funcs → At funcs fi p f i → i.op ≡ 4 → i.x < i.v
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames labels base fi i.v
+past_on funcs frames labels base fi p f i good at is_if low it =
+    elim (arms f.code (good fi f at.0) p i at.1 is_if) [
+      | inl way ↦ kept_on funcs frames labels base fi p i.v f at.0 way.1 it
+      | inr way ↦ absurd (omega (low, way.0))
+    ]
+
+pub skip_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p : ℕ)
+    (f : module-Func) (i : module-Ins) → AllWhole funcs → At funcs fi p f i → i.op ≡ 5
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (take (length labels - 1) labels) base fi (i.x + 1)
+skip_on funcs frames labels base fi p f i good at is_else it =
+    let s = skips f.code (good fi f at.0) p i at.1 is_else in
+    popped_on funcs frames labels base fi p (i.x + 1) s.0 (open_at f.code s.0) f at.0 s.1 s.2 it
+
+pub end_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p : ℕ)
+    (f : module-Func) (i : module-Ins) → AllWhole funcs → At funcs fi p f i → i.op ≡ 11 → i.a ≢ 1
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (take (length labels - 1) labels) base fi (p + 1)
+end_on funcs frames labels base fi p f i good at is_end inner it =
+    elim ((good fi f at.0).placed.ends p i at.1 is_end) [
+      | inr own ↦ absurd (inner own.1)
+      | inl one ↦
+          let within = one.1.within in
+          popped_on funcs frames labels base fi p (p + 1) one.0 within.0 f at.0 within.1
+              (less_open f.code p i at.1 is_end ∙ ap outer within.1) it
+    ]
+
+-- A branch to the block whose label is at `at`, which isn't the function's own.
+pub branch_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi p at : ℕ)
+    (l : exec-Label) → base < at → get_elem? labels at ≡ Some l
+    → RunsOn funcs frames labels base fi p → RunsOn funcs frames (take at labels ++ cond l.again [ l ] []) base fi l.cont
+branch_on funcs frames labels base fi p at l low is it =
+    let good = it.6 in
+    let f = good.0 in
+    let own = fits funcs fi p f it.2 good.1 good in
+    let below = it.1 in
+    let k = at - suc base in
+    let all : labels ≡ below ++ (own.0 ∷ own.1) = it.3 ∙ ap (λ x. below ++ x) own.2 in
+    let place : at ≡ suc (length below + k) = omega (low, it.4) in
+    let there : get_elem? own.1 k ≡ Some l =
+        sym (past_at below own.0 own.1 k) ∙ ap (get_elem? (below ++ (own.0 ∷ own.1))) (sym place)
+        ∙ ap (λ x. get_elem? x at) (sym all) ∙ is in
+    let one = cut f.code (open_at f.code p) own.1 k l (stacked (map op_of f.code) p) own.5 there in
+    let left : take at labels ≡ below ++ (own.0 ∷ take k own.1) =
+        ap (take at) all ∙ ap (λ n. take n (below ++ (own.0 ∷ own.1))) place ∙ past_take below own.0 own.1 k in
+    (it.0, below, (own.0 ∷ take k own.1) ++ cond l.again [ l ] [],
+     ap (λ x. x ++ cond l.again [ l ] []) left ∙ append_assoc below (own.0 ∷ take k own.1) (cond l.again [ l ] []),
+     it.4, it.5,
+     moves funcs fi p l.cont own.0 f (take k own.1 ++ cond l.again [ l ] []) good.1 own.3 own.4
+        (lands f.code one.0 l (take k own.1) one.1 one.2))
+
+-- ---- Calls
+
+pub call_on : (funcs : List module-Func) (frames : List exec-Frame) (labels : List exec-Label) (base fi pc k : ℕ)
+    (g : module-Func) (fr : exec-Frame) (l : exec-Label) → get_elem? funcs k ≡ Some g → fr.fi ≡ fi → fr.pc ≡ pc → fr.labels ≡ base
+    → l.again ≡ false → l.cont + 1 ≡ length g.code
+    → RunsOn funcs frames labels base fi pc → RunsOn funcs (frames ++ [ fr ]) (labels ++ [ l ]) (length labels) k 0
+call_on funcs frames labels base fi pc k g fr l is same_fi same_pc same_base again cont it =
+    (suc it.0, labels, [ l ], refl, refl,
+     (frames, fr, it.1, it.2, refl, it.3, same_base ∙ it.4,
+      subst (λ n. Good funcs n fr.pc it.2) (sym same_fi) (subst (λ n. Good funcs fi n it.2) (sym same_pc) it.6), it.5),
+     (g, is, l, [], refl, again, cont, refl))
+
+-- The first call, which `invoke` makes.
+pub first_on : (funcs : List module-Func) (k : ℕ) (g : module-Func) (fr : exec-Frame) (l : exec-Label)
+    → get_elem? funcs k ≡ Some g → l.again ≡ false → l.cont + 1 ≡ length g.code
+    → RunsOn funcs ([] ++ [ fr ]) ([] ++ [ l ]) 0 k 0
+first_on funcs k g fr l is again cont = (0, [], [ l ], refl, refl, (fr, refl, refl), (g, is, l, [], refl, again, cont, refl))
+
+-- A return to a caller, which isn't `invoke`.
+pub return_on : (funcs : List module-Func) (frames before : List exec-Frame) (labels : List exec-Label) (base fi pc : ℕ)
+    (fr : exec-Frame) → frames ≡ before ++ [ fr ] → before ≢ []
+    → RunsOn funcs frames labels base fi pc → RunsOn funcs before (take base labels) fr.labels fr.fi fr.pc
+return_on funcs frames before labels base fi pc fr is more it = back it.0 it.5
+  where
+    left : take base labels ≡ it.1
+    left = ap (λ n. take n labels) it.4 ∙ ap (take (length it.1)) it.3 ∙ take_left it.1 it.2
+    back : (n : ℕ) → Saved n funcs frames it.1 → RunsOn funcs before (take base labels) fr.labels fr.fi fr.pc
+    back zero saved = absurd (more (snoc_cut before [] fr saved.0 (sym is ∙ saved.1)).0)
+    back (suc n) saved =
+        let same = snoc_cut before saved.0 fr saved.1 (sym is ∙ saved.4) in
+        subst (λ g. RunsOn funcs before (take base labels) g.labels g.fi g.pc) (sym same.1)
+            (n, saved.2, saved.3, left ∙ saved.5, saved.6,
+             subst (λ b. Saved n funcs b saved.2) (sym same.0) saved.8, saved.7)

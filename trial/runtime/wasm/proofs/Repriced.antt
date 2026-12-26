@@ -1,0 +1,91 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The costs that instructions get change nothing about blocks.
+from RattleGenerated.Prelude use ThisTarget
+mod Repriced {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleGenerated.Prelude use List, Some, [], inl, inr, refl, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or, length, length-map, set
+from std.List use map
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set
+from Rattle.wasm.crate.proofs.Open {𝓁} use blocks_same
+from Rattle.wasm.crate.proofs.Prices use at_map
+from Rattle.wasm.specs.Blocks use AllWhole, ElseAt, Whole, op_of, open_at, opener
+from Rattle.wasm.specs.Gas use bare
+from Rattle.wasm.types use module-Func, module-Ins
+
+un_map : (l : List module-Ins) (p : ℕ) (y : module-Ins) → get_elem? (map bare l) p ≡ Some y
+    → (x : module-Ins) × (get_elem? l p ≡ Some x) × (bare x ≡ y)
+un_map [] p y is = absurd (grind_qf (is))
+un_map (x ∷ rest) zero y is = (x, refl, grind_qf (is))
+un_map (x ∷ rest) (suc p) y is = un_map rest p y is
+
+bare_ops : (l : List module-Ins) → map op_of (map bare l) ≡ map op_of l
+bare_ops [] = refl
+bare_ops (x ∷ rest) = ap (λ l. x.op ∷ l) (bare_ops rest)
+
+pub repriced : (code new : List module-Ins) → map bare new ≡ map bare code → Whole code → Whole new
+repriced code new same it =
+    let ops : map op_of new ≡ map op_of code = sym (bare_ops new) ∙ ap (map op_of) same ∙ bare_ops code in
+    let opens : (p : ℕ) → open_at new p ≡ open_at code p =
+        λ p. blocks_same (map op_of new) (map op_of code) p (λ k _. ap (λ l. get_or l k 1) ops) in
+    let long : length new ≡ length code = sym (length-map new bare) ∙ ap length same ∙ length-map code bare in
+    let old : (p : ℕ) (k : module-Ins) → get_elem? new p ≡ Some k
+        → (k0 : module-Ins) × (get_elem? code p ≡ Some k0) × (bare k0 ≡ bare k) =
+        λ p k there. un_map code p (bare k) (ap (λ l. get_elem? l p) (sym same) ∙ at_map bare new p k there) in
+    let now : (p : ℕ) (k0 : module-Ins) → get_elem? code p ≡ Some k0
+        → (k : module-Ins) × (get_elem? new p ≡ Some k) × (bare k ≡ bare k0) =
+        λ p k0 there. un_map new p (bare k0) (ap (λ l. get_elem? l p) same ∙ at_map bare code p k0 there) in
+    let else_now : (o h : ℕ) (j j' k k' : module-Ins) → bare j' ≡ bare j → bare k' ≡ bare k
+        → get_elem? new h ≡ Some k' → ElseAt code o j h k → ElseAt new o j' h k' =
+        λ o h j j' k k' is_j is_k there one. record {
+          there = there;
+          is_else = ap op_of is_k ∙ one.is_else;
+          within = (one.within.0, opens h ∙ one.within.1);
+          told = ap (λ j. j.v) is_j ∙ one.told;
+        } in
+    record {
+      placed = record {
+        loops = λ p i there is_loop.
+          let was = old p i there in
+          ap (λ i. i.x) (sym was.2) ∙ it.placed.loops p was.0 was.1 (ap op_of was.2 ∙ is_loop);
+        elses = λ h k there is_else.
+          let was = old h k there in
+          let one = it.placed.elses h was.0 was.1 (ap op_of was.2 ∙ is_else) in
+          let j = now one.0 one.1 one.2 in
+          (one.0, j.0, j.1, ap op_of j.2 ∙ one.3, else_now one.0 h one.1 j.0 was.0 k j.2 (sym was.2) there one.4);
+        ends = λ e i there is_end.
+          let was = old e i there in
+          elim (it.placed.ends e was.0 was.1 (ap op_of was.2 ∙ is_end)) [
+            | inr own ↦ inr (opens e ∙ own.0, ap (λ i. i.a) (sym was.2) ∙ own.1, own.2 ∙ sym long)
+            | inl one ↦
+                let j = now one.0 one.1.closed.0 one.1.closed.1 in
+                inl (one.0, record {
+                  within = (one.1.within.0, opens e ∙ one.1.within.1);
+                  inner = ap (λ i. i.a) (sym was.2) ∙ one.1.inner;
+                  closed = (j.0, j.1, ap (λ j. opener j.op) j.2 ∙ one.1.closed.2, record {
+                    to_end = λ not_loop. ap (λ j. j.x) j.2
+                        ∙ one.1.closed.3.to_end (λ is. not_loop (ap op_of j.2 ∙ is));
+                    false_arm = λ is_if. elim (one.1.closed.3.false_arm (sym (ap op_of j.2) ∙ is_if)) [
+                      | inl past ↦ inl (ap (λ j. j.v) j.2 ∙ past)
+                      | inr arm ↦
+                          let k = now arm.0 arm.1 arm.2.there in
+                          inr (arm.0, k.0, else_now one.0 arm.0 one.1.closed.0 j.0 arm.1 k.0 j.2 k.2 k.1 arm.2,
+                            ap (λ k. k.x) k.2 ∙ arm.3)
+                    ];
+                  });
+                })
+          ];
+      };
+      none_open = opens (length new) ∙ ap (open_at code) long ∙ it.none_open;
+    }
+
+pub whole_next : (funcs : List module-Func) (k : ℕ) (g f : module-Func) → AllWhole funcs
+    → get_elem? funcs k ≡ Some g → map bare f.code ≡ map bare g.code → AllWhole (set funcs k f)
+whole_next funcs k g f before there same j h at =
+    elim (at_set funcs k j f at) [
+        inl (_, is) ↦ subst (λ h. Whole h.code) (sym is) (repriced g.code f.code same (before k g there))
+        | inr (other, there) ↦ before j h there ]

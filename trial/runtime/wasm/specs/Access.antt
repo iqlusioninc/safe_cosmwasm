@@ -1,0 +1,107 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What WebAssembly's loads and stores do, after the rules `load-*` and `store-*` of the standard:
+-- `specification/wasm-3.0/4.3-execution.instructions.spectec` of github.com/WebAssembly/spec.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Err, List, Ok, Result, Some, [], cond, eqb, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop, get_elem?, length, replicate, set, take
+from std.Logic use ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.wasm.specs.Numerics use extend_s
+from Rattle.wasm.types use module-Ins
+
+-- How many bytes a load or store moves.
+abbrev pub size : ℕ → ℕ
+size op =
+    cond (eqb op 40) (4) (
+    cond (eqb op 41) (8) (
+    cond (eqb op 42) (4) (
+    cond (eqb op 43) (8) (
+    cond (eqb op 46) (2) (
+    cond (eqb op 47) (2) (
+    cond (eqb op 50) (2) (
+    cond (eqb op 51) (2) (
+    cond (eqb op 52) (4) (
+    cond (eqb op 53) (4) (
+    cond (eqb op 54) (4) (
+    cond (eqb op 55) (8) (
+    cond (eqb op 56) (4) (
+    cond (eqb op 57) (8) (
+    cond (eqb op 59) (2) (
+    cond (eqb op 61) (2) (
+    cond (eqb op 62) (4) (1)))))))))))))))))
+
+-- The number that a load gives for what the bytes say. The unsigned ones, and floats, are the number itself.
+abbrev pub loaded : (op c : ℕ) → ℕ
+loaded op c =
+    cond (eqb op 44) (extend_s 8 32 c) (
+    cond (eqb op 46) (extend_s 16 32 c) (
+    cond (eqb op 48) (extend_s 8 64 c) (
+    cond (eqb op 50) (extend_s 16 64 c) (
+    cond (eqb op 52) (extend_s 32 64 c) (c)))))
+
+-- `n` bytes from `at` on.
+abbrev pub slice : List ℕ → (at n : ℕ) → List ℕ
+slice memory at n = drop at (take (at + n) memory)
+
+-- The memory with `bytes` from `at` on.
+abbrev pub with_mem : List ℕ → (at : ℕ) → List ℕ → List ℕ
+with_mem memory at bytes = take at memory ++ bytes ++ drop (at + length bytes) memory
+
+-- The runtime may stop besides, with error 11 when the fuel is gone and 9 where the stack is full.
+abbrev pub Or_stops : Result ⊤ ℕ → Type 0 → Type 0
+Or_stops result Done = elim result [ Ok _ ↦ Done | Err code ↦ (code ≡ 9) ⊎ (code ≡ 11) ]
+
+-- Addresses are added up in ℕ, as in the standard, so none wraps around. Error 4 is the trap.
+pub record Loads (i : module-Ins) (memory before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
+  pub inside : (s : List ℕ) (p : ℕ) → before ≡ s ++ [ p ] → p % 4294967296 + i.a + size i.op ≤ length memory
+      → Or_stops result
+          (after ≡ s ++ [ loaded i.op (of_little_endian (slice memory (p % 4294967296 + i.a) (size i.op))) ])
+  pub outside : (s : List ℕ) (p : ℕ) → before ≡ s ++ [ p ] → length memory < p % 4294967296 + i.a + size i.op
+      → result ≡ Err 4
+
+pub record Stores (i : module-Ins) (memory memory' before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
+  pub inside : (s : List ℕ) (p v : ℕ) → before ≡ s ++ [ p ] ++ [ v ]
+      → p % 4294967296 + i.a + size i.op ≤ length memory
+      → Or_stops result (after ≡ s)
+          × (memory' ≡ with_mem memory (p % 4294967296 + i.a) (little_endian (size i.op) v))
+  pub outside : (s : List ℕ) (p v : ℕ) → before ≡ s ++ [ p ] ++ [ v ]
+      → length memory < p % 4294967296 + i.a + size i.op → (result ≡ Err 4) × (memory' ≡ memory)
+
+-- The instructions on memory as a whole, after `memory.*` in the standard. The standard
+-- copies and fills byte by byte, in the order that keeps what is still to be read; this is what that comes to.
+pub record Wholes (i : module-Ins) (memory memory' before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
+  pub size_is : i.op ≡ 63 → Or_stops result (after ≡ before ++ [ length memory / 65536 ]) × (memory' ≡ memory)
+  -- The standard lets any growth fail, and then the memory stays as it is.
+  pub grow : (s : List ℕ) (n : ℕ) → i.op ≡ 64 → before ≡ s ++ [ n ]
+      → Or_stops result (
+          ((after ≡ s ++ [ length memory / 65536 ]) × (memory' ≡ memory ++ replicate (n % 4294967296 * 65536) 0))
+          ⊎ ((after ≡ s ++ [ 4294967295 ]) × (memory' ≡ memory)))
+  pub copy : (s : List ℕ) (d p n : ℕ) → i.op ≡ 240 → before ≡ s ++ [ d ] ++ [ p ] ++ [ n ]
+      → d % 4294967296 + n % 4294967296 ≤ length memory → p % 4294967296 + n % 4294967296 ≤ length memory
+      → Or_stops result ((after ≡ s) × (memory' ≡ take (d % 4294967296) memory
+          ++ (take (n % 4294967296) (drop (p % 4294967296) memory) ++ drop (d % 4294967296 + n % 4294967296) memory)))
+  pub copy_outside : (s : List ℕ) (d p n : ℕ) → i.op ≡ 240 → before ≡ s ++ [ d ] ++ [ p ] ++ [ n ]
+      → (length memory < d % 4294967296 + n % 4294967296) ⊎ (length memory < p % 4294967296 + n % 4294967296)
+      → (result ≡ Err 4) × (memory' ≡ memory)
+  pub fill : (s : List ℕ) (d v n : ℕ) → i.op ≡ 241 → before ≡ s ++ [ d ] ++ [ v ] ++ [ n ]
+      → d % 4294967296 + n % 4294967296 ≤ length memory
+      → Or_stops result ((after ≡ s) × (memory' ≡ take (d % 4294967296) memory
+          ++ replicate (n % 4294967296) (v % 256) ++ drop (d % 4294967296 + n % 4294967296) memory))
+  pub fill_outside : (s : List ℕ) (d v n : ℕ) → i.op ≡ 241 → before ≡ s ++ [ d ] ++ [ v ] ++ [ n ]
+      → length memory < d % 4294967296 + n % 4294967296 → (result ≡ Err 4) × (memory' ≡ memory)
+
+pub record Globals (i : module-Ins) (globals globals' before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
+  pub get : (v : ℕ) → i.op ≡ 35 → get_elem? globals i.a ≡ Some v
+      → Or_stops result (after ≡ before ++ [ v ]) × (globals' ≡ globals)
+  pub put : (s : List ℕ) (v : ℕ) → i.op ≡ 36 → i.a < length globals → before ≡ s ++ [ v ]
+      → Or_stops result ((after ≡ s) × (globals' ≡ set globals i.a v))
+
+-- The opcodes that these are about.
+abbrev pub is_whole : ℕ → Type 0
+is_whole op = (op ≡ 63) ⊎ (op ≡ 64) ⊎ (op ≡ 240) ⊎ (op ≡ 241)
+
+abbrev pub is_global : ℕ → Type 0
+is_global op = (op ≡ 35) ⊎ (op ≡ 36)

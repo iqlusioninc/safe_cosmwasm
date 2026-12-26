@@ -1,0 +1,119 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `exec.rt` on integers that the default tactic leaves.
+from RattleGenerated.Prelude use ThisTarget
+mod Integers {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from native.Bits use bit_and-two-pow-sub-one
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-append
+from std.List use append_assoc
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from RattleGenerated.Prelude use Err, None, Ok, Option, Some, [], inr, length, refl, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.wasm.specs.Numerics use Gives, binop, on_top, unop
+from Rattle.wasm.crate.proofs.Numbers use clz_is, ctz_is, ones_is, rotl_is, rotr_is
+
+pub exec-rotl32-returns : needs.exec-rotl32-returns-goal
+exec-rotl32-returns known =
+    known.rotate_left.ensures.value ∙ rotl_is 32 known.args.a known.args.b (omega) known.ranges.a
+
+pub exec-rotr32-returns : needs.exec-rotr32-returns-goal
+exec-rotr32-returns known =
+    known.rotate_right.ensures.value ∙ rotr_is 32 known.args.a known.args.b (omega) known.ranges.a
+
+pub exec-rotl64-returns : needs.exec-rotl64-returns-goal
+exec-rotl64-returns known =
+    known.rotate_left.ensures.value ∙ rotl_is 64 known.args.a known.args.b (omega) known.ranges.a
+
+pub exec-rotr64-returns : needs.exec-rotr64-returns-goal
+exec-rotr64-returns known =
+    known.rotate_right.ensures.value ∙ rotr_is 64 known.args.a known.args.b (omega) known.ranges.a
+
+pub exec-clz32-returns : needs.exec-clz32-returns-goal
+exec-clz32-returns known = clz_is 32 known.args.x known.leading_zeros.result known.ranges.x known.leading_zeros.ensures.value
+
+pub exec-ctz32-returns : needs.exec-ctz32-returns-goal
+exec-ctz32-returns known = ctz_is 32 known.args.x known.trailing_zeros.result known.trailing_zeros.ensures.value
+
+pub exec-clz64-returns : needs.exec-clz64-returns-goal
+exec-clz64-returns known = clz_is 64 known.args.x known.leading_zeros.result known.ranges.x known.leading_zeros.ensures.value
+
+pub exec-ctz64-returns : needs.exec-ctz64-returns-goal
+exec-ctz64-returns known = ctz_is 64 known.args.x known.trailing_zeros.result known.trailing_zeros.ensures.value
+
+pub exec-popcnt32-returns : needs.exec-popcnt32-returns-goal
+exec-popcnt32-returns known = grind_qf (ones_is 32 known.args.x)
+
+pub exec-popcnt64-returns : needs.exec-popcnt64-returns-goal
+exec-popcnt64-returns known = grind_qf (ones_is 64 known.args.x)
+
+pub exec-sign8_32-returns : needs.exec-sign8_32-returns-goal
+exec-sign8_32-returns known = grind_qf (bit_and-two-pow-sub-one 8 known.args.x)
+
+pub exec-sign16_32-returns : needs.exec-sign16_32-returns-goal
+exec-sign16_32-returns known = grind_qf (bit_and-two-pow-sub-one 16 known.args.x)
+
+pub exec-sign8_64-returns : needs.exec-sign8_64-returns-goal
+exec-sign8_64-returns known = grind_qf (bit_and-two-pow-sub-one 8 known.args.x)
+
+pub exec-sign16_64-returns : needs.exec-sign16_64-returns-goal
+exec-sign16_64-returns known = grind_qf (bit_and-two-pow-sub-one 16 known.args.x)
+
+-- An error is a trap in the standard.
+traps : (it : Option ℕ) (code : ℕ) → Gives (Err code) it → it ≡ None
+traps None code is = refl
+traps (Some n) code is = absurd (grind_qf (is))
+
+pub exec-one_operand-returns-in_err-r : needs.exec-one_operand-returns-in_err-r-goal
+exec-one_operand-returns-in_err-r known s x one stack =
+    let op = known.args.op in
+    let popped = known.pop-x.ensures.value s x stack in
+    let arg : known.in_ok-x.field-0 ≡ x = grind_qf (popped.0) in
+    let gives = subst (λ r. Gives r (unop op known.in_ok-x.field-0)) known.in_err-r.is (known.unary-r.ensures.value one) in
+    inr (ap (λ x. on_top s (unop op x)) (sym arg) ∙ ap (on_top s) (traps (unop op known.in_ok-x.field-0) known.in_err-r.field-0 gives))
+
+pub exec-two_operands-returns-in_err-r : needs.exec-two_operands-returns-in_err-r-goal
+exec-two_operands-returns-in_err-r known s a b two stack =
+    let op = known.args.op in
+    let second = known.pop-b.ensures.value (s ++ [ a ]) b (stack ∙ grind_qf (append_assoc s [ a ] [ b ])) in
+    let first = known.pop-a.ensures.value s a second.1 in
+    let y : known.in_ok-b.field-0 ≡ b = grind_qf (second.0) in
+    let x : known.in_ok-a.field-0 ≡ a = grind_qf (first.0) in
+    let n = binop op known.in_ok-a.field-0 known.in_ok-b.field-0 in
+    let gives = subst (λ r. Gives r n) known.in_err-r.is (known.binary-r.ensures.value two) in
+    let same : binop op a b ≡ n = ap (λ a. binop op a b) (sym x) ∙ ap (λ b. binop op known.in_ok-a.field-0 b) (sym y) in
+    inr (ap (on_top s) (same ∙ traps n known.in_err-r.field-0 gives))
+
+pub exec-variable-returns-then-at-len-clause-get : needs.exec-variable-returns-then-at-len-clause-get-goal
+exec-variable-returns-then-at-len-clause-get known v op is =
+    absurd (grind_qf (at_bound known.args.stack.old known.args.at is))
+
+pub exec-plain-returns-then-base-len : needs.exec-plain-returns-then-base-len-goal
+exec-plain-returns-then-base-len known = record {
+  one = grind_qf;
+  two = grind_qf;
+  constant = grind_qf;
+  nop = grind_qf;
+  drops = grind_qf;
+  select = grind_qf;
+  get = λ v op below is. absurd (grind_qf (at_bound known.args.stack.old (known.args.base + known.args.ins.a) is));
+  put = λ s v op below is within. absurd (grind_qf (ap length is, length-append s [ v ]));
+  tee = λ s v op below is within. absurd (grind_qf (ap length is, length-append s [ v ]));
+}
+
+pub exec-step-returns-then-fi-len-clause-plain : needs.exec-step-returns-then-fi-len-clause-plain-goal
+exec-step-returns-then-fi-len-clause-plain known f ins is at _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-pc-len-clause-plain : needs.exec-step-returns-then-pc-len-clause-plain-goal
+exec-step-returns-then-pc-len-clause-plain known f ins is at _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-fi-len-clause-still : needs.exec-step-returns-then-fi-len-clause-still-goal
+exec-step-returns-then-fi-len-clause-still known f ins is at _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-pc-len-clause-still : needs.exec-step-returns-then-pc-len-clause-still-goal
+exec-step-returns-then-pc-len-clause-still known f ins is at _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))

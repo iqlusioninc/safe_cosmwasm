@@ -1,0 +1,142 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where Rattle's library and WebAssembly's standard say the same of a number in different ways: rotations, and
+-- counts of bits. No lemma here cites a goal.
+from RattleGenerated.Prelude use ThisTarget
+mod Numbers ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use cond, eqb, inl, inr, refl, ◌≡◌
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos
+from native.Nat use
+    add-mul-mod_self_left, div-add-mod, div-div-eq-div-mul, div-eq_of_lt, div-eq_of_lt-le, div-lt_iff_lt-mul, div-one,
+    mod-eq_of_lt, mod-lt, mod-mod, mod_self, mul-div_right, mul-le-mul_right, mul-mod_left, mul-mod_right, pow-add, pow-suc,
+    pow-succ', zero-div
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Numbers.Bits use LeadingZeros, TrailingZeros, count_ones, rotate_left, rotate_right
+from Rattle.wasm.specs.Numerics use iclz_, ictz_, ipopcnt_, irotl_, irotr_
+
+either : (m n : ℕ) → (m < n) ⊎ (n ≤ m)
+either zero zero = inr omega
+either zero (suc n) = inl omega
+either (suc m) zero = inr omega
+either (suc m) (suc n) = elim (either m n) [ inl less ↦ inl omega | inr least ↦ inr omega ]
+
+-- ---- Rotations
+
+-- The low bits, moved up by P, and the high ones, below P, don't meet.
+apart : (P Q r q : ℕ) → r < Q → q < P → r * P + q < Q * P
+apart P Q r q low high = omega (mul-le-mul_right {m = suc r} {n = Q} P low, high)
+
+split : (a P Q : ℕ) → 0 < Q → a < Q * P → (a * P + a / Q) % (Q * P) ≡ a / Q + (a * P) % (Q * P)
+split a P Q some small =
+    let r = a % Q in
+    let q = a / Q in
+    let whole : Q * q + r ≡ a = div-add-mod a Q in
+    let low : r < Q = mod-lt a some in
+    let high : q < P = (div-lt_iff_lt-mul some).1 (omega (small)) in
+    let fits : r * P + q < Q * P = apart P Q r q low high in
+    let parts : a * P ≡ r * P + (Q * P) * q = ap (λ a. a * P) (sym whole) ∙ omega in
+    let one : (a * P) % (Q * P) ≡ r * P = ap (λ n. n % (Q * P)) parts
+        ∙ add-mul-mod_self_left (r * P) (Q * P) q ∙ mod-eq_of_lt (omega (fits)) in
+    let sum : a * P + q ≡ (r * P + q) + (Q * P) * q = omega (parts) in
+    let all : (a * P + q) % (Q * P) ≡ r * P + q = ap (λ n. n % (Q * P)) sum
+        ∙ add-mul-mod_self_left (r * P + q) (Q * P) q ∙ mod-eq_of_lt fits in
+    all ∙ omega ∙ ap (λ n. q + n) (sym one)
+
+-- `split` for powers of two whose exponents add up to N.
+turned : (N a j k : ℕ) → j + k ≡ N → a < 2 ^ N
+    → (a * 2 ^ j + a / 2 ^ k) % 2 ^ N ≡ a / 2 ^ k + (a * 2 ^ j) % 2 ^ N
+turned N a j k sum small =
+    let whole : 2 ^ k * 2 ^ j ≡ 2 ^ N = sym (pow-add 2 k j) ∙ ap (λ n. 2 ^ n) (omega (sum)) in
+    subst (λ M. (a * 2 ^ j + a / 2 ^ k) % M ≡ a / 2 ^ k + (a * 2 ^ j) % M) whole
+        (split a (2 ^ j) (2 ^ k) (two-pow-pos k) (subst (λ M. a < M) (sym whole) small))
+
+pub rotr_is : (N a b : ℕ) → 0 < N → a < 2 ^ N → rotate_right N a (b % N) ≡ irotr_ N a b
+rotr_is N a b some small =
+    ap (λ k. (a * 2 ^ (N - k) + a / 2 ^ k) % 2 ^ N) (mod-mod b N)
+    ∙ turned N a (N - b % N) (b % N) (omega (mod-lt b some)) small
+
+rotl_by : (N a k : ℕ) → 0 < N → k < N → a < 2 ^ N
+    → (a * 2 ^ (N - (N - k) % N) + a / 2 ^ ((N - k) % N)) % 2 ^ N ≡ (a * 2 ^ k) % 2 ^ N + a / 2 ^ (N - k)
+rotl_by N a zero some below small =
+    let all : N - 0 ≡ N = omega in
+    let none : (N - 0) % N ≡ 0 = ap (λ n. n % N) all ∙ mod_self N in
+    let up : (a * 2 ^ (N - 0)) % 2 ^ N ≡ 0 = ap (λ n. (a * 2 ^ n) % 2 ^ N) all ∙ mul-mod_left a (2 ^ N) in
+    let down : a / 2 ^ (N - 0) ≡ 0 = ap (λ n. a / 2 ^ n) all ∙ div-eq_of_lt small in
+    let still : (a * 2 ^ 0) % 2 ^ N ≡ a = ap (λ n. n % 2 ^ N) (omega) ∙ mod-eq_of_lt small in
+    let whole : a / 2 ^ 0 ≡ a = div-one a in
+    ap (λ m. (a * 2 ^ (N - m) + a / 2 ^ m) % 2 ^ N) none
+    ∙ turned N a (N - 0) 0 (omega) small ∙ omega (up, down, still, whole)
+rotl_by N a (suc k) some below small =
+    ap (λ m. (a * 2 ^ (N - m) + a / 2 ^ m) % 2 ^ N) (mod-eq_of_lt {n = N - suc k} {m = N} omega)
+    ∙ ap (λ j. (a * 2 ^ j + a / 2 ^ (N - suc k)) % 2 ^ N) (omega)
+    ∙ turned N a (suc k) (N - suc k) (omega) small ∙ omega
+
+pub rotl_is : (N a b : ℕ) → 0 < N → a < 2 ^ N → rotate_left N a (b % N) ≡ irotl_ N a b
+rotl_is N a b some small =
+    ap (λ k. rotate_right N a (N - k)) (mod-mod b N) ∙ rotl_by N a (b % N) some (mod-lt b some) small
+
+-- ---- Counts of bits
+
+clz_zero : (w : ℕ) → iclz_ w 0 ≡ w
+clz_zero zero = refl
+clz_zero (suc w) = grind_qf (zero-div (2 ^ w), clz_zero w)
+
+log2_is : (n w : ℕ) → 2 ^ w ≤ n → n < 2 ^ suc w → log2 n ≡ w
+log2_is n w low high =
+    let some : 0 < n = omega (two-pow-pos w) in
+    let above = lt-log2_self n in
+    let below = log2_self-le n some in
+    elim (either (log2 n) w) [
+        inl less ↦ absurd (omega (two-pow-le-two-pow (suc (log2 n)) w less))
+        | inr least ↦ elim (either w (log2 n)) [
+            inl more ↦ absurd (omega (two-pow-le-two-pow (suc w) (log2 n) more))
+            | inr most ↦ omega ] ]
+
+clz_some : (w n : ℕ) → 0 < n → n < 2 ^ w → log2 n + 1 + iclz_ w n ≡ w
+clz_some zero n some small = absurd omega
+clz_some (suc w) n some small = elim (either n (2 ^ w)) [
+    inl less ↦ grind_qf (div-eq_of_lt less, clz_some w n some less)
+    | inr least ↦
+        let top : n / 2 ^ w ≡ 1 = div-eq_of_lt-le {k = 1} (2 ^ w) {m = n} (omega) (omega (pow-suc 2 w)) in
+        grind_qf (top, log2_is n w least small) ]
+
+pub clz_is : (w n count : ℕ) → n < 2 ^ w → LeadingZeros w n count → count ≡ iclz_ w n
+clz_is w zero count small is = is.of_zero refl ∙ sym (clz_zero w)
+clz_is w (suc n) count small is = omega (is.above_one omega, clz_some w (suc n) omega small)
+
+ctz_zero : (w : ℕ) → ictz_ w 0 ≡ w
+ctz_zero zero = refl
+ctz_zero (suc w) = grind_qf (ctz_zero w)
+
+ctz_some : (w n count : ℕ) → 0 < n → count < w → n % 2 ^ count ≡ 0 → n / 2 ^ count % 2 ≡ 1 → count ≡ ictz_ w n
+ctz_some zero n count some below zeros one = absurd omega
+ctz_some (suc w) n zero some below zeros one = grind_qf (div-one n, one)
+ctz_some (suc w) n (suc count) some below zeros one =
+    let q = n / 2 ^ suc count in
+    let whole : n ≡ 2 * (2 ^ count * q) = omega (div-add-mod n (2 ^ suc count), zeros, pow-suc 2 count) in
+    let even : n % 2 ≡ 0 = ap (λ n. n % 2) whole ∙ mul-mod_right 2 (2 ^ count * q) in
+    let half : n / 2 ≡ 2 ^ count * q = ap (λ n. n / 2) whole ∙ mul-div_right (2 ^ count * q) (omega) in
+    let rest : n / 2 / 2 ^ count ≡ q = div-div-eq-div-mul n 2 (2 ^ count) ∙ ap (λ m. n / m) (sym (pow-succ' 2 count)) in
+    let next = ctz_some w (n / 2) count (omega) (omega)
+        (ap (λ n. n % 2 ^ count) half ∙ mul-mod_right (2 ^ count) q) (ap (λ n. n % 2) rest ∙ one) in
+    grind_qf (even, next)
+
+pub ctz_is : (w n count : ℕ) → TrailingZeros w n count → count ≡ ictz_ w n
+ctz_is w zero count is = is.of_zero refl ∙ sym (ctz_zero w)
+ctz_is w (suc n) count is =
+    let found = is.below_one omega in ctz_some w (suc n) count omega found.0 is.zeros found.1
+
+-- The library counts from the highest bit, and the standard's definition here from the lowest.
+ones_low : (w n : ℕ) → count_ones (suc w) n ≡ n % 2 + count_ones w (n / 2)
+ones_low zero n = ap (λ m. m % 2 + 0) (div-one n)
+ones_low (suc w) n =
+    let bit : n / 2 / 2 ^ w ≡ n / 2 ^ suc w =
+        div-div-eq-div-mul n 2 (2 ^ w) ∙ ap (λ m. n / m) (sym (pow-succ' 2 w)) in
+    ap (λ m. n / 2 ^ suc w % 2 + m) (ones_low w n) ∙ omega (ap (λ m. m % 2) bit)
+
+pub ones_is : (w n : ℕ) → count_ones w n ≡ ipopcnt_ w n
+ones_is zero n = refl
+ones_is (suc w) n = ones_low w n ∙ ap (λ m. n % 2 + m) (ones_is w (n / 2))

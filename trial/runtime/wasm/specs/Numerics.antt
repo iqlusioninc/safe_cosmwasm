@@ -1,0 +1,287 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What WebAssembly's integer instructions compute, after the standard: `specification/wasm-2.0/3-numerics.spectec`
+-- of github.com/WebAssembly/spec, with its names. Where that file says `builtin`, this follows the text of
+-- `document/core/exec/numerics.rst`. Nothing here is taken from the interpreter.
+-- `N` is the width in bits, and an `iN` is a number below 2 ^ N. `None` is a trap.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length, set
+from std.Logic use ◌⊎◌
+from Rattle.wasm.types use module-Ins
+from RattleIntegers.Integer use difference, floor_div, ltb_ℤ, modulo, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+
+abbrev pub bool : Bool → ℕ
+bool b = cond b 1 0
+
+-- Two's complement.
+abbrev pub signed_ : (N i : ℕ) → ℤ
+signed_ N i = cond (ltb i (2 ^ (N - 1))) (pos i) (difference i (2 ^ N))
+
+abbrev pub inv_signed_ : (N : ℕ) → ℤ → ℕ
+inv_signed_ N i = modulo i (2 ^ N)
+
+-- What a function that may trap gives: just this number, or some error.
+abbrev pub Gives : Result ℕ ℕ → Option ℕ → Type 0
+Gives result it = elim it [ Some n ↦ result ≡ Ok n | None ↦ (n : ℕ) → result ≢ Ok n ]
+
+-- ---- Arithmetic
+
+abbrev pub iadd_ : (N a b : ℕ) → ℕ
+iadd_ N a b = (a + b) % 2 ^ N
+
+abbrev pub isub_ : (N a b : ℕ) → ℕ
+isub_ N a b = (2 ^ N + a - b) % 2 ^ N
+
+abbrev pub imul_ : (N a b : ℕ) → ℕ
+imul_ N a b = (a * b) % 2 ^ N
+
+abbrev pub idiv_u : (N a b : ℕ) → Option ℕ
+idiv_u _ a b = cond (eqb b 0) None (Some (a / b))
+
+-- `◌/ℤ◌` rounds toward zero, as `$truncz` does. The one quotient that doesn't fit is 2 ^ (N - 1).
+abbrev pub idiv_s : (N a b : ℕ) → Option ℕ
+idiv_s N a b =
+    let q = signed_ N a /ℤ signed_ N b in
+    cond (eqb b 0) None (cond (ltb_ℤ q (pos (2 ^ (N - 1)))) (Some (inv_signed_ N q)) None)
+
+abbrev pub irem_u : (N a b : ℕ) → Option ℕ
+irem_u _ a b = cond (eqb b 0) None (Some (a - b * (a / b)))
+
+abbrev pub irem_s : (N a b : ℕ) → Option ℕ
+irem_s N a b =
+    let j = signed_ N a in
+    let k = signed_ N b in
+    cond (eqb b 0) None (Some (inv_signed_ N (j -ℤ k *ℤ (j /ℤ k))))
+
+-- ---- Bits
+
+abbrev pub iand_ : (N a b : ℕ) → ℕ
+iand_ _ a b = bit_and a b
+
+abbrev pub ior_ : (N a b : ℕ) → ℕ
+ior_ _ a b = bit_or a b
+
+abbrev pub ixor_ : (N a b : ℕ) → ℕ
+ixor_ _ a b = bit_xor a b
+
+abbrev pub ishl_ : (N a b : ℕ) → ℕ
+ishl_ N a b = (a * 2 ^ (b % N)) % 2 ^ N
+
+abbrev pub ishr_u : (N a b : ℕ) → ℕ
+ishr_u N a b = a / 2 ^ (b % N)
+
+abbrev pub ishr_s : (N a b : ℕ) → ℕ
+ishr_s N a b = inv_signed_ N (floor_div (signed_ N a) (2 ^ (b % N)))
+
+-- The high bits that a shift would drop come back at the other end.
+abbrev pub irotl_ : (N a b : ℕ) → ℕ
+irotl_ N a b = (a * 2 ^ (b % N)) % 2 ^ N + a / 2 ^ (N - b % N)
+
+abbrev pub irotr_ : (N a b : ℕ) → ℕ
+irotr_ N a b = a / 2 ^ (b % N) + (a * 2 ^ (N - b % N)) % 2 ^ N
+
+-- These three go through the N bits one at a time: `iclz_` from the highest, the others from the lowest.
+abbrev pub iclz_ : (N a : ℕ) → ℕ
+iclz_ zero _ = 0
+iclz_ (suc n) a = cond (eqb (a / 2 ^ n % 2) 1) 0 (1 + iclz_ n a)
+
+abbrev pub ictz_ : (N a : ℕ) → ℕ
+ictz_ zero _ = 0
+ictz_ (suc n) a = cond (eqb (a % 2) 1) 0 (1 + ictz_ n (a / 2))
+
+abbrev pub ipopcnt_ : (N a : ℕ) → ℕ
+ipopcnt_ zero _ = 0
+ipopcnt_ (suc n) a = a % 2 + ipopcnt_ n (a / 2)
+
+-- ---- Tests
+
+abbrev pub ieqz_ : (N a : ℕ) → ℕ
+ieqz_ _ a = bool (eqb a 0)
+
+abbrev pub ieq_ : (N a b : ℕ) → ℕ
+ieq_ _ a b = bool (eqb a b)
+
+abbrev pub ine_ : (N a b : ℕ) → ℕ
+ine_ _ a b = cond (eqb a b) 0 1
+
+abbrev pub ilt_u : (N a b : ℕ) → ℕ
+ilt_u _ a b = bool (ltb a b)
+
+abbrev pub ilt_s : (N a b : ℕ) → ℕ
+ilt_s N a b = bool (ltb_ℤ (signed_ N a) (signed_ N b))
+
+abbrev pub igt_u : (N a b : ℕ) → ℕ
+igt_u N a b = ilt_u N b a
+
+abbrev pub igt_s : (N a b : ℕ) → ℕ
+igt_s N a b = ilt_s N b a
+
+abbrev pub ile_u : (N a b : ℕ) → ℕ
+ile_u _ a b = cond (ltb b a) 0 1
+
+abbrev pub ile_s : (N a b : ℕ) → ℕ
+ile_s N a b = cond (ltb_ℤ (signed_ N b) (signed_ N a)) 0 1
+
+abbrev pub ige_u : (N a b : ℕ) → ℕ
+ige_u N a b = ile_u N b a
+
+abbrev pub ige_s : (N a b : ℕ) → ℕ
+ige_s N a b = ile_s N b a
+
+-- ---- Conversions
+
+abbrev pub wrap__ : (M N a : ℕ) → ℕ
+wrap__ _ N a = a % 2 ^ N
+
+abbrev pub extend_u : (M N a : ℕ) → ℕ
+extend_u _ _ a = a
+
+abbrev pub extend_s : (M N a : ℕ) → ℕ
+extend_s M N a = inv_signed_ N (signed_ M a)
+
+-- ---- Opcodes, as in `A-binary.spectec`
+
+-- An i32 is kept as a u64 below 2 ^ 32. The instructions on them read the low half.
+abbrev pub takes_one : ℕ → Bool
+takes_one op =
+    cond (eqb op 69) (true) (
+    cond (eqb op 80) (true) (
+    cond (eqb op 103) (true) (
+    cond (eqb op 104) (true) (
+    cond (eqb op 105) (true) (
+    cond (eqb op 121) (true) (
+    cond (eqb op 122) (true) (
+    cond (eqb op 123) (true) (
+    cond (eqb op 167) (true) (
+    cond (eqb op 172) (true) (
+    cond (eqb op 173) (true) (
+    cond (eqb op 192) (true) (
+    cond (eqb op 193) (true) (
+    cond (eqb op 194) (true) (
+    cond (eqb op 195) (true) (
+    cond (eqb op 196) (true) (false))))))))))))))))
+
+abbrev pub on_i32 : ℕ → Bool
+on_i32 op = cond (ltb op 70) false (cond (ltb op 80) true (cond (ltb op 106) false (ltb op 121)))
+
+abbrev pub on_i64 : ℕ → Bool
+on_i64 op = cond (ltb op 81) false (cond (ltb op 91) true (cond (ltb op 124) false (ltb op 139)))
+
+abbrev pub unop : (op x : ℕ) → Option ℕ
+unop op x =
+    cond (eqb op 69) (Some (ieqz_ 32 (x % 4294967296))) (
+    cond (eqb op 80) (Some (ieqz_ 64 x)) (
+    cond (eqb op 103) (Some (iclz_ 32 (x % 4294967296))) (
+    cond (eqb op 104) (Some (ictz_ 32 (x % 4294967296))) (
+    cond (eqb op 105) (Some (ipopcnt_ 32 (x % 4294967296))) (
+    cond (eqb op 121) (Some (iclz_ 64 x)) (
+    cond (eqb op 122) (Some (ictz_ 64 x)) (
+    cond (eqb op 123) (Some (ipopcnt_ 64 x)) (
+    cond (eqb op 167) (Some (wrap__ 64 32 x)) (
+    cond (eqb op 172) (Some (extend_s 32 64 (x % 4294967296))) (
+    cond (eqb op 173) (Some (extend_u 32 64 (x % 4294967296))) (
+    cond (eqb op 192) (Some (extend_s 8 32 (wrap__ 32 8 (x % 4294967296)))) (
+    cond (eqb op 193) (Some (extend_s 16 32 (wrap__ 32 16 (x % 4294967296)))) (
+    cond (eqb op 194) (Some (extend_s 8 64 (wrap__ 64 8 x))) (
+    cond (eqb op 195) (Some (extend_s 16 64 (wrap__ 64 16 x))) (
+    cond (eqb op 196) (Some (extend_s 32 64 (wrap__ 64 32 x))) (None))))))))))))))))
+
+abbrev pub binop_i32 : (op a b : ℕ) → Option ℕ
+binop_i32 op a b =
+    cond (eqb op 70) (Some (ieq_ 32 a b)) (
+    cond (eqb op 71) (Some (ine_ 32 a b)) (
+    cond (eqb op 72) (Some (ilt_s 32 a b)) (
+    cond (eqb op 73) (Some (ilt_u 32 a b)) (
+    cond (eqb op 74) (Some (igt_s 32 a b)) (
+    cond (eqb op 75) (Some (igt_u 32 a b)) (
+    cond (eqb op 76) (Some (ile_s 32 a b)) (
+    cond (eqb op 77) (Some (ile_u 32 a b)) (
+    cond (eqb op 78) (Some (ige_s 32 a b)) (
+    cond (eqb op 79) (Some (ige_u 32 a b)) (
+    cond (eqb op 106) (Some (iadd_ 32 a b)) (
+    cond (eqb op 107) (Some (isub_ 32 a b)) (
+    cond (eqb op 108) (Some (imul_ 32 a b)) (
+    cond (eqb op 109) (idiv_s 32 a b) (
+    cond (eqb op 110) (idiv_u 32 a b) (
+    cond (eqb op 111) (irem_s 32 a b) (
+    cond (eqb op 112) (irem_u 32 a b) (
+    cond (eqb op 113) (Some (iand_ 32 a b)) (
+    cond (eqb op 114) (Some (ior_ 32 a b)) (
+    cond (eqb op 115) (Some (ixor_ 32 a b)) (
+    cond (eqb op 116) (Some (ishl_ 32 a b)) (
+    cond (eqb op 117) (Some (ishr_s 32 a b)) (
+    cond (eqb op 118) (Some (ishr_u 32 a b)) (
+    cond (eqb op 119) (Some (irotl_ 32 a b)) (
+    cond (eqb op 120) (Some (irotr_ 32 a b)) (None)))))))))))))))))))))))))
+
+abbrev pub binop_i64 : (op a b : ℕ) → Option ℕ
+binop_i64 op a b =
+    cond (eqb op 81) (Some (ieq_ 64 a b)) (
+    cond (eqb op 82) (Some (ine_ 64 a b)) (
+    cond (eqb op 83) (Some (ilt_s 64 a b)) (
+    cond (eqb op 84) (Some (ilt_u 64 a b)) (
+    cond (eqb op 85) (Some (igt_s 64 a b)) (
+    cond (eqb op 86) (Some (igt_u 64 a b)) (
+    cond (eqb op 87) (Some (ile_s 64 a b)) (
+    cond (eqb op 88) (Some (ile_u 64 a b)) (
+    cond (eqb op 89) (Some (ige_s 64 a b)) (
+    cond (eqb op 90) (Some (ige_u 64 a b)) (
+    cond (eqb op 124) (Some (iadd_ 64 a b)) (
+    cond (eqb op 125) (Some (isub_ 64 a b)) (
+    cond (eqb op 126) (Some (imul_ 64 a b)) (
+    cond (eqb op 127) (idiv_s 64 a b) (
+    cond (eqb op 128) (idiv_u 64 a b) (
+    cond (eqb op 129) (irem_s 64 a b) (
+    cond (eqb op 130) (irem_u 64 a b) (
+    cond (eqb op 131) (Some (iand_ 64 a b)) (
+    cond (eqb op 132) (Some (ior_ 64 a b)) (
+    cond (eqb op 133) (Some (ixor_ 64 a b)) (
+    cond (eqb op 134) (Some (ishl_ 64 a b)) (
+    cond (eqb op 135) (Some (ishr_s 64 a b)) (
+    cond (eqb op 136) (Some (ishr_u 64 a b)) (
+    cond (eqb op 137) (Some (irotl_ 64 a b)) (
+    cond (eqb op 138) (Some (irotr_ 64 a b)) (None)))))))))))))))))))))))))
+
+abbrev pub binop : (op a b : ℕ) → Option ℕ
+binop op a b = cond (on_i32 op) (binop_i32 op (a % 4294967296) (b % 4294967296)) (binop_i64 op a b)
+
+-- What an instruction does to the stack: it leaves just this one, or traps when there is none. Besides, the
+-- runtime may stop where the stack is full, with error 9.
+abbrev pub Leaves : Result ⊤ ℕ → List ℕ → Option (List ℕ) → Type 0
+Leaves result after it = elim result [ Ok _ ↦ it ≡ Some after | Err code ↦ (code ≡ 9) ⊎ (it ≡ None) ]
+
+abbrev pub is_integer : ℕ → Bool
+is_integer op = cond (takes_one op) true (cond (on_i32 op) true (on_i64 op))
+
+abbrev pub is_plain : ℕ → Bool
+is_plain op = cond (ltb op 128) (
+        cond (ltb op 69) (cond (eqb op 1) true (cond (eqb op 26) true (cond (eqb op 27) true
+            (cond (ltb op 32) false (cond (ltb op 35) true (ltb 64 op))))))
+        (is_integer op))
+    (is_integer op)
+
+abbrev pub on_top : List ℕ → Option ℕ → Option (List ℕ)
+on_top s it = elim it [ Some r ↦ Some (s ++ [ r ]) | None ↦ None ]
+
+-- The rules of `8-reduction.spectec` for the instructions that change nothing but the stack. The runtime keeps
+-- a function's locals on the stack too, `count` of them from `base` on.
+pub record Plain (i : module-Ins) (base count : ℕ) (before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
+  pub one : (s : List ℕ) (x : ℕ) → takes_one i.op ≡ true → before ≡ s ++ [ x ]
+      → Leaves result after (on_top s (unop i.op x))
+  pub two : (s : List ℕ) (a b : ℕ) → (on_i32 i.op ≡ true) ⊎ (on_i64 i.op ≡ true) → before ≡ s ++ [ a ] ++ [ b ]
+      → Leaves result after (on_top s (binop i.op a b))
+  -- The four `const` instructions, by the bits of their number.
+  pub constant : ltb 64 i.op ≡ true → ltb i.op 69 ≡ true → Leaves result after (Some (before ++ [ i.v ]))
+  pub nop : i.op ≡ 1 → Leaves result after (Some before)
+  pub drops : (s : List ℕ) (x : ℕ) → i.op ≡ 26 → before ≡ s ++ [ x ] → Leaves result after (Some s)
+  pub select : (s : List ℕ) (a b c : ℕ) → i.op ≡ 27 → before ≡ s ++ [ a ] ++ [ b ] ++ [ c ]
+      → Leaves result after (Some (s ++ [ cond (eqb (c % 4294967296) 0) b a ]))
+  pub get : (v : ℕ) → i.op ≡ 32 → i.a < count → get_elem? before (base + i.a) ≡ Some v
+      → Leaves result after (Some (before ++ [ v ]))
+  pub put : (s : List ℕ) (v : ℕ) → i.op ≡ 33 → i.a < count → before ≡ s ++ [ v ] → base + i.a < length s
+      → Leaves result after (Some (set s (base + i.a) v))
+  pub tee : (s : List ℕ) (v : ℕ) → i.op ≡ 34 → i.a < count → before ≡ s ++ [ v ] → base + i.a < length s
+      → Leaves result after (Some (set s (base + i.a) v ++ [ v ]))

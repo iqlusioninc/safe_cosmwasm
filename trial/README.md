@@ -99,9 +99,18 @@ agree.
   instructions have those prices. The same goes for reading a region, `db_read`, `db_write`,
   `db_remove`, `query_chain`, `db_scan` and the `db_next` functions, apart from the flat 18,000 for any call of a host
   function. What a call has left never goes up, and a price that it can't pay stops it with none left.
+- Integer instructions, constants, `drop`, `select`, `nop` and the instructions on locals do what the WebAssembly
+  standard says, in one step of the interpreter: the values left on the stack, or a trap, and nothing else changed.
+  So do loads and stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `global.get` and `global.set`.
+  A step may instead stop where the stack is full or the fuel or gas is gone.
+- A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
+  label, and goes on where the label says.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
-`specs/Region.antt` and `specs/Database.antt` state these.
+`specs/Region.antt` and `specs/Database.antt` state these, and for the instructions `specs/Numerics.antt`,
+`specs/Access.antt` and `specs/Machine.antt`. Those three were written by hand from the text of the standard, so they
+are to be read against it. As a check, `tools/standard.py` turns 782 results of the official tests into theorems about
+the integer definitions, in `proofs/Standard.antt`.
 
 **Only tested:**
 
@@ -111,7 +120,9 @@ agree.
 - The flat price of a host function, the prices of addresses, and that every branch
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
-- That the limits and error cases are those of `cosmwasm-vm`, and that instructions compute the right values.
+- That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
+  floats, blocks, calls, tables, `memory.init` and `data.drop`. For branches, that the place which a label holds is the right
+  one, and that `br`, `br_if` and `br_table` choose the right label.
 
 **Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

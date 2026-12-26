@@ -1,0 +1,146 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of loads and stores in `exec.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Accesses {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use List, Ok, Some, [], refl, ◌++◌, ◌∷◌, ◌≡◌
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.List use drop, get_elem?, length, length-drop, length-take, take
+from native.Nat use mod-eq_of_lt, mod-lt, pow-add
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.wasm.specs.Access use loaded, size, slice
+
+-- What a loop has read so far fits in as many bytes.
+joined : (v b k : ℕ) → v < 2 ^ (8 * k) → b < 256 → k < 8 → (v * 256 % 2 ^ 64 + b) % 2 ^ 64 ≡ b + 256 * v
+joined v b k small byte short =
+    let room : 2 ^ (8 * k) ≤ 2 ^ 56 = two-pow-le-two-pow (8 * k) 56 (omega) in
+    let up : v * 256 % 2 ^ 64 ≡ v * 256 = mod-eq_of_lt (omega (small, room)) in
+    ap (λ n. (n + b) % 2 ^ 64) up ∙ mod-eq_of_lt (omega (small, room, byte)) ∙ omega
+
+bounded : (bytes : List ℕ) → ((i b : ℕ) → get_elem? bytes i ≡ Some b → b < 256) → of_little_endian bytes < 2 ^ (8 * length bytes)
+bounded [] each = omega
+bounded (b ∷ rest) each =
+    let below = bounded rest (λ i b is. each (suc i) b is) in
+    let first : b < 256 = each 0 b refl in
+    let up : 2 ^ (8 * suc (length rest)) ≡ 256 * 2 ^ (8 * length rest) =
+        ap (λ n. 2 ^ n) (omega) ∙ pow-add 2 8 (8 * length rest) in
+    subst (λ n. b + 256 * of_little_endian rest < n) (sym up) (omega (below, first))
+
+below_drop : (xs : List ℕ) (j : ℕ) → ((k b : ℕ) → get_elem? xs k ≡ Some b → b < 256)
+    → (k b : ℕ) → get_elem? (drop j xs) k ≡ Some b → b < 256
+below_drop xs zero each = each
+below_drop [] (suc j) each = each
+below_drop (x ∷ xs) (suc j) each = below_drop xs j (λ k b is. each (suc k) b is)
+
+number_step : (xs : List ℕ) (v i b : ℕ) → length xs ≤ 8 → suc i ≤ length xs
+    → ((k b : ℕ) → get_elem? xs k ≡ Some b → b < 256) → get_elem? xs i ≡ Some b
+    → v ≡ of_little_endian (drop (suc i) xs)
+    → (v * 256 % 2 ^ 64 + b) % 2 ^ 64 ≡ of_little_endian (drop i xs)
+number_step xs v i b most in_it each found so_far =
+    let rest = drop (suc i) xs in
+    let below = bounded rest (below_drop xs (suc i) each) in
+    let short : length rest ≡ length xs - suc i = length-drop (suc i) xs in
+    joined v b (length rest) (subst (λ v. v < 2 ^ (8 * length rest)) (sym so_far) below) (each i b found) (omega (short, most, in_it))
+    ∙ ap (λ v. b + 256 * v) so_far ∙ ap of_little_endian (sym (drop_at xs i found))
+
+pub exec-number-loop-i-preserved : needs.exec-number-loop-i-preserved-goal
+exec-number-loop-i-preserved known =
+    let xs = known.args.bytes.now in
+    let i = known.i.result in
+    let inv = known.loop-i.invariant in
+    let next : known.loop-i.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+    let step = number_step xs known.loop-i.v i known.element-bytes.value known.requires (omega (inv.0, next))
+        known.ranges.bytes-items known.element-bytes.is (inv.1 ∙ ap (λ n. of_little_endian (drop n xs)) next) in
+    (omega (inv.0, next), grind_qf (step, known.wrapping_mul.ensures.value, known.wrapping_add-v.ensures.value))
+
+pub exec-load-returns-clause-inside : needs.exec-load-returns-clause-inside-goal
+exec-load-returns-clause-inside known fits =
+    let mem = known.args.mem.now in
+    let at = known.args.addr + known.args.offset in
+    let read = known.read-bytes.ensures.inside known.in-Some.field-0 known.in-Some.is in
+    let n : known.width-n.result ≡ size known.args.op = known.width-n.ensures.value.0 in
+    let bytes = known.in-Some.field-0.now in
+    let same : bytes ≡ slice mem at (size known.args.op) = read.1 ∙ ap (slice mem at) n in
+    let long : length bytes ≡ size known.args.op =
+        ap length same ∙ length-drop at (take (at + size known.args.op) mem)
+        ∙ ap (λ n. n - at) (length-take (at + size known.args.op) mem) ∙ omega (fits) in
+    let value = known.number-v.ensures.value in
+    let below : known.number-v.result < 2 ^ (8 * size known.args.op) =
+        subst (λ v. v < 2 ^ (8 * size known.args.op)) (sym value)
+            (subst (λ n. of_little_endian bytes < 2 ^ (8 * n)) long (bounded bytes known.ranges-bytes.bytes-items)) in
+    ap Ok (known.widen.ensures.value below ∙ ap (loaded known.args.op) (value ∙ ap of_little_endian same))
+
+pub exec-step-returns-then-fi-len-clause-loads : needs.exec-step-returns-then-fi-len-clause-loads-goal
+exec-step-returns-then-fi-len-clause-loads known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-loaded : needs.exec-step-returns-then-fi-len-clause-loaded-goal
+exec-step-returns-then-fi-len-clause-loaded known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-stores : needs.exec-step-returns-then-fi-len-clause-stores-goal
+exec-step-returns-then-fi-len-clause-stores known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-stored : needs.exec-step-returns-then-fi-len-clause-stored-goal
+exec-step-returns-then-fi-len-clause-stored known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-pc-len-clause-loads : needs.exec-step-returns-then-pc-len-clause-loads-goal
+exec-step-returns-then-pc-len-clause-loads known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-loaded : needs.exec-step-returns-then-pc-len-clause-loaded-goal
+exec-step-returns-then-pc-len-clause-loaded known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-stores : needs.exec-step-returns-then-pc-len-clause-stores-goal
+exec-step-returns-then-pc-len-clause-stores known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-stored : needs.exec-step-returns-then-pc-len-clause-stored-goal
+exec-step-returns-then-pc-len-clause-stored known f ins is at _ _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-fi-len-clause-wholes : needs.exec-step-returns-then-fi-len-clause-wholes-goal
+exec-step-returns-then-fi-len-clause-wholes known f ins is at _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-whole : needs.exec-step-returns-then-fi-len-clause-whole-goal
+exec-step-returns-then-fi-len-clause-whole known f ins is at _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-globals : needs.exec-step-returns-then-fi-len-clause-globals-goal
+exec-step-returns-then-fi-len-clause-globals known f ins is at _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-global : needs.exec-step-returns-then-fi-len-clause-global-goal
+exec-step-returns-then-fi-len-clause-global known f ins is at _ _ =
+    absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-pc-len-clause-wholes : needs.exec-step-returns-then-pc-len-clause-wholes-goal
+exec-step-returns-then-pc-len-clause-wholes known f ins is at _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-whole : needs.exec-step-returns-then-pc-len-clause-whole-goal
+exec-step-returns-then-pc-len-clause-whole known f ins is at _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-globals : needs.exec-step-returns-then-pc-len-clause-globals-goal
+exec-step-returns-then-pc-len-clause-globals known f ins is at _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-global : needs.exec-step-returns-then-pc-len-clause-global-goal
+exec-step-returns-then-pc-len-clause-global known f ins is at _ _ =
+    absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-global_op-returns-then-a-len-clause-globals : needs.exec-global_op-returns-then-a-len-clause-globals-goal
+exec-global_op-returns-then-a-len-clause-globals known _ = record {
+  get = λ v op is. absurd (grind_qf (at_bound known.args.globals.old known.args.ins.a is));
+  put = grind_qf;
+}

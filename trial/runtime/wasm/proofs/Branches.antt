@@ -1,0 +1,155 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of branches in `exec.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Branches {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Err, List, Ok, Some, [], cond, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop, drop_left, drop-set_of_lt, get_elem?, length, length-append, length-set, set, take, take-append-drop, take_left, take_of_length-le, drop-drop, length-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop, drop_at, take_at, take_written
+from Rattle.wasm.types use exec-Label
+
+at_mid : {A : Type 0} (outer : List A) (l : A) (inner : List A) → get_elem? (outer ++ [ l ] ++ inner) (length outer) ≡ Some l
+at_mid [] l inner = refl
+at_mid (x ∷ outer) l inner = at_mid outer l inner
+
+-- What `keep` leaves of a stack in three parts.
+kept_is : (s dropped kept : List ℕ) (height arity : ℕ) → length s ≡ height → length kept ≡ arity
+    → (height + arity ≤ length (s ++ dropped ++ kept))
+      × (take height (s ++ dropped ++ kept) ++ drop (length (s ++ dropped ++ kept) - arity) (s ++ dropped ++ kept) ≡ s ++ kept)
+kept_is s dropped kept height arity low top =
+    let all = s ++ dropped ++ kept in
+    let long : length all ≡ length s + length dropped + length kept =
+        length-append (s ++ dropped) kept ∙ ap (λ n. n + length kept) (length-append s dropped) in
+    let front : take height all ≡ s =
+        ap (λ n. take n all) (sym low) ∙ ap (take (length s)) (append_assoc s dropped kept) ∙ take_left s (dropped ++ kept) in
+    let place : length all - arity ≡ length (s ++ dropped) = omega (long, top, length-append s dropped) in
+    let back : drop (length all - arity) all ≡ kept = ap (λ n. drop n all) place ∙ drop_left (s ++ dropped) kept in
+    (omega (long, low, top), ap (λ x. x ++ drop (length all - arity) all) front ∙ ap (λ x. s ++ x) back)
+
+-- One value moved down, from `f + i` to `h + i`.
+moved : (xs cur : List ℕ) (h f i v : ℕ) → h < f → f + i < length xs → length cur ≡ length xs
+    → take (h + i) cur ≡ take h xs ++ take i (drop f xs) → drop (h + i) cur ≡ drop (h + i) xs
+    → get_elem? cur (f + i) ≡ Some v
+    → (take (h + suc i) (set cur (h + i) v) ≡ take h xs ++ take (suc i) (drop f xs))
+      × (drop (h + suc i) (set cur (h + i) v) ≡ drop (h + suc i) xs)
+moved xs cur h f i v lower in_it long low high found =
+    let next : h + suc i ≡ suc (h + i) = omega in
+    let gap : f + i ≡ (h + i) + (f - h) = omega (lower) in
+    let tail : (ys : List ℕ) → drop (f + i) ys ≡ drop (f - h) (drop (h + i) ys) =
+        λ ys. ap (λ n. drop n ys) gap ∙ sym (drop-drop (f - h) (h + i) ys) in
+    let same : drop (f + i) cur ≡ drop (f + i) xs = tail cur ∙ ap (drop (f - h)) high ∙ sym (tail xs) in
+    let there : get_elem? (drop f xs) i ≡ Some v =
+        sym (at_drop (drop f xs) i) ∙ ap (λ ys. get_elem? ys 0) (drop-drop i f xs)
+        ∙ ap (λ ys. get_elem? ys 0) (sym same) ∙ at_drop cur (f + i) ∙ found in
+    let one_more : suc (h + i) ≡ (h + i) + 1 = omega in
+    let one = take_written cur (h + i) v (omega (lower, in_it, long)) in
+    let rest : (ys : List ℕ) → drop (suc (h + i)) ys ≡ drop 1 (drop (h + i) ys) =
+        λ ys. ap (λ n. drop n ys) one_more ∙ sym (drop-drop 1 (h + i) ys) in
+    (ap (λ n. take n (set cur (h + i) v)) next ∙ one ∙ ap (λ x. x ++ [ v ]) low
+        ∙ append_assoc (take h xs) (take i (drop f xs)) [ v ] ∙ ap (λ x. take h xs ++ x) (sym (take_at (drop f xs) i there)),
+     ap (λ n. drop n (set cur (h + i) v)) next ∙ drop-set_of_lt (suc (h + i)) cur (h + i) v (omega)
+        ∙ rest cur ∙ ap (drop 1) high ∙ sym (rest xs) ∙ ap (λ n. drop n xs) (sym next))
+
+pub exec-keep-loop-i-init : needs.exec-keep-loop-i-init-goal
+exec-keep-loop-i-init known =
+    let xs = known.args.stack.old in
+    let none : known.args.height + 0 ≡ known.args.height = omega in
+    (refl, omega, ap (λ n. take n xs) none ∙ sym (append-nil (take known.args.height xs)), refl)
+
+pub exec-keep-loop-i-preserved : needs.exec-keep-loop-i-preserved-goal
+exec-keep-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let xs = known.args.stack.old in
+    let cur = known.loop-i.stack in
+    let i = known.loop-i.i in
+    let h = known.args.height in
+    let v = known.element-value.value in
+    let next : known.i.result ≡ suc i = omega (known.i.is) in
+    let new : known.borrow-deref_mut.new ≡ set cur (h + i) v =
+        grind_qf (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.end-value, known.to.is) in
+    let found : get_elem? cur (known.from.result + i) ≡ Some v =
+        grind_qf (known.deref-deref_mut.ensures.value, known.element-value.is, known.at.is) in
+    let lower : h < known.from.result = omega (known.if-height-len.is, known.from.is, known.if-from-height.is) in
+    let in_it : known.from.result + i < length xs =
+        omega (known.from.is, known.len-len.ensures.value, known.if-arity-len.is, known.loop-i-test.is) in
+    let step = moved xs cur h known.from.result i v lower in_it inv.0 inv.2 inv.3 found in
+    (ap length new ∙ length-set cur (h + i) v ∙ inv.0, omega (next, known.loop-i-test.is),
+     ap (λ n. take (h + n) known.borrow-deref_mut.new) next ∙ ap (take (h + suc i)) new ∙ step.0
+        ∙ ap (λ n. take h xs ++ take n (drop known.from.result xs)) (sym next),
+     ap (λ n. drop (h + n) known.borrow-deref_mut.new) next ∙ ap (drop (h + suc i)) new ∙ step.1
+        ∙ ap (λ n. drop (h + n) xs) (sym next))
+
+pub exec-keep-returns : needs.exec-keep-returns-goal
+exec-keep-returns known fits =
+    let xs = known.args.stack.old in
+    let h = known.args.height in
+    let a = known.args.arity in
+    let from : known.from.result ≡ length xs - a = omega (known.from.is, known.len-len.ensures.value) in
+    (refl, elim known.if-from-height.branch [
+      | inl way ↦
+          let inv = way.loop-i.invariant in
+          let all : way.loop-i.i ≡ a = omega (inv.1, way.loop-i-test.is) in
+          let rest = drop known.from.result xs in
+          let whole : take a rest ≡ rest =
+              take_of_length-le rest (omega (length-drop known.from.result xs, from, fits)) in
+          way.truncate.ensures.keeps ∙ ap (λ n. take (h + n) way.loop-i.stack) (sym all) ∙ inv.2
+          ∙ ap (λ n. take h xs ++ take n rest) all ∙ ap (λ x. take h xs ++ x) whole
+          ∙ ap (λ n. take h xs ++ drop n xs) from
+      | inr way ↦
+          way.end-stack ∙ sym (take-append-drop h xs)
+          ∙ ap (λ n. take h xs ++ drop n xs) (sym way.if-from-height.is ∙ from)
+    ])
+
+-- The label that the branch takes, and the stack that it leaves.
+at_label : (all outer inner : List exec-Label) (l it : exec-Label) (n depth at : ℕ)
+    → all ≡ outer ++ [ l ] ++ inner → length inner ≡ depth → n ≡ length all → at ≡ (n - 1) - depth
+    → get_elem? all at ≡ Some it → (at ≡ length outer) × (it ≡ l)
+at_label all outer inner l it n depth at is deep long place found =
+    let size : length all ≡ length outer + 1 + length inner =
+        ap length is ∙ length-append (outer ++ [ l ]) inner ∙ ap (λ n. n + length inner) (length-append outer [ l ]) in
+    let here : at ≡ length outer = omega (place, long, size, deep) in
+    let both : Some it ≡ Some l =
+        sym found ∙ ap (get_elem? all) here ∙ ap (λ x. get_elem? x (length outer)) is ∙ at_mid outer l inner in
+    (here, grind_qf (both))
+
+pub exec-branch-returns-in_err-keep-clause-branches : needs.exec-branch-returns-in_err-keep-clause-branches-goal
+exec-branch-returns-in_err-keep-clause-branches known outer l inner s dropped kept labels deep base stack low top =
+    let old = known.args.m.old in
+    let label = at_label old.labels outer inner l known.element-value.value known.len-n.result known.args.depth known.at.result
+        labels deep known.len-n.ensures.value known.at.is (grind_qf (known.deref-label.ensures.value, known.element-value.is)) in
+    let height = known.element-value.value.height in
+    let arity = known.element-value.value.arity in
+    let parts = kept_is s dropped kept height arity (low ∙ ap (λ l. l.height) (sym label.1)) (top ∙ ap (λ l. l.arity) (sym label.1)) in
+    let fits : height + arity ≤ length old.stack = subst (λ x. height + arity ≤ length x) (sym stack) parts.0 in
+    absurd (grind_qf ((known.keep.ensures.value fits).0, known.in_err-keep.is))
+
+pub exec-branch-returns-clause-branches : needs.exec-branch-returns-clause-branches-goal
+exec-branch-returns-clause-branches known outer l inner s dropped kept labels deep base stack low top =
+    let old = known.args.m.old in
+    let label = at_label old.labels outer inner l known.element-value.value known.len-n.result known.args.depth known.at.result
+        labels deep known.len-n.ensures.value known.at.is (grind_qf (known.deref-label.ensures.value, known.element-value.is)) in
+    let it = known.element-value.value in
+    let parts = kept_is s dropped kept it.height it.arity (low ∙ ap (λ l. l.height) (sym label.1)) (top ∙ ap (λ l. l.arity) (sym label.1)) in
+    let fits : it.height + it.arity ≤ length old.stack = subst (λ x. it.height + it.arity ≤ length x) (sym stack) parts.0 in
+    let left : known.borrow-keep.new ≡ s ++ kept =
+        (known.keep.ensures.value fits).1 ∙ ap (λ x. take it.height x ++ drop (length x - it.arity) x) stack ∙ parts.1 in
+    let one_more : length outer + 1 ≡ length (outer ++ [ l ]) = sym (length-append outer [ l ]) in
+    let still_open : known.borrow-truncate.new ≡ outer ++ cond l.again [ l ] [] = known.truncate.ensures.keeps ∙ elim known.if-again.branch [
+      | inl way ↦
+          let again : l.again ≡ true = ap (λ l. l.again) (sym label.1) ∙ way.if-again.is in
+          ap (λ n. take n old.labels) (way.value-is ∙ ap (λ n. n + 1) label.0 ∙ one_more)
+          ∙ ap (take (length (outer ++ [ l ]))) labels ∙ take_left (outer ++ [ l ]) inner
+          ∙ ap (λ b. outer ++ cond b [ l ] []) (sym again)
+      | inr way ↦
+          let over : l.again ≡ false = ap (λ l. l.again) (sym label.1) ∙ way.if-again.is in
+          ap (λ n. take n old.labels) (way.value-is ∙ label.0)
+          ∙ ap (take (length outer)) (labels ∙ append_assoc outer [ l ] inner) ∙ take_left outer ([ l ] ++ inner)
+          ∙ sym (append-nil outer) ∙ ap (λ b. outer ++ cond b [ l ] []) (sym over)
+    ] in
+    let cont : it.cont ≡ l.cont = ap (λ l. l.cont) label.1 in
+    grind_qf (known.jump.ensures.goes, left, still_open, cont)

@@ -1,0 +1,36 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction leaves alone in the machine that runs it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use length
+from Rattle.wasm.types use exec-Label, exec-Machine
+
+-- All but the stack, the place in the code, and `near`, which only fuel depends on.
+abbrev pub Same : (before after : exec-Machine) → Type 0
+Same before after =
+    (after.frames ≡ before.frames) × (after.labels ≡ before.labels) × (after.fi ≡ before.fi)
+    × (after.locals ≡ before.locals) × (after.nlocals ≡ before.nlocals) × (after.label_base ≡ before.label_base)
+    × (after.waiting ≡ before.waiting)
+
+-- A branch to the block `depth` levels out, after the rules `br-label-zero` and `br-label-succ`: of the values
+-- since the block began it keeps the top ones, as many as the block's label takes, and it closes the block and
+-- those inside it. A loop's own label stays, for the branch goes back into the loop. Where that is in the code
+-- comes from the label, `cont`. The runtime may stop besides, with error 11 when the fuel is gone.
+abbrev pub Branches : (depth : ℕ) (before after : exec-Machine) (result : Result ⊤ ℕ) → Type 0
+Branches depth before after result =
+    (outer : List exec-Label) (l : exec-Label) (inner : List exec-Label) (s dropped kept : List ℕ)
+    → before.labels ≡ outer ++ [ l ] ++ inner → length inner ≡ depth → before.label_base ≤ length outer
+    → before.stack ≡ s ++ dropped ++ kept → length s ≡ l.height → length kept ≡ l.arity
+    → elim result [
+      | Ok _ ↦ (after.stack ≡ s ++ kept) × (after.labels ≡ outer ++ cond l.again [ l ] []) × (after.pc ≡ l.cont)
+          × (after.frames ≡ before.frames) × (after.fi ≡ before.fi) × (after.locals ≡ before.locals)
+          × (after.nlocals ≡ before.nlocals) × (after.label_base ≡ before.label_base)
+      | Err code ↦ code ≡ 11
+    ]
+
+-- An instruction's result without whether the outermost call has returned.
+abbrev pub stopped : Result Bool ℕ → Result ⊤ ℕ
+stopped result = elim result [ Ok _ ↦ Ok tt | Err code ↦ Err code ]

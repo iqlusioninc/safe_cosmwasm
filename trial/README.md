@@ -50,6 +50,25 @@ queries takes up to n + 1 runs, and nothing here limits n.
 `addr_validate`, `addr_canonicalize` and `addr_humanize` do bech32 with the prefix that the job gives, and give the
 contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use other messages or allow other lengths.
 
+## Gas
+
+Measured, not built: the runtime still counts fuel. `harness seq`, `drive` and `vm` print the gas of each call, and
+`tools/gas_probe.py` and `tools/gas_gap.py` compare it with the runtime's fuel.
+
+- **No rate turns fuel into gas.** One unit of fuel is 234 to 323 gas in the 113 calls, 167 in argon2 and 114 to 2,073 in
+  the random iterator programs. The best single rate for the 113 calls is off by up to 17%.
+- **The gas can be counted exactly.** An unproved copy of the runtime that also counts by `cosmwasm-vm`'s table comes to
+  the same gas in 3,162 of 3,163 calls, 154 of them failed ones. The other names an entry point that the contract lacks.
+
+The table is 115 for an instruction and 1,610 for one that branches or that a branch can go to. It is paid only at the
+latter, before it runs, so a trap between them leaves the last ones unpaid. A branch doesn't pay for the `end` or `loop`
+that it goes to, though this runtime runs those again. Declared locals from the 30th on cost 115 each. Host functions,
+regions and addresses have their own costs, and so does the call of `deallocate` on the result, which this runtime
+doesn't make.
+
+Not measured: a call that runs out of gas, wrong addresses, and what a chain charges for its storage and queries, where
+the mock has token prices.
+
 ## What is proved
 
 **Proved**, for every contract:

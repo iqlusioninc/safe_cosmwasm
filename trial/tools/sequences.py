@@ -36,7 +36,7 @@ def main(work, runner):
     jail = tempfile.mkdtemp()
     shutil.copy(runner, jail + '/run'); os.chmod(jail + '/run', 0o755)
     def one(line):
-        name, step, entry, args, before, after, want, chain = line.split(' ')
+        name, step, entry, args, before, after, want, chain = line.split(' ')[:8]
         wasm = open(f'{work}/contracts/{name}.wasm', 'rb').read()
         chain, answers = parse(chain), {}
         # As a caller does it: run, and run again with the answer whenever the contract asks something.

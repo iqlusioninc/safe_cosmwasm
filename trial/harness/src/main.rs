@@ -520,16 +520,28 @@ fn drive(dir: &str) {
         let mut i = Instance::from_code(&wasm, backend, options, memory).unwrap();
         let r = call_execute_raw(&mut i, &env, &env, &m);
         let out = r.map(hex::encode).unwrap_or_else(|_| "error".into());
+        let gas = gas(&mut i);
         let after = dump(&mut i.recycle().unwrap().storage);
         println!(
-            "driver {step} execute 7b7d,7b7d,{} {before} {after} {out} -",
+            "driver {step} execute 7b7d,7b7d,{} {before} {after} {out} - {gas}",
             hex::encode(&m)
         );
     }
 }
 
+/// The gas that a call used: what cosmwasm-vm charged, and what the mock chain did.
+fn gas<A, S, Q>(i: &mut cosmwasm_vm::Instance<A, S, Q>) -> String
+where
+    A: cosmwasm_vm::BackendApi + 'static,
+    S: cosmwasm_vm::Storage + 'static,
+    Q: cosmwasm_vm::Querier + 'static,
+{
+    let r = i.create_gas_report();
+    format!("{} {}", r.used_internally, r.used_externally)
+}
+
 /// Runs a sequence of calls on each contract, each in a new instance over the same storage, and prints for
-/// each call its arguments, the storage before and after it, what it gave, and what the chain answered.
+/// each call its arguments, the storage before and after it, what it gave, what the chain answered, and the gas.
 fn seq(dir: &str) {
     use cosmwasm_std::Order;
     use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
@@ -709,10 +721,11 @@ fn seq(dir: &str) {
                 eprintln!("{name} {step}: {x}");
                 "error".into()
             });
+            let gas = gas(&mut inst);
             storage = inst.recycle().unwrap().storage;
             let after = dump(&mut storage);
             println!(
-                "{name} {step} {entry} {} {before} {after} {out} {}",
+                "{name} {step} {entry} {} {before} {after} {out} {} {gas}",
                 args.iter().map(hex::encode).collect::<Vec<_>>().join(","),
                 pairs(said.borrow().iter())
             );

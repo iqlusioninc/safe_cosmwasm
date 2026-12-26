@@ -7,13 +7,17 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 fn main() {
-    // `bench profile` runs only the interpreter, for use under a profiler.
+    // `bench profile [message]` runs only the interpreter, for use under a profiler.
     if std::env::args().nth(1).as_deref() == Some("profile") {
         let mut c = Contract::new(load(&read("cyberpunk"), &Limits::default()).unwrap(), mock_backend(&[]), u64::MAX);
         let env = serde_json::to_vec(&mock_env()).unwrap();
         let info = serde_json::to_vec(&mock_info("x", &[])).unwrap();
-        let msg = br#"{"argon2":{"mem_cost":256,"time_cost":4}}"#;
-        c.call("execute", &[&env, &info, msg], false, 1 << 20).unwrap();
+        let argon = r#"{"argon2":{"mem_cost":256,"time_cost":4}}"#;
+        let msg = std::env::args().nth(2);
+        let n = if msg.is_some() { 1000 } else { 1 };
+        for _ in 0..n {
+            c.call("execute", &[&env, &info, msg.as_deref().unwrap_or(argon).as_bytes()], false, 1 << 20).unwrap();
+        }
         return;
     }
     let creator = MockApi::default().addr_make("alice");
@@ -33,7 +37,9 @@ fn main() {
         run(label, file, &creator, init, msg, n);
     }
     println!();
-    wasmi_baseline(&argon, 15);
+    println!("{:<26}{:>14}", "median per call", "wasmi us");
+    wasmi_baseline("cyberpunk noop", &noop, 2000);
+    wasmi_baseline("argon2 256 KiB x4", &argon, 15);
     println!();
     println!("{:<26}{:>14}{:>16}", "store a contract", "rir ms", "singlepass ms");
     for file in ["cw20_base", "cyberpunk", "ibc_reflect"] {
@@ -52,8 +58,9 @@ fn read(file: &str) -> Vec<u8> {
     std::fs::read(format!("{}/../../target/contracts/{file}.wasm", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
-/// Median time in microseconds.
+/// Median time in microseconds, after a warm-up.
 fn median(n: usize, mut f: impl FnMut()) -> f64 {
+    (0..n / 10).for_each(|_| f());
     let mut t: Vec<f64> = (0..n)
         .map(|_| {
             let s = Instant::now();
@@ -87,7 +94,7 @@ fn run(label: &str, file: &str, sender: &str, init: &Value, msg: &Value, n: usiz
 }
 
 /// Interpreting the Wasm directly, with wasmi and fuel metering.
-fn wasmi_baseline(msg: &Value, n: usize) {
+fn wasmi_baseline(label: &str, msg: &Value, n: usize) {
     use wasmi::*;
     let wasm = read("cyberpunk");
     let mut config = Config::default();
@@ -139,5 +146,5 @@ fn wasmi_baseline(msg: &Value, n: usize) {
         memory.read(&store, word(0), &mut out).unwrap();
         assert!(out.starts_with(b"{\"ok\""), "{}", String::from_utf8_lossy(&out));
     });
-    println!("{:<26}{t:>14.1}", "argon2, wasmi us");
+    println!("{label:<26}{t:>14.1}");
 }

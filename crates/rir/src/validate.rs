@@ -1,6 +1,7 @@
 //! The validator. Only its output, [`Program`], can be executed.
 
 use crate::isa::{Inst, Op};
+use crate::lower::{lower, Fast, MAX_FRAME};
 use crate::module::*;
 use std::collections::HashSet;
 
@@ -87,9 +88,28 @@ pub struct Program {
     pub(crate) blocks: Vec<Block>,
     pub(crate) funcs: Vec<FuncInfo>,
     pub(crate) jump_tables: Vec<Vec<u32>>,
+    pub(crate) fast: Fast,
 }
 
 impl Program {
+    /// Names of all operations that lowered code can contain.
+    #[doc(hidden)]
+    pub fn lowered_operations() -> Vec<String> {
+        crate::lower::X::ALL.iter().map(|x| format!("{x:?}")).collect()
+    }
+
+    /// The lowered code of one function, for debugging.
+    #[doc(hidden)]
+    pub fn lowered(&self, func: u32) -> String {
+        let at = |f: usize| self.fast.funcs.get(f).map_or(self.fast.code.len(), |f| f.entry as usize);
+        let (a, b) = (at(func as usize), at(func as usize + 1));
+        self.fast.code[a..b]
+            .iter()
+            .enumerate()
+            .map(|(k, i)| format!("{:>6} {i:?}\n", a + k))
+            .collect()
+    }
+
     pub fn module(&self) -> &Module {
         &self.module
     }
@@ -121,6 +141,8 @@ pub fn validate(module: Module, limits: &Limits, costs: &CostTable) -> R<Program
     ensure(n(m.data.len()) <= limits.data_segments as u64, "data segment limit")?;
     let entries: u64 = m.jump_tables.iter().map(|t| n(t.len())).sum();
     ensure(entries <= limits.jump_entries as u64, "jump table limit")?;
+
+    ensure(limits.frame_cells <= MAX_FRAME, "configured frame limit is not supported")?;
 
     let mut seen = HashSet::new();
     for t in &m.types {
@@ -217,5 +239,6 @@ pub fn validate(module: Module, limits: &Limits, costs: &CostTable) -> R<Program
     }
     ensure(pc == m.code.len(), "code outside any function")?;
     ensure(jump_tables.len() == m.jump_tables.len(), "unused jump table")?;
-    Ok(Program { limits: limits.clone(), costs: costs.clone(), code, blocks, funcs, jump_tables, module })
+    let fast = lower(&module, &code, &blocks, &funcs, &jump_tables);
+    Ok(Program { limits: limits.clone(), costs: costs.clone(), code, blocks, funcs, jump_tables, fast, module })
 }

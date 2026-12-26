@@ -113,6 +113,7 @@ fn compare(engine: &wt::Engine, wasm: &[u8], rng: &mut Rng, tally: &mut BTreeMap
     let m = Module::decode(&m.encode())?;
     let prog = Arc::new(validate(m, &limits, &CostTable::default()).map_err(|e| format!("translator output invalid: {e}"))?);
     let mut vm = Instance::new(prog.clone(), u64::MAX);
+    let mut slow = Instance::new_reference(prog.clone(), u64::MAX);
     let wm = wt::Module::new(engine, wasm).map_err(|e| e.to_string())?;
     let mut store = wt::Store::new(engine, wt::StoreLimitsBuilder::new().memory_size(512 << 16).build());
     store.limiter(|l| l);
@@ -135,6 +136,10 @@ fn compare(engine: &wt::Engine, wasm: &[u8], rng: &mut Rng, tally: &mut BTreeMap
             let mut out = vec![wt::Val::I32(0); ty.results().len()];
             let want = f.call(&mut store, &wargs, &mut out);
             let got = vm.call(&mut NoHost, func, &args);
+            let reference = slow.call(&mut NoHost, func, &args);
+            if (&got, vm.gas, vm.globals()) != (&reference, slow.gas, slow.globals()) || vm.memory() != slow.memory() {
+                return Err(format!("{name}{args:x?}: interpreters differ: {got:x?}, reference {reference:x?}"));
+            }
             if matches!(got, Err(Trap::CallDepth | Trap::SlotStack)) {
                 // Recursion limits differ by design, and state differs from here on.
                 count("call: recursion limit".into());

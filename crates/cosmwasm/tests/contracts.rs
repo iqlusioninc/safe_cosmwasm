@@ -25,8 +25,11 @@ fn records(s: &mut MockStorage) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 struct Pair {
     name: String,
+    /// cosmwasm-vm
     reference: Reference,
     rir: Rir,
+    /// RIR's own reference interpreter, which must also use the same gas.
+    slow: Rir,
 }
 
 /// What both engines agreed on.
@@ -61,8 +64,9 @@ impl Pair {
             },
         );
         let program = load(&code, &Limits::default()).unwrap();
-        let rir = Contract::new(program, mock_backend(&[]), 10_000_000_000);
-        Pair { name: name.into(), reference, rir }
+        let rir = Contract::new(program.clone(), mock_backend(&[]), 10_000_000_000);
+        let slow = Contract::new_reference(program, mock_backend(&[]), 10_000_000_000);
+        Pair { name: name.into(), reference, rir, slow }
     }
 
     #[track_caller]
@@ -86,6 +90,13 @@ impl Pair {
         args.push(&msg);
         let got = self.rir.call(entry, &args, read_only, MAX);
         let text = String::from_utf8_lossy(&msg);
+        let slow = self.slow.call(entry, &args, read_only, MAX);
+        assert_eq!(
+            (got.as_ref().map_err(|e| e.trap), self.rir.gas()),
+            (slow.as_ref().map_err(|e| e.trap), self.slow.gas()),
+            "{} {entry} {text}: the interpreters differ",
+            self.name
+        );
         let outcome = match (got, want) {
             (Ok(g), Ok(w)) => {
                 assert_eq!(String::from_utf8_lossy(&g), String::from_utf8_lossy(&w), "{} {entry} {text}", self.name);
@@ -107,6 +118,7 @@ impl Pair {
         let want = self.reference.with_storage(|s| Ok(records(s))).unwrap();
         let got = records(&mut self.rir.backend().storage);
         assert_eq!(got, want, "{} {entry} {text}: storage differs", self.name);
+        assert_eq!(records(&mut self.slow.backend().storage), want);
         outcome
     }
 

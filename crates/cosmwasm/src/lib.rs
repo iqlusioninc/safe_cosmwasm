@@ -90,7 +90,16 @@ pub struct Contract<A: BackendApi, S: Storage, Q: Querier> {
 
 impl<A: BackendApi, S: Storage, Q: Querier> Contract<A, S, Q> {
     pub fn new(program: Arc<Program>, backend: Backend<A, S, Q>, gas: u64) -> Self {
-        let m = program.module();
+        Self::with(Instance::new(program, gas), backend)
+    }
+
+    /// Like [`Contract::new`], but runs the slow reference interpreter.
+    pub fn new_reference(program: Arc<Program>, backend: Backend<A, S, Q>, gas: u64) -> Self {
+        Self::with(Instance::new_reference(program, gas), backend)
+    }
+
+    fn with(vm: Instance, backend: Backend<A, S, Q>) -> Self {
+        let m = vm.program().module();
         let imports = m.imports.iter().map(|i| resolve(&i.name, i.params, i.results).expect("checked by load"));
         let host = CosmWasmHost {
             imports: imports.collect(),
@@ -100,7 +109,7 @@ impl<A: BackendApi, S: Storage, Q: Querier> Contract<A, S, Q> {
             depth: 0,
             message: String::new(),
         };
-        Contract { vm: Instance::new(program, gas), host }
+        Contract { vm, host }
     }
 
     pub fn gas(&self) -> u64 {

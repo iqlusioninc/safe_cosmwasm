@@ -51,7 +51,9 @@ fn build(wasm: &[u8]) -> Result<Instance, String> {
     // Every translated module must survive a round trip and pass the validator.
     let m = Module::decode(&m.encode()).unwrap();
     let p = validate(m, &limits, &CostTable::default()).unwrap_or_else(|e| panic!("translator output invalid: {e}"));
-    Ok(Instance::new(Arc::new(p), u64::MAX))
+    // `SPEC_REFERENCE=1` checks the reference interpreter instead of the fast one.
+    let new = if std::env::var_os("SPEC_REFERENCE").is_some() { Instance::new_reference } else { Instance::new };
+    Ok(new(Arc::new(p), u64::MAX))
 }
 
 fn arg(a: &WastArg) -> Option<u64> {

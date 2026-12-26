@@ -1,6 +1,11 @@
-//! The reference interpreter. Its behavior defines consensus results.
+//! Contract instances, and the reference interpreter, whose behavior defines consensus results.
+//!
+//! The reference interpreter follows the instruction set one to one. Normal execution uses the
+//! fast interpreter in `fast.rs`, which must give the same results.
 
+use crate::fast;
 use crate::isa::{Inst, Op};
+use crate::lower::WINDOW;
 use crate::module::{NULL_FUNC, PAGE};
 use crate::validate::Program;
 use std::sync::Arc;
@@ -34,6 +39,7 @@ impl std::error::Error for Trap {}
 
 /// Host functions. A host may call back into the guest with [`Instance::call`].
 pub trait Host {
+    /// `args` holds the declared parameters, then zeros.
     /// Returns the value for r0. Ignored if the import declares no result.
     fn call(&mut self, vm: &mut Instance, import: u32, args: [u64; 6]) -> Result<u64, Trap>;
 }
@@ -56,12 +62,14 @@ struct Frame {
 
 pub struct Instance {
     prog: Arc<Program>,
-    memory: Vec<u8>,
-    globals: Vec<u64>,
-    slots: Vec<u64>,
+    reference: bool,
+    pub(crate) memory: Vec<u8>,
+    pub(crate) globals: Vec<u64>,
+    /// The slot stack, and room for one window behind it.
+    pub(crate) slots: Vec<u64>,
     /// First cell not used by an active frame. Only meaningful between guest runs.
-    top: usize,
-    depth: u32,
+    pub(crate) top: usize,
+    pub(crate) depth: u32,
     pub gas: u64,
 }
 
@@ -74,8 +82,13 @@ impl Instance {
             memory[o..o + d.bytes.len()].copy_from_slice(&d.bytes);
         }
         let globals = m.globals.clone();
-        let slots = vec![0; prog.limits.stack_cells as usize];
-        Instance { prog, memory, globals, slots, top: 0, depth: 0, gas }
+        let slots = vec![0; prog.limits.stack_cells as usize + WINDOW];
+        Instance { prog, reference: false, memory, globals, slots, top: 0, depth: 0, gas }
+    }
+
+    /// Like [`Instance::new`], but runs the slow reference interpreter.
+    pub fn new_reference(prog: Arc<Program>, gas: u64) -> Self {
+        Instance { reference: true, ..Self::new(prog, gas) }
     }
 
     pub fn program(&self) -> &Arc<Program> {
@@ -108,7 +121,11 @@ impl Instance {
         assert_eq!(args.len(), f.params as usize, "argument count");
         let (depth, top) = (self.depth, self.top);
         let prog = self.prog.clone();
-        let r = self.run(&prog, host, func, args);
+        let r = if self.reference {
+            self.run(&prog, host, func, args)
+        } else {
+            fast::run(self, &prog, host, func, args)
+        };
         self.depth = depth;
         self.top = top;
         r?;
@@ -117,7 +134,7 @@ impl Instance {
 
     fn run(&mut self, prog: &Program, host: &mut dyn Host, func: u32, args: &[u64]) -> Result<(), Trap> {
         let mut fp = self.top;
-        if fp + args.len() > self.slots.len() {
+        if fp + args.len() > prog.limits.stack_cells as usize {
             return Err(if self.depth >= prog.limits.call_depth { Trap::CallDepth } else { Trap::SlotStack });
         }
         self.slots[fp..fp + args.len()].copy_from_slice(args);
@@ -428,7 +445,9 @@ impl Instance {
                 }
                 Op::Host => {
                     self.top = fp + (info.slots + info.outs) as usize;
-                    let args = [r[0], r[1], r[2], r[3], r[4], r[5]];
+                    let import = &prog.module.imports[i.imm as usize];
+                    // Registers past the declared parameters are hidden from the host.
+                    let args = std::array::from_fn(|k| if k < import.params as usize { r[k] } else { 0 });
                     self.gas = gas;
                     self.memory = memory;
                     self.slots = slots;
@@ -437,7 +456,7 @@ impl Instance {
                     memory = std::mem::take(&mut self.memory);
                     slots = std::mem::take(&mut self.slots);
                     let v = check!(v);
-                    r[0] = if prog.module.imports[i.imm as usize].results == 1 { v } else { 0 };
+                    r[0] = if import.results == 1 { v } else { 0 };
                     next!()
                 }
                 Op::Ret => {
@@ -449,11 +468,7 @@ impl Instance {
                     goto!(f.block)
                 }
                 Op::Trap => {
-                    break Err(match i.imm {
-                        6 => Trap::IntegerOverflow,
-                        11 => Trap::InvalidConversion,
-                        _ => Trap::Unreachable,
-                    })
+                    break Err(trap_code(i.imm))
                 }
             }
             pc += 1;
@@ -462,6 +477,15 @@ impl Instance {
         self.memory = memory;
         self.slots = slots;
         result
+    }
+}
+
+/// The trap that a `trap` instruction raises.
+pub(crate) fn trap_code(imm: u32) -> Trap {
+    match imm {
+        6 => Trap::IntegerOverflow,
+        11 => Trap::InvalidConversion,
+        _ => Trap::Unreachable,
     }
 }
 
@@ -474,7 +498,7 @@ fn enter(prog: &Program, slots: &mut [u64], gas: &mut u64, depth: &mut u32, func
         return Err(Trap::CallDepth);
     }
     let end = fp + (f.slots + f.outs) as usize;
-    if end > slots.len() {
+    if end > prog.limits.stack_cells as usize {
         return Err(Trap::SlotStack);
     }
     let b = &prog.blocks[f.entry as usize];
@@ -485,7 +509,7 @@ fn enter(prog: &Program, slots: &mut [u64], gas: &mut u64, depth: &mut u32, func
 }
 
 #[inline(always)]
-fn charge(gas: &mut u64, amount: u64) -> Result<(), Trap> {
+pub(crate) fn charge(gas: &mut u64, amount: u64) -> Result<(), Trap> {
     match gas.checked_sub(amount) {
         Some(g) => {
             *gas = g;
@@ -499,7 +523,7 @@ fn charge(gas: &mut u64, amount: u64) -> Result<(), Trap> {
 }
 
 #[inline(always)]
-fn load<const N: usize>(memory: &[u8], base: u64, off: u32) -> Result<[u8; N], Trap> {
+pub(crate) fn load<const N: usize>(memory: &[u8], base: u64, off: u32) -> Result<[u8; N], Trap> {
     let ea = (base as u32 as u64 + off as u64) as usize;
     match memory.get(ea..ea + N) {
         Some(s) => Ok(s.try_into().unwrap()),
@@ -508,7 +532,7 @@ fn load<const N: usize>(memory: &[u8], base: u64, off: u32) -> Result<[u8; N], T
 }
 
 #[inline(always)]
-fn store<const N: usize>(memory: &mut [u8], base: u64, off: u32, v: [u8; N]) -> Result<(), Trap> {
+pub(crate) fn store<const N: usize>(memory: &mut [u8], base: u64, off: u32, v: [u8; N]) -> Result<(), Trap> {
     let ea = (base as u32 as u64 + off as u64) as usize;
     match memory.get_mut(ea..ea + N) {
         Some(s) => {
@@ -519,7 +543,7 @@ fn store<const N: usize>(memory: &mut [u8], base: u64, off: u32, v: [u8; N]) -> 
     }
 }
 
-fn range(memory: &[u8], start: u32, len: u32) -> Result<std::ops::Range<usize>, Trap> {
+pub(crate) fn range(memory: &[u8], start: u32, len: u32) -> Result<std::ops::Range<usize>, Trap> {
     let end = start as u64 + len as u64;
     if end > memory.len() as u64 {
         return Err(Trap::MemoryOutOfBounds);
@@ -528,7 +552,7 @@ fn range(memory: &[u8], start: u32, len: u32) -> Result<std::ops::Range<usize>, 
 }
 
 /// Grows memory by `delta` pages. Returns the old size, or -1 if a limit forbids it.
-fn grow(prog: &Program, memory: &mut Vec<u8>, gas: &mut u64, delta: u32) -> Result<u32, Trap> {
+pub(crate) fn grow(prog: &Program, memory: &mut Vec<u8>, gas: &mut u64, delta: u32) -> Result<u32, Trap> {
     let old = (memory.len() as u64 / PAGE) as u32;
     if delta as u64 + old as u64 > prog.module.max_pages as u64 {
         return Ok(u32::MAX);

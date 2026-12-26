@@ -46,10 +46,21 @@ fn from_wat(text: &str, limits: &Limits) -> Arc<Program> {
     Arc::new(validate(m, limits, &CostTable::default()).unwrap())
 }
 
+/// Calls an export in both interpreters, which must agree on everything visible from outside.
 fn call(p: &Arc<Program>, gas: u64, name: &str, args: &[u64]) -> (Result<Vec<u64>, Trap>, u64) {
-    let mut vm = Instance::new(p.clone(), gas);
-    let r = vm.call(&mut NoHost, p.module().export(name).unwrap(), args);
-    (r, vm.gas)
+    both(p, gas, p.module().export(name).unwrap(), args)
+}
+
+#[track_caller]
+fn both(p: &Arc<Program>, gas: u64, func: u32, args: &[u64]) -> (Result<Vec<u64>, Trap>, u64) {
+    let mut fast = Instance::new(p.clone(), gas);
+    let mut slow = Instance::new_reference(p.clone(), gas);
+    let got = fast.call(&mut NoHost, func, args);
+    let want = slow.call(&mut NoHost, func, args);
+    assert_eq!((&got, fast.gas), (&want, slow.gas), "result and gas");
+    assert_eq!(fast.globals(), slow.globals());
+    assert!(fast.memory() == slow.memory(), "memory differs");
+    (got, fast.gas)
 }
 
 #[test]
@@ -203,6 +214,24 @@ fn branches_keep_operands_below_the_target() {
     assert_eq!(call(&p, 1000, "f", &[7]).0, Ok(vec![129]));
 }
 
+/// The fast interpreter chains function calls that the compiler usually turns into jumps. Without
+/// that, as in unoptimized builds, a chain must still end before it fills the stack.
+#[test]
+fn long_runs_use_little_native_stack() {
+    let body = "(local.set 1 (i32.add (i32.xor (local.get 1) (local.get 0)) (i32.const 7)))".repeat(3000);
+    let text = format!(
+        r#"(module (func (export "f") (param i32) (result i32) (local i32)
+            (loop $l {body} (br_if $l (local.tee 0 (i32.sub (local.get 0) (i32.const 1)))))
+            (local.get 1)))"#
+    );
+    let p = from_wat(&text, &Limits::default());
+    let run = move || {
+        let want = (1..=20u32).rev().fold(0, |s, n| (0..3000).fold(s, |s: u32, _| (s ^ n).wrapping_add(7)));
+        assert_eq!(call(&p, 1 << 30, "f", &[20]).0, Ok(vec![want as u64]));
+    };
+    std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
+}
+
 #[test]
 fn memory_growth_stops_at_the_limit() {
     let p = from_wat(
@@ -285,8 +314,7 @@ fn damaged_modules_never_panic() {
         let p = Arc::new(p);
         for f in 0..p.module().funcs.len() as u32 {
             let ty = p.module().types[p.module().funcs[f as usize].ty as usize];
-            let mut vm = Instance::new(p.clone(), 2_000);
-            let _ = vm.call(&mut NoHost, f, &vec![3; ty.params as usize]);
+            let _ = both(&p, 2_000, f, &vec![3; ty.params as usize]);
         }
     }
     println!("decoded {decoded}, valid {valid}");

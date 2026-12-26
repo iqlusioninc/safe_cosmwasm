@@ -25,7 +25,9 @@ fn main() {
         };
         let ms = t.elapsed().as_secs_f64() * 1e3;
         if let Some(func) = func {
-            return print!("{}", m.disasm(func));
+            println!("{}", m.disasm(func));
+            let p = validate(m, &Limits::default(), &CostTable::default()).unwrap();
+            return print!("{}", p.lowered(func));
         }
         println!(
             "{name:<26}{:>8}{ops:>9}{:>9}{:>7.2}{:>8}{:>7}{:>7}{:>7}{ms:>9.1}",

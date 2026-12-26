@@ -104,8 +104,12 @@ agree.
   So do loads and stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `global.get` and `global.set`.
   A step may instead stop where the stack is full or the fuel or gas is gone.
 - A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
-  label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. This is
-  for labels of blocks, not for a branch to the function's own label, which returns.
+  label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. A branch
+  to the function's own label returns.
+- `block`, `loop`, `if`, `else` and `end` do what the standard says: which arm runs, what the label carries, and what
+  stays on the stack. So do `call`, `call_indirect` and `return`: which function runs, or which trap, its locals, and
+  what the caller has when it returns. Where there are conditions, such as enough arguments on the stack, they are those
+  that validation gives. The runtime doesn't validate types, so for an invalid module this can say nothing.
 - In every module that `decode` accepts, each `block`, `if` and `else` has the place of its own `end`, each `loop` that of
   its start, and each `if` that of its `else`. Which blocks are open at an instruction is defined by the opcodes before it alone.
 - While a contract runs, each call that is under way has one label for its body and one for each block that is open where
@@ -127,9 +131,8 @@ the integer definitions, in `proofs/Standard.antt`.
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
-  floats, tables, `memory.init` and `data.drop`, and of blocks and calls all but where their labels go: which arm an
-  `if` takes, which function a call enters with which arguments, and what a block, a call or a return leaves on the
-  stack.
+  floats, `memory.init` and `data.drop`, and filling the table. That the decoder reads each block's type right, and gives
+  each function the type that its module declares.
 
 **Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

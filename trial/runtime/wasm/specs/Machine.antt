@@ -3,11 +3,11 @@
 
 -- What an instruction leaves alone in the machine that runs it.
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, Some, [], cond, false, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
 from std.Logic use ◌⊎◌
-from native.List use get_elem?, length
-from Rattle.wasm.types use exec-Label, exec-Machine, module-Ins
+from native.List use get_elem?, length, replicate, take
+from Rattle.wasm.types use exec-Frame, exec-Label, exec-Machine, exec-Waiting, module-Func, module-FuncType, module-Ins, module-Module
 
 -- All but the stack, the place in the code, and `near`, which only fuel depends on.
 abbrev pub Same : (before after : exec-Machine) → Type 0
@@ -42,22 +42,129 @@ with_stack m stack = record {
   label_base = m.label_base; near = m.near; waiting = m.waiting;
 }
 
--- `Branches`, where the label isn't the function's own, the first one from `label_base` on: a branch to that returns.
-abbrev pub Goes : (depth : ℕ) (before after : exec-Machine) (result : Result Bool ℕ) → Type 0
-Goes depth before after result =
-    before.label_base + depth + 1 < length before.labels → Branches depth before after (stopped result) × (result ≢ Ok true)
+-- What blocks, calls and returns leave alone.
+abbrev pub Rest : (before after : exec-Machine) → Type 0
+Rest before after =
+    (after.frames ≡ before.frames) × (after.fi ≡ before.fi) × (after.locals ≡ before.locals)
+    × (after.nlocals ≡ before.nlocals) × (after.label_base ≡ before.label_base) × (after.waiting ≡ before.waiting)
+
+-- The runtime may stop besides: with error 8 when too many calls or blocks are open, and with 11 when the fuel is gone.
+abbrev pub Or_full : Result ⊤ ℕ → Type 0 → Type 0
+Or_full result P = elim result [ Ok _ ↦ P | Err code ↦ (code ≡ 8) ⊎ (code ≡ 11) ]
+
+-- One more label, over a stack that has s under the block's arguments.
+abbrev pub Opened : (s args : List ℕ) (cont arity : ℕ) (again : Bool) (pc : ℕ) (before after : exec-Machine) → Type 0
+Opened s args cont arity again pc before after =
+    (after.stack ≡ s ++ args) × (after.pc ≡ pc) × Rest before after
+    × (after.labels ≡ before.labels ++ [ record { cont = cont; height = length s; arity = arity; again = again } ])
+
+-- `block`, `loop` and `if`, after the rules of those names. i.a and i.b are how many values the block's type takes
+-- and gives. A branch to a loop carries what it takes, and one to another block what it gives. A false `if` goes on
+-- at i.v, which is after its `else`, or after its `end` if it has none, and then there is no block to open.
+-- `i.x` is a place in the code, so that the place after it is a number too.
+pub record Opens (i : module-Ins) (before after : exec-Machine) (result : Result ⊤ ℕ) : Type 0 where
+  pub block : (s args : List ℕ) → i.op ≡ 2 → before.stack ≡ s ++ args → length args ≡ i.a → i.x + 1 < 18446744073709551616
+      → Or_full result (Opened s args (i.x + 1) i.b false before.pc before after)
+  pub loop : (s args : List ℕ) → i.op ≡ 3 → before.stack ≡ s ++ args → length args ≡ i.a → i.x + 1 < 18446744073709551616
+      → Or_full result (Opened s args (i.x + 1) i.a true before.pc before after)
+  pub if_true : (s args : List ℕ) (c : ℕ) → i.op ≡ 4 → before.stack ≡ s ++ args ++ [ c ] → length args ≡ i.a
+      → i.x + 1 < 18446744073709551616 → c % 4294967296 ≢ 0
+      → Or_full result (Opened s args (i.x + 1) i.b false before.pc before after)
+  pub if_false : (s args : List ℕ) (c : ℕ) → i.op ≡ 4 → before.stack ≡ s ++ args ++ [ c ] → length args ≡ i.a
+      → i.x + 1 < 18446744073709551616 → c % 4294967296 ≡ 0 → i.v ≤ i.x
+      → Or_full result (Opened s args (i.x + 1) i.b false i.v before after)
+  pub if_none : (s args : List ℕ) (c : ℕ) → i.op ≡ 4 → before.stack ≡ s ++ args ++ [ c ] → length args ≡ i.a
+      → c % 4294967296 ≡ 0 → i.x < i.v
+      → Or_full result ((after.stack ≡ s ++ args) × (after.pc ≡ i.v) × Rest before after × (after.labels ≡ before.labels))
+
+-- The end of a block, after the rule `label-vals`: its values stay, and its label goes. The true arm of an `if` ends
+-- at the `else`, and goes on after the `end`, which is at i.x.
+pub record Closes (i : module-Ins) (before after : exec-Machine) (result : Result ⊤ ℕ) : Type 0 where
+  pub at_end : (labels : List exec-Label) (l : exec-Label) → i.op ≡ 11 → before.labels ≡ labels ++ [ l ]
+      → before.label_base ≤ length labels
+      → (result ≡ Ok tt) × (after.stack ≡ before.stack) × (after.pc ≡ before.pc) × Rest before after × (after.labels ≡ labels)
+  pub at_else : (labels : List exec-Label) (l : exec-Label) → i.op ≡ 5 → before.labels ≡ labels ++ [ l ]
+      → before.label_base ≤ length labels → i.x + 1 < 18446744073709551616
+      → Or_full result ((after.stack ≡ before.stack) × (after.pc ≡ i.x + 1) × Rest before after × (after.labels ≡ labels))
+
+-- A call of the module's own function k, after the rule `call_addr`: the arguments are its first locals, and the
+-- others are 0. Its body is a block, which gives what the function does.
+abbrev pub Calls : module-Module → (k : ℕ) (before after : exec-Machine) (result : Result ⊤ ℕ) → Type 0
+Calls m k before after result =
+    (s args : List ℕ) (f : module-Func) (ty : module-FuncType)
+    → get_elem? m.funcs k ≡ Some f → get_elem? m.types f.ty ≡ Some ty → f.code ≢ []
+    → before.stack ≡ s ++ args → length args ≡ length ty.params
+    → Or_full result (
+        (after.stack ≡ s ++ args ++ replicate f.locals 0) × (after.fi ≡ k) × (after.pc ≡ 0) × (after.locals ≡ length s)
+        × (after.nlocals ≡ length args + f.locals) × (after.label_base ≡ length before.labels) × (after.waiting ≡ before.waiting)
+        × (after.frames ≡ before.frames ++ [ record {
+              fi = before.fi; pc = before.pc; locals = before.locals; nlocals = before.nlocals; labels = before.label_base;
+            } ])
+        × (after.labels ≡ before.labels ++ [ record {
+              cont = length f.code - 1; height = length after.stack; arity = length ty.results; again = false;
+            } ]))
+
+-- No host function waits for the call to return that leaves so many frames.
+abbrev pub Unawaited : List exec-Waiting → (depth : ℕ) → Type 0
+Unawaited waiting depth = (rest : List exec-Waiting) (w : exec-Waiting) → waiting ≡ rest ++ [ w ] → w.depth ≢ depth
+
+-- A return, after the rules `return-frame`, `return-label` and `frame-vals`: the caller's stack is as it was under the
+-- arguments, with the function's results on top. It goes on where it was. The result is whether this was the
+-- outermost call.
+abbrev pub Returned : module-Module → (before after : exec-Machine) (result : Result Bool ℕ) → Type 0
+Returned m before after result =
+    (frames : List exec-Frame) (caller : exec-Frame) (s dropped kept : List ℕ) (f : module-Func) (ty : module-FuncType)
+    → before.frames ≡ frames ++ [ caller ] → get_elem? m.funcs before.fi ≡ Some f → get_elem? m.types f.ty ≡ Some ty
+    → before.stack ≡ s ++ dropped ++ kept → length s ≡ before.locals → length kept ≡ length ty.results
+    → elim result [
+      | Ok done ↦ (done ≡ eqb (length frames) 0) × (after.stack ≡ s ++ kept) × (after.frames ≡ frames)
+          × (after.labels ≡ take before.label_base before.labels) × (after.fi ≡ caller.fi) × (after.pc ≡ caller.pc)
+          × (after.locals ≡ caller.locals) × (after.nlocals ≡ caller.nlocals) × (after.label_base ≡ caller.labels)
+          × (after.waiting ≡ before.waiting)
+      | Err code ↦ code ≡ 11
+    ]
+
+abbrev pub Returns : module-Module → (before after : exec-Machine) (result : Result Bool ℕ) → Type 0
+Returns m before after result = Unawaited before.waiting (length before.frames - 1) → Returned m before after result
+
+-- The type of function f, by its place in the list of types. Imported functions come first.
+abbrev pub type_of : module-Module → (f : ℕ) → Option ℕ
+type_of m f = cond (ltb f (length m.imports))
+    (elim (get_elem? m.imports f) [ Some i ↦ Some i.ty | None ↦ None ])
+    (get_elem? m.func_types (f - length m.imports))
+
+-- `call_indirect`, after its two rules. The trap is error 5 past the table's end, 6 at an empty place, and 7 where the
+-- function's type is another.
+pub record Indirect (i : module-Ins) (m : module-Module) (table : List ℕ) (before after : exec-Machine) (result : Result ⊤ ℕ)
+    : Type 0 where
+  pub calls : (s : List ℕ) (c f t : ℕ) (ty : module-FuncType) → before.stack ≡ s ++ [ c ]
+      → get_elem? table (c % 4294967296) ≡ Some f → f ≢ 18446744073709551615 → length m.imports ≤ f
+      → type_of m f ≡ Some t → get_elem? m.types t ≡ Some ty → get_elem? m.types i.a ≡ Some ty
+      → Calls m (f - length m.imports) (with_stack before s) after result
+  pub other_type : (s : List ℕ) (c f t : ℕ) (ty wanted : module-FuncType) → before.stack ≡ s ++ [ c ]
+      → get_elem? table (c % 4294967296) ≡ Some f → f ≢ 18446744073709551615
+      → type_of m f ≡ Some t → get_elem? m.types t ≡ Some ty → get_elem? m.types i.a ≡ Some wanted → ty ≢ wanted
+      → (result ≡ Err 7) ⊎ (result ≡ Err 11)
+  pub empty : (s : List ℕ) (c : ℕ) → before.stack ≡ s ++ [ c ] → get_elem? table (c % 4294967296) ≡ Some 18446744073709551615
+      → (result ≡ Err 6) ⊎ (result ≡ Err 11)
+  pub outside : (s : List ℕ) (c : ℕ) → before.stack ≡ s ++ [ c ] → length table ≤ c % 4294967296 → result ≡ Err 5
+
+-- A branch. If it goes to the function's own label, the first one from `label_base` on, that is a return.
+pub record Goes (m : module-Module) (depth : ℕ) (before after : exec-Machine) (result : Result Bool ℕ) : Type 0 where
+  pub inside : before.label_base + depth + 1 < length before.labels → Branches depth before after (stopped result) × (result ≢ Ok true)
+  pub home : before.label_base + depth + 1 ≡ length before.labels → Returns m before after result
 
 -- `br`, `br_if` and `br_table`, after the rules of those names. `targets` holds the labels of all the function's
 -- `br_table`s: those of this one from `i.x` on, `i.a` of them, and then its default.
-pub record Chooses (i : module-Ins) (targets : List ℕ) (before after : exec-Machine) (result : Result Bool ℕ) : Type 0 where
-  pub br : i.op ≡ 12 → Goes i.a before after result
+pub record Chooses (m : module-Module) (i : module-Ins) (targets : List ℕ) (before after : exec-Machine) (result : Result Bool ℕ) : Type 0 where
+  pub br : i.op ≡ 12 → Goes m i.a before after result
   pub br_if : (s : List ℕ) (c : ℕ) → i.op ≡ 13 → before.stack ≡ s ++ [ c ] → c % 4294967296 ≢ 0
-      → Goes i.a (with_stack before s) after result
+      → Goes m i.a (with_stack before s) after result
   pub stays : (s : List ℕ) (c : ℕ) → i.op ≡ 13 → before.stack ≡ s ++ [ c ] → c % 4294967296 ≡ 0
       → (after ≡ with_stack before s) × (result ≡ Ok false)
   pub br_table : (s : List ℕ) (c depth : ℕ) → i.op ≡ 14 → before.stack ≡ s ++ [ c ]
       → get_elem? targets (i.x + min (c % 4294967296) i.a) ≡ Some depth → result ≢ Err 11
-      → Goes depth (with_stack before s) after result
+      → Goes m depth (with_stack before s) after result
 
 abbrev pub is_branch : ℕ → Type 0
 is_branch op = (op ≡ 12) ⊎ (op ≡ 13) ⊎ (op ≡ 14)

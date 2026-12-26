@@ -1,0 +1,209 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of blocks, calls and returns in `exec.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Control {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, None, Some, [], cond, eqb, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop, get_elem?, length, length-append, replicate, replicate-append-replicate, take, take_left, take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, take_next
+from Rattle.wasm.crate.proofs.Branches {𝓁} use kept_is
+from Rattle.wasm.crate.proofs.Labels {𝓁} use snoc_cut
+from Rattle.wasm.specs.Machine use Unawaited
+from Rattle.wasm.types use exec-Frame, exec-Label, exec-Waiting, module-Func, module-Ins
+
+-- The last of a list, and the rest, as `pop` gives them.
+last_at : {A : Type 0} (l front : List A) (x : A) → l ≡ front ++ [ x ]
+    → (length l - 1 ≡ length front) × (take (length l - 1) l ≡ front) × (get_elem? l (length l - 1) ≡ Some x)
+last_at l front x is =
+    let place : length l - 1 ≡ length front = omega (ap length is ∙ length-append front [ x ]) in
+    (place, ap (λ n. take n l) place ∙ ap (take (length front)) is ∙ take_left front [ x ],
+     ap (get_elem? l) place ∙ ap (λ l. get_elem? l (length front)) is ∙ mid front x)
+  where
+    mid : {A : Type 0} (xs : List A) (x : A) → get_elem? (xs ++ [ x ]) (length xs) ≡ Some x
+    mid [] x = refl
+    mid (y ∷ xs) x = mid xs x
+
+pub exec-results_of-returns-then-fi-len : needs.exec-results_of-returns-then-fi-len-goal
+exec-results_of-returns-then-fi-len known f ty is at = absurd (grind_qf (at_bound known.args.module.now.funcs known.args.fi is))
+
+pub exec-results_of-returns-then-ty-len : needs.exec-results_of-returns-then-ty-len-goal
+exec-results_of-returns-then-ty-len known f ty is at = absurd (grind_qf (at_bound known.args.module.now.types f.ty at, is))
+
+pub exec-enter-returns-then-k-len-clause-calls : needs.exec-enter-returns-then-k-len-clause-calls-goal
+exec-enter-returns-then-k-len-clause-calls known s args f ty is at _ _ _ =
+    absurd (grind_qf (at_bound known.args.module.now.funcs known.args.k is))
+
+pub exec-enter-returns-then-is_empty-clause-calls : needs.exec-enter-returns-then-is_empty-clause-calls-goal
+exec-enter-returns-then-is_empty-clause-calls known s args f ty is at some _ _ =
+    absurd (grind (at_bound known.args.module.now.types f.ty at, is, some, none f.code))
+  where
+    none : (l : List module-Ins) → length l ≡ 0 → l ≡ []
+    none [] _ = refl
+    none (_ ∷ _) is = absurd (omega (is))
+
+pub exec-same_type-returns-then-b-len-clause-yes : needs.exec-same_type-returns-then-b-len-clause-yes-goal
+exec-same_type-returns-then-b-len-clause-yes known ty a b =
+    absurd (grind_qf (at_bound known.args.module.now.types known.args.a a, at_bound known.args.module.now.types known.args.b b))
+
+pub module-impl-Module-type_of-returns : needs.module-impl-Module-type_of-returns-goal
+module-impl-Module-type_of-returns known =
+    let m = known.args.self.now in
+    let f = known.args.f in
+    elim known.if-f-len.branch [
+      | inl way ↦ grind_qf (way.value-is, way.element-value.is, way.deref.ensures.value, way.if-f-len.is, known.len.ensures.value)
+      | inr way ↦ elim way.if-k-len.branch [
+          | inl low ↦ grind_qf (way.value-is, low.value-is, low.element-value.is, low.deref-then-k-len.ensures.value, way.k.is,
+              way.len-else-f-len.ensures.value, way.if-f-len.is, known.len.ensures.value)
+          | inr high ↦ grind_qf (way.value-is, high.value-is, high.if-k-len.is, way.k.is, way.len-else-f-len-2.ensures.value,
+              way.len-else-f-len.ensures.value, way.if-f-len.is, known.len.ensures.value,
+              past m.func_types (f - length m.imports))
+        ]
+    ]
+  where
+    past : (l : List ℕ) (k : ℕ) → length l ≤ k → get_elem? l k ≡ None
+    past [] k low = refl
+    past (x ∷ l) zero low = absurd omega
+    past (x ∷ l) (suc k) low = past l k (omega (low))
+
+pub exec-ret-returns-clause-returned : needs.exec-ret-returns-clause-returned-goal
+exec-ret-returns-clause-returned known frames caller s dropped kept f ty is_frames is_f is_ty stack low top =
+    let m = known.args.m.old in
+    let count : known.in_ok-nr.field-0 ≡ length ty.results =
+        grind_qf (known.results_of-nr.ensures.value f ty is_f is_ty, known.in_ok-nr.is) in
+    let last = last_at m.frames frames caller is_frames in
+    let fr : known.in-Some.field-0 ≡ caller = grind_qf (known.pop-f.ensures.last, known.in-Some.is, last.2) in
+    let rest : known.borrow-pop.new ≡ frames = known.pop-f.ensures.rest ∙ last.1 in
+    let parts = kept_is s dropped kept m.locals known.in_ok-nr.field-0 low (top ∙ sym count) in
+    let fits : m.locals + known.in_ok-nr.field-0 ≤ length m.stack = subst (λ x. m.locals + known.in_ok-nr.field-0 ≤ length x) (sym stack) parts.0 in
+    let left : known.borrow-keep.new ≡ s ++ kept =
+        (known.keep.ensures.value fits).1 ∙ ap (λ x. take m.locals x ++ drop (length x - known.in_ok-nr.field-0) x) stack ∙ parts.1 in
+    let end_ = known.end-m in
+    (known.is_empty.ensures.value ∙ ap (λ l. eqb (length l) 0) rest,
+     ap (λ m. m.stack) end_ ∙ left, ap (λ m. m.frames) end_ ∙ rest, ap (λ m. m.labels) end_ ∙ known.truncate.ensures.keeps,
+     ap (λ m. m.fi) end_ ∙ ap (λ f. f.fi) fr, ap (λ m. m.pc) end_ ∙ ap (λ f. f.pc) fr,
+     ap (λ m. m.locals) end_ ∙ ap (λ f. f.locals) fr, ap (λ m. m.nlocals) end_ ∙ ap (λ f. f.nlocals) fr,
+     ap (λ m. m.label_base) end_ ∙ ap (λ f. f.labels) fr, ap (λ m. m.waiting) end_)
+
+pub exec-skip_else-returns-clause-closes : needs.exec-skip_else-returns-clause-closes-goal
+exec-skip_else-returns-clause-closes known is_else = record {
+  at_end = λ labels l is_end _ _. absurd (grind_qf (is_else, is_end));
+  at_else = λ labels l _ is _ _.
+      let left : known.borrow-pop.new ≡ labels = known.pop.ensures.rest ∙ (last_at known.args.m.old.labels labels l is).1 in
+      let next : known.in-Some.field-0 ≡ known.args.ins.x + 1 = grind_qf (known.checked_add-next.ensures.value, known.in-Some.is) in
+      grind_qf (known.jump.ensures.goes, left, next);
+}
+
+pub exec-close_block-returns-clause-closes : needs.exec-close_block-returns-clause-closes-goal
+exec-close_block-returns-clause-closes known is_end = record {
+  at_end = λ labels l _ is _.
+      let left : known.borrow-pop.new ≡ labels = known.pop.ensures.rest ∙ (last_at known.args.m.old.labels labels l is).1 in
+      grind_qf (known.end-m, left);
+  at_else = λ labels l is_else _ _ _. absurd (grind_qf (is_else, is_end));
+}
+
+pub exec-act-returns-then-i-len-clause-indirect : needs.exec-act-returns-then-i-len-clause-indirect-goal
+exec-act-returns-then-i-len-clause-indirect known _ =
+    let table = known.args.inst.old.table in
+    let gone : (s : List ℕ) (c : ℕ) → known.args.m.old.stack ≡ s ++ [ c ] → length table ≤ c % 4294967296 =
+        λ s c is. grind_qf (known.pop-in_17.ensures.value s c is, known.in_ok-pop-4.is, known.lo-in_17.ensures.value, known.i.is,
+            known.if-i-len.is, known.len-in_17.ensures.value) in
+    (record {
+      calls = λ s c f t ty is at. absurd (omega (gone s c is, at_bound table (c % 4294967296) at));
+      other_type = λ s c f t ty wanted is at. absurd (omega (gone s c is, at_bound table (c % 4294967296) at));
+      empty = λ s c is at. absurd (omega (gone s c is, at_bound table (c % 4294967296) at));
+      outside = λ s c is _. refl;
+    }, λ is. absurd (grind_qf (is)))
+
+pub exec-step-returns-then-fi-len-clause-opens : needs.exec-step-returns-then-fi-len-clause-opens-goal
+exec-step-returns-then-fi-len-clause-opens known f ins is at = absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-closes : needs.exec-step-returns-then-fi-len-clause-closes-goal
+exec-step-returns-then-fi-len-clause-closes known f ins is at = absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-returns : needs.exec-step-returns-then-fi-len-clause-returns-goal
+exec-step-returns-then-fi-len-clause-returns known f ins is at = absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-enters : needs.exec-step-returns-then-fi-len-clause-enters-goal
+exec-step-returns-then-fi-len-clause-enters known f ins is at = absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-fi-len-clause-indirect : needs.exec-step-returns-then-fi-len-clause-indirect-goal
+exec-step-returns-then-fi-len-clause-indirect known f ins is at = absurd (grind_qf (at_bound known.args.inst.old.module.funcs known.args.m.old.fi is))
+
+pub exec-step-returns-then-pc-len-clause-opens : needs.exec-step-returns-then-pc-len-clause-opens-goal
+exec-step-returns-then-pc-len-clause-opens known f ins is at = absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-closes : needs.exec-step-returns-then-pc-len-clause-closes-goal
+exec-step-returns-then-pc-len-clause-closes known f ins is at = absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-returns : needs.exec-step-returns-then-pc-len-clause-returns-goal
+exec-step-returns-then-pc-len-clause-returns known f ins is at = absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-enters : needs.exec-step-returns-then-pc-len-clause-enters-goal
+exec-step-returns-then-pc-len-clause-enters known f ins is at = absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+pub exec-step-returns-then-pc-len-clause-indirect : needs.exec-step-returns-then-pc-len-clause-indirect-goal
+exec-step-returns-then-pc-len-clause-indirect known f ins is at = absurd (grind_qf (at_bound f.code known.args.m.old.pc at, is))
+
+abbrev zeros : ℕ → List ℕ
+zeros n = replicate n 0
+
+abbrev with_0 : List ℕ → List ℕ
+with_0 l = l ++ [ 0 ]
+
+one_more : (i : ℕ) → with_0 (zeros i) ≡ zeros (i + 1)
+unfolding replicate
+one_more i = replicate-append-replicate i 1 0
+
+none_yet : replicate {A = ℕ} 0 0 ≡ []
+unfolding replicate
+none_yet = refl
+
+pub exec-enter-loop-i-init : needs.exec-enter-loop-i-init-goal
+exec-enter-loop-i-init known =
+    (sym (append-nil known.args.m.old.stack) ∙ ap (λ x. known.args.m.old.stack ++ x) (sym none_yet), omega)
+
+pub exec-enter-loop-i-preserved : needs.exec-enter-loop-i-preserved-goal
+exec-enter-loop-i-preserved known =
+    let stack = known.args.m.old.stack in
+    let i = known.loop-i.i in
+    (known.push.ensures.value ∙ ap (λ x. x ++ [ 0 ]) known.loop-i.invariant.0 ∙ append_assoc stack (replicate i 0) [ 0 ]
+        ∙ ap (λ x. stack ++ x) (one_more i) ∙ ap (λ n. stack ++ replicate n 0) (sym known.i.is),
+     omega (known.i.is, known.loop-i-test.is))
+
+-- `finish_read` goes past its first test only if a host function waits for this return.
+awaited : (l : List exec-Waiting) (w : exec-Waiting) (n : ℕ) → get_elem? l (length l - 1) ≡ Some w → w.depth ≡ n
+    → Unawaited l n → ⊥
+awaited l w n last same quiet =
+    let low = at_bound l (length l - 1) last in
+    let one : (length l - 1) + 1 ≡ length l = omega (low) in
+    quiet (take (length l - 1) l) w
+        (sym (take_of_length-le l omega) ∙ ap (λ n. take n l) (sym one) ∙ take_next l (length l - 1) last) same
+
+pub exec-finish_read-returns-in_err-pop-clause-quiet : needs.exec-finish_read-returns-in_err-pop-clause-quiet-goal
+exec-finish_read-returns-in_err-pop-clause-quiet known quiet =
+    absurd (awaited known.args.m.old.waiting known.element-value.value (length known.args.m.old.frames)
+        (grind_qf (known.deref.ensures.value, known.element-value.is, known.len-n.ensures.value))
+        (known.if-depth-len.is ∙ known.len.ensures.value) quiet)
+
+pub exec-finish_read-returns-then-ptr-eq0-clause-quiet : needs.exec-finish_read-returns-then-ptr-eq0-clause-quiet-goal
+exec-finish_read-returns-then-ptr-eq0-clause-quiet known quiet =
+    absurd (awaited known.args.m.old.waiting known.element-value.value (length known.args.m.old.frames)
+        (grind_qf (known.deref.ensures.value, known.element-value.is, known.len-n.ensures.value))
+        (known.if-depth-len.is ∙ known.len.ensures.value) quiet)
+
+pub exec-finish_read-returns-in_err-write-clause-quiet : needs.exec-finish_read-returns-in_err-write-clause-quiet-goal
+exec-finish_read-returns-in_err-write-clause-quiet known quiet =
+    absurd (awaited known.args.m.old.waiting known.element-value.value (length known.args.m.old.frames)
+        (grind_qf (known.deref.ensures.value, known.element-value.is, known.len-n.ensures.value))
+        (known.if-depth-len.is ∙ known.len.ensures.value) quiet)
+
+pub exec-finish_read-returns-clause-quiet : needs.exec-finish_read-returns-clause-quiet-goal
+exec-finish_read-returns-clause-quiet known quiet =
+    absurd (awaited known.args.m.old.waiting known.element-value.value (length known.args.m.old.frames)
+        (grind_qf (known.deref.ensures.value, known.element-value.is, known.len-n.ensures.value))
+        (known.if-depth-len.is ∙ known.len.ensures.value) quiet)

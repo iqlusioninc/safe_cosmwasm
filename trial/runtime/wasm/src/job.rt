@@ -5,24 +5,32 @@
 //!
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
-//! through; 2: a module size limit follows; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
-//! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), a u32 count of
+//! through; 2: a module size limit follows; 4: a storage follows; 8: the calls may only read the storage; any
+//! other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
+//! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), with flag 4 a u32
+//! count of storage entries, each a u32 length and the key, and a u32 length and the value, a u32 count of
 //! calls, and then each call:
-//! a u8 kind (1: call an export, 2: read an exported global), a u32 length and the export's name,
+//! a u8 kind (1: call an export, 2: read an exported global, 3: write out the storage, with nothing more
+//! after the kind, 4: call a CosmWasm entry point), a u32 length and the export's name,
 //! and for a call, a u32 count of arguments, each a u8 type (0x7f i32, 0x7e i64) and its u64 bits,
+//! or for an entry point, each a u32 length and its bytes,
 //! then a u64 of fuel: the most work it may do (see docs/PROOFS.md, How fuel is counted).
 //!
 //! The output is text. First a line `module: ok`, or `module: error: ...` or `module: trap: ...`;
 //! then a line for each call: `ok`, followed by each result as ` i32:N` or ` i64:N` (N the bits as an
 //! unsigned decimal), or `trap: ...`, or `error: ...`. A plugin's prints come between.
+//! An entry point gives `ok` and its result in hexadecimal. The storage is a line `entry KEY VALUE` for
+//! each entry, in hexadecimal and in no particular order, and then `ok`.
 
 use crate::exec;
 use crate::exec::Instance;
-use crate::host::Host;
+use crate::host::{Host, copied};
 use crate::module;
-use crate::module::{Module, F32, F64, I32, I64};
+use crate::module::{F32, F64, I32, I64};
+use crate::region;
+use crate::store::Store;
 use crate::reader::{byte, bytes};
-use crate::text::{push_dec, push_str};
+use crate::text::{push_dec, push_hex, push_str};
 
 #[total]
 fn u32_le(b: &[u8], pos: &mut usize) -> Option<u32> {
@@ -62,6 +70,8 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::VALUE_STACK { b"value stack exhausted" }
     else if code == exec::FUEL { b"out of fuel" }
     else if code == exec::TABLE_BOUNDS { b"out of bounds table access" }
+    else if code == exec::HOST { b"refused by the host" }
+    else if code == exec::NOT_YET { b"host function not done yet" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
     else if code == crate::float::BAD_CONVERSION { b"invalid conversion to integer" }
     else { b"invalid code" }
@@ -72,20 +82,6 @@ fn trap(out: &mut Vec<u8>, code: u8) {
     push_str(out, b"trap: ");
     push_str(out, trap_message(code));
     out.push(b'\n');
-}
-
-/// The export of this kind with this name.
-#[total]
-fn find_export(m: &Module, name: &[u8], kind: u8) -> Option<usize> {
-    let mut i = 0;
-    while i < m.exports.len() {
-        let e = &m.exports[i];
-        if e.kind == kind && module::same(&e.name, name) {
-            return Some(e.index);
-        }
-        i += 1;
-    }
-    None
 }
 
 #[total]
@@ -123,7 +119,7 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
         args.push(if t == I32 || t == F32 { v & 0xffff_ffff } else { v });
     }
     let Some(fuel) = u64_le(job, pos) else { return false };
-    let Some(f) = find_export(&inst.module, name, 0) else {
+    let Some(f) = inst.module.find_export(name, 0) else {
         push_str(&mut h.out, b"error: no such function\n");
         return true;
     };
@@ -159,12 +155,117 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
     true
 }
 
+/// The most that an entry point may give, as in cosmwasm-vm.
+const MAX_RESULT: u32 = 1 << 26;
+
+/// Puts data into a new region of the contract's memory, and gives the region's address.
+#[total]
+fn give(inst: &mut Instance, h: &mut Host<'_>, data: &[u8], fuel: u64) -> Result<u32, u8> {
+    if inst.allocate == exec::NULL || data.len() > MAX_RESULT as usize {
+        return Err(exec::HOST);
+    }
+    let f = inst.allocate;
+    let results = exec::invoke(inst, h, f, &[data.len() as u64], fuel)?;
+    if results.len() != 1 {
+        return Err(exec::INVALID_CODE);
+    }
+    let ptr = (results[0] & 0xffff_ffff) as u32;
+    if ptr == 0 {
+        return Err(exec::HOST);
+    }
+    region::write(&mut inst.memory, ptr, data)?;
+    Ok(ptr)
+}
+
+/// Calls entry point f with these arguments, and gives its result. Each call into the contract may use
+/// all of `fuel`.
+#[total]
+fn enter(inst: &mut Instance, h: &mut Host<'_>, f: usize, args: &[Vec<u8>], fuel: u64) -> Result<Vec<u8>, u8> {
+    let mut ptrs: Vec<u64> = Vec::new();
+    let mut types: Vec<u8> = Vec::new();
+    for i in 0..args.len() {
+        ptrs.push(give(inst, h, &args[i], fuel)? as u64);
+        types.push(I32);
+    }
+    if !inst.module.has_type(f, &types, &[I32]) {
+        return Err(exec::SIGNATURE);
+    }
+    let results = exec::invoke(inst, h, f, &ptrs, fuel)?;
+    if results.len() != 1 {
+        return Err(exec::INVALID_CODE);
+    }
+    let data = region::read(&inst.memory, (results[0] & 0xffff_ffff) as u32, MAX_RESULT)?;
+    Ok(copied(data))
+}
+
+/// One call of a CosmWasm entry point. Gives false if the job is malformed.
+#[total]
+fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) -> bool {
+    let Some(name) = sized(job, pos) else { return false };
+    let Some(argc) = u32_le(job, pos) else { return false };
+    if argc > 16 {
+        return false;
+    }
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..argc {
+        let Some(arg) = sized(job, pos) else { return false };
+        args.push(copied(arg));
+    }
+    let Some(fuel) = u64_le(job, pos) else { return false };
+    let Some(f) = inst.module.find_export(name, 0) else {
+        push_str(&mut h.out, b"error: no such function\n");
+        return true;
+    };
+    match enter(inst, h, f, &args, fuel) {
+        Ok(data) => {
+            push_str(&mut h.out, b"ok ");
+            push_hex(&mut h.out, &data);
+            h.out.push(b'\n');
+        }
+        Err(code) => trap(&mut h.out, code),
+    }
+    true
+}
+
+/// A u32 length, and then so many bytes.
+#[total]
+fn sized<'a>(job: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let Some(n) = u32_le(job, pos) else { return None };
+    bytes(job, pos, n as usize)
+}
+
+/// The storage that a job starts with.
+#[total]
+fn storage(job: &[u8], pos: &mut usize) -> Option<Store> {
+    let Some(n) = u32_le(job, pos) else { return None };
+    let mut store = Store::new();
+    for _ in 0..n {
+        let Some(key) = sized(job, pos) else { return None };
+        let Some(value) = sized(job, pos) else { return None };
+        store.set(copied(key), copied(value));
+    }
+    Some(store)
+}
+
+#[total]
+fn write_storage(store: &Store, out: &mut Vec<u8>) {
+    let entries = store.entries();
+    for i in 0..entries.len() {
+        push_str(out, b"entry ");
+        push_hex(out, &entries[i].key);
+        out.push(b' ');
+        push_hex(out, &entries[i].value);
+        out.push(b'\n');
+    }
+    push_str(out, b"ok\n");
+}
+
 /// Reading an exported global. Gives false if the job is malformed.
 #[total]
 fn get(job: &[u8], pos: &mut usize, inst: &Instance, out: &mut Vec<u8>) -> bool {
     let Some(len) = u32_le(job, pos) else { return false };
     let Some(name) = bytes(job, pos, len as usize) else { return false };
-    let Some(g) = find_export(&inst.module, name, 3) else {
+    let Some(g) = inst.module.find_export(name, 3) else {
         push_str(out, b"error: no such global\n");
         return true;
     };
@@ -198,7 +299,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
     let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    if flags & !3 != 0 {
+    if flags & !15 != 0 {
         push_str(&mut out, b"error: bad job\n");
         return out;
     }
@@ -206,6 +307,11 @@ pub fn run(job: &[u8]) -> Vec<u8> {
     if flags & 2 != 0 {
         let Some(limit) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
         max_module = limit as usize;
+    }
+    let mut store = Store::new();
+    if flags & 4 != 0 {
+        let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+        store = given;
     }
     let Some(count) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
 
@@ -225,12 +331,12 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut h = Host { input, out, echo: flags & 1 != 0 };
+    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0 };
     if let Some(f) = start {
         if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
-            let Host { input: _, out, echo: _ } = h;
+            let Host { input: _, out, echo: _, store: _, read_only: _ } = h;
             return out;
         }
     }
@@ -241,6 +347,11 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             invoke(job, &mut pos, &mut inst, &mut h)
         } else if kind == 2 {
             get(job, &mut pos, &inst, &mut h.out)
+        } else if kind == 3 {
+            write_storage(&h.store, &mut h.out);
+            true
+        } else if kind == 4 {
+            contract(job, &mut pos, &mut inst, &mut h)
         } else {
             false
         };
@@ -249,6 +360,6 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    let Host { input: _, out, echo: _ } = h;
+    let Host { input: _, out, echo: _, store: _, read_only: _ } = h;
     out
 }

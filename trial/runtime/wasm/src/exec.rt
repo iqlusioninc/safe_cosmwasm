@@ -11,7 +11,8 @@ use crate::float;
 use crate::host;
 use crate::host::Host;
 use crate::memory::Memory;
-use crate::module::{Ins, Module};
+use crate::module::{I32, Ins, Module};
+use crate::region;
 
 /// How many values, calls and open blocks a run may hold at once.
 pub const MAX_STACK: usize = 1 << 20;
@@ -32,6 +33,10 @@ pub const INVALID_CODE: u8 = 10;
 pub const FUEL: u8 = 11;
 pub const TABLE_BOUNDS: u8 = 12;
 pub const OUTPUT_LIMIT: u8 = 13;
+/// A host function refused what the contract gave it.
+pub const HOST: u8 = 14;
+/// A host function that we don't have yet.
+pub const NOT_YET: u8 = 15;
 
 /// An empty slot of the table.
 pub const NULL: usize = usize::MAX;
@@ -44,6 +49,16 @@ pub struct Instance {
     pub table: Vec<usize>,
     /// Which data segments have been dropped, by `data.drop` or by being active.
     pub dropped: Vec<bool>,
+    /// The contract's export `allocate`, if it has one of the right type, and otherwise NULL.
+    pub allocate: usize,
+}
+
+/// A `db_read` that waits for the contract's `allocate` to give it a region for its value.
+#[derive(Drop)]
+struct Waiting {
+    /// How many frames there are once `allocate` has returned.
+    depth: usize,
+    value: Vec<u8>,
 }
 
 /// A caller's place, kept while it waits.
@@ -79,6 +94,7 @@ struct Machine {
     /// The first of its labels.
     label_base: usize,
     near: Near,
+    waiting: Vec<Waiting>,
 }
 
 #[total]
@@ -174,7 +190,9 @@ impl Near {
 
 /// The fuel for moving `bytes` bytes.
 #[total]
-pub fn for_bytes(bytes: u64) -> u64 {
+pub fn for_bytes(bytes: u64) -> u64
+    ensures { result ≡ bytes / 64 }
+{
     bytes / BYTES_PER_FUEL
 }
 
@@ -560,6 +578,67 @@ fn same_type(module: &Module, a: usize, b: usize) -> bool {
     crate::module::same(&ta.params, &tb.params) && crate::module::same(&ta.results, &tb.results)
 }
 
+/// Starts CosmWasm's `db_read`. If the key has a value, this enters the contract's `allocate` like any
+/// other call, and `finish_read` does the rest once that returns. So it doesn't recurse.
+#[total]
+fn db_read(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+{
+    let ptr = lo(pop(&mut m.stack)?);
+    let key = region::read(&inst.memory, ptr, host::MAX_KEY)?;
+    host::charge_search(h, key.len(), fuel)?;
+    let Some(found) = h.store.get(key) else { return push(&mut m.stack, 0) };
+    // It is copied here, and into the contract's memory later.
+    charge(fuel, for_bytes(found.len() as u64))?;
+    charge(fuel, for_bytes(found.len() as u64))?;
+    if found.len() > host::MAX_VALUE as usize {
+        return Err(HOST);
+    }
+    let value = host::copied(found);
+    let nimports = inst.module.imports.len();
+    if inst.allocate == NULL || inst.allocate < nimports {
+        return Err(HOST);
+    }
+    push(&mut m.stack, value.len() as u64)?;
+    m.waiting.push(Waiting { depth: m.frames.len(), value });
+    enter(m, &inst.module, inst.allocate - nimports, fuel)
+}
+
+/// After a return: if that was `allocate` for a `db_read`, fills its region with the value. The region's
+/// address stays on the stack, as what `db_read` gives.
+#[total]
+fn finish_read(m: &mut Machine, memory: &mut Memory) -> Result<(), u8> {
+    let n = m.waiting.len();
+    if n == 0 || m.waiting[n - 1].depth != m.frames.len() {
+        return Ok(());
+    }
+    let Some(w) = m.waiting.pop() else { return Ok(()) };
+    let ptr = lo(pop(&mut m.stack)?);
+    if ptr == 0 {
+        return Err(HOST);
+    }
+    region::write(memory, ptr, &w.value)?;
+    push(&mut m.stack, ptr as u64)
+}
+
+/// Returns from the running function, and finishes the `db_read` that called it, if one did. Gives true if
+/// that was the outermost call.
+#[total]
+fn leave(m: &mut Machine, inst: &mut Instance, fuel: &mut u64) -> Result<bool, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+{
+    if ret(m, &inst.module, fuel)? {
+        return Ok(true);
+    }
+    finish_read(m, &mut inst.memory)?;
+    Ok(false)
+}
+
 /// Calls function f, imported or defined.
 #[total]
 fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: &mut u64) -> Result<(), u8>
@@ -575,6 +654,9 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
             return Err(INVALID_CODE);
         }
         let np = inst.module.types[imp.ty].params.len();
+        if imp.host == host::DB_READ {
+            return db_read(m, inst, h, fuel);
+        }
         return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel);
     }
     enter(m, &inst.module, f - nimports, fuel)
@@ -714,7 +796,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         jump(m, ins.x, fuel)?;
     } else if op == 0x0b {
         if ins.a == 1 {
-            return ret(m, &inst.module, fuel);
+            return leave(m, inst, fuel);
         }
         if m.labels.len() <= m.label_base {
             return Err(INVALID_CODE);
@@ -742,7 +824,7 @@ fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64) 
         m.near.place(TARGET, ((m.fi as u64) << 24) ^ (at as u64 >> 10), FAR, fuel)?;
         branch(m, depth, fuel)?;
     } else if op == 0x0f {
-        return ret(m, &inst.module, fuel);
+        return leave(m, inst, fuel);
     } else if op == 0x10 {
         call(m, inst, h, ins.a as usize, fuel)?;
     } else if op == 0x11 {
@@ -786,6 +868,7 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
         nlocals: 0,
         label_base: 0,
         near: Near::new(),
+        waiting: Vec::new(),
     };
     let mut i = 0;
     while i < values.len() {
@@ -796,14 +879,18 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
     let mut left = fuel;
     if f < nimports {
         call(&mut m, inst, h, f, &mut left)?;
-        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _ } = m;
+        // A `db_read` that isn't called from the contract's code has nothing to return to.
+        if !m.frames.is_empty() {
+            return Err(HOST);
+        }
+        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
         return Ok(stack);
     }
     enter(&mut m, &inst.module, f - nimports, &mut left)?;
     while left > 0 {
         left -= 1;
         if step(&mut m, inst, h, &mut left)? {
-            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _ } = m;
+            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
             return Ok(stack);
         }
     }
@@ -861,7 +948,11 @@ pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8> {
         dropped.push(module.datas[s].active);
         s += 1;
     }
-    let mut inst = Instance { module, memory, globals, table, dropped };
+    let allocate = match module.find_export(b"allocate", 0) {
+        Some(f) => if module.has_type(f, &[I32], &[I32]) { f } else { NULL },
+        None => NULL,
+    };
+    let mut inst = Instance { module, memory, globals, table, dropped, allocate };
     // Element segments: checked whole before any write.
     let mut e = 0;
     while e < inst.module.elems.len() {

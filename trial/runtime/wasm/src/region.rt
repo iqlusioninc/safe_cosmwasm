@@ -1,0 +1,61 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! CosmWasm's regions: 12 bytes in a contract's memory (offset, capacity and length, each a little-endian
+//! u32) that say where some data is. The checks are those of cosmwasm-vm 2.3.7's memory.rs.
+
+use crate::exec::{HOST, OUT_OF_BOUNDS};
+use crate::memory::Memory;
+
+#[derive(Clone, Copy)]
+struct Region {
+    offset: u32,
+    capacity: u32,
+    length: u32,
+}
+
+#[total]
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    if b.len() < 4 || i > b.len() - 4 {
+        return 0;
+    }
+    (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24)
+}
+
+#[total]
+fn region(memory: &Memory, ptr: u32) -> Result<Region, u8> {
+    let Some(b) = memory.read(ptr, 0, 12) else { return Err(OUT_OF_BOUNDS) };
+    let r = Region { offset: u32_at(b, 0), capacity: u32_at(b, 4), length: u32_at(b, 8) };
+    if r.offset == 0 || r.length > r.capacity || r.capacity > u32::MAX - r.offset {
+        return Err(HOST);
+    }
+    Ok(r)
+}
+
+/// The data of the region at ptr, if it has at most `max` bytes.
+#[total]
+pub fn read(memory: &Memory, ptr: u32, max: u32) -> Result<&[u8], u8> {
+    let r = region(memory, ptr)?;
+    if r.length > max {
+        return Err(HOST);
+    }
+    match memory.read(r.offset, 0, r.length as usize) {
+        Some(data) => Ok(data),
+        None => Err(OUT_OF_BOUNDS),
+    }
+}
+
+/// Fills the region at ptr with data, if it has room, and sets its length.
+#[total]
+pub fn write(memory: &mut Memory, ptr: u32, data: &[u8]) -> Result<(), u8> {
+    let r = region(memory, ptr)?;
+    if data.len() > r.capacity as usize {
+        return Err(HOST);
+    }
+    let n = data.len() as u32;
+    let length = [(n & 255) as u8, ((n >> 8) & 255) as u8, ((n >> 16) & 255) as u8, (n >> 24) as u8];
+    if !memory.write(r.offset, 0, data) || !memory.write(ptr, 8, &length) {
+        return Err(OUT_OF_BOUNDS);
+    }
+    Ok(())
+}

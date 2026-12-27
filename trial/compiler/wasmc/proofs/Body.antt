@@ -5,25 +5,33 @@
 -- The program does what the WebAssembly does.
 from RattleGenerated.Prelude use ThisTarget
 mod Body {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.wasmc.crate.proofs.Ending use always_ends
-from Rattle.wasmc.crate.proofs.Lists use appended
-from Rattle.wasmc.crate.proofs.Machine.Whole use Behaves
-use Rattle.wasmc.crate.proofs.Machine.Whole
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.wasmc.crate.needs {𝓁} as needs
-from Rattle.wasmc.specs.Assembled use Spells
-from Rattle.wasmc.specs.Emitted use Emitted
-from Rattle.wasmc.specs.Flow use End
-from Rattle.wasmc.specs.Lines use Deep, Lined
+from Rattle.wasm.specs.Gas use Priced
+from Rattle.wasm.types use module-Func, module-FuncType, module-Module
+from Rattle.wasmc.crate.proofs.Beginning use from_begin
+from Rattle.wasmc.crate.proofs.Calling use Matches, zeros_size
+from Rattle.wasmc.crate.proofs.Ending use AllPriced, always_ends
+from Rattle.wasmc.crate.proofs.Functions {𝓁} use funcs_at
+from Rattle.wasmc.crate.proofs.Lists use appended
+from Rattle.wasmc.crate.proofs.Machine.Whole use Behaves, Says, says
+use Rattle.wasmc.crate.proofs.Machine.Whole
+from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
+from Rattle.wasmc.specs.Emitted use DeepStatus, OutsideStatus, Program, SpentStatus
 from Rattle.wasmc.specs.Machine use slot
+from Rattle.wasmc.specs.Module use Finish, Func, func_of, funcs_of
 from Rattle.wasmc.specs.Pieces use CodesAll, start as start_pieces
+from Rattle.wasmc.specs.Ran use Out
 from Rattle.wasmc.specs.Shows use Shows
 from Rattle.wasmc.specs.Starts use starting
+from Rattle.wasmc.specs.Suits use Sound, Tried, sizes
 from Rattle.wasmc.specs.World use World
-from Rattle.wasmc.types use slots-Shape as Shape
-from native.List use get_elem?, get_or, length
-from std.Bool use cond
+from Rattle.wasmc.types use elf-STACK_WORDS, flow-Body as Body, slots-Shape as Shape
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, length-append, replicate
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -35,61 +43,172 @@ small n some_there [] each k = some_there
 small n some_there (x ∷ list) each zero = each 0 x refl
 small n some_there (x ∷ list) each (suc k) = small n some_there list (λ k y is. each (suc k) y is) k
 
+-- ---- The start
+
+one_more : (n : ℕ) → replicate {A = ℕ} n 0 ++ [ 0 ] ≡ replicate (suc n) 0
+unfolding replicate
+one_more zero = refl
+one_more (suc n) = ap (0 ∷◌) (one_more n)
+
+no_zeros : (l : List ℕ) → l ≡ l ++ replicate 0 0
+unfolding replicate
+no_zeros l = sym (append-nil l)
+
+pub body-add_zeros-loop-k-init : needs.body-add_zeros-loop-k-init-goal
+body-add_zeros-loop-k-init it = (omega, no_zeros it.args.all.old)
+
+pub body-add_zeros-loop-k-preserved : needs.body-add_zeros-loop-k-preserved-goal
+body-add_zeros-loop-k-preserved it =
+    let (inside, is) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    (omega (it.k.is, it.loop-k-test.is),
+      it.push.ensures.value ∙ rw is (append_assoc it.args.all.old (replicate it.loop-k.k 0) [ 0 ])
+        ∙ ap (λ t. it.args.all.old ++ t) (one_more it.loop-k.k) ∙ ap (λ n. it.args.all.old ++ replicate n 0) (sym next))
+
 -- ---- A whole program
+
+-- The module's code has its prices.
+priced_of : (m : module-Module) → Sound m → (k words : ℕ) (f : Func) → func_of m k words ≡ some f → (locals : ℕ) × Priced f.code locals
+priced_of m sound k words f is = imported (ltb k (length m.imports)) is
+  where
+    Found : Option Func → Type 0
+    Found it = it ≡ some f → (locals : ℕ) × Priced f.code locals
+    imported : (b : Bool) → Found (cond b none (elim (get_elem? m.funcs (k - length m.imports)) [
+        | none ↦ none
+        | some f ↦ elim (get_elem? m.types f.ty) [
+            | none ↦ none
+            | some ty ↦ cond (ltb 1 (length ty.results)) none (some (record {
+                code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = words;
+              }))
+          ]
+      ]))
+    imported true is = absurd cc
+    imported false is = defined (get_elem? m.funcs (k - length m.imports)) refl is
+      where
+        defined : (it : Option module-Func) → get_elem? m.funcs (k - length m.imports) ≡ it → Found (elim it [
+            | none ↦ none
+            | some f ↦ elim (get_elem? m.types f.ty) [
+                | none ↦ none
+                | some ty ↦ cond (ltb 1 (length ty.results)) none (some (record {
+                    code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = words;
+                  }))
+              ]
+          ])
+        defined none there is = absurd cc
+        defined (some g) there is = typed (get_elem? m.types g.ty) is
+          where
+            typed : (it : Option module-FuncType) → Found (elim it [
+                | none ↦ none
+                | some ty ↦ cond (ltb 1 (length ty.results)) none (some (record {
+                    code = g.code; targets = g.targets; params = length ty.params; locals = g.locals; gives = eqb (length ty.results) 1; words = words;
+                  }))
+              ])
+            typed none is = absurd cc
+            typed (some ty) is = few (ltb 1 (length ty.results)) is
+              where
+                few : (b : Bool) → Found (cond b none (some (record {
+                    code = g.code; targets = g.targets; params = length ty.params; locals = g.locals; gives = eqb (length ty.results) 1; words = words;
+                  })))
+                few true is = absurd cc
+                few false is = subst (λ f. (locals : ℕ) × Priced f.code locals) (same is) (g.locals, (sound (k - length m.imports) g there).1)
+
+all_priced : (m : module-Module) → Sound m → (bodies : List (Option Body)) → AllPriced (funcs_of m 0 (sizes bodies))
+all_priced m sound bodies k g there = which (get_elem? bodies k) (sym (funcs_at m bodies 0 k k omega) ∙ there)
+  where
+    which : (it : Option (Option Body)) → elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ] ≡ some (some g)
+        → (locals : ℕ) × Priced g.code locals
+    which none is = absurd cc
+    which (some none) is = absurd (differ is)
+      where
+        differ : some none ≡ some (some g) → ⊥
+        differ e = cc
+    which (some (some b)) is = priced_of m sound k b.words g (same is)
+
+abbrev told : (left : Bool) → Finish → Says
+told left (Finish.Gives r w gas) = Says.Prints (cond left gas r)
+told left Finish.Trapped = Says.Stops TrapStatus
+told left Finish.Spent = Says.Stops SpentStatus
+told left Finish.Deep = Says.Stops DeepStatus
+told left Finish.Outside = Says.Stops OutsideStatus
+
+-- What the lines come to says the same as what the function comes to.
+agree : (base : Shape) (gives left : Bool) → (left ≡ false → gives ≡ true) → (end : Finish) (o : Out) → Matches base gives end o → says left o ≡ told left end
+agree base gives left shown Finish.Trapped o is = rw is refl
+agree base gives left shown Finish.Spent o is = rw is refl
+agree base gives left shown Finish.Deep o is = rw is refl
+agree base gives left shown Finish.Outside o is = rw is refl
+agree base gives left shown (Finish.Gives r w gas) Out.Trapped is = absurd is
+agree base gives left shown (Finish.Gives r w gas) Out.Spent is = absurd is
+agree base gives left shown (Finish.Gives r w gas) Out.Deep is = absurd is
+agree base gives left shown (Finish.Gives r w gas) Out.Outside is = absurd is
+agree base gives true shown (Finish.Gives r w gas) (Out.Gives r' bytes gas') (gas_is, _, _, _, _) = ap Says.Prints (sym gas_is)
+agree base gives false shown (Finish.Gives r w gas) (Out.Gives r' bytes gas') (_, r_is, _, _, _) = ap Says.Prints (sym (r_is (shown refl)))
 
 pub body-compile-returns : needs.body-compile-returns-goal
 body-compile-returns it exe is =
-    let code = it.args.code.now in
-    let frame = it.args.begin.frame.now in
+    let m = it.args.m.now in
+    let args = it.args.begin.args.now in
     let gas = it.args.begin.gas in
     let memory = it.args.begin.memory.now in
     let globals = it.args.begin.globals.now in
     let most = it.args.begin.most in
     let left = it.args.left in
     let w : World = record { memory = memory; globals = globals; most = most } in
-    let shape : Shape = record { globals = length globals; most = most } in
-    let limit = it.saturating_add-limit.result in
-    let (whole, locals, priced) = it.requires in
-    let (end, comes) = always_ends it.args.targets.now code locals priced frame w gas in
-    let depths = it.depths-depths.result in
-    let deep : Deep depths 0 (length frame) =
-      rw (it.deref.ensures.value, it.len-5.ensures.value) at (it.is_deep.ensures.value it.if-not-is_deep.is) in
-    let lines = it.in-Some.field-0 in
-    let lined : Lined shape it.args.targets.now (length code) code depths lines =
-      rw (it.deref-2.ensures.value, it.len-3.ensures.value) at (it.lines-lines.ensures.value _ it.in-Some.is) in
-    let inside : length frame < limit = omega (it.if-len-limit.is, it.len-else-limit-gt1000000.ensures.value) in
-    let all_is : it.borrow-extend_from_slice.new ≡ gas ∷ frame =
-      appended it.extend_from_slice.ensures.value ∙ rw (it.push.ensures.value, it.new-all.ensures.value) refl in
-    let ps = it.in-Some-fill.field-0 in
-    let codes : CodesAll limit (starting (gas ∷ frame) memory globals) ps =
-      rw (it.deref-4.ensures.value, all_is) at (it.fill-pieces.ensures.value _ it.in-Some-fill.is) in
-    let first = it.in-Some-assemble.field-0 in
-    let begins : Spells first start_pieces = rw (it.deref-5.ensures.value, it.start.ensures.value) at (it.assemble-body.ensures.value _ it.in-Some-assemble.is) in
-    let setup = it.in-Some-assemble-2.field-0 in
-    let spells : Spells setup ps = rw it.deref-6.ensures.value at (it.assemble-setup.ensures.value _ it.in-Some-assemble-2.is) in
-    let offsets = it.in-Some-measure.field-0 in
-    let body = it.in-Some-emit.field-0 in
-    let emitted : Emitted limit left lines offsets body =
-      rw (it.deref-9.ensures.value, it.deref-10.ensures.value) at (it.emit-more.ensures.value _ it.in-Some-emit.is) in
-    let both : it.borrow-extend_from_slice-3.new ≡ (first ++ setup) ++ body =
+    let bodies = it.in_ok-bodies.field-0 in
+    let funcs = funcs_of m 0 (sizes bodies) in
+    let b = it.in-Some.field-0 in
+    let (base, count, limit, known, (_, tried)) = it.functions-bodies.ensures.value bodies it.in_ok-bodies.is in
+    let main_is : get_elem? bodies it.args.main ≡ some (some b) =
+      rw it.deref-body.ensures.value at it.element-value.is ∙ ap some it.in-Some.is in
+    let (f, f_is, suits, _) = tried it.args.main b main_is in
+    let main_there : get_elem? funcs it.args.main ≡ some (some f) =
+      funcs_at m bodies 0 it.args.main it.args.main omega ∙ rw (main_is, f_is) refl in
+    let frame = args ++ replicate f.locals 0 in
+    let params_are : length args ≡ f.params = omega (it.len-5.ensures.value, it.if-len-params.is, suits.params) in
+    let size : length frame ≡ f.params + f.locals = omega (length-append args (replicate f.locals 0), zeros_size f.locals, params_are) in
+    let all_is : it.borrow-add_zeros.new ≡ gas ∷ frame =
+      it.add_zeros.ensures.value ∙ rw (appended it.extend_from_slice.ensures.value, it.push.ensures.value, it.new-all.ensures.value, suits.locals) refl in
+    let inside : suc (length frame) ≤ b.limit = omega (it.if-len-limit.is, it.len-6.ensures.value, ap length all_is) in
+    let few : b.limit ≤ 1000000 = it.if-limit-gt1000000.is in
+    let shown : left ≡ false → f.gives ≡ true = λ no_left. elim it.after-if-left.branch [
+      | inl way ↦ absurd (not_both (sym way.if-left.is ∙ no_left))
+      | inr way ↦ sym suits.gives ∙ way.if-gives.is
+    ] in
+    let (end, comes) = always_ends funcs (all_priced m it.requires bodies) f (priced_of m it.requires it.args.main b.words f f_is) elf-STACK_WORDS frame w gas in
+    let ps = it.in_ok-pieces.field-0 in
+    let codes : CodesAll b.limit (starting (gas ∷ frame) memory globals) ps =
+      rw (it.deref.ensures.value, all_is) at (it.fill-pieces.ensures.value _ it.in_ok-pieces.is) in
+    let first = it.in_ok-code.field-0 in
+    let begins : Spells first start_pieces = rw (it.deref-2.ensures.value, it.start.ensures.value) at (it.assemble-code.ensures.value _ it.in_ok-code.is) in
+    let setup = it.in_ok-setup.field-0 in
+    let spells : Spells setup ps = rw it.deref-3.ensures.value at (it.assemble-setup.ensures.value _ it.in_ok-setup.is) in
+    let text = it.in_ok-text.field-0 in
+    let program : Program bodies it.args.main left text = rw it.deref-5.ensures.value at (it.program-text.ensures.value _ it.in_ok-text.is) in
+    let both : it.borrow-extend_from_slice-3.new ≡ (first ++ setup) ++ text =
       appended it.extend_from_slice-3.ensures.value
-      ∙ rw (it.deref-11.ensures.value, appended it.extend_from_slice-2.ensures.value, it.deref-7.ensures.value) refl in
-    let long : limit ≤ length ((first ++ setup) ++ body) = omega (it.if-len-limit-2.is, it.len-7.ensures.value, ap length both) in
+      ∙ rw (it.deref-6.ensures.value, appended it.extend_from_slice-2.ensures.value, it.deref-4.ensures.value) refl in
     let few_globals : length globals < 8191 = omega (it.if-len-ge8191.is, it.len.ensures.value) in
     let whole_pages : length memory % 65536 ≡ 0 = omega (it.if-len-ne0.is, it.len-2.ensures.value) in
     let fits : length memory ≤ most * 65536 = omega (it.if-len-most_pages.is, it.len-else-len-ne0.ensures.value) in
-    let behaves : Behaves ((first ++ setup) ++ body) left end =
-      Whole.behaves limit it.if-limit-gt1000000.is omega left gas lines (starting (gas ∷ frame) memory globals) ps codes first setup begins spells
-        offsets body emitted long end
-        (Whole.from_begin limit it.if-limit-gt1000000.is it.args.targets.now code frame memory globals most gas
-          few_globals it.if-most_pages-gt512.is whole_pages fits
+    let globals_are : base.globals ≡ length globals = count ∙ it.len-3.ensures.value in
+    let behaves : Behaves ((first ++ setup) ++ text) (told left end) =
+      Whole.behaves bodies it.args.main b main_is omega left gas (starting (gas ∷ frame) memory globals) ps codes first setup begins spells
+        text program (Matches base f.gives end)
+        (λ start blank. from_begin base funcs bodies known f b suits frame memory globals most gas elf-STACK_WORDS
+          globals_are limit size omega few_globals it.if-most_pages-gt512.is whole_pages fits
           (small 256 omega memory it.ranges.begin-memory-items) (small 18446744073709551616 omega globals it.ranges.begin-globals-items)
-          whole depths lines lined deep inside end comes)
-        end refl in
-    let linked : it.deref-12.result.now ≡ (first ++ setup) ++ body = it.deref-12.ensures.value ∙ both in
-    (end, comes, subst (λ exe. Shows exe left end) (same is) (ends end (subst (λ code. Behaves code left end) (sym linked) behaves)))
+          end comes start (λ a below. blank a omega))
+        (told left end) (agree base f.gives left shown end) in
+    let linked : it.deref-7.result.now ≡ (first ++ setup) ++ text = it.deref-7.ensures.value ∙ both in
+    (sizes bodies, f, main_there, params_are, shown, end, comes,
+      subst (λ exe. Shows exe left end) (same is) (ends end (subst (λ code. Behaves code (told left end)) (sym linked) behaves)))
   where
-    ends : (end : End) → Behaves it.deref-12.result.now it.args.left end → Shows it.link.result it.args.left end
-    ends (End.Gives r gas) computes = it.link.ensures.prints (slot (cond it.args.left gas r)) computes
-    ends End.Trapped fails = it.link.ensures.fails 2 fails
-    ends End.Spent fails = it.link.ensures.fails 3 fails
+    not_both : true ≡ false → ⊥
+    not_both e = cc
+
+    ends : (end : Finish) → Behaves it.deref-7.result.now (told it.args.left end) → Shows it.link.result it.args.left end
+    ends (Finish.Gives r w gas) computes = it.link.ensures.prints (slot (cond it.args.left gas r)) computes
+    ends Finish.Trapped fails = it.link.ensures.fails 2 fails
+    ends Finish.Spent fails = it.link.ensures.fails 3 fails
+    ends Finish.Deep fails = it.link.ensures.fails 4 fails
+    ends Finish.Outside fails = it.link.ensures.fails 5 fails

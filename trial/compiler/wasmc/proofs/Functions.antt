@@ -1,0 +1,96 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bodies are those of the module's functions.
+from RattleGenerated.Prelude use ThisTarget
+mod Functions {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.types use module-Module
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last
+from Rattle.wasmc.specs.Module use Func, func_of, funcs_of
+from Rattle.wasmc.specs.Suits use Known, Known_as, Made, Suits, Tried, sizes
+from Rattle.wasmc.types use flow-Body as Body, slots-Shape as Shape, slots-Sig as Sig
+from RattleLemmas.Proofs.Tests use by_order
+from native.List use get_elem?, length, length-append
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+never : {A P : Type 0} {a : A} → none ≡ some a → P
+never e = absurd cc
+
+there : {A : Type 0} (list : List A) (k : ℕ) (v : A) → get_elem? list k ≡ some v → k < length list
+there [] k v is = absurd cc
+there (x ∷ list) zero v is = omega
+there (x ∷ list) (suc k) v is = omega (there list k v is)
+
+pub functions-attempt-loop-k-preserved : needs.functions-attempt-loop-k-preserved-goal
+functions-attempt-loop-k-preserved it =
+    let (inside, (long, all)) = it.loop-k.invariant in
+    let push = it.push.ensures.value in
+    (omega (it.k.is, it.loop-k-test.is, it.len.ensures.value),
+      (omega (it.k.is, ap length push, length-append out [ new ], long),
+      λ k b found. by_order k (length out)
+        (λ before. all k b (sym (get_front out [ new ] k before) ∙ rw push at found))
+        λ past.
+          let below = there _ k (some b) found in
+          let last : k ≡ length out = omega (past, below, ap length push, length-append out [ new ]) in
+          let at_k : k ≡ it.loop-k.k = omega (last, long) in
+          let is_b : new ≡ some b = same (sym (get_last out new) ∙ rw (push, last) at found) in
+          subst (λ k. Made it.args.m.now base k b) (sym at_k) (newest b is_b)))
+  where
+    out : List (Option Body)
+    out = it.loop-k.out
+    new : Option Body
+    new = it.match-calls.it
+    base : Shape
+    base = record { globals = it.args.globals; most = it.args.most; gives = false; calls = it.args.calls }
+    newest : (b : Body) → new ≡ some b → Made it.args.m.now base it.loop-k.k b
+    newest b is = elim it.match-calls.branch [
+      | inl way ↦
+          let (f, is_f, suits, is_g) = way.function-it.ensures.value b (sym way.it-is ∙ is) in
+          (f, is_f, suits, it.element-calls.is ∙ ap some (way.in-Some.is ∙ ap some is_g))
+      | inr way ↦ never (sym way.it-is ∙ is)
+    ]
+
+pub functions-settled-returns : needs.functions-settled-returns-goal
+functions-settled-returns it is k g found =
+    it.loop-k.invariant k g (omega (there _ k (some g) found, it.loop-k-test.is, it.len.ensures.value)) found
+
+pub funcs_at : (m : module-Module) (bodies : List (Option Body)) (j k : ℕ) → (k' : ℕ) → k' ≡ j + k
+    → get_elem? (funcs_of m j (sizes bodies)) k
+      ≡ elim (get_elem? bodies k) [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k' b.words) ]
+funcs_at m [] j k k' is = refl
+funcs_at m (none ∷ rest) j zero k' is = refl
+funcs_at m (some b ∷ rest) j zero k' is = ap (λ k. some (func_of m k b.words)) (omega is)
+funcs_at m (it ∷ rest) j (suc k) k' is = funcs_at m rest (suc j) k k' (omega is)
+
+known : (m : module-Module) (base : Shape) (n : ℕ) (bodies : List (Option Body)) → Tried m base n bodies
+    → ((k : ℕ) (g : Sig) → get_elem? base.calls.now k ≡ some (some g) → (b : Body) × (get_elem? bodies k ≡ some (some b)))
+    → Known base (funcs_of m 0 (sizes bodies)) bodies
+known m base n bodies (long, all) settled k =
+    rw (funcs_at m bodies 0 k k omega) (which (get_elem? bodies k) refl)
+  where
+    which : (it : Option (Option Body)) → get_elem? bodies k ≡ it
+        → Known_as base bodies k (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ])
+    which none is = λ g has. let (b, found) = settled k g has in never (sym is ∙ found)
+    which (some none) is = λ g has. let (b, found) = settled k g has in never (same (sym is ∙ found))
+    which (some (some b)) is =
+        let (f, is_f, suits, has) = all k b is in rw is_f (b, is, suits, has)
+
+pub functions-functions-returns-then-settled : needs.functions-functions-returns-then-settled-goal
+functions-functions-returns-then-settled it bodies is =
+    let base : Shape = record { globals = it.args.globals; most = it.args.most; gives = false; calls = it.deref.result } in
+    let calls_are : it.deref-2.result.now ≡ it.deref.result.now = it.deref-2.ensures.value ∙ sym it.deref.ensures.value in
+    let bodies_are : it.deref-3.result.now ≡ it.attempt-bodies.result = it.deref-3.ensures.value in
+    subst (λ bodies. (base : Shape) × (base.globals ≡ it.args.globals) × (base.most ≡ it.args.most)
+        × Known base (funcs_of it.args.m.now 0 (sizes bodies)) bodies × Tried it.args.m.now base (length bodies) bodies) (same is)
+      (base, refl, refl, known it.args.m.now base (length it.deref.result.now) it.attempt-bodies.result it.attempt-bodies.ensures.value
+        (rw (calls_are, bodies_are) at (it.settled.ensures.value it.if-settled.is)),
+        (refl, it.attempt-bodies.ensures.value.1))

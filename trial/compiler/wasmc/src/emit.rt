@@ -1,29 +1,46 @@
 // Copyright 2026 iqlusion
 // SPDX-License-Identifier: Apache-2.0
 
-//! The machine code of a body's lines, one after another. Slot 0 has the gas that is left, and the body's slots come
-//! after it. Past the lines there is a way out for a trap and one for spent gas, and then what follows the body.
+//! The machine code of a program's functions, one after another, and before them a call of the one that it runs. In each,
+//! slot 0 has the gas that is left, and the body's slots come after it. Past a body's lines there are the return and the
+//! ways out of the program.
 //!
-//! The code is made twice: first to see where each line begins, and then with the jumps. Nothing is claimed of the
-//! first time. The second checks that each line begins where the jumps say.
+//! A function has its slots below the stack pointer. At a call the caller puts its slots that are in registers at the end
+//! of its frame, and the arguments where the callee has them, and moves the stack pointer below its frame.
+//!
+//! The code is made twice: first to see where each line and each function begins, and then with the jumps. Nothing is
+//! claimed of the first time. The second checks that each begins where the jumps say.
 
 use crate::assemble::{TRAPPED, add, assemble};
-use crate::flow::{Carry, Exit, Line, Step};
+use crate::flow::{Body, Carry, Exit, Line, Step};
 use crate::link::exit;
-use crate::pieces::{Piece, compare, generate, load, low_test, pay};
+use crate::pieces::{Piece, check_room, compare, generate, keep, load, low_test, lower, pay, raise, show_gas};
 use crate::slots::Op;
 use x64::{Cond, Inst, RAX, RCX, Rel};
 
 ghost { from Rattle.wasmc.specs.Assembled use Spells };
 ghost { use Rattle.wasmc.specs.Emitted as model };
-ghost { from Rattle.wasmc.specs.Pieces use Codes, reg };
+ghost { from Rattle.wasmc.specs.Pieces use Codes, CodesAll, reg };
 ghost { use Rattle.wasmc.specs.Pieces as model_pieces };
+ghost { from native.List use get_elem? };
 
 /// What a program exits with when its gas runs out. It prints nothing then.
 pub const SPENT: u64 = 3;
 
+/// And when its frames need more than the stack has
+pub const DEEP: u64 = 4;
+
+/// And when it calls a function that isn't compiled
+pub const OUTSIDE: u64 = 5;
+
 /// The lines past a body's own
-pub const EXTRA: usize = 3;
+const EXTRA: usize = 5;
+
+/// The least words of a frame: at a call the slots in registers go there.
+pub const SAVED: usize = 10;
+
+/// Larger frames are refused, so that each displacement fits.
+pub const MOST_WORDS: usize = 400_000;
 
 /// Bodies this long are refused, so that each jump's distance fits.
 const MOST_BYTES: usize = 1 << 30;
@@ -58,6 +75,27 @@ fn jump(code: &mut Vec<u8>, how: Option<Cond>, to: usize, offsets: &[usize]) -> 
         None => Inst::Jmp { to: by },
     };
     if !add(code, inst) {
+        return false;
+    }
+    code.len() == end
+}
+
+/// A call of this function
+fn call(code: &mut Vec<u8>, f: usize, starts: &[usize]) -> bool
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × model.Aims starts.now (length code.old) model.near_call f bytes
+    }
+{
+    if f >= starts.len() {
+        return false;
+    }
+    let aim = starts[f];
+    if aim > MOST_BYTES || code.len() > MOST_BYTES {
+        return false;
+    }
+    let end = code.len() + 5;
+    if !add(code, Inst::Call { by: aim as i32 - end as i32 }) {
         return false;
     }
     code.len() == end
@@ -135,27 +173,26 @@ fn test(code: &mut Vec<u8>, c: usize, limit: usize) -> bool
     straight(code, &[load(RCX, c + 1), low_test()])
 }
 
-/// Leaves in `rax` what the program is to print: the gas that is left, or this slot
-fn give(code: &mut Vec<u8>, from: usize, left: bool, limit: usize) -> bool
+/// Leaves in `rax` what the function gives, which is in this slot.
+fn give(code: &mut Vec<u8>, from: usize, limit: usize) -> bool
     requires { limit ≤ 1000000 }
     ensures {
         result ≡ true
-        → (bytes : _) × (code.new ≡ code.old ++ bytes) × Spells bytes (model.giving left from) × (from + 1 < limit)
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × Spells bytes (model.giving from) × (from + 1 < limit)
     }
 {
     if from >= limit || from + 1 >= limit {
         return false;
     }
-    let slot = if left { 0 } else { from + 1 };
-    straight(code, &[load(RAX, slot)])
+    straight(code, &[load(RAX, from + 1)])
 }
 
 fn charge(code: &mut Vec<u8>, cost: u32, count: usize, offsets: &[usize]) -> bool
-    requires { count + 3 < 2 ^ 64 }
+    requires { count + 5 < 2 ^ 64 }
     ensures {
         result ≡ true
         → (bytes : _) × (code.new ≡ code.old ++ bytes)
-          × (parts : _) × model.Written offsets.now (length code.old) bytes parts × model.Pays count cost parts
+          × (parts : _) × ((starts : _) → model.Written offsets.now starts (length code.old) bytes parts) × model.Pays count cost parts
     }
 {
     if cost == 0 {
@@ -185,16 +222,16 @@ fn read(code: &mut Vec<u8>, c: usize, limit: usize) -> bool
 }
 
 /// What one branch of a table does before it jumps, and where to
-fn leave(code: &mut Vec<u8>, way: Exit, from: usize, count: usize, limit: usize, left: bool) -> Option<usize>
-    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) }
+fn leave(code: &mut Vec<u8>, way: Exit, from: usize, count: usize, limit: usize) -> Option<usize>
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) }
     ensures {
         (to : _) → result ≡ Option.some to
-        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × Spells bytes ps × model.Way limit left count from way ps to
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × Spells bytes ps × model.Way limit count from way ps to
     }
 {
     match way {
         Exit::Home => {
-            if !give(code, from, left, limit) {
+            if !give(code, from, limit) {
                 return None;
             }
             Some(count + 2)
@@ -209,19 +246,19 @@ fn leave(code: &mut Vec<u8>, way: Exit, from: usize, count: usize, limit: usize,
 }
 
 /// A branch of a table that is taken if `rcx` is this number.
-fn branch(code: &mut Vec<u8>, k: u32, way: Exit, from: usize, count: usize, offsets: &[usize], limit: usize, left: bool) -> bool
-    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) }
+fn branch(code: &mut Vec<u8>, k: u32, way: Exit, from: usize, count: usize, offsets: &[usize], limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) }
     ensures {
         result ≡ true
-        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × (to : _) × model.Way limit left count from way ps to
-          × model.Written offsets.now (length code.old) bytes [ model.Part.Straight [ model.comparing k ], model.Part.Skip ps to ]
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × (to : _) × model.Way limit count from way ps to
+          × ((starts : _) → model.Written offsets.now starts (length code.old) bytes [ model.Part.Straight [ model.comparing k ], model.Part.Skip ps to ])
     }
 {
     if !straight(code, &[compare(k)]) {
         return false;
     }
     let mut inner = Vec::new();
-    let Some(to) = leave(&mut inner, way, from, count, limit, left) else {
+    let Some(to) = leave(&mut inner, way, from, count, limit) else {
         return false
     };
     if code.len() > MOST_BYTES || inner.len() > MOST_BYTES {
@@ -247,14 +284,13 @@ fn table(
     count: usize,
     offsets: &[usize],
     limit: usize,
-    left: bool,
 ) -> bool
-    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) }
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) }
     ensures {
         result ≡ true
         → (bytes : _) × (code.new ≡ code.old ++ bytes)
-          × (parts : _) × model.Written offsets.now (length code.old) bytes parts
-          × model.Tabled limit left count from other 0 ways.now parts
+          × (parts : _) × ((starts : _) → model.Written offsets.now starts (length code.old) bytes parts)
+          × model.Tabled limit count from other 0 ways.now parts
     }
 {
     if ways.len() > MOST_BYTES {
@@ -262,29 +298,173 @@ fn table(
     }
     let mut k = 0;
     while k < ways.len() {
-        if !branch(code, k as u32, ways[k], from, count, offsets, limit, left) {
+        if !branch(code, k as u32, ways[k], from, count, offsets, limit) {
             return false;
         }
         k += 1;
     }
-    let Some(to) = leave(code, other, from, count, limit, left) else {
+    let Some(to) = leave(code, other, from, count, limit) else {
         return false
     };
     jump(code, None, to, offsets)
 }
 
-/// The code of one step of the line at `pc`, in a body of `count` lines
-fn step(code: &mut Vec<u8>, it: &Step, pc: usize, count: usize, offsets: &[usize], limit: usize, left: bool) -> bool
-    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) × (pc < count) }
+/// Copies the first `count` slots, which are in registers, to the end of a frame of so many words.
+fn save(pieces: &mut Vec<Piece>, words: usize, count: usize, limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (words ≤ 400000) × (count ≤ 10) }
+    ensures { result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (model.saves words count) ps }
+{
+    let mut k = count;
+    while k > 0 {
+        if !generate(pieces, Op::Move { to: words + 11 - k, from: k }, limit) {
+            return false;
+        }
+        k -= 1;
+    }
+    true
+}
+
+/// And back
+fn restore(pieces: &mut Vec<Piece>, words: usize, count: usize, limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (words ≤ 400000) × (count ≤ 10) }
+    ensures { result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (model.restores words count) ps }
+{
+    let mut k = count;
+    while k > 0 {
+        if !generate(pieces, Op::Move { to: k, from: words + 11 - k }, limit) {
+            return false;
+        }
+        k -= 1;
+    }
+    true
+}
+
+/// Where the callee has its slot `t`, as a slot of its caller
+fn callee_slot(words: usize, t: usize) -> usize
+    requires { (words ≤ 400000) × (t ≤ 1000000) }
+    ensures { result ≡ model.target words t }
+{
+    if t < 11 { t } else { words + 1 + t }
+}
+
+/// Copies the arguments, which are in the slots after `first`.
+fn hand_over(pieces: &mut Vec<Piece>, words: usize, first: usize, params: usize, limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (words ≤ 400000) × (first + params < 1000000) }
+    ensures { result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (model.passes words first 0 params) ps }
+{
+    let mut i = 0;
+    while i < params {
+        if !generate(pieces, Op::Move { to: callee_slot(words, i + 1), from: first + 1 + i }, limit) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Puts zeros in the callee's other locals.
+fn clear(pieces: &mut Vec<Piece>, words: usize, params: usize, locals: usize, limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (words ≤ 400000) × (params + locals < 1000000) }
+    ensures { result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (model.clears words params locals) ps }
+{
+    let mut i = 0;
+    while i < locals {
+        if !generate(pieces, Op::Const { to: callee_slot(words, params + i + 1), value: 0 }, limit) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A call of function f, which is `g`, with the arguments in the slots from `first` on
+fn pass(
+    code: &mut Vec<u8>,
+    f: usize,
+    first: usize,
+    g: &Body,
+    count: usize,
+    offsets: &[usize],
+    limit: usize,
+    words: usize,
+    starts: &[usize],
+) -> bool
+    requires { (limit ≤ 1000000) × (words ≤ 400000) × (count + 5 < 2 ^ 64) }
     ensures {
         result ≡ true
         → (bytes : _) × (code.new ≡ code.old ++ bytes)
-          × (parts : _) × model.Written offsets.now (length code.old) bytes parts
-          × model.Steps limit left count pc it.now parts
+          × (parts : _) × model.Written offsets.now starts.now (length code.old) bytes parts
+          × model.Passes words limit count f first g.now parts
+    }
+{
+    if g.words > MOST_WORDS || g.limit > 1_000_000 || first >= limit || g.params >= limit - first {
+        return false;
+    }
+    if g.gives && first + 1 >= limit {
+        return false;
+    }
+    if g.params >= g.limit || g.locals >= g.limit - g.params {
+        return false;
+    }
+    let live = if first < SAVED { first } else { SAVED };
+    let both = words + 12 + g.words;
+    let mut before = Vec::new();
+    if !save(&mut before, words, live, both)
+        || !hand_over(&mut before, words, first, g.params, both)
+        || !clear(&mut before, words, g.params, g.locals, both)
+    {
+        return false;
+    }
+    before.push(lower(words));
+    let mut after = Vec::new();
+    after.push(raise(words));
+    if g.gives {
+        after.push(keep(first + 1));
+    }
+    if !restore(&mut after, words, live, words + 11) {
+        return false;
+    }
+    if !straight(code, &check_room(words, g.words)) || !jump(code, Some(Cond::B), count + 3, offsets) {
+        return false;
+    }
+    if !straight(code, &before) || !call(code, f, starts) {
+        return false;
+    }
+    straight(code, &after)
+}
+
+/// The code of one step of the line at `pc`, in a body of `count` lines
+fn step(
+    code: &mut Vec<u8>,
+    it: &Step,
+    pc: usize,
+    count: usize,
+    offsets: &[usize],
+    limit: usize,
+    words: usize,
+    bodies: &[Option<Body>],
+    starts: &[usize],
+) -> bool
+    requires { (limit ≤ 1000000) × (words ≤ 400000) × (count + 5 < 2 ^ 64) × (pc < count) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × model.Written offsets.now starts.now (length code.old) bytes parts
+          × model.Steps bodies.now words limit count pc it.now parts
     }
 {
     match *it {
         Step::Dead | Step::Trap => jump(code, None, count, offsets),
+        Step::Outside => jump(code, None, count + 4, offsets),
+        Step::Call { f, first } => {
+            if f >= bodies.len() {
+                return false;
+            }
+            match &bodies[f] {
+                Some(g) => pass(code, f, first, g, count, offsets, limit, words, starts),
+                None => false,
+            }
+        }
         Step::Plain { op } => operate(code, op, limit),
         Step::Goto { to, carry } => {
             if to > count || !operate(code, carrying(carry), limit) {
@@ -311,10 +491,10 @@ fn step(code: &mut Vec<u8>, it: &Step, pc: usize, count: usize, offsets: &[usize
             if !read(code, c, limit) {
                 return false;
             }
-            table(code, ways, other, from, count, offsets, limit, left)
+            table(code, ways, other, from, count, offsets, limit)
         }
         Step::Return { from } => {
-            if !give(code, from, left, limit) {
+            if !give(code, from, limit) {
                 return false;
             }
             jump(code, None, count + 2, offsets)
@@ -323,7 +503,7 @@ fn step(code: &mut Vec<u8>, it: &Step, pc: usize, count: usize, offsets: &[usize
             if !test(code, c, limit) || !jump(code, Some(Cond::E), pc + 1, offsets) {
                 return false;
             }
-            if !give(code, from, left, limit) {
+            if !give(code, from, limit) {
                 return false;
             }
             jump(code, None, count + 2, offsets)
@@ -331,12 +511,11 @@ fn step(code: &mut Vec<u8>, it: &Step, pc: usize, count: usize, offsets: &[usize
     }
 }
 
-/// Where each line begins, if the jumps have the sizes that are expected. Nothing is claimed of it.
-pub fn measure(lines: &[Line], limit: usize, left: bool) -> Option<Vec<usize>>
-    requires { limit ≤ 1000000 }
+/// Where each line begins, if the jumps have the sizes that are expected, and adds the code. Nothing is claimed of it.
+fn measure(code: &mut Vec<u8>, b: &Body, bodies: &[Option<Body>], starts: &[usize]) -> Option<Vec<usize>>
 {
-    let count = lines.len();
-    if count > MOST_BYTES {
+    let count = b.lines.len();
+    if count > MOST_BYTES || b.words > MOST_WORDS || b.limit > b.words + 1 {
         return None;
     }
     let mut guess = Vec::new();
@@ -344,55 +523,153 @@ pub fn measure(lines: &[Line], limit: usize, left: bool) -> Option<Vec<usize>>
         guess.push(0);
     }
     let mut offsets = Vec::new();
-    let mut code = Vec::new();
     let mut pc = 0;
     while pc < count {
         offsets.push(code.len());
-        let l = &lines[pc];
-        if !charge(&mut code, l.cost, count, &guess) || !step(&mut code, &l.step, pc, count, &guess, limit, left) {
-            return None;
-        }
-        pc += 1;
-    }
-    let trapped = code.len();
-    let spent = trapped.saturating_add(exit(TRAPPED).len());
-    offsets.push(trapped);
-    offsets.push(spent);
-    offsets.push(spent.saturating_add(exit(SPENT).len()));
-    Some(offsets)
-}
-
-/// The code of all lines, and of the two ways out.
-pub fn emit(lines: &[Line], offsets: &[usize], limit: usize, left: bool) -> Option<Vec<u8>>
-    requires { limit ≤ 1000000 }
-    ensures { (code : _) → result ≡ Option.some code → model.Emitted limit left lines.now offsets.now code }
-{
-    let count = lines.len();
-    if count > MOST_BYTES || offsets.len() != count + EXTRA {
-        return None;
-    }
-    let mut code = Vec::new();
-    let mut pc = 0;
-    while pc < count {
-        let l = &lines[pc];
-        if offsets[pc] != code.len()
-            || !charge(&mut code, l.cost, count, offsets)
-            || !step(&mut code, &l.step, pc, count, offsets, limit, left)
+        let l = &b.lines[pc];
+        if !charge(code, l.cost, count, &guess)
+            || !step(code, &l.step, pc, count, &guess, b.limit, b.words, bodies, starts)
         {
             return None;
         }
         pc += 1;
     }
-    if offsets[count] != code.len() {
+    offsets.push(code.len());
+    code.extend_from_slice(&exit(TRAPPED));
+    offsets.push(code.len());
+    code.extend_from_slice(&exit(SPENT));
+    offsets.push(code.len());
+    if !add(code, Inst::Ret) {
         return None;
+    }
+    offsets.push(code.len());
+    code.extend_from_slice(&exit(DEEP));
+    offsets.push(code.len());
+    code.extend_from_slice(&exit(OUTSIDE));
+    Some(offsets)
+}
+
+/// Adds the code of a function: its lines, its return and the ways out.
+fn emit(code: &mut Vec<u8>, b: &Body, offsets: &[usize], bodies: &[Option<Body>], starts: &[usize]) -> bool
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × model.Fair b.now
+          × model.Emitted bodies.now b.now.words b.now.limit b.now.lines offsets.now starts.now code.new
+          × (get_elem? offsets.now 0 ≡ Option.some (length code.old))
+    }
+{
+    let count = b.lines.len();
+    if count > MOST_BYTES || offsets.len() != count + EXTRA {
+        return false;
+    }
+    if b.words < SAVED || b.words > MOST_WORDS || b.limit > b.words + 1 {
+        return false;
+    }
+    let mut pc = 0;
+    while pc < count {
+        let l = &b.lines[pc];
+        if offsets[pc] != code.len()
+            || !charge(code, l.cost, count, offsets)
+            || !step(code, &l.step, pc, count, offsets, b.limit, b.words, bodies, starts)
+        {
+            return false;
+        }
+        pc += 1;
+    }
+    if offsets[count] != code.len() {
+        return false;
     }
     code.extend_from_slice(&exit(TRAPPED));
     if offsets[count + 1] != code.len() {
-        return None;
+        return false;
     }
     code.extend_from_slice(&exit(SPENT));
     if offsets[count + 2] != code.len() {
+        return false;
+    }
+    if !add(code, Inst::Ret) {
+        return false;
+    }
+    if offsets[count + 3] != code.len() {
+        return false;
+    }
+    code.extend_from_slice(&exit(DEEP));
+    if offsets[count + 4] != code.len() {
+        return false;
+    }
+    code.extend_from_slice(&exit(OUTSIDE));
+    true
+}
+
+/// The call of the function that the program runs. What the program prints is in `rax` after it, and the program goes on
+/// at `end`.
+fn head(code: &mut Vec<u8>, main: usize, left: bool, end: usize, starts: &[usize]) -> bool
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × model.Written [ end ] starts.now (length code.old) bytes (model.entering left main)
+    }
+{
+    if !straight(code, &[raise(1)]) || !call(code, main, starts) {
+        return false;
+    }
+    let mut shown = Vec::new();
+    if left {
+        shown.push(show_gas());
+    }
+    if !straight(code, &shown) {
+        return false;
+    }
+    jump(code, None, 0, &[end])
+}
+
+/// The code of all functions that are compiled, by their numbers. It begins with a call of `main`, after which it goes on
+/// at its end with what the program prints in `rax`: the gas that is left if `left`, and otherwise the result.
+pub fn program(bodies: &[Option<Body>], main: usize, left: bool) -> Option<Vec<u8>>
+    ensures { (text : _) → result ≡ Option.some text → model.Program bodies.now main left text }
+{
+    let many = bodies.len();
+    if many > MOST_BYTES {
         return None;
     }
-    Some(code)
+    let mut guess = Vec::new();
+    while guess.len() < many {
+        guess.push(0);
+    }
+    let mut draft = Vec::new();
+    if !head(&mut draft, main, left, 0, &guess) {
+        return None;
+    }
+    let mut starts = Vec::new();
+    let mut places: Vec<Vec<usize>> = Vec::new();
+    let mut f = 0;
+    while f < many {
+        starts.push(draft.len());
+        places.push(match &bodies[f] {
+            Some(b) => measure(&mut draft, b, bodies, &guess)?,
+            None => Vec::new(),
+        });
+        f += 1;
+    }
+    let end = draft.len();
+    let mut text = Vec::new();
+    if !head(&mut text, main, left, end, &starts) {
+        return None;
+    }
+    let mut f = 0;
+    while f < many {
+        if f >= starts.len() || f >= places.len() || starts[f] != text.len() {
+            return None;
+        }
+        if let Some(b) = &bodies[f] {
+            if !emit(&mut text, b, &places[f], bodies, &starts) {
+                return None;
+            }
+        }
+        f += 1;
+    }
+    if text.len() != end {
+        return None;
+    }
+    Some(text)
 }

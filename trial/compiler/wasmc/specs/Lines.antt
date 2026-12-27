@@ -9,7 +9,7 @@ from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.specs.Flow use End, Label, label
 from Rattle.wasmc.specs.Slots use Slots, does, with
 from Rattle.wasmc.specs.World use Simulates_in
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape, slots-Sig as Sig
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌∷◌, ◌≡◌, ◌≢◌
 from native.List use get_elem?, length
 from std.Logic use ◌⊎◌
@@ -24,6 +24,10 @@ pub record Now : Type 0 where
 pub data Then : Type 0 where
   Goes : Now → Then
   Ends : End → Then
+  -- It calls this function with the arguments in the slots from `first` on. What that does is in `Ran`.
+  Calls : (f first gas : ℕ) → Then
+  -- It calls a function that isn't compiled.
+  Leaves : Then
 
 abbrev pub carried : Carry → Slots → Slots
 carried Carry.Nothing e = e
@@ -57,16 +61,14 @@ steps (Step.ReturnWhen c from) pc e gas =
       (Then.Ends (End.Gives (e from) gas))
 steps (Step.Table c from ways other) pc e gas = leaving (chosen ways other (e c % 4294967296)) from e gas
 steps Step.Trap pc e gas = Then.Ends End.Trapped
+steps (Step.Call f first) pc e gas = Then.Calls f first gas
+steps Step.Outside pc e gas = Then.Leaves
 
 abbrev pub follow : List Line → Now → Then
 follow lines m = elim (get_elem? lines m.pc) [
   | None ↦ Then.Ends End.Trapped
   | Some l ↦ cond (ltb m.gas l.cost) (Then.Ends End.Spent) (steps l.step m.pc m.e (m.gas - l.cost))
 ]
-
-abbrev pub goes : (n : ℕ) → List Line → Now → Option End
-goes zero lines m = None
-goes (suc n) lines m = elim (follow lines m) [ Then.Goes after ↦ goes n lines after | Then.Ends e ↦ Some e ]
 
 -- ---- When a line fits
 
@@ -96,20 +98,20 @@ Exits code depths blocks levels d Exit.Home = length blocks ≤ levels
 Exits code depths blocks levels d (Exit.To to carry) = Out code depths blocks levels d to carry
 
 -- What the target at this place in `targets` says of a branch out of a frame of d numbers.
-abbrev pub Named : List module-Ins → (depths blocks targets : List ℕ) (at d : ℕ) → Exit → Type 0
-Named code depths blocks targets at d way =
-    (levels : ℕ) × (get_elem? targets at ≡ Some levels) × Exits code depths blocks levels d way × (way ≡ Exit.Home → 1 ≤ d)
+abbrev pub Named : List module-Ins → (depths blocks targets : List ℕ) (at d : ℕ) (gives : Bool) → Exit → Type 0
+Named code depths blocks targets at d gives way =
+    (levels : ℕ) × (get_elem? targets at ≡ Some levels) × Exits code depths blocks levels d way × (way ≡ Exit.Home → gives ≡ true → 1 ≤ d)
 
-abbrev pub AllNamed : List module-Ins → (depths blocks targets : List ℕ) (first d : ℕ) → List Exit → Type 0
-AllNamed code depths blocks targets first d ways =
-    (k : ℕ) (way : Exit) → get_elem? ways k ≡ Some way → Named code depths blocks targets (first + k) d way
+abbrev pub AllNamed : List module-Ins → (depths blocks targets : List ℕ) (first d : ℕ) (gives : Bool) → List Exit → Type 0
+AllNamed code depths blocks targets first d gives ways =
+    (k : ℕ) (way : Exit) → get_elem? ways k ≡ Some way → Named code depths blocks targets (first + k) d gives way
 
 -- It leaves the function.
 abbrev pub Home : List module-Ins → (p levels : ℕ) → Type 0
 Home code p levels = length (open_at code p) ≤ levels
 
 abbrev pub named : ℕ → Bool
-named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (cond (eqb op 14) true (eqb op 15)))))
+named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (cond (eqb op 14) true (cond (eqb op 15) true (eqb op 16))))))
 
 -- The line for the instruction i at p, where the frame has d numbers.
 pub record Live (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
@@ -124,21 +126,26 @@ pub record Live (shape : Shape) (targets : List ℕ) (code : List module-Ins) (d
         × Deep depths (p + 1) (d - 1) × Deep depths to (d - 1)
   pub else : i.op ≡ 5 → (it ≡ Step.Goto (i.x + 1) Carry.Nothing) × Deep depths (i.x + 1) d
   pub ends : i.op ≡ 11
-      → ((open_at code p ≡ []) × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
+      → ((open_at code p ≡ []) × (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1)))
         ⊎ ((open_at code p ≢ []) × (it ≡ Step.Plain Op.Keep) × Deep depths (p + 1) d)
   pub br : i.op ≡ 12
-      → (Home code p i.a × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
+      → (Home code p i.a × (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1)))
         ⊎ ((to : ℕ) × (carry : Carry) × (it ≡ Step.Goto to carry) × Out code depths (open_at code p) i.a d to carry)
   pub br_if : i.op ≡ 13
       → Deep depths (p + 1) (d - 1)
-        × ((Home code p i.a × (2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
+        × ((Home code p i.a × (1 ≤ d) × (shape.gives ≡ true → 2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
           ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
              × Out code depths (open_at code p) i.a (d - 1) to carry))
   pub table : i.op ≡ 14
       → (1 ≤ d) × (ways : List Exit) × (other : Exit) × (it ≡ Step.Table (d - 1) (d - 2) ways other)
-        × (length ways ≡ i.a) × AllNamed code depths (open_at code p) targets i.x (d - 1) ways
-        × Named code depths (open_at code p) targets (i.x + i.a) (d - 1) other
-  pub returns : i.op ≡ 15 → (1 ≤ d) × (it ≡ Step.Return (d - 1))
+        × (length ways ≡ i.a) × AllNamed code depths (open_at code p) targets i.x (d - 1) shape.gives ways
+        × Named code depths (open_at code p) targets (i.x + i.a) (d - 1) shape.gives other
+  pub returns : i.op ≡ 15 → (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1))
+  -- The arguments are on top, and what it gives comes in their place.
+  pub call : i.op ≡ 16
+      → ((g : Sig) × (get_elem? shape.calls.now i.a ≡ Some (Some g)) × (g.params ≤ d) × (it ≡ Step.Call i.a (d - g.params))
+          × Deep depths (p + 1) (d - g.params + cond g.gives 1 0))
+        ⊎ (((g : Sig) → get_elem? shape.calls.now i.a ≢ Some (Some g)) × (it ≡ Step.Outside))
 
 abbrev pub Fits : Shape → (targets : List ℕ) → List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
 Fits shape targets code depths p i l =

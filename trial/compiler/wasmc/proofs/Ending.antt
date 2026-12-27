@@ -1,26 +1,31 @@
 -- Copyright 2026 iqlusion
 -- SPDX-License-Identifier: Apache-2.0
 
--- Every body comes to an end, since its gas does: whatever doesn't just go on to the next instruction costs gas.
+-- Every function comes to an end, since its gas does: whatever doesn't just go on to the next instruction costs gas. A call goes
+-- on to the next one after the callee's end, and the callee has less room on the stack.
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.wasm.specs.Gas use Priced, control
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.crate.proofs.Follow use What, acts_plain, what
-from Rattle.wasmc.specs.Flow use At, Comes_to, End, Label, Next, acts, begin, branch, move, run
+from Rattle.wasmc.specs.Flow use At, End, Label, Next, acts, begin, branch
+from Rattle.wasmc.specs.Module use Comes_to, Finish, Func, entering, finish, returned, run
 from Rattle.wasmc.specs.Straight use top, under
 from Rattle.wasmc.specs.World use World, step_in
+from RattleLemmas.Proofs.Tests use by_equality
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- It ends, or goes on with this gas: to the next instruction, or from one that costs.
 abbrev Onward : (op pc gas : ℕ) → Next → Type 0
-Onward op pc gas (Next.Ends e) = Unit {0}
+Onward op pc gas (Next.Ends (End.Gives r g)) = g ≡ gas
+Onward op pc gas (Next.Ends End.Trapped) = Unit {0}
+Onward op pc gas (Next.Ends End.Spent) = Unit {0}
 Onward op pc gas (Next.Goes m) = (m.gas ≡ gas) × ((m.pc ≡ pc + 1) ⊎ (control op ≡ true))
 
 mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) where
@@ -37,11 +42,11 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World
               gas = gas;
             })
         ])
-      go [] = tt
+      go [] = refl
       go (l ∷ outer) = (refl, inr costs)
 
-  onward : Onward i.op pc gas (acts targets i pc s w labels gas)
-  onward = elim (what i.op) [
+  onward : i.op ≢ 16 → Onward i.op pc gas (acts targets i pc s w labels gas)
+  onward no_call = elim (what i.op) [
     | What.unreachable is ↦ rw is tt
     | What.block is ↦ rw is (refl, inl refl)
     | What.loop is ↦ rw is (refl, inl refl)
@@ -51,7 +56,8 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World
     | What.br is ↦ rw is (rw is at (branches i.a s (rw is refl)))
     | What.br_if is ↦ rw is (either (eqb (top 0 s % 4294967296) 0) (rw is at (branches i.a (under 1 s) (rw is refl))))
     | What.br_table is ↦ rw is (tabled is (get_elem? targets (i.x + min (top 0 s % 4294967296) i.a)))
-    | What.return is ↦ rw is tt
+    | What.return is ↦ rw is refl
+    | What.call is ↦ absurd (no_call is)
     | What.plain is ↦ rw (acts_plain targets i pc s w labels gas is) (goes_on (step_in i w s))
   ]
     where
@@ -68,7 +74,7 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World
           | [] ↦ Next.Ends (End.Gives (top 0 s) gas)
           | _ ∷ outer ↦ Next.Goes (record { pc = pc + 1; s = s; w = w; labels = outer; gas = gas })
         ])
-      closes [] = tt
+      closes [] = refl
       closes (_ ∷ outer) = (refl, inr refl)
 
       either : (zeroed : Bool) → Onward 13 pc gas (branch i.a (under 1 s) w labels gas)
@@ -91,52 +97,224 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World
       goes_on none = tt
       goes_on (some after) = (refl, inl refl)
 
-mod _ (targets : List ℕ) (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) where
-  abbrev Ending : At → Type 0
-  Ending m = (e : End) × (n : ℕ) × (run targets n code m ≡ some e)
+-- The gas that is left at the end.
+abbrev left : Finish → ℕ
+left (Finish.Gives r w gas) = gas
+left Finish.Trapped = 0
+left Finish.Spent = 0
+left Finish.Deep = 0
+left Finish.Outside = 0
 
-  inside : (list : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? list p ≡ some i → p < length list
-  inside [] p i is = absurd cc
-  inside (x ∷ list) zero i is = omega
-  inside (x ∷ list) (suc p) i is = omega (inside list p i is)
+abbrev pub AllPriced : List (Option Func) → Type 0
+AllPriced funcs = (k : ℕ) (g : Func) → get_elem? funcs k ≡ some (some g) → (locals : ℕ) × Priced g.code locals
 
-  dear : (p : ℕ) (i : module-Ins) → get_elem? code p ≡ some i → control i.op ≡ true → 1 ≤ i.cost
-  dear p i there costs = omega (rw costs at (priced p i (inside code p i there) there))
+mod _ (funcs : List (Option Func)) where
+  -- ---- More steps give the same
 
-  data Told (m : At) : Type 0 where
-    ended : (e : End) → move targets code m ≡ Next.Ends e → Told m
-    next : (m' : At) → move targets code m ≡ Next.Goes m' → m.pc < length code → m'.pc ≡ m.pc + 1 → m'.gas ≤ m.gas → Told m
-    paid : (m' : At) → move targets code m ≡ Next.Goes m' → m'.gas < m.gas → Told m
+  abbrev Then_run : (n : ℕ) (f : Func) (room : ℕ) (m : At) → Func → Option Finish → Option Finish
+  Then_run n f room m g it = elim it [
+    | none ↦ none
+    | some (Finish.Gives r w gas) ↦ run funcs n f room (returned g r w gas m)
+    | some Finish.Trapped ↦ some Finish.Trapped
+    | some Finish.Spent ↦ some Finish.Spent
+    | some Finish.Deep ↦ some Finish.Deep
+    | some Finish.Outside ↦ some Finish.Outside
+  ]
 
-  tells : (m : At) → Told m
-  tells m = found (get_elem? code m.pc) refl
+  abbrev Called : (n : ℕ) (f : Func) (room : ℕ) (m : At) (gas : ℕ) → Option (Option Func) → Option Finish
+  Called n f room m gas it = elim it [
+    | none ↦ some Finish.Outside
+    | some none ↦ some Finish.Outside
+    | some (some g) ↦ cond (ltb room (f.words + 1 + g.words)) (some Finish.Deep)
+        (Then_run n f room m g (run funcs n g (room - (f.words + 1)) (entering g m.s m.w gas)))
+  ]
+
+  abbrev Acted : (n : ℕ) (f : Func) (room : ℕ) (m : At) → Next → Option Finish
+  Acted n f room m it = elim it [ Next.Goes after ↦ run funcs n f room after | Next.Ends e ↦ some (finish m.w e) ]
+
+  abbrev Moved : (n : ℕ) (f : Func) (room : ℕ) (m : At) → Option module-Ins → Option Finish
+  Moved n f room m it = elim it [
+    | none ↦ some Finish.Trapped
+    | some i ↦ cond (ltb m.gas i.cost) (some Finish.Spent) (cond (eqb i.op 16)
+        (Called n f room m (m.gas - i.cost) (get_elem? funcs i.a))
+        (Acted n f room m (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost))))
+  ]
+
+  abbrev Lasts : ℕ → Type 0
+  Lasts n = (f : Func) (room : ℕ) (m : At) (e : Finish) → run funcs n f room m ≡ some e → run funcs (suc n) f room m ≡ some e
+
+  one_more : (n : ℕ) → Lasts n → Lasts (suc n)
+  one_more n on f room m e = moved (get_elem? f.code m.pc)
     where
-      found : (it : Option module-Ins) → get_elem? code m.pc ≡ it → Told m
-      found none here = ended End.Trapped (rw here refl)
-      found (some i) here = pays (ltb m.gas i.cost) refl
-        where
-          pays : (short : Bool) → ltb m.gas i.cost ≡ short → Told m
-          pays true is = ended End.Spent (rw (here, is) refl)
-          pays false is = goes (acts targets i m.pc m.s m.w m.labels (m.gas - i.cost)) refl (onward targets i m.pc m.s m.w m.labels (m.gas - i.cost))
-            where
-              goes : (it : Next) → acts targets i m.pc m.s m.w m.labels (m.gas - i.cost) ≡ it → Onward i.op m.pc (m.gas - i.cost) it → Told m
-              goes (Next.Ends e) acts_is on = ended e (rw (here, is) acts_is)
-              goes (Next.Goes m') acts_is (gas, inl one) =
-                  next m' (rw (here, is) acts_is) (inside code m.pc i here) one (omega (gas))
-              goes (Next.Goes m') acts_is (gas, inr costs) =
-                  let enough : i.cost ≤ m.gas = grind_qf only is in
-                  paid m' (rw (here, is) acts_is) (omega (gas, enough, dear m.pc i here costs))
+      then_run : (g : Func) (it : Option Finish) → Then_run n f room m g it ≡ some e → Then_run (suc n) f room m g it ≡ some e
+      then_run g none is = absurd cc
+      then_run g (some (Finish.Gives r w gas)) is = on f room (returned g r w gas m) e is
+      then_run g (some Finish.Trapped) is = is
+      then_run g (some Finish.Spent) is = is
+      then_run g (some Finish.Deep) is = is
+      then_run g (some Finish.Outside) is = is
 
-  more : (m m' : At) → move targets code m ≡ Next.Goes m' → Ending m' → Ending m
-  more m m' is (e, n, runs) = (e, suc n, rw is runs)
+      inside : (g : Func) (r : ℕ) (at : At) (it : Option Finish) → run funcs n g r at ≡ it → Then_run n f room m g it ≡ some e
+          → Then_run (suc n) f room m g (run funcs (suc n) g r at) ≡ some e
+      inside g r at none it_is is = absurd cc
+      inside g r at (some mid) it_is is = rw (on g r at mid it_is) (then_run g (some mid) is)
 
-  ending : (g d : ℕ) (m : At) → m.gas ≤ g → length code - m.pc ≤ d → Told m → Ending m
-  ending g d m rich near (ended e is) = (e, 1, rw is refl)
-  ending g zero m rich near (next m' is low one less) = absurd omega
-  ending g (suc d) m rich near (next m' is low one less) = more m m' is (ending g d m' omega omega (tells m'))
-  ending zero d m rich near (paid m' is less) = absurd omega
-  ending (suc g) d m rich near (paid m' is less) = more m m' is (ending g (length code) m' omega omega (tells m'))
+      fits : (g : Func) (gas : ℕ) (short : Bool)
+          → cond short (some Finish.Deep) (Then_run n f room m g (run funcs n g (room - (f.words + 1)) (entering g m.s m.w gas))) ≡ some e
+          → cond short (some Finish.Deep) (Then_run (suc n) f room m g (run funcs (suc n) g (room - (f.words + 1)) (entering g m.s m.w gas))) ≡ some e
+      fits g gas true is = is
+      fits g gas false is = inside g (room - (f.words + 1)) (entering g m.s m.w gas) _ refl is
 
-  pub always_ends : (frame : List ℕ) (w : World) (gas : ℕ) → (e : End) × Comes_to targets code frame w gas e
-  always_ends frame w gas =
-      let (e, n, is) = ending gas (length code) (begin frame w gas) omega omega (tells (begin frame w gas)) in (e, (n, is))
+      called : (gas : ℕ) (it : Option (Option Func)) → Called n f room m gas it ≡ some e → Called (suc n) f room m gas it ≡ some e
+      called gas none is = is
+      called gas (some none) is = is
+      called gas (some (some g)) is = fits g gas (ltb room (f.words + 1 + g.words)) is
+
+      acted : (it : Next) → Acted n f room m it ≡ some e → Acted (suc n) f room m it ≡ some e
+      acted (Next.Goes after) is = on f room after e is
+      acted (Next.Ends end) is = is
+
+      which : (i : module-Ins) (call : Bool)
+          → cond call (Called n f room m (m.gas - i.cost) (get_elem? funcs i.a)) (Acted n f room m (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost))) ≡ some e
+          → cond call (Called (suc n) f room m (m.gas - i.cost) (get_elem? funcs i.a)) (Acted (suc n) f room m (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost))) ≡ some e
+      which i true is = called (m.gas - i.cost) (get_elem? funcs i.a) is
+      which i false is = acted (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost)) is
+
+      pays : (i : module-Ins) (short : Bool)
+          → cond short (some Finish.Spent) (cond (eqb i.op 16) (Called n f room m (m.gas - i.cost) (get_elem? funcs i.a)) (Acted n f room m (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost)))) ≡ some e
+          → cond short (some Finish.Spent) (cond (eqb i.op 16) (Called (suc n) f room m (m.gas - i.cost) (get_elem? funcs i.a)) (Acted (suc n) f room m (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost)))) ≡ some e
+      pays i true is = is
+      pays i false is = which i (eqb i.op 16) is
+
+      moved : (it : Option module-Ins) → Moved n f room m it ≡ some e → Moved (suc n) f room m it ≡ some e
+      moved none is = is
+      moved (some i) is = pays i (ltb m.gas i.cost) is
+
+  lasts : (n : ℕ) → Lasts n
+  lasts zero = λ f room m e is. absurd cc
+  lasts (suc n) = one_more n (lasts n)
+
+  longer : (k n : ℕ) (f : Func) (room : ℕ) (m : At) (e : Finish) → run funcs n f room m ≡ some e → run funcs (k + n) f room m ≡ some e
+  longer zero n f room m e is = let sum : n ≡ zero + n = omega in subst (λ n. run funcs n f room m ≡ some e) sum is
+  longer (suc k) n f room m e is = let sum : suc (k + n) ≡ suc k + n = omega in
+      subst (λ n. run funcs n f room m ≡ some e) sum (lasts (k + n) f room m e (longer k n f room m e is))
+
+  -- ---- The end
+
+  abbrev Ending : Func → (room : ℕ) → At → Type 0
+  Ending f room m = (e : Finish) × (n : ℕ) × (run funcs n f room m ≡ some e) × (left e ≤ m.gas)
+
+  inside_code : (list : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? list p ≡ some i → p < length list
+  inside_code [] p i is = absurd cc
+  inside_code (x ∷ list) zero i is = omega
+  inside_code (x ∷ list) (suc p) i is = omega (inside_code list p i is)
+
+  mod _ (priced : AllPriced funcs) where
+    abbrev Onwards : Func → At → At → Type 0
+    Onwards f m m' = (m'.gas < m.gas) ⊎ ((m'.pc ≡ m.pc + 1) × (m'.gas ≤ m.gas) × (m.pc < length f.code))
+
+    -- One step, when all that comes after it ends.
+    once : (f : Func) → ((locals : ℕ) × Priced f.code locals) → (room : ℕ) (m : At)
+        → ((k : ℕ) (g : Func) (room' : ℕ) (at : At) → get_elem? funcs k ≡ some (some g) → room' < room → Ending g room' at)
+        → ((m' : At) → Onwards f m m' → Ending f room m')
+        → Ending f room m
+    once f (locals, costs) room m callee onwards = found (get_elem? f.code m.pc) refl
+      where
+        ends : (e : Finish) → left e ≤ m.gas → run funcs 1 f room m ≡ some e → Ending f room m
+        ends e less is = (e, 1, is, less)
+
+        found : (it : Option module-Ins) → get_elem? f.code m.pc ≡ it → Ending f room m
+        found none here = ends Finish.Trapped omega (rw here refl)
+        found (some i) here = pays (ltb m.gas i.cost) refl
+          where
+            gas : ℕ
+            gas = m.gas - i.cost
+            here_in : m.pc < length f.code
+            here_in = inside_code f.code m.pc i here
+
+            pays : (short : Bool) → ltb m.gas i.cost ≡ short → Ending f room m
+            pays true short = ends Finish.Spent omega (rw (here, short) refl)
+            pays false short = by_equality i.op 16 (λ call. calls call (get_elem? funcs i.a) refl)
+                (λ no_call. goes no_call (acts f.targets i m.pc m.s m.w m.labels gas) refl (onward f.targets i m.pc m.s m.w m.labels gas no_call))
+              where
+                enough : i.cost ≤ m.gas
+                enough = grind_qf only short
+
+                goes : i.op ≢ 16 → (it : Next) → acts f.targets i m.pc m.s m.w m.labels gas ≡ it → Onward i.op m.pc gas it → Ending f room m
+                goes no_call it it_is on = next it it_is on
+                  where
+                    other : eqb i.op 16 ≡ false
+                    other = grind_qf only no_call
+                    less : (e : End) → Onward i.op m.pc gas (Next.Ends e) → left (finish m.w e) ≤ m.gas
+                    less End.Trapped is = omega
+                    less End.Spent is = omega
+                    less (End.Gives r g) is = omega is
+                    next : (it : Next) → acts f.targets i m.pc m.s m.w m.labels gas ≡ it → Onward i.op m.pc gas it → Ending f room m
+                    next (Next.Ends e) is on = ends (finish m.w e) (less e on) (rw (here, short, other, is) refl)
+                    next (Next.Goes m') is (gas_is, way) =
+                        let (e, n, runs, less) = onwards m' (elim way [
+                          | inl one ↦ inr (one, omega gas_is, here_in)
+                          | inr paid ↦ inl (omega (gas_is, enough, dear paid))
+                        ]) in
+                        (e, suc n, rw (here, short, other, is) runs, omega (less, gas_is))
+                      where
+                        dear : control i.op ≡ true → 1 ≤ i.cost
+                        dear paid = omega (rw paid at (costs m.pc i here_in here))
+
+                calls : i.op ≡ 16 → (it : Option (Option Func)) → get_elem? funcs i.a ≡ it → Ending f room m
+                calls call none is = ends Finish.Outside omega (rw (here, short, call, is) refl)
+                calls call (some none) is = ends Finish.Outside omega (rw (here, short, call, is) refl)
+                calls call (some (some g)) is = fits (ltb room (f.words + 1 + g.words)) refl
+                  where
+                    fits : (full : Bool) → ltb room (f.words + 1 + g.words) ≡ full → Ending f room m
+                    fits true full = ends Finish.Deep omega (rw (here, short, call, is, full) refl)
+                    fits false full =
+                        let there : f.words + 1 + g.words ≤ room = grind_qf only full in
+                        let (mid, n, runs, less) = callee i.a g (room - (f.words + 1)) (entering g m.s m.w gas) is (omega there) in
+                        after mid n runs less
+                      where
+                        after : (mid : Finish) (n : ℕ) → run funcs n g (room - (f.words + 1)) (entering g m.s m.w gas) ≡ some mid → left mid ≤ gas → Ending f room m
+                        after Finish.Trapped n runs less = (Finish.Trapped, suc n, rw (here, short, call, is, full, runs) refl, omega)
+                        after Finish.Spent n runs less = (Finish.Spent, suc n, rw (here, short, call, is, full, runs) refl, omega)
+                        after Finish.Deep n runs less = (Finish.Deep, suc n, rw (here, short, call, is, full, runs) refl, omega)
+                        after Finish.Outside n runs less = (Finish.Outside, suc n, rw (here, short, call, is, full, runs) refl, omega)
+                        after (Finish.Gives r w g') n runs less =
+                            let (e, k, then, less') = onwards (returned g r w g' m) (inr (refl, omega less, here_in)) in
+                            let runs' = longer k n g (room - (f.words + 1)) (entering g m.s m.w gas) (Finish.Gives r w g') runs in
+                            let sum : n + k ≡ k + n = omega in
+                            let then' : run funcs (k + n) f room (returned g r w g' m) ≡ some e =
+                              subst (λ j. run funcs j f room (returned g r w g' m) ≡ some e) sum (longer n k f room (returned g r w g' m) e then) in
+                            (e, suc (k + n), rw (here, short, call, is, full, runs') then', omega (less, less'))
+
+    abbrev Price : Func → Type 0
+    Price f = (locals : ℕ) × Priced f.code locals
+
+    -- By the room, then the gas, then the code that is left.
+    by_code : (f : Func) → Price f → (room gas : ℕ)
+        → ((k : ℕ) (g : Func) (room' : ℕ) (at : At) → get_elem? funcs k ≡ some (some g) → room' < room → Ending g room' at)
+        → ((m : At) → m.gas < gas → Ending f room m)
+        → (d : ℕ) (m : At) → m.gas ≤ gas → length f.code - m.pc ≤ d → Ending f room m
+    by_code f price room gas callee less zero m rich near = once f price room m callee λ m' way. elim way [
+      | inl paid ↦ less m' (omega (paid, rich))
+      | inr (one, _, inside) ↦ absurd (omega (near, inside))
+    ]
+    by_code f price room gas callee less (suc d) m rich near = once f price room m callee λ m' way. elim way [
+      | inl paid ↦ less m' (omega (paid, rich))
+      | inr (one, kept, inside) ↦ by_code f price room gas callee less d m' (omega (kept, rich)) (omega (one, inside, near))
+    ]
+
+    by_gas : (f : Func) → Price f → (room : ℕ)
+        → ((k : ℕ) (g : Func) (room' : ℕ) (at : At) → get_elem? funcs k ≡ some (some g) → room' < room → Ending g room' at)
+        → (gas : ℕ) (m : At) → m.gas ≤ gas → Ending f room m
+    by_gas f price room callee zero m rich = by_code f price room zero callee (λ m' less. absurd omega) (length f.code) m rich omega
+    by_gas f price room callee (suc gas) m rich =
+        by_code f price room (suc gas) callee (λ m' less. by_gas f price room callee gas m' omega) (length f.code) m rich omega
+
+    by_room : (most : ℕ) (f : Func) → Price f → (room : ℕ) (m : At) → room ≤ most → Ending f room m
+    by_room zero f price room m low = by_gas f price room (λ k g room' at there less. absurd omega) m.gas m omega
+    by_room (suc most) f price room m low =
+        by_gas f price room (λ k g room' at there less. by_room most g (priced k g there) room' at omega) m.gas m omega
+
+    pub always_ends : (f : Func) → Price f → (room : ℕ) (frame : List ℕ) (w : World) (gas : ℕ) → (e : Finish) × Comes_to funcs f room frame w gas e
+    always_ends f price room frame w gas =
+        let (e, n, is, _) = by_room room f price room (begin frame w gas) omega in (e, (n, is))

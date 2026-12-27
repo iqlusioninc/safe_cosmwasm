@@ -12,12 +12,12 @@ from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
 from Rattle.wasmc.crate.proofs.Machine.Calculations use zero_answer, zero_test
 from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
 from Rattle.wasmc.crate.proofs.Machine.Operations use Leaves, fetch, one
-from Rattle.wasmc.crate.proofs.Machine.Places use Holds, flagged, held, in_register, number
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, flagged, held, in_register, number
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
 from Rattle.wasmc.specs.Emitted use comparing, giving, pay, testing, up
 from Rattle.wasmc.specs.Pieces use Codes, act, cut, load, rcx, reg
 from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, global_at, reached, with, with_far, word_at
-from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
+from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Flags use Flags, holds
 from Rattle.x64.specs.Meaning use meaning
@@ -122,7 +122,8 @@ over_does limit few (Op.Put global from) ps f gas e (near, _, _) over =
 over_does limit few (Op.Word at v) ps f gas e codes over =
     rw over.beyond (over_far f gas e (store_bytes (far e) 8 at v) over)
 
-mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP) where
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : elf-BASE + size.file + elf-STACK < elf-STACK_TOP) where
   -- The core has this gas and these slots.
   pub record Has (gas : ℕ) (e : Slots) (c : Core) : Type 0 where
     pub slots : Slots
@@ -197,20 +198,13 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
           let no₁ : eqb ((a + 4294967296 - k) % 4294967296) 0 ≡ false = grind_qf only some_left in
           let no₂ : eqb a k ≡ false = grind_qf only differs in rw (no₁, no₂) refl
 
-  pub gives : (left : Bool) (from gas : ℕ) (e : Slots) (c : Core) → from + 1 < limit → Has gas e c
-      → (d : Core) × Acts (giving left from) c (some d) × AtTop d × (d.gpr 0 ≡ cond left gas (e from))
-  gives left from gas e c inside has =
-      let at = cond left 0 (from + 1) in
-      let (acts, held₁, small) = fetch limit size few room fits 0 at has.slots c has.holds omega (low left) in
-      (set_gpr c 0 (has.slots at), acts, held₁.top, update_same c.gpr 0 (has.slots at) ∙ which left)
-    where
-      low : (left : Bool) → cond left 0 (from + 1) < limit
-      low true = omega
-      low false = inside
-
-      which : (left : Bool) → has.slots (cond left 0 (from + 1)) ≡ cond left gas (e from)
-      which true = has.over.first
-      which false = has.over.others from omega
+  -- What the function gives is in `rax`.
+  pub gives : (from gas : ℕ) (e : Slots) (c : Core) → from + 1 < limit → Has gas e c
+      → (d : Core) × Acts (giving from) c (some d) × Has gas e d × (d.gpr 0 ≡ e from)
+  gives from gas e c inside has =
+      let (acts, held₁, small) = fetch limit size few room fits 0 (from + 1) has.slots c has.holds omega inside in
+      (set_gpr c 0 (has.slots (from + 1)), acts, record { slots = has.slots; holds = held₁; over = has.over },
+        update_same c.gpr 0 (has.slots (from + 1)) ∙ has.over.others from omega)
 
   pub pays : (cost gas : ℕ) (e : Slots) (c : Core) → cost < 2147483648 → 1 ≤ limit → Has gas e c
       → (d : Core) × Acts [ pay cost ] c (some d) × AtTop d
@@ -228,7 +222,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
         ap (λ f. f.cf) (alu_flags_cut AluOp.Sub false w64 (c.gpr 3) (cost % 2 ^ 64))
         ∙ rw (gas_is, cost_is, cost_is, mod-eq_of_lt word) refl in
       (d, (d, record { baseline = refl; legacy = refl; ran = λ next. refl }, refl),
-        update_other c.gpr 3 v 4 (λ same. omega) ∙ has.holds.top,
+        (has.holds.top.0, has.holds.top.1, update_other c.gpr 3 v 4 (λ same. omega) ∙ has.holds.top.2),
         holds_is Cond.B flags ∙ carry,
         λ enough.
           let less : cost ≤ gas = grind_qf only enough in

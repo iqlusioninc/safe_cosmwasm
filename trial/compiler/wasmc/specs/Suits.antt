@@ -1,0 +1,59 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When the bodies that were compiled are those of a module's functions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.wasm.specs.Blocks use Whole
+from Rattle.wasm.specs.Gas use Priced
+from Rattle.wasm.types use module-Func, module-Module
+from Rattle.wasmc.specs.Lines use Deep, Lined
+from Rattle.wasmc.specs.Module use Func, func_of
+from Rattle.wasmc.types use flow-Body as Body, slots-Shape as Shape, slots-Sig as Sig
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length
+
+-- What is known of all the functions, and whether this one gives a number
+abbrev pub giving : Shape → Bool → Shape
+giving base gives = record { globals = base.globals; most = base.most; gives = gives; calls = base.calls }
+
+pub record Suits (base : Shape) (f : Func) (b : Body) : Type 0 where
+  pub depths : List ℕ
+  pub params : b.params ≡ f.params
+  pub locals : b.locals ≡ f.locals
+  pub gives : b.gives ≡ f.gives
+  pub words : b.words ≡ f.words
+  pub whole : Whole f.code
+  pub lined : Lined (giving base f.gives) f.targets (length f.code) f.code depths b.lines
+  pub starts : Deep depths 0 (f.params + f.locals)
+
+abbrev pub Known_as : (base : Shape) (bodies : List (Option Body)) (k : ℕ) → Option (Option Func) → Type 0
+Known_as base bodies k it = elim it [
+  | Some (Some f) ↦ (b : Body) × (get_elem? bodies k ≡ Some (Some b)) × Suits base f b
+      × (get_elem? base.calls.now k ≡ Some (Some (record { params = f.params; gives = f.gives })))
+  | Some None ↦ (g : Sig) → get_elem? base.calls.now k ≢ Some (Some g)
+  | None ↦ (g : Sig) → get_elem? base.calls.now k ≢ Some (Some g)
+]
+
+-- The bodies are those of the functions, and `calls` says of each what it is.
+abbrev pub Known : (base : Shape) (funcs : List (Option Func)) (bodies : List (Option Body)) → Type 0
+Known base funcs bodies = (k : ℕ) → Known_as base bodies k (get_elem? funcs k)
+
+-- ---- From a module
+
+abbrev pub Sound : module-Module → Type 0
+Sound m = (k : ℕ) (f : module-Func) → get_elem? m.funcs k ≡ Some f → Whole f.code × Priced f.code f.locals
+
+-- The words of the frames, or nothing for the functions that aren't compiled
+abbrev pub sizes : List (Option Body) → List (Option ℕ)
+sizes [] = []
+sizes (it ∷ rest) = (elim it [ Some b ↦ Some b.words | None ↦ None ]) ∷ sizes rest
+
+-- The body b is that of function k, which is what `calls` says that it is.
+abbrev pub Made : module-Module → (base : Shape) (k : ℕ) → Body → Type 0
+Made m base k b =
+    (f : Func) × (func_of m k b.words ≡ Some f) × Suits base f b
+    × (get_elem? base.calls.now k ≡ Some (Some (record { params = f.params; gives = f.gives })))
+
+abbrev pub Tried : module-Module → (base : Shape) (n : ℕ) → List (Option Body) → Type 0
+Tried m base n bodies = (length bodies ≡ n) × ((k : ℕ) (b : Body) → get_elem? bodies k ≡ Some (Some b) → Made m base k b)

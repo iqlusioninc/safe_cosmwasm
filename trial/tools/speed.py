@@ -41,9 +41,10 @@ def measure(kind, params, local, code, instructions, memory):
   end = exe.rindex(b'\x48\xc7\xc2\x0a\0\0\0\x52')
   body = exe[start:end]
   save = bytes.fromhex('53 55 41 54 41 55 41 56 41 57'); load = bytes.fromhex('41 5f 41 5e 41 5d 41 5c 5d 5b c3')
-  # push rdi (the count); mov r15, room; body; dec qword [rsp]; jnz body; pop rdi. The room is for the memory, its size and the globals.
+  # push rdi (the count); mov r15, room; sub rsp, 8; body; dec qword [rsp]; jnz to the sub; pop rdi. The body begins with an add
+  # of 8 to rsp and a call of the function. The room is for the memory, its size and the globals.
   room = mmap.mmap(-1, (512 + 1) * 65536); place = ctypes.addressof(ctypes.c_char.from_buffer(room))
-  loop = b'\x57\x49\xbf' + struct.pack('<Q', place) + body + b'\x48\xff\x0c\x24' + b'\x0f\x85' + struct.pack('<i', -(len(body) + 4 + 6)) + b'\x5f'
+  loop = b'\x57\x49\xbf' + struct.pack('<Q', place) + b'\x48\x83\xec\x08' + body + b'\x48\xff\x0c\x24' + b'\x0f\x85' + struct.pack('<i', -(4 + len(body) + 4 + 6)) + b'\x5f'
   area = mmap.mmap(-1, len(save + loop + load) + 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
   area.write(save + loop + load)
   f = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(ctypes.addressof(ctypes.c_char.from_buffer(area)))

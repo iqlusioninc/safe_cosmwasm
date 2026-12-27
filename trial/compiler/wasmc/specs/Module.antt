@@ -1,0 +1,95 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a function runs that calls others. `Flow` has the rest of the instructions. A call runs the other function to its end
+-- first, and then this one goes on.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.wasm.types use module-Ins, module-Module
+from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
+from Rattle.wasmc.specs.Straight use under
+from Rattle.wasmc.specs.World use World
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop, get_elem?, length, replicate
+
+-- A function: its code, how many arguments it takes, its other locals, whether it gives a number, and the words that its
+-- frame takes of the stack.
+pub record Func : Type 0 where
+  pub code : List module-Ins
+  pub targets : List ℕ
+  pub params : ℕ
+  pub locals : ℕ
+  pub gives : Bool
+  pub words : ℕ
+
+-- How a function ends. After `Deep` the stack had no room for one more frame, and after `Outside` the code called a function that
+-- isn't compiled.
+pub data Finish : Type 0 where
+  Gives : (r : ℕ) (w : World) (gas : ℕ) → Finish
+  Trapped : Finish
+  Spent : Finish
+  Deep : Finish
+  Outside : Finish
+
+-- The memory and the globals are those of the last step.
+abbrev pub finish : World → End → Finish
+finish w (End.Gives r gas) = Finish.Gives r w gas
+finish w End.Trapped = Finish.Trapped
+finish w End.Spent = Finish.Spent
+
+-- The arguments are on top, and the other locals begin as 0.
+abbrev pub entering : Func → (s : List ℕ) (w : World) (gas : ℕ) → At
+entering g s w gas = begin (drop (length s - g.params) s ++ replicate g.locals 0) w gas
+
+abbrev pub returned : Func → (r : ℕ) (w : World) (gas : ℕ) → At → At
+returned g r w gas m = record {
+  pc = m.pc + 1; s = under g.params m.s ++ cond g.gives [ r ] []; w = w; labels = m.labels; gas = gas
+}
+
+-- What n steps of f come to, and of all that it calls, or `None` if they aren't enough. The stack has `room` words for f's frame and
+-- those of the functions that it calls. Each call also takes a word to come back to.
+abbrev pub run : (funcs : List (Option Func)) (n : ℕ) → Func → (room : ℕ) → At → Option Finish
+run funcs zero f room m = None
+run funcs (suc n) f room m = elim (get_elem? f.code m.pc) [
+  | None ↦ Some Finish.Trapped
+  | Some i ↦ cond (ltb m.gas i.cost) (Some Finish.Spent) (cond (eqb i.op 16)
+      (elim (get_elem? funcs i.a) [
+        | None ↦ Some Finish.Outside
+        | Some None ↦ Some Finish.Outside
+        | Some (Some g) ↦ cond (ltb room (f.words + 1 + g.words)) (Some Finish.Deep) (
+            elim (run funcs n g (room - (f.words + 1)) (entering g m.s m.w (m.gas - i.cost))) [
+              | None ↦ None
+              | Some (Finish.Gives r w gas) ↦ run funcs n f room (returned g r w gas m)
+              | Some Finish.Trapped ↦ Some Finish.Trapped
+              | Some Finish.Spent ↦ Some Finish.Spent
+              | Some Finish.Deep ↦ Some Finish.Deep
+              | Some Finish.Outside ↦ Some Finish.Outside
+            ])
+      ])
+      (elim (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost)) [
+        | Next.Goes after ↦ run funcs n f room after
+        | Next.Ends e ↦ Some (finish m.w e)
+      ]))
+]
+
+abbrev pub Comes_to : (funcs : List (Option Func)) → Func → (room : ℕ) (frame : List ℕ) (w : World) (gas : ℕ) → Finish → Type 0
+Comes_to funcs f room frame w gas e = (n : ℕ) × (run funcs n f room (begin frame w gas) ≡ Some e)
+
+-- ---- The functions of a module
+
+-- Function k of the module, by its place among all functions, of which the imports come first. A frame of it takes so many words.
+abbrev pub func_of : module-Module → (k words : ℕ) → Option Func
+func_of m k words = cond (ltb k (length m.imports)) None (elim (get_elem? m.funcs (k - length m.imports)) [
+  | None ↦ None
+  | Some f ↦ elim (get_elem? m.types f.ty) [
+      | None ↦ None
+      | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (record {
+          code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = words;
+        }))
+    ]
+])
+
+-- All of them from k on. `sizes` has the words of each one's frame, or nothing for a function that isn't compiled.
+abbrev pub funcs_of : module-Module → (k : ℕ) (sizes : List (Option ℕ)) → List (Option Func)
+funcs_of m k [] = []
+funcs_of m k (size ∷ rest) = (elim size [ Some words ↦ func_of m k words | None ↦ None ]) ∷ funcs_of m (suc k) rest

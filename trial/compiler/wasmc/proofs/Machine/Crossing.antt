@@ -4,18 +4,23 @@
 -- Between the two views of a process with nothing on its stack: the registers that `link` works with, and the
 -- numeric core that compiled code works on.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.wasmc.crate.proofs.Machine.Cores use AtCore
 from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_after, toNat-pointer
 from Rattle.wasmc.specs.Machine use
-    Code, IsAt, Process, Registers, Setting, State, pointer, rax, unsigned
+    Code, HasStack, IsAt, Process, Registers, Setting, State, U64, pointer, rax, unsigned
 from Rattle.wasmc.specs.Process use Trace
-from Rattle.wasmc.types use elf-STACK_TOP
+from Rattle.wasmc.types use elf-STACK_TOP, elf-STACK_WORDS
 from Rattle.x64.specs.Flags use undefined
 from Rattle.x64.specs.State use Core
 from WasmThread.Cores use enabled_bits
 from WasmThread.Setup use Setup
+use X86.Base.Bits
 from X86.Base.Bits use ofNat, toNat
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from native.List use length
+from native.Nat use mod-eq_of_lt
 use X86.Base.Table
 use X86.State.Regs
 use WasmThread.Thread
@@ -23,7 +28,7 @@ from RattleX86Execution.Environment use to_physical
 from X86.Init use refl, ◌≡◌
 from X86.State.Regs use Gpr, Gpr-ofNumber, UserRegs
 use X86.Std.BitVec
-from std.List use []
+from std.List use List, [], ◌∷◌
 from std.Path use ap, sym, ◌∙◌
 
 core_of : Setup → UserRegs → (ℕ → ℕ) → Core
@@ -37,9 +42,30 @@ core_of setup user memory = record {
   perm = setup.permissions;
 }
 
--- The stack pointer is where the file's stack ends, and stays there.
+-- The stack pointer is so many words below where the file's stack ends.
 abbrev pub AtTop : Core → Type 0
-AtTop c = c.gpr 4 ≡ elf-STACK_TOP
+AtTop c = (depth : ℕ) × (depth ≤ elf-STACK_WORDS + 1) × (c.gpr 4 ≡ elf-STACK_TOP - 8 * depth)
+
+-- The words of the stack from its top on
+words : (memory : ℕ → ℕ) (depth : ℕ) → List U64
+words memory zero = []
+words memory (suc n) = Bits.ofNat 64 (load_bytes memory 8 (elf-STACK_TOP - 8 * suc n)) ∷ words memory n
+
+length-words : (memory : ℕ → ℕ) (depth : ℕ) → length (words memory depth) ≡ depth
+unfolding words
+length-words memory zero = refl
+length-words memory (suc n) = ap suc (length-words memory n)
+
+has_words : (memory : ℕ → ℕ) → ((a : ℕ) → memory a < 256) → (depth : ℕ) → depth ≤ elf-STACK_WORDS + 1 → HasStack memory (words memory depth)
+unfolding words
+has_words memory bytes zero low = tt
+has_words memory bytes (suc n) low =
+    let place = elf-STACK_TOP - 8 * suc n in
+    let there : unsigned (pointer (words memory (suc n))) ≡ place =
+      toNat-pointer (words memory (suc n)) ∙ ap (λ k. elf-STACK_TOP - 8 * k) (length-words memory (suc n)) in
+    let small : load_bytes memory 8 place < 2 ^ 64 = omega (load_bytes-lt memory bytes 8 place) in
+    (ap (load_bytes memory 8) there ∙ sym (BitVec.toNat_ofNat 64 (load_bytes memory 8 place) ∙ mod-eq_of_lt small),
+      has_words memory bytes n omega)
 
 joins : (v k : ℕ) → v ≡ v % 2 ^ 128 + 2 ^ 128 * (v / 2 ^ 128)
 joins v k = omega
@@ -88,17 +114,19 @@ pub leave : (x : Setting) (process : Process) (code : Code) (d : Core) (trace : 
     → AtTop d
     → (after : State) × IsAt x process code after.registers after.stack after.trace
       × (unsigned (rax after) ≡ d.gpr 0)
-      × (after.stack ≡ [])
+      × (d.gpr 4 ≡ elf-STACK_TOP → after.stack ≡ [])
       × (after.trace ≡ trace)
-unfolding Gpr-ofNumber pointer X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat
+unfolding Gpr-ofNumber pointer X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat words
 leave x process code d trace at top =
     let (plain, stands, traced) = at.is.seen in
     let user = at.is.user in
+    let (depth, few, low) = top in
+    let long = length-words d.mem depth in
     (record {
       registers = user.gpr;
-      stack = [];
+      stack = words d.mem depth;
       trace = trace;
-      at_top = BitVec.ext _ _ (stands.gpr 4 omega ∙ top ∙ sym (toNat-pointer []));
+      at_top = BitVec.ext _ _ (stands.gpr 4 omega ∙ low ∙ sym (toNat-pointer (words d.mem depth) ∙ ap (λ k. elf-STACK_TOP - 8 * k) long));
     }, record {
       user = user;
       memory = d.mem;
@@ -114,7 +142,8 @@ leave x process code d trace at top =
       rip = BitVec.ext _ _ (stands.rip ∙ ap toNat (address_after x code at.ends));
       gpr = refl;
       has_file = at.has_file;
-      has_stack = tt;
-      stack_fits = omega;
+      has_stack = has_words d.mem at.fits.2 depth few;
+      stack_fits = omega (long, few);
       traced = traced;
-    }, stands.gpr 0 omega, refl, refl)
+    }, stands.gpr 0 omega,
+      (λ whole. let none_there : depth ≡ 0 = omega (whole, low, few) in rw none_there refl), refl)

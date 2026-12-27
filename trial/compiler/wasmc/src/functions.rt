@@ -1,0 +1,150 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! All the functions of a module as lines, by their numbers. A function that has something that isn't supported is left out,
+//! and so is every import: code that calls one of these leaves the program there.
+
+use crate::flow::{Body, depths, is_deep, lines};
+use crate::slots::{Shape, Sig};
+use wasm::module::Module;
+
+ghost { from native.List use get_elem?, length };
+ghost { from Rattle.wasmc.specs.Module use func_of, funcs_of };
+ghost { from Rattle.wasmc.specs.Suits use Known, Sound, Suits, Tried, sizes };
+
+/// The machine code keeps so many slots in registers, and their words in the frame are where it saves them.
+const SAVED: usize = 10;
+
+/// Function `k` as lines, if it is what `g` says and everything in it is supported.
+fn function(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
+    requires { Sound m.now }
+    ensures {
+        (b : _) → result ≡ Option.some b
+        → (f : _) × (func_of m.now k b.words ≡ Some f) × Suits shape f b × (g ≡ record { params = f.params; gives = f.gives })
+    }
+{
+    let imports = m.imports.len();
+    if k < imports || k - imports >= m.funcs.len() {
+        return None;
+    }
+    let f = &m.funcs[k - imports];
+    if f.ty >= m.types.len() {
+        return None;
+    }
+    let ty = &m.types[f.ty];
+    let params = ty.params.len();
+    let gives = ty.results.len() == 1;
+    if ty.results.len() > 1 || params != g.params || gives != g.gives {
+        return None;
+    }
+    let shape = Shape { globals: shape.globals, most: shape.most, gives, calls: shape.calls };
+    let count = params.checked_add(f.locals)?;
+    let depths = depths(&f.code, count, shape);
+    if !is_deep(&depths, 0, count) {
+        return None;
+    }
+    let lines = lines(&f.code, &f.targets, count, &depths, shape)?;
+    // Nothing is claimed of these numbers: code for any slot past them is refused.
+    let limit = most(&depths).saturating_add(1);
+    let words = if limit > SAVED { limit - 1 } else { SAVED };
+    Some(Body { lines, params, locals: f.locals, gives, limit, words })
+}
+
+/// The functions that can be called, when they are what `calls` says and call only those.
+fn attempt(m: &Module, calls: &[Option<Sig>], globals: usize, most: u32) -> Vec<Option<Body>>
+    requires { Sound m.now }
+    ensures { Tried m.now (record { globals = globals; most = most; gives = false; calls = calls }) (length calls.now) result }
+{
+    let shape = Shape { globals, most, gives: false, calls };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < calls.len() {
+        let it = match calls[k] {
+            Some(g) => function(m, k, g, shape),
+            None => None,
+        };
+        out.push(it);
+        k += 1;
+    }
+    out
+}
+
+/// Whether every function that can be called has its body.
+fn settled(calls: &[Option<Sig>], bodies: &[Option<Body>]) -> bool
+    ensures {
+        result ≡ true → (k : ℕ) (g : _) → get_elem? calls.now k ≡ Some (Some g) → (b : _) × (get_elem? bodies.now k ≡ Some (Some b))
+    }
+{
+    let mut k = 0;
+    while k < calls.len() {
+        if calls[k].is_some() && (k >= bodies.len() || bodies[k].is_none()) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Without those that have no body. Nothing is claimed of this.
+fn without(calls: &[Option<Sig>], bodies: &[Option<Body>]) -> Vec<Option<Sig>> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < calls.len() {
+        out.push(if k < bodies.len() && bodies[k].is_some() { calls[k] } else { None });
+        k += 1;
+    }
+    out
+}
+
+/// What the module says of its functions. Nothing is claimed of this.
+fn sigs(m: &Module) -> Vec<Option<Sig>> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < m.imports.len() {
+        out.push(None);
+        k += 1;
+    }
+    let mut k = 0;
+    while k < m.funcs.len() {
+        let at = m.funcs[k].ty;
+        out.push(if at < m.types.len() && m.types[at].results.len() <= 1 {
+            Some(Sig { params: m.types[at].params.len(), gives: m.types[at].results.len() == 1 })
+        } else {
+            None
+        });
+        k += 1;
+    }
+    out
+}
+
+/// Leaving out a function changes those that call it, so this goes on until none is left out.
+pub fn functions(m: &Module, globals: usize, most: u32) -> Option<Vec<Option<Body>>>
+    requires { Sound m.now }
+    ensures {
+        (bodies : _) → result ≡ Option.some bodies
+        → (base : _) × (base.globals ≡ globals) × (base.most ≡ most) × Known base (funcs_of m.now 0 (sizes bodies)) bodies
+          × Tried m.now base (length bodies) bodies
+    }
+{
+    let mut calls = sigs(m);
+    let mut rounds = calls.len().saturating_add(1);
+    while rounds > 0 {
+        let bodies = attempt(m, &calls, globals, most);
+        if settled(&calls, &bodies) {
+            return Some(bodies);
+        }
+        calls = without(&calls, &bodies);
+        rounds -= 1;
+    }
+    None
+}
+
+fn most(numbers: &[usize]) -> usize {
+    let mut most = 0;
+    let mut next = 0;
+    while next < numbers.len() {
+        most = most.max(numbers[next]);
+        next += 1;
+    }
+    most
+}

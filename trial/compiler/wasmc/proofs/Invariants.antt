@@ -15,12 +15,13 @@ from Rattle.wasmc.specs.Machine use is_negative, low_bytes, rax, rbx, slots, uns
 from Rattle.wasmc.specs.Process use Wrote, as_bytes
 from Rattle.wasmc.specs.Assembled use Spells
 from Rattle.wasmc.specs.Pieces use CodesAll, one_bit, repeated
-from Rattle.wasmc.specs.Emitted use LineIn, Next, Part, Tabled, Written
+from Rattle.wasmc.specs.Emitted use LineIn, Next, Part, Placed, Tabled, Written, clears, entering, passes, restores, saves
 from Rattle.wasmc.specs.Slots use setting
 from Rattle.wasmc.specs.Starts use filling, listing
+from Rattle.wasmc.specs.Suits use Tried
 from Rattle.core.specs.Numbers.Bits use of_little_endian
-from Rattle.wasmc.types use flow-Line as Line
-from native.List use drop, get_elem?, length
+from Rattle.wasmc.types use flow-Body as Body, flow-Line as Line, slots-Sig as Sig
+from native.List use drop, get_elem?, length, replicate
 from std.Bool use cond, false
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌, ◌⊎◌
@@ -150,43 +151,10 @@ body-number = record {
   loop-i-measure = λ now. now.i;
 }
 
-abbrev pub body-most : given.body-most-given
-body-most = record {
-  loop-next = λ now. Unit {0};
-  loop-next-measure = λ now. length now.args.numbers - now.next;
-}
-
-abbrev pub emit-measure : given.emit-measure-given
-emit-measure = record {
-  loop-guess = λ now. length now.guess ≤ now.count + 3;
-  loop-guess-measure = λ now. now.count + 3 - length now.guess;
-  loop-pc = λ now. now.pc ≤ now.count;
-  loop-pc-measure = λ now. now.count - now.pc;
-}
-
--- The last line so far ends where the code does, and the next one has yet to be checked.
--- What comes before the branch k, by what it needs after it.
-abbrev pub emit-table : given.emit-table-given
-emit-table = record {
-  loop-k = λ now.
-      (now.k ≤ length now.args.ways.now)
-      × (bytes : List ℕ) × (now.code.old ≡ now.args.code.old ++ bytes)
-      × (parts : List Part) × Written now.args.offsets.now (length now.args.code.old) bytes parts
-      × ((more : List Part)
-        → Tabled now.args.limit now.args.left now.args.count now.args.from now.args.other now.k (drop now.k now.args.ways.now) more
-        → Tabled now.args.limit now.args.left now.args.count now.args.from now.args.other 0 now.args.ways.now (parts ++ more));
-  loop-k-measure = λ now. length now.args.ways - now.k;
-}
-
-abbrev pub emit-emit : given.emit-emit-given
-emit-emit = record {
-  loop-pc = λ now.
-      (now.pc ≤ now.count)
-      × ((k : ℕ) (l : Line) → k < now.pc → get_elem? now.args.lines.now k ≡ some l
-        → LineIn now.args.limit now.args.left now.count now.args.offsets.now now.code k l
-            λ at. Next now.args.offsets.now k at ⊎ ((k + 1 ≡ now.pc) × (at ≡ length now.code)))
-      × (((now.pc ≡ 0) × (length now.code ≡ 0)) ⊎ (get_elem? now.args.offsets.now 0 ≡ some 0));
-  loop-pc-measure = λ now. now.count - now.pc;
+abbrev pub body-add_zeros : given.body-add_zeros-given
+body-add_zeros = record {
+  loop-k = λ now. (now.k ≤ now.args.many) × (now.all.old ≡ now.args.all.old ++ replicate now.k 0);
+  loop-k-measure = λ now. now.args.many - now.k;
 }
 
 abbrev pub assemble-assemble : given.assemble-assemble-given
@@ -205,8 +173,6 @@ job-build = record {
   loop-at-2-measure = λ now. length now.input - now.at;
   loop-at-then-input-eq32 = λ now. (now.at ≤ length now.input.now) × (now.at-initial ≤ now.at);
   loop-at-then-input-eq32-measure = λ now. length now.input - now.at;
-  loop-k = λ now. now.k ≤ now.f.now.locals;
-  loop-k-measure = λ now. now.f.locals - now.k;
 }
 
 abbrev pub flow-depths : given.flow-depths-given
@@ -220,7 +186,7 @@ flow-table = record {
   loop-k = λ now.
       (now.k ≤ now.args.many) × (length now.out ≡ now.k)
       × ((blocks : List ℕ) → now.args.open.now ≡ outward blocks
-        → AllNamed now.args.code.now now.args.depths.now blocks now.args.targets.now now.args.first now.args.depth now.out);
+        → AllNamed now.args.code.now now.args.depths.now blocks now.args.targets.now now.args.first now.args.depth now.args.gives now.out);
   loop-k-measure = λ now. now.args.many - now.k;
 }
 
@@ -232,3 +198,123 @@ flow-lines = record {
       × Lined now.args.shape now.args.targets.now now.pc now.args.code.now now.args.depths.now now.out;
   loop-pc-measure = λ now. length now.args.code - now.pc;
 }
+
+abbrev pub functions-most : given.functions-most-given
+functions-most = record { loop-next = λ now. Unit {0}; loop-next-measure = λ now. length now.numbers - now.next; }
+
+abbrev pub functions-without : given.functions-without-given
+functions-without = record { loop-k = λ now. now.k ≤ length now.calls.now; loop-k-measure = λ now. length now.calls - now.k; }
+
+abbrev pub functions-sigs : given.functions-sigs-given
+functions-sigs = record {
+  loop-k = λ now. Unit {0};
+  loop-k-measure = λ now. length now.m.imports - now.k;
+  loop-k-2 = λ now. Unit {0};
+  loop-k-2-measure = λ now. length now.m.funcs - now.k;
+}
+
+abbrev pub functions-functions : given.functions-functions-given
+functions-functions = record { loop-rounds = λ now. Unit {0}; loop-rounds-measure = λ now. now.rounds; }
+
+abbrev pub functions-settled : given.functions-settled-given
+functions-settled = record {
+  loop-k = λ now. (k : ℕ) (g : Sig) → k < now.k → get_elem? now.calls.now k ≡ some (some g)
+      → (b : Body) × (get_elem? now.bodies.now k ≡ some (some b));
+  loop-k-measure = λ now. length now.calls - now.k;
+}
+
+abbrev pub functions-attempt : given.functions-attempt-given
+functions-attempt = record {
+  loop-k = λ now. (now.k ≤ length now.args.calls.now)
+      × Tried now.args.m.now (record { globals = now.args.globals; most = now.args.most; gives = false; calls = now.args.calls }) now.k now.out;
+  loop-k-measure = λ now. length now.args.calls - now.k;
+}
+
+abbrev pub emit-measure : given.emit-measure-given
+emit-measure = record {
+  loop-guess = λ now. length now.guess ≤ now.count + 5;
+  loop-guess-measure = λ now. now.count + 5 - length now.guess;
+  loop-pc = λ now. now.pc ≤ now.count;
+  loop-pc-measure = λ now. now.count - now.pc;
+}
+
+-- What comes before the branch k, by what it needs after it.
+abbrev pub emit-table : given.emit-table-given
+emit-table = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.ways.now)
+      × (bytes : List ℕ) × (now.code.old ≡ now.args.code.old ++ bytes)
+      × (parts : List Part) × ((starts : List ℕ) → Written now.args.offsets.now starts (length now.args.code.old) bytes parts)
+      × ((more : List Part)
+        → Tabled now.args.limit now.args.count now.args.from now.args.other now.k (drop now.k now.args.ways.now) more
+        → Tabled now.args.limit now.args.count now.args.from now.args.other 0 now.args.ways.now (parts ++ more));
+  loop-k-measure = λ now. length now.args.ways - now.k;
+}
+
+-- What comes before the slots that are left, by the code that they need
+abbrev pub emit-save : given.emit-save-given
+emit-save = record {
+  loop-k = λ now.
+      (now.k ≤ now.args.count)
+      × ((later : _) → CodesAll now.args.limit (saves now.args.words now.k) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (saves now.args.words now.args.count) ps);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub emit-restore : given.emit-restore-given
+emit-restore = record {
+  loop-k = λ now.
+      (now.k ≤ now.args.count)
+      × ((later : _) → CodesAll now.args.limit (restores now.args.words now.k) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (restores now.args.words now.args.count) ps);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub emit-hand_over : given.emit-hand_over-given
+emit-hand_over = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.params)
+      × ((later : _) → CodesAll now.args.limit (passes now.args.words now.args.first now.i (now.args.params - now.i)) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps)
+          × CodesAll now.args.limit (passes now.args.words now.args.first 0 now.args.params) ps);
+  loop-i-measure = λ now. now.args.params - now.i;
+}
+
+abbrev pub emit-clear : given.emit-clear-given
+emit-clear = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.locals)
+      × ((later : _) → CodesAll now.args.limit (clears now.args.words (now.args.params + now.i) (now.args.locals - now.i)) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps)
+          × CodesAll now.args.limit (clears now.args.words now.args.params now.args.locals) ps);
+  loop-i-measure = λ now. now.args.locals - now.i;
+}
+
+-- The last line so far ends where the code does, and the next one has yet to be checked.
+abbrev pub emit-emit : given.emit-emit-given
+emit-emit = record {
+  loop-pc = λ now.
+      (now.pc ≤ now.count)
+      × (bytes : List ℕ) × (now.code.old ≡ now.args.code.old ++ bytes)
+      × ((k : ℕ) (l : Line) → k < now.pc → get_elem? now.args.b.now.lines k ≡ some l
+        → LineIn now.args.bodies.now now.args.b.now.words now.args.b.now.limit now.count now.args.offsets.now now.args.starts.now now.code.old k l
+            λ at. Next now.args.offsets.now k at ⊎ ((k + 1 ≡ now.pc) × (at ≡ length now.code.old)))
+      × (((now.pc ≡ 0) × (bytes ≡ [])) ⊎ (get_elem? now.args.offsets.now 0 ≡ some (length now.args.code.old)));
+  loop-pc-measure = λ now. now.count - now.pc;
+}
+
+abbrev pub emit-program : given.emit-program-given
+emit-program = record {
+  loop-guess = λ now. length now.guess ≤ now.many;
+  loop-guess-measure = λ now. now.many - length now.guess;
+  loop-f = λ now. now.f ≤ now.many;
+  loop-f-measure = λ now. now.many - now.f;
+  loop-f-2 = λ now.
+      (now.f ≤ now.many)
+      × (first : List ℕ) × (after : List ℕ) × (now.text ≡ first ++ after)
+      × Written [ now.end ] now.starts 0 first (entering now.args.left now.args.main)
+      × ((k : ℕ) (b : Body) → k < now.f → get_elem? now.args.bodies.now k ≡ some (some b)
+        → Placed now.args.bodies.now now.starts now.text k b);
+  loop-f-2-measure = λ now. now.many - now.f;
+}
+

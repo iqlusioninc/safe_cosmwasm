@@ -7,7 +7,7 @@
 //! `depths` works out how many numbers the frame has at each instruction, and nothing is claimed of that. `lines` then checks
 //! each instruction by itself: the depth of every place that comes after it has to be the one that it leaves.
 
-use crate::slots::{Op, Shape, one};
+use crate::slots::{Op, Shape, Sig, one};
 use wasm::module::Ins;
 
 ghost { from Rattle.wasm.specs.Blocks use open_at, outward };
@@ -37,6 +37,10 @@ pub enum Step {
     /// the function.
     Table { c: usize, from: usize, ways: Vec<Exit>, other: Exit },
     Trap,
+    /// It calls the function with this number. The arguments are in the slots from `first` on, and its result goes there.
+    Call { f: usize, first: usize },
+    /// It calls a function that isn't compiled.
+    Outside,
 }
 
 #[derive(Drop)]
@@ -44,6 +48,22 @@ pub struct Line {
     /// The gas to pay first
     pub cost: u32,
     pub step: Step,
+}
+
+/// A function as lines
+#[derive(Drop)]
+pub struct Body {
+    pub lines: Vec<Line>,
+    /// How many arguments it takes. They are in its first slots.
+    pub params: usize,
+    /// Its other locals come after them, and begin as 0.
+    pub locals: usize,
+    /// Whether it gives a number
+    pub gives: bool,
+    /// It uses fewer slots than this, counting the one with the gas.
+    pub limit: usize,
+    /// The words of its frame on the stack
+    pub words: usize,
 }
 
 const UNREACHABLE: u8 = 0;
@@ -56,6 +76,7 @@ const BR: u8 = 12;
 const BR_IF: u8 = 13;
 const BR_TABLE: u8 = 14;
 const RETURN: u8 = 15;
+const CALL: u8 = 16;
 
 /// 0 where the code can't get, and one more than the depth elsewhere.
 const DEAD: usize = 0;
@@ -72,7 +93,7 @@ struct Open {
 }
 
 /// Nothing is claimed of these numbers.
-pub fn depths(code: &[Ins], count: usize, shape: Shape) -> Vec<usize>
+pub fn depths(code: &[Ins], count: usize, shape: Shape<'_>) -> Vec<usize>
     ensures { length result ≡ length code.now }
 {
     let mut out = Vec::new();
@@ -103,6 +124,11 @@ pub fn depths(code: &[Ins], count: usize, shape: Shape) -> Vec<usize>
             now = DEAD;
         } else if i.op == BR_IF {
             now = now.saturating_sub(1);
+        } else if i.op == CALL {
+            now = match callee(shape.calls, i.a as usize) {
+                Some(g) => if now > g.params { (now - g.params).saturating_add(if g.gives { 1 } else { 0 }) } else { DEAD },
+                None => DEAD,
+            };
         } else if now != DEAD {
             now = match if now > count { one(i, count, now - 1, shape) } else { None } {
                 Some((_, next)) => next.saturating_add(1),
@@ -112,6 +138,15 @@ pub fn depths(code: &[Ins], count: usize, shape: Shape) -> Vec<usize>
         pc += 1;
     }
     out
+}
+
+/// The function with this number, if it can be called.
+fn callee(calls: &[Option<Sig>], f: usize) -> Option<Sig>
+    ensures {
+        elim result [ Option.some g ↦ get_elem? calls.now f ≡ Some (Some g) | Option.none ↦ (g : _) → get_elem? calls.now f ≢ Some (Some g) ]
+    }
+{
+    if f < calls.len() { calls[f] } else { None }
 }
 
 /// Whether the frame has `depth` numbers at `pc`.
@@ -161,33 +196,33 @@ fn exit(code: &[Ins], depths: &[usize], open: &[usize], levels: usize, depth: us
 }
 
 /// Where a table's branch goes whose depth is at this place in `targets`.
-fn way(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], at: usize, depth: usize) -> Option<Exit>
+fn way(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], at: usize, depth: usize, gives: bool) -> Option<Exit>
     ensures {
         (blocks : _) (it : _) → open.now ≡ outward blocks → result ≡ Option.some it
-        → Named code.now depths.now blocks targets.now at depth it
+        → Named code.now depths.now blocks targets.now at depth gives it
     }
 {
     if at >= targets.len() {
         return None;
     }
     match exit(code, depths, open, targets[at] as usize, depth)? {
-        Exit::Home => if depth == 0 { None } else { Some(Exit::Home) },
+        Exit::Home => if depth == 0 && gives { None } else { Some(Exit::Home) },
         Exit::To { to, carry } => Some(Exit::To { to, carry }),
     }
 }
 
 /// Where so many branches of a table go.
-fn table(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], first: usize, many: usize, depth: usize) -> Option<Vec<Exit>>
+fn table(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], first: usize, many: usize, depth: usize, gives: bool) -> Option<Vec<Exit>>
     ensures {
         (blocks : _) (it : _) → open.now ≡ outward blocks → result ≡ Option.some it
-        → (length it ≡ many) × AllNamed code.now depths.now blocks targets.now first depth it
+        → (length it ≡ many) × AllNamed code.now depths.now blocks targets.now first depth gives it
     }
 {
     let mut out = Vec::new();
     let mut k = 0;
     while k < many {
         let at = first.checked_add(k)?;
-        let Some(way) = way(code, depths, open, targets, at, depth) else {
+        let Some(way) = way(code, depths, open, targets, at, depth, gives) else {
             return None
         };
         out.push(way);
@@ -197,7 +232,7 @@ fn table(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], first:
 }
 
 /// The step for the instruction `i` at `pc`, where so many blocks are open.
-fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[usize], pc: usize, i: Ins, shape: Shape) -> Option<Step>
+fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[usize], pc: usize, i: Ins, shape: Shape<'_>) -> Option<Step>
     requires { pc < length code.now }
     ensures {
         (d : _) (it : _) → open.now ≡ outward (open_at code.now pc) → result ≡ Option.some it
@@ -234,10 +269,21 @@ fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[u
         if d == 0 {
             return None;
         }
-        let ways = table(code, depths, open, targets, i.x, a, d - 1)?;
+        let ways = table(code, depths, open, targets, i.x, a, d - 1, shape.gives)?;
         let last = i.x.checked_add(a)?;
-        let other = way(code, depths, open, targets, last, d - 1)?;
+        let other = way(code, depths, open, targets, last, d - 1, shape.gives)?;
         return Some(Step::Table { c: d - 1, from: (d - 1).saturating_sub(1), ways, other });
+    }
+    if i.op == CALL {
+        return match callee(shape.calls, a) {
+            Some(g) => {
+                if g.params > d || !is_deep(depths, pc + 1, d - g.params + if g.gives { 1 } else { 0 }) {
+                    return None;
+                }
+                Some(Step::Call { f: a, first: d - g.params })
+            }
+            None => Some(Step::Outside),
+        };
     }
     if i.op != IF && i.op != END && i.op != BR && i.op != BR_IF && i.op != RETURN {
         if d < count {
@@ -250,9 +296,12 @@ fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[u
     }
     if i.op == BR {
         return match exit(code, depths, open, a, d)? {
-            Exit::Home => if d == 0 { None } else { Some(Step::Return { from: d - 1 }) },
+            Exit::Home => if d == 0 && shape.gives { None } else { Some(Step::Return { from: d.saturating_sub(1) }) },
             Exit::To { to, carry } => Some(Step::Goto { to, carry }),
         };
+    }
+    if i.op == RETURN || i.op == END {
+        return if d == 0 && shape.gives { None } else { Some(Step::Return { from: d.saturating_sub(1) }) };
     }
     if d == 0 {
         return None;
@@ -269,15 +318,15 @@ fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[u
             return None;
         }
         return match exit(code, depths, open, a, d - 1)? {
-            Exit::Home => if d >= 2 { Some(Step::ReturnWhen { c: d - 1, from: d - 2 }) } else { None },
+            Exit::Home => if d < 2 && shape.gives { None } else { Some(Step::ReturnWhen { c: d - 1, from: d.saturating_sub(2) }) },
             Exit::To { to, carry } => Some(Step::When { c: d - 1, to, carry }),
         };
     }
-    Some(Step::Return { from: d - 1 })
+    None
 }
 
 /// The lines of a body, or nothing if it has an instruction that isn't supported.
-pub fn lines(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], shape: Shape) -> Option<Vec<Line>>
+pub fn lines(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], shape: Shape<'_>) -> Option<Vec<Line>>
     ensures { (it : _) → result ≡ Option.some it → Lined shape targets.now (length code.now) code.now depths.now it }
 {
     let mut out = Vec::new();

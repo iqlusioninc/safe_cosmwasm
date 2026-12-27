@@ -3,17 +3,17 @@
 
 -- The machine code of a body's lines, and where each begins.
 
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.machine.types use Size, Width
 from Rattle.parts.specs.Spells use Encodable, bytes_of
 from Rattle.parts.specs.Table use Fit
 from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
 from Rattle.wasmc.specs.Machine use Exits
-from Rattle.wasmc.specs.Pieces use Codes, act, load, rcx, reg
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
-from Rattle.x64.types use AluOp, Cond, Imm, Inst, Op-Type as Does, Rel, Rm
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, ◌++◌, ◌∷◌, ◌≡◌
-from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, keep, load, rcx, reg
+from Rattle.wasmc.types use elf-STACK, elf-STACK_TOP, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.types use AluOp, Cond, Imm, Inst, Mem-Type as Mem, Op-Type as Does, Rel, Rm
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌
 from native.List use get_elem?, length
 from std.Logic use ◌⊎◌
 
@@ -53,8 +53,59 @@ comparing k = act (Does.AluImm AluOp.Cmp rcx (Imm.I32 k))
 abbrev pub testing : ℕ → List Piece
 testing c = [ load (reg 1) (c + 1), low_test ]
 
-abbrev pub giving : Bool → ℕ → List Piece
-giving left from = [ load (reg 0) (cond left 0 (from + 1)) ]
+abbrev pub giving : ℕ → List Piece
+giving from = [ load (reg 0) (from + 1) ]
+
+-- ---- Calls
+
+-- What the compiler checks of a frame's size: its slots in memory, and above the last of them ten words for the slots in registers
+abbrev pub Fair : Body → Type 0
+Fair b = (10 ≤ b.words) × (b.words ≤ 400000) × (b.limit ≤ b.words + 1)
+
+-- Slot t of the function that is called, as a slot of the one that calls it from a frame of so many words. Between the
+-- two there is the return address.
+abbrev pub target : (words t : ℕ) → ℕ
+target words t = cond (ltb t 11) t (words + 1 + t)
+
+-- So many slots in registers go to the end of the frame, and come back.
+abbrev pub saves : (words count : ℕ) → List Op
+saves words zero = []
+saves words (suc k) = Op.Move (words + 10 - k) (suc k) ∷ saves words k
+
+abbrev pub restores : (words count : ℕ) → List Op
+restores words zero = []
+restores words (suc k) = Op.Move (suc k) (words + 10 - k) ∷ restores words k
+
+-- The arguments from number i on, and then the zeros
+abbrev pub passes : (words first i count : ℕ) → List Op
+passes words first i zero = []
+passes words first i (suc n) = Op.Move (target words (i + 1)) (first + 1 + i) ∷ passes words first (i + 1) n
+
+abbrev pub clears : (words i count : ℕ) → List Op
+clears words i zero = []
+clears words i (suc n) = Op.Const (target words (i + 1)) 0 ∷ clears words (i + 1) n
+
+-- The slots below the arguments that are in registers
+abbrev pub live : (first : ℕ) → ℕ
+live first = cond (ltb first 10) first 10
+
+abbrev pub calling : (words first params locals : ℕ) → List Op
+calling words first params locals = saves words (live first) ++ (passes words first 0 params ++ clears words params locals)
+
+-- Whether there are fewer words of the stack left than these two frames and the return address need
+abbrev pub checking : (words inner : ℕ) → List Piece
+checking words inner =
+    [ act (Does.Const (reg 0) (elf-STACK_TOP - elf-STACK + 8 * (words + 1 + inner))),
+      act (Does.Alu AluOp.Cmp Width.W64 (reg 4) (Rm.Reg (reg 0))) ]
+
+abbrev pub lowering : (words : ℕ) → Piece
+lowering words = act (Does.Lea Size.S64 (reg 4) (Mem.Base (reg 4) (neg_ℤ (pos (8 * words)))))
+
+abbrev pub raising : (words : ℕ) → Piece
+raising words = act (Does.Lea Size.S64 (reg 4) (Mem.Base (reg 4) (pos (8 * words))))
+
+abbrev pub taking : Bool → (first : ℕ) → List Piece
+taking gives first = cond gives [ keep (first + 1) ] []
 
 -- ---- Jumps
 
@@ -62,34 +113,47 @@ abbrev pub jump : Option Cond → ℤ → Inst
 jump None by = Inst.Jmp (Rel.Near by)
 jump (Some k) by = Inst.Jcc k (Rel.Near by)
 
--- These bytes, so far into the body, are a jump to the line `to`, on this condition if there is one.
-abbrev pub Aimed : (offsets : List ℕ) (at : ℕ) → Option Cond → (to : ℕ) (bytes : List ℕ) → Type 0
-Aimed offsets at how to bytes =
-    (by : ℤ) × (aim : ℕ) × (bytes ≡ bytes_of (jump how by)) × (Fit (jump how by) × Encodable (jump how by))
+abbrev pub near_call : ℤ → Inst
+near_call by = Inst.Call by
+
+-- These bytes, so far into the text, are such an instruction, and it goes where entry `to` says.
+abbrev pub Aims : (offsets : List ℕ) (at : ℕ) → (make : ℤ → Inst) → (to : ℕ) (bytes : List ℕ) → Type 0
+Aims offsets at make to bytes =
+    (by : ℤ) × (aim : ℕ) × (bytes ≡ bytes_of (make by)) × (Fit (make by) × Encodable (make by))
     × (get_elem? offsets to ≡ Some aim) × (pos (at + length bytes) +ℤ by ≡ pos aim)
+
+-- These bytes, so far into the text, are a jump to the line `to`, on this condition if there is one.
+abbrev pub Aimed : (offsets : List ℕ) (at : ℕ) → Option Cond → (to : ℕ) (bytes : List ℕ) → Type 0
+Aimed offsets at how to bytes = Aims offsets at (jump how) to bytes
 
 pub data Part : Type 0 where
   Straight : List Piece → Part
   Jump : Option Cond → (to : ℕ) → Part
   -- After a comparison that finds the two equal: these pieces, and a jump. Otherwise it goes on after them.
   Skip : List Piece → (to : ℕ) → Part
+  -- A call of this function. It goes on after it when that returns.
+  Call : (f : ℕ) → Part
 
-abbrev pub Written : (offsets : List ℕ) (at : ℕ) (bytes : List ℕ) → List Part → Type 0
-Written offsets at bytes [] = bytes ≡ []
-Written offsets at bytes (Part.Straight ps ∷ rest) =
+abbrev pub Written : (offsets starts : List ℕ) (at : ℕ) (bytes : List ℕ) → List Part → Type 0
+Written offsets starts at bytes [] = bytes ≡ []
+Written offsets starts at bytes (Part.Straight ps ∷ rest) =
     (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Spells first ps
-    × Written offsets (at + length first) after rest
-Written offsets at bytes (Part.Jump how to ∷ rest) =
+    × Written offsets starts (at + length first) after rest
+Written offsets starts at bytes (Part.Jump how to ∷ rest) =
     (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Aimed offsets at how to first
-    × Written offsets (at + length first) after rest
-Written offsets at bytes (Part.Skip ps to ∷ rest) =
+    × Written offsets starts (at + length first) after rest
+Written offsets starts at bytes (Part.Skip ps to ∷ rest) =
     (over : List ℕ) × (inner : List ℕ) × (leap : List ℕ) × (after : List ℕ) × (bytes ≡ over ++ (inner ++ (leap ++ after)))
     × Aimed [ at + length over + length inner + length leap ] at (Some Cond.Ne) 0 over
     × Spells inner ps × Aimed offsets (at + length over + length inner) None to leap
-    × Written offsets (at + length over + length inner + length leap) after rest
+    × Written offsets starts (at + length over + length inner + length leap) after rest
+
+Written offsets starts at bytes (Part.Call f ∷ rest) =
+    (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Aims starts at near_call f first
+    × Written offsets starts (at + length first) after rest
 
 -- ---- What a line is made of. Line `count` is the way out for a trap, the next is the one for spent gas, and the one
--- after that is what follows the body.
+-- after that returns. Then there are those for a stack that is too deep, and for a function that isn't compiled.
 
 abbrev pub Pays : (count cost : ℕ) → List Part → Type 0
 Pays count cost parts =
@@ -97,45 +161,64 @@ Pays count cost parts =
     ⊎ ((cost < 2147483648) × (parts ≡ [ Part.Straight [ pay cost ], Part.Jump (Some Cond.B) (count + 1) ]))
 
 -- One branch of a table
-abbrev pub Way : (limit : ℕ) (left : Bool) (count from : ℕ) → Exit → List Piece → (to : ℕ) → Type 0
-Way limit left count from Exit.Home ps to = (from + 1 < limit) × (ps ≡ giving left from) × (to ≡ count + 2)
-Way limit left count from (Exit.To aim carry) ps to = Codes limit (up (carrying carry)) ps × (aim ≤ count) × (to ≡ aim)
+abbrev pub Way : (limit count from : ℕ) → Exit → List Piece → (to : ℕ) → Type 0
+Way limit count from Exit.Home ps to = (from + 1 < limit) × (ps ≡ giving from) × (to ≡ count + 2)
+Way limit count from (Exit.To aim carry) ps to = Codes limit (up (carrying carry)) ps × (aim ≤ count) × (to ≡ aim)
 
 -- The branches from number k on, and the default
-abbrev pub Tabled : (limit : ℕ) (left : Bool) (count from : ℕ) (other : Exit) (k : ℕ) → List Exit → List Part → Type 0
-Tabled limit left count from other k [] parts =
-    (ps : List Piece) × (to : ℕ) × Way limit left count from other ps to × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
-Tabled limit left count from other k (way ∷ rest) parts =
-    (ps : List Piece) × (to : ℕ) × (more : List Part) × (k < 4294967296) × Way limit left count from way ps to
-    × (parts ≡ Part.Straight [ comparing k ] ∷ Part.Skip ps to ∷ more) × Tabled limit left count from other (k + 1) rest more
+abbrev pub Tabled : (limit count from : ℕ) (other : Exit) (k : ℕ) → List Exit → List Part → Type 0
+Tabled limit count from other k [] parts =
+    (ps : List Piece) × (to : ℕ) × Way limit count from other ps to × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
+Tabled limit count from other k (way ∷ rest) parts =
+    (ps : List Piece) × (to : ℕ) × (more : List Part) × (k < 4294967296) × Way limit count from way ps to
+    × (parts ≡ Part.Straight [ comparing k ] ∷ Part.Skip ps to ∷ more) × Tabled limit count from other (k + 1) rest more
 
-abbrev pub Steps : (limit : ℕ) (left : Bool) (count pc : ℕ) → Step → List Part → Type 0
-Steps limit left count pc Step.Dead parts = parts ≡ [ Part.Jump None count ]
-Steps limit left count pc Step.Trap parts = parts ≡ [ Part.Jump None count ]
-Steps limit left count pc (Step.Plain op) parts =
+-- A call: it checks the stack, saves the slots in registers, passes the arguments, and afterwards takes the result.
+abbrev pub Passes : (words limit count f first : ℕ) → Body → List Part → Type 0
+Passes words limit count f first g parts =
+    (first + g.params < limit) × (g.gives ≡ true → first + 1 < limit) × (g.params + g.locals < g.limit)
+    × (before : List Piece) × CodesAll (words + 12 + g.words) (calling words first g.params g.locals) before
+    × (after : List Piece) × CodesAll (words + 11) (restores words (live first)) after
+    × (parts ≡ [ Part.Straight (checking words g.words), Part.Jump (Some Cond.B) (count + 3),
+                 Part.Straight (before ++ [ lowering words ]), Part.Call f,
+                 Part.Straight (raising words ∷ (taking g.gives first ++ after)) ])
+
+abbrev pub Steps : (bodies : List (Option Body)) (words limit count pc : ℕ) → Step → List Part → Type 0
+Steps bodies words limit count pc Step.Dead parts = parts ≡ [ Part.Jump None count ]
+Steps bodies words limit count pc Step.Trap parts = parts ≡ [ Part.Jump None count ]
+Steps bodies words limit count pc (Step.Plain op) parts =
     (ps : List Piece) × Codes limit (up op) ps × (parts ≡ [ Part.Straight ps ])
-Steps limit left count pc (Step.Goto to carry) parts =
+Steps bodies words limit count pc (Step.Goto to carry) parts =
     (ps : List Piece) × Codes limit (up (carrying carry)) ps × (to ≤ count)
     × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
-Steps limit left count pc (Step.Unless c to) parts =
+Steps bodies words limit count pc (Step.Unless c to) parts =
     (c + 1 < limit) × (to ≤ count) × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) to ])
-Steps limit left count pc (Step.When c to carry) parts =
+Steps bodies words limit count pc (Step.When c to carry) parts =
     (ps : List Piece) × Codes limit (up (carrying carry)) ps × (c + 1 < limit) × (to ≤ count)
     × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1), Part.Straight ps, Part.Jump None to ])
-Steps limit left count pc (Step.Table c from ways other) parts =
+Steps bodies words limit count pc (Step.Table c from ways other) parts =
     (more : List Part) × (c + 1 < limit) × (parts ≡ Part.Straight [ load (reg 1) (c + 1) ] ∷ more)
-    × Tabled limit left count from other 0 ways more
-Steps limit left count pc (Step.Return from) parts =
-    (from + 1 < limit) × (parts ≡ [ Part.Straight (giving left from), Part.Jump None (count + 2) ])
-Steps limit left count pc (Step.ReturnWhen c from) parts =
+    × Tabled limit count from other 0 ways more
+Steps bodies words limit count pc (Step.Return from) parts =
+    (from + 1 < limit) × (parts ≡ [ Part.Straight (giving from), Part.Jump None (count + 2) ])
+Steps bodies words limit count pc (Step.Call f first) parts =
+    (g : Body) × (get_elem? bodies f ≡ Some (Some g)) × Passes words limit count f first g parts
+Steps bodies words limit count pc Step.Outside parts = parts ≡ [ Part.Jump None (count + 4) ]
+Steps bodies words limit count pc (Step.ReturnWhen c from) parts =
     (c + 1 < limit) × (from + 1 < limit)
     × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1),
-                 Part.Straight (giving left from), Part.Jump None (count + 2) ])
+                 Part.Straight (giving from), Part.Jump None (count + 2) ])
 
 -- ---- A body
 
 abbrev pub SpentStatus : ℕ
 SpentStatus = 3
+
+abbrev pub DeepStatus : ℕ
+DeepStatus = 4
+
+abbrev pub OutsideStatus : ℕ
+OutsideStatus = 5
 
 -- In `code`, these bytes are line k, where `offsets` says. What follows them begins at a place of this kind.
 abbrev pub Within : (offsets code : List ℕ) (k : ℕ) (bytes : List ℕ) (Stop : ℕ → Type 0) → Type 0
@@ -148,18 +231,45 @@ Within offsets code k bytes Stop =
 abbrev pub Next : (offsets : List ℕ) (k at : ℕ) → Type 0
 Next offsets k at = get_elem? offsets (k + 1) ≡ Some at
 
-abbrev pub LineIn : (limit : ℕ) (left : Bool) (count : ℕ) (offsets code : List ℕ) (k : ℕ) → Line → (Stop : ℕ → Type 0) → Type 0
-LineIn limit left count offsets code k l Stop =
+abbrev pub LineIn : (bodies : List (Option Body)) (words limit count : ℕ) (offsets starts code : List ℕ) (k : ℕ) → Line → (Stop : ℕ → Type 0) → Type 0
+LineIn bodies words limit count offsets starts code k l Stop =
     (at : ℕ) × (get_elem? offsets k ≡ Some at)
     × (paying : List ℕ) × (doing : List ℕ) × Within offsets code k (paying ++ doing) Stop
     × (first : List Part) × (then : List Part)
-    × Written offsets at paying first × Pays count l.cost first
-    × Written offsets (at + length paying) doing then × Steps limit left count k l.step then
+    × Written offsets starts at paying first × Pays count l.cost first
+    × Written offsets starts (at + length paying) doing then × Steps bodies words limit count k l.step then
 
-abbrev pub Emitted : (limit : ℕ) (left : Bool) → List Line → (offsets code : List ℕ) → Type 0
-Emitted limit left lines offsets code =
-    ((k : ℕ) (l : Line) → get_elem? lines k ≡ Some l → LineIn limit left (length lines) offsets code k l (Next offsets k))
-    × ((trap : List ℕ) × Within offsets code (length lines) trap (Next offsets (length lines)) × Exits trap TrapStatus)
-    × ((spent : List ℕ) × Within offsets code (length lines + 1) spent (Next offsets (length lines + 1)) × Exits spent SpentStatus)
-    × (get_elem? offsets (length lines + 2) ≡ Some (length code))
-    × (get_elem? offsets 0 ≡ Some 0)
+-- A way out of the program from line k
+abbrev pub Way_out : (offsets code : List ℕ) (k status : ℕ) → Type 0
+Way_out offsets code k status = (out : List ℕ) × Within offsets code k out (λ _. ⊤) × Exits out status
+
+-- The body's code is somewhere in `code`.
+abbrev pub Emitted : (bodies : List (Option Body)) (words limit : ℕ) → List Line → (offsets starts code : List ℕ) → Type 0
+Emitted bodies words limit lines offsets starts code =
+    ((k : ℕ) (l : Line) → get_elem? lines k ≡ Some l
+      → LineIn bodies words limit (length lines) offsets starts code k l (Next offsets k))
+    × Way_out offsets code (length lines) TrapStatus
+    × Way_out offsets code (length lines + 1) SpentStatus
+    × (Within offsets code (length lines + 2) (bytes_of Inst.Ret) (λ _. ⊤) × (Fit Inst.Ret × Encodable Inst.Ret))
+    × Way_out offsets code (length lines + 3) DeepStatus
+    × Way_out offsets code (length lines + 4) OutsideStatus
+
+-- ---- A program
+
+-- The start-up code has left the stack pointer a word too low. After main's return, the number to print goes to `rax`.
+abbrev pub entering : (left : Bool) (main : ℕ) → List Part
+entering left main =
+    [ Part.Straight [ raising 1 ], Part.Call main,
+      Part.Straight (cond left [ load (reg 0) 0 ] []), Part.Jump None 0 ]
+
+-- Function f begins where `starts` says.
+abbrev pub Placed : (bodies : List (Option Body)) (starts code : List ℕ) (f : ℕ) → Body → Type 0
+Placed bodies starts code f b =
+    Fair b × (offsets : List ℕ) × Emitted bodies b.words b.limit b.lines offsets starts code
+    × (get_elem? offsets 0 ≡ get_elem? starts f)
+
+abbrev pub Program : (bodies : List (Option Body)) (main : ℕ) (left : Bool) (text : List ℕ) → Type 0
+Program bodies main left text =
+    (starts : List ℕ)
+    × ((f : ℕ) (b : Body) → get_elem? bodies f ≡ Some (Some b) → Placed bodies starts text f b)
+    × (head : List ℕ) × (tail : List ℕ) × (text ≡ head ++ tail) × Written [ length text ] starts 0 head (entering left main)

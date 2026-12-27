@@ -12,7 +12,7 @@ from Rattle.wasmc.crate.proofs.Ends use next_open
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasmc.specs.Flow use Label, label
 from Rattle.wasmc.specs.Lines use AllNamed, Carries, Deep, Exits, Fits, Home, Lined, Live, Named, Out, named
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
 from RattleLemmas.Proofs.Tests use by_order
 from native.List use get_elem?, length, length-append
 from native.Bool use eqb
@@ -27,6 +27,9 @@ same e = cc
 
 never : {A P : Type 0} {a : A} → none ≡ some a → P
 never e = absurd cc
+
+not_both : true ≡ false → ⊥
+not_both e = cc
 
 pub flow-exit-returns-then-levels-len : needs.flow-exit-returns-then-levels-len-goal
 flow-exit-returns-then-levels-len it blocks e «open» is =
@@ -70,7 +73,7 @@ flow-exit-returns it blocks e «open» is =
 branches : (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
     → d < 1000000
     → i.op ≡ 12
-    → (Home code p i.a × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
+    → (Home code p i.a × (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1)))
       ⊎ ((to : ℕ) × (carry : Carry) × (it ≡ Step.Goto to carry) × Out code depths (open_at code p) i.a d to carry)
     → Live shape targets code depths p i d it
 branches shape targets code depths p i d it low op way = record {
@@ -85,6 +88,7 @@ branches shape targets code depths p i d it low op way = record {
   br_if = λ is. absurd (omega (op, is));
   table = λ is. absurd (omega (op, is));
   returns = λ is. absurd (omega (op, is));
+  call = λ is. absurd (omega (op, is));
 }
   where
     not_named : true ≡ false → ⊥
@@ -94,7 +98,7 @@ branches_if : (shape : Shape) (targets : List ℕ) (code : List module-Ins) (dep
     → d < 1000000
     → i.op ≡ 13
     → Deep depths (p + 1) (d - 1)
-        × ((Home code p i.a × (2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
+        × ((Home code p i.a × (1 ≤ d) × (shape.gives ≡ true → 2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
           ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
              × Out code depths (open_at code p) i.a (d - 1) to carry))
     → Live shape targets code depths p i d it
@@ -110,6 +114,7 @@ branches_if shape targets code depths p i d it low op way = record {
   br_if = λ _. way;
   table = λ is. absurd (omega (op, is));
   returns = λ is. absurd (omega (op, is));
+  call = λ is. absurd (omega (op, is));
 }
   where
     not_named : true ≡ false → ⊥
@@ -128,12 +133,15 @@ flow-step-returns-then-op-eq12 it d s «open» is deep =
     let exits = it.exit.ensures.value blocks _ «open» it.in_ok-exit.is in
     branches it.args.shape it.args.targets.now Code D it.args.pc it.args.i d s omega it.if-op-eq12.is
       (elim it.match-exit.branch [
-        | inl way ↦ elim way.if-d-eq0-in-Home.branch [
+        | inl way ↦ elim way.after-if-d-eq0.branch [
             | inl empty ↦ never (sym (way.value-is ∙ empty.value-is) ∙ is)
             | inr some_there ↦
                 let home : length blocks ≤ it.a.result = rw way.in-Home.is at exits in
-                inl (rw levels at home, omega (some_there.if-d-eq0-in-Home.is, depth),
-                  rw depth at (sym (same (sym (way.value-is ∙ some_there.value-is) ∙ is))))
+                inl (rw levels at home, (λ gives. elim some_there.not-then-d-eq0.branch [
+                    | inl big ↦ omega (big.if-d-eq0-in-Home.is, depth)
+                    | inr void ↦ absurd (not_both (sym gives ∙ void.if-gives-then-d-eq0.is))
+                  ]),
+                  sym (same (sym (way.value-is ∙ some_there.value-is) ∙ is)) ∙ ap Step.Return (omega (some_there.saturating_sub-else-d-eq0.ensures.value, depth)))
           ]
         | inr way ↦
             let out : Out Code D blocks it.a.result it.d.result way.in-To.to way.in-To.carry =
@@ -153,12 +161,17 @@ flow-step-returns-then-op-eq13 it d s «open» is deep =
       rw depth at (it.is_deep-then-op-eq13.ensures.value it.if-not-is_deep-then-op-eq13.is) in
     branches_if it.args.shape it.args.targets.now Code D it.args.pc it.args.i d s omega it.if-op-eq13.is
         (next, elim it.match-exit-then-op-eq13.branch [
-          | inl way ↦ elim way.if-d-ge2.branch [
-              | inl big ↦
+          | inl way ↦ elim way.after-if-d-lt2.branch [
+              | inr big ↦
                   let home : length blocks ≤ it.a.result = rw way.in-Home-exit.is at exits in
-                  inl (rw levels at home, omega (big.if-d-ge2.is, depth),
-                    rw depth at (sym (same (sym (way.value-is ∙ big.value-is) ∙ is))))
-              | inr small ↦ never (sym (way.value-is ∙ small.value-is) ∙ is)
+                  inl (rw levels at home, omega (it.if-d-eq0-2.is, depth), (λ gives. elim big.not-then-d-lt2.branch [
+                      | inl more ↦ omega (more.if-d-lt2.is, depth)
+                      | inr void ↦ absurd (not_both (sym gives ∙ void.if-gives-then-d-lt2.is))
+                    ]),
+                    sym (same (sym (way.value-is ∙ big.value-is) ∙ is))
+                      ∙ ap (λ c. Step.ReturnWhen (c - 1) big.saturating_sub-else-d-lt2.result) depth
+                      ∙ ap (Step.ReturnWhen (d - 1)) (omega (big.saturating_sub-else-d-lt2.ensures.value, depth)))
+              | inl small ↦ never (sym (way.value-is ∙ small.value-is) ∙ is)
             ]
           | inr way ↦
               let out : Out Code D blocks it.a.result (it.d.result - 1) way.in-To-exit.to way.in-To-exit.carry =
@@ -188,13 +201,13 @@ flow-table-loop-k-preserved it =
 
     last : (blocks : List ℕ) → it.args.open.now ≡ outward blocks → (j : ℕ) (way : Exit)
         → get_elem? (it.loop-k.out ++ [ it.in-Some.field-0 ]) j ≡ some way → j ≡ length it.loop-k.out
-        → Named it.args.code.now it.args.depths.now blocks it.args.targets.now (it.args.first + j) it.args.depth way
+        → Named it.args.code.now it.args.depths.now blocks it.args.targets.now (it.args.first + j) it.args.depth it.args.gives way
     last blocks «open» j way found last_one =
         let long : length it.loop-k.out ≡ it.loop-k.k = it.loop-k.invariant.1 in
         let way_is : it.in-Some.field-0 ≡ way = same (sym (get_last it.loop-k.out it.in-Some.field-0) ∙ rw last_one at found) in
         let at : it.in_ok-at.field-0 ≡ it.args.first + j =
           (let sum : it.in_ok-at.field-0 ≡ it.args.first + it.loop-k.k = grind_qf in omega (sum, last_one, long)) in
-        subst (λ n. Named it.args.code.now it.args.depths.now blocks it.args.targets.now n it.args.depth way) at
+        subst (λ n. Named it.args.code.now it.args.depths.now blocks it.args.targets.now n it.args.depth it.args.gives way) at
           (it.way-way.ensures.value blocks way «open» (it.in-Some.is ∙ ap some way_is))
 
 -- ---- One more line
@@ -276,3 +289,27 @@ flow-lines-loop-pc-preserved it =
 
         stays : opener op ≡ false → op ≢ 11 → after op pc blocks ≡ blocks
         stays is differs = grind_qf only (is, differs)
+
+-- ---- Which functions can be called
+
+past : {A : Type 0} (list : List A) (p : ℕ) → length list ≤ p → get_elem? list p ≡ none
+past [] p far = refl
+past (x ∷ list) zero far = absurd omega
+past (x ∷ list) (suc p) far = past list p omega
+
+pub flow-callee-returns : needs.flow-callee-returns-goal
+flow-callee-returns it = elim it.if-f-len.branch [
+  | inl way ↦ rw way.value-is (held way.element-calls.value way.element-calls.is)
+  | inr way ↦ rw way.value-is (λ g is. never (sym (past it.args.calls.now it.args.f (omega (way.if-f-len.is, it.len.ensures.value))) ∙ is))
+]
+  where
+    held : (found : Option Sig) → get_elem? it.args.calls.now it.args.f ≡ some found
+        → elim found [
+            | some g ↦ get_elem? it.args.calls.now it.args.f ≡ some (some g)
+            | none ↦ (g : Sig) → get_elem? it.args.calls.now it.args.f ≢ some (some g)
+          ]
+    held (some g) is = is
+    held none is = λ g other. absurd (differ (sym is ∙ other))
+      where
+        differ : {g : Sig} → some none ≡ some (some g) → ⊥
+        differ e = cc

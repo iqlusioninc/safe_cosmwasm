@@ -1,26 +1,32 @@
 # wasmc: a small proved compiler
 
-`wasmc` compiles one WebAssembly function, with its arguments and an amount of gas, to a Linux program for x86-64 that
-prints its result. So far it takes integer code with blocks, loops, branches, a memory
+`wasmc` compiles a WebAssembly module, with one of its functions to run, the arguments and an amount of gas, to a Linux program for
+x86-64 that prints the result. So far it takes integer code with blocks, loops, branches, calls, a memory
 and globals. It is a step to running contracts as
 machine code instead of interpreting them, held to the same rules as the interpreter.
 
     (echo "NAME GAS 0 1 2"; cat module.wasm) | wasmc > program && chmod +x program && ./program
 
 The arguments, here 1 and 2, and the result are the numbers' bits. The result is printed as a signed 64-bit number. With a
-1 in place of the 0, the program prints the gas that is left instead. A trap prints nothing and exits with 2, and so does a
-program that runs out of gas, which exits with 3.
+1 in place of the 0, the program prints the gas that is left instead, which it can also do for a function without a result.
+
+| it exits with | when |
+|---|---|
+| 0 | it printed the number |
+| 2 | the code trapped |
+| 3 | the gas ran out |
+| 4 | the calls that were open needed more than 4,194,304 words of stack |
+| 5 | the code called an imported function, or one that `wasmc` couldn't compile |
 
 ## What is proved
 
-If `wasmc` compiles a function, then whatever the function's code, the arguments, the memory and globals it begins with, and the gas are, the code comes to
-an end as `specs/Flow.antt` defines it, and the program that `wasmc` writes
+If `wasmc` compiles a module, then whatever its functions, the arguments, the memory and globals it begins with, and the gas are, the code comes to
+one of the ends in this table, as `specs/Flow.antt` and `specs/Module.antt` define them, and the program that `wasmc` writes prints and
+exits as the table says. It prints the number that the function gives, or if asked the gas that is left then.
 
-- prints the number that the code leaves, or if asked the gas that is left then, and exits with 0, or
-- prints nothing and exits with 2, if the code traps, or
-- prints nothing and exits with 3, if the gas runs out before that.
-
-This is `compile`'s contract in `wasmc/src/body.rt`. It is about the bytes of the program: how Linux loads them,
+This is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that there are sizes for the
+functions' frames, and which functions are compiled, for which all this holds. It doesn't say which sizes, or that a given function is
+compiled: that shows when a program exits with 4 or 5. It is about the bytes of the program: how Linux loads them,
 how the processor decodes them, and what each instruction does, by Rattle's model of x86-64. The program could also be
 stopped from outside or fail to write its output, and then it exits with another status or by a signal.
 
@@ -30,23 +36,25 @@ These are the interpreter's rules:
   `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
 - `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
+- `specs/Module.antt` says how a call begins and returns. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
+  interpreter has its own limit of open calls, which is another one.
 - `specs/World.antt` says what loads, stores, `memory.size`, `memory.grow` and globals do. `proofs/Remembers.antt` proves that it is
   what the interpreter's theorems say, from its `specs/Access.antt`. WebAssembly lets any `memory.grow` fail. The compiled code grows
   the memory whenever it stays within its most pages.
 - The prices are those that the decoder gives, which are proved to follow the runtime's `specs/Gas.antt`. The price of each
-  instruction is paid before it runs. In code with these prices every loop costs gas, so all code ends.
+  instruction is paid before it runs. In code with these prices every loop costs gas, and every call takes some of the stack, so all code
+ends.
 
-These are proved for the outermost function, whose locals are at the bottom of the stack, and for one instruction at a
-time. There is no theorem that joins them to one about a whole run of the interpreter.
+These are proved for one instruction at a time, and those of plain instructions for a frame at the bottom of the interpreter's stack. There is no theorem that joins them to one about a whole run of the interpreter.
 
 The interpreter also limits its own work with a second counter, its fuel, which `memory.grow` and accesses to many pages use up.
 Compiled code has no fuel: only gas ends it.
 
-**Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments, the number of locals and the
+**Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** branches that carry more than one number, for which it refuses the function, and floats, calls, `memory.copy`
-and `memory.fill`. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
+**Not done:** `call_indirect`, imported functions, functions with more results than one, branches that carry more than one number, floats, `memory.copy`
+and `memory.fill`. A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
 `specs/Flow.antt` says.
 
@@ -55,9 +63,14 @@ are fewer than 8,191 globals. The runtime doesn't check types, and neither does 
 `slots.rt` gives every local and every place on the operand stack a fixed slot. `flow.rt` makes one line for each
 instruction: its price, what it does to the slots, and which line comes next. A block's height is the same whenever the code
 gets there, so labels need no code. `pieces.rt` makes instructions for one operation at a time: load the slots into
-scratch registers, compute, store. The first 11 slots are registers, and the others are words below the stack pointer. The
+scratch registers, compute, store. The first 11 slots are registers, and the others are words of the function's frame. The
 first slot of all has the gas. `emit.rt` puts the lines one after another with the jumps, `assemble.rt` encodes them with Rattle's own encoder, and
 `link.rt` adds the code that prints and makes the ELF file. There is no other optimization.
+
+`functions.rt` compiles every function that it can. Leaving one out changes those that call it, so it starts again until none is left out.
+
+Before a call the code compares the stack pointer with what the two frames need. It saves the caller's registers that are in use, puts the arguments into the
+callee's first slots and zeros into its other locals, and calls it. The result comes back in a register. The gas stays in its register all the while.
 
 The memory lies above the stack, with room for 512 pages, then its size and the globals. `r15` has where it begins. Before a load or
 store the code compares the end of the access with the size. The program first writes the module's data and globals there,
@@ -91,7 +104,8 @@ its slot, and in the mixing most slots are in memory.
     ./try NEW WORK dev                       # without proofs
     ./try NEW WORK logic && ./try NEW WORK library && ./try NEW WORK prove
 
-- `../tools/compiled.py` compares random compiled programs with the interpreter: the result, the gas left, and where they
+- `../tools/compiled.py` compares random compiled programs, some of which have several functions, with the interpreter: the result, the gas left, and where they
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
-- `../tools/official.py` runs its tests for the memory, as far as they call functions that `wasmc` takes.
-- `../tools/compiler_bugs.py` puts 108 bugs into the compiler one at a time. The proof has to refuse each.
+- `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes.
+- `../tools/compiler_bugs.py` puts 140 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+  removed something that a proof names.

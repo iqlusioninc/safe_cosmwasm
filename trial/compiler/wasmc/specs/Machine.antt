@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.wasmc.specs.Process use Passes, Trace, exited, writes_succeed
-from Rattle.wasmc.types use elf-BASE, elf-SPACE, elf-STACK_TOP, elf-TOP
+from Rattle.wasmc.types use elf-BASE, elf-SPACE, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, elf-TOP
 from RattleLemmas.Memory use Permission, load_bytes
 from WasmThread.Setup use IsInherited, Setup, linux
 pub from WasmThread.Setup use Process
@@ -35,18 +35,18 @@ Code = List ℕ
 abbrev pub Registers : Type 0
 Registers = Table Gpr U64
 
--- The file, a stack with a word for each of its bytes, and above it the room for memory.
+-- The file, the stack, and above it the room for memory.
 unfoldable pub layout : (file_size address : ℕ) → Permission
 layout size address =
     cond (leb elf-BASE address && ltb address (elf-BASE + size)) Permission.executable (
-      cond (leb (elf-STACK_TOP - 8 * size) address && ltb address elf-TOP) Permission.writable
+      cond (leb (elf-STACK_TOP - elf-STACK) address && ltb address elf-TOP) Permission.writable
         Permission.unmapped)
 
 -- What is fixed during a run.
 pub record Setting : Type 0 where
   pub setup : Setup
   pub file : Code
-  pub fits : elf-BASE + 9 * length file < elf-STACK_TOP
+  pub fits : elf-BASE + length file + elf-STACK < elf-STACK_TOP
   pub laid_out : setup.permissions ≡ layout (length file)
   pub may_write : Passes (Linux.task setup.kernel 0).seccomp Sysno.write
   pub may_exit : Passes (Linux.task setup.kernel 0).seccomp Sysno.exit_group
@@ -116,7 +116,7 @@ pub record IsAt (x : Setting) (process : Process) (code : Code) (registers : Reg
   pub gpr : user.gpr ≡ registers
   pub has_file : HasFile memory x.file
   pub has_stack : HasStack memory stack
-  pub stack_fits : length stack ≤ length x.file
+  pub stack_fits : length stack ≤ elf-STACK_WORDS + 1
   pub traced : process.trace ≡ trace
 
 -- A total Hoare triple, for code in the file that needs `depth` words of stack.
@@ -127,7 +127,7 @@ Triple Pre code depth Post =
     (x : Setting) (rest : Code) (before : State) (start : Process)
     → IsAt x start (code ++ rest) before.registers before.stack before.trace
     → Pre before
-    → length before.stack + depth ≤ length x.file
+    → length before.stack + depth ≤ elf-STACK_WORDS + 1
     → Reaches x.setup.config writes_succeed start λ end.
       (after : State) × IsAt x end rest after.registers after.stack after.trace × Post before after
 
@@ -148,8 +148,7 @@ pub record Begins (x : Setting) (process : Process) (code : Code) (registers : R
   pub at : IsAt x process code registers [] []
   pub blank : Blank at.memory
 
--- From the program's start, the code leaves the value in `rax` and the stack empty, and makes no system call. It needs at
--- most a word of stack for each of its bytes.
+-- From the program's start, the code leaves the value in `rax` and the stack empty, and makes no system call.
 abbrev pub Computes : Code → U64 → Type 0
 Computes code value =
     (x : Setting) (rest : Code) (registers : Registers) (start : Process)

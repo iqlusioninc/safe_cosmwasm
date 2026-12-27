@@ -4,7 +4,7 @@
 //! Machine code for operations on slots. Each loads what it needs into `rax`, `rcx` and `rdx`, works there, and puts
 //! the result in its slot.
 
-use crate::elf::{ROOM, SPACE, STACK_TOP};
+use crate::elf::{ROOM, SPACE, STACK, STACK_TOP};
 use crate::slots::Op;
 use machine::{Reg, Scale, Size, Width};
 use x64::{AluOp, Coding, Cond, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp};
@@ -133,11 +133,11 @@ pub fn load(reg: Reg, slot: usize) -> Piece
     act(Does::Mov { s: Size::S64, dst: reg, src: place(slot) })
 }
 
-/// Puts the stack pointer where the stack ends, and the base of the memory there too.
+/// Puts the stack pointer a word below where the stack ends, and the base of the memory where it ends.
 pub fn start() -> Vec<Piece>
     ensures { result ≡ model.start }
 {
-    vec![act(Does::Const { dst: RSP, value: STACK_TOP }), act(Does::Const { dst: BASE, value: STACK_TOP })]
+    vec![act(Does::Const { dst: RSP, value: STACK_TOP - 8 }), act(Does::Const { dst: BASE, value: STACK_TOP })]
 }
 
 /// Takes the gas from slot 0. The flags have a borrow if there is less.
@@ -148,6 +148,40 @@ pub fn pay(cost: u32) -> Piece
     act(Does::AluImm { op: AluOp::Sub, dst: place(0), imm: Imm::I64 { value: cost as i32 } })
 }
 
+/// The flags have a borrow if fewer words of the stack are left than frames of these sizes and a return address need.
+pub fn check_room(words: usize, inner: usize) -> Vec<Piece>
+    requires { (words ≤ 400000) × (inner ≤ 400000) }
+    ensures { result ≡ emitted.checking words inner }
+{
+    vec![
+        act(Does::Const { dst: RAX, value: STACK_TOP - STACK + 8 * (words as u64 + 1 + inner as u64) }),
+        act(Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RSP, src: Rm::Reg { reg: RAX } }),
+    ]
+}
+
+/// Moves the stack pointer below a frame of so many words.
+pub fn lower(words: usize) -> Piece
+    requires { words ≤ 400000 }
+    ensures { result ≡ emitted.lowering words }
+{
+    act(Does::Lea { s: Size::S64, dst: RSP, src: Mem::Base { base: RSP, disp: -(8 * (words as i32)) } })
+}
+
+/// Moves it back.
+pub fn raise(words: usize) -> Piece
+    requires { words ≤ 400000 }
+    ensures { result ≡ emitted.raising words }
+{
+    act(Does::Lea { s: Size::S64, dst: RSP, src: Mem::Base { base: RSP, disp: 8 * (words as i32) } })
+}
+
+/// Copies the gas that is left to `rax`.
+pub fn show_gas() -> Piece
+    ensures { result ≡ model.load (model.reg 0) 0 }
+{
+    load(RAX, 0)
+}
+
 /// Tests the low half of `rcx`.
 pub fn low_test() -> Piece
     ensures { result ≡ emitted.low_test }
@@ -156,7 +190,7 @@ pub fn low_test() -> Piece
 }
 
 /// Puts `rax` in a slot.
-fn keep(slot: usize) -> Piece
+pub fn keep(slot: usize) -> Piece
     requires { slot < 1000000 }
     ensures { result ≡ model.keep slot }
 {

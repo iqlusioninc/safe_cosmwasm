@@ -5,6 +5,7 @@
 -- a call gives back, may have anything, so what follows has to hold for all of it.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.specs.Messages use Log
 from Rattle.wasmc.specs.Lines use Now, Then, follow
 from Rattle.wasmc.specs.Flow use End
 from Rattle.wasmc.specs.Slots use Slots, far
@@ -37,25 +38,26 @@ pub record Returns (g : Body) (first r : ℕ) (bytes : ℕ → ℕ) (e after : S
   pub given : g.gives ≡ true → after first ≡ r
   pub beyond : far after ≡ bytes
 
+-- `log` has what was said to the host and by it until here, and `Goal` gets what was said until the end.
 -- From here, n steps and those of the functions that are called come to an end, and to one for which `Goal` holds.
-abbrev pub Ran : (bodies : List (Option Body)) (n : ℕ) → Body → (room : ℕ) → Now → (Goal : Out → Type 0) → Type 0
-Ran bodies zero b room m Goal = ⊥
-Ran bodies (suc n) b room m Goal = elim (follow b.lines m) [
-  | Then.Goes after ↦ Ran bodies n b room after Goal
-  | Then.Ends e ↦ Goal (out m.e e)
-  | Then.Leaves ↦ Goal Out.Outside
+abbrev pub Ran : (bodies : List (Option Body)) (n : ℕ) → Body → (room : ℕ) → Now → (log : Log) (Goal : Log → Out → Type 0) → Type 0
+Ran bodies zero b room m log Goal = ⊥
+Ran bodies (suc n) b room m log Goal = elim (follow b.lines m) [
+  | Then.Goes after ↦ Ran bodies n b room after log Goal
+  | Then.Ends e ↦ Goal log (out m.e e)
+  | Then.Leaves ↦ Goal log Out.Outside
   | Then.Calls f first gas ↦ elim (get_elem? bodies f) [
       | None ↦ ⊥
       | Some None ↦ ⊥
-      | Some (Some g) ↦ cond (ltb room (b.words + 1 + g.words)) (Goal Out.Deep) (
+      | Some (Some g) ↦ cond (ltb room (b.words + 1 + g.words)) (Goal log Out.Deep) (
           (inner : Slots) → Enters g first m.e inner
-          → Ran bodies n g (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) (λ mid. elim mid [
+          → Ran bodies n g (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) log (λ log mid. elim mid [
               | Out.Gives r bytes gas ↦
-                  (after : Slots) → Returns g first r bytes m.e after → Ran bodies n b room (record { pc = m.pc + 1; e = after; gas = gas }) Goal
-              | Out.Trapped ↦ Goal Out.Trapped
-              | Out.Spent ↦ Goal Out.Spent
-              | Out.Deep ↦ Goal Out.Deep
-              | Out.Outside ↦ Goal Out.Outside
+                  (after : Slots) → Returns g first r bytes m.e after → Ran bodies n b room (record { pc = m.pc + 1; e = after; gas = gas }) log Goal
+              | Out.Trapped ↦ Goal log Out.Trapped
+              | Out.Spent ↦ Goal log Out.Spent
+              | Out.Deep ↦ Goal log Out.Deep
+              | Out.Outside ↦ Goal log Out.Outside
             ]))
     ]
 ]

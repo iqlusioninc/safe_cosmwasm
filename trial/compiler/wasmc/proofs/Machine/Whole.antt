@@ -24,6 +24,7 @@ from Rattle.wasmc.specs.Machine use
     Begins, Code, Computes, Fails, IsAt, Process, Registers, Setting, State, U64, layout, rax, slot, unsigned
 from Rattle.wasmc.specs.Pieces use CodesAll, load, reg, start as start_pieces
 from Rattle.wasmc.specs.Process use ExitStatus, Trace, exited, writes_succeed
+from Rattle.wasmc.specs.Messages use Log
 from Rattle.wasmc.specs.Ran use Enters, Out, Ran, Returns, out
 from Rattle.wasmc.specs.Slots use FAR, Slots, far, with_far
 from Rattle.wasmc.specs.Starts use after_all
@@ -77,11 +78,11 @@ zeros memory n at none_set = load_bytes_of_digits memory n at 0 (some_power n) �
 
 -- From zeros above the stack, the operations fill the slots with the gas and then whatever the function `b` needs to come to an
 -- outcome that `Want` holds for.
-abbrev pub Starts : (bodies : List (Option Body)) (b : Body) → List Op_on → (gas : ℕ) → (Want : Out → Type 0) → Type 0
+abbrev pub Starts : (bodies : List (Option Body)) (b : Body) → List Op_on → (gas : ℕ) → (Want : Log → Out → Type 0) → Type 0
 Starts bodies b ops gas Want =
     (start : Slots) → ((a : ℕ) → a < elf-SPACE → far start a ≡ 0)
     → (f : Slots) × (e : Slots) × (after_all ops start ≡ some f) × Over f gas e
-      × (n : ℕ) × Ran bodies n b elf-STACK_WORDS (record { pc = 0; e = e; gas = gas }) Want
+      × (n : ℕ) × Ran bodies n b elf-STACK_WORDS (record { pc = 0; e = e; gas = gas }) [] Want
 
 -- `rax` gets the gas.
 shows_gas : (left : Bool) (c : Core)
@@ -90,11 +91,15 @@ unfolding exec meaning perform
 shows_gas true c = (_, record { baseline = refl; legacy = refl; ran = λ next. refl }, refl)
 shows_gas false c = refl
 
+-- No code speaks to the host yet, so there are no system calls until the end.
+abbrev Quiet : Log → Trace → Type 0
+Quiet log trace = trace ≡ []
+
 mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_elem? bodies main ≡ some (some b)) (some_slots : 1 ≤ b.limit)
     (left : Bool) (gas : ℕ) (ops : List Op_on) (ps : List Piece) (codes : CodesAll b.limit ops ps)
     (first setup : Code) (begins_with : Spells first start_pieces) (spells : Spells setup ps)
     (text : List ℕ) (program : Program bodies main left text)
-    (Want : Out → Type 0) (starts : Starts bodies b ops gas Want) where
+    (Want : Log → Out → Type 0) (starts : Starts bodies b ops gas Want) where
   same_word : (v : U64) (r : ℕ) → unsigned v ≡ r → v ≡ slot r
   same_word v r is =
       let small : r < 2 ^ 64 = subst (λ n. n < 2 ^ 64) is (BitVec.toNat_lt v) in
@@ -132,7 +137,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
   -- From the start, a process gets to whatever the outcome calls for.
   runs : (x : Setting) (rest : Code) (g : Registers) (process : Process) (Goal : Process → Type 0)
       → Begins x process (all_of_it ++ rest) g
-      → ((o : Out) → Want o → Owes x Goal rest o)
+      → ((log : Log) (o : Out) → Want log o → Owes x Goal rest o)
       → Reaches x.setup.config writes_succeed process Goal
   unfolding Runs topped lifted Owes
   runs x rest g process Goal begins owes =
@@ -171,9 +176,9 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
       let raised = set_gpr d 4 (d.gpr 4 + 8 * 1) in
       let raised_top : raised.gpr 4 ≡ elf-STACK_TOP - 8 * 0 = update_same d.gpr 4 _ ∙ rw holds_d.low omega in
       let raised_sound = moved_sound F.file d (d.gpr 4 + 8 * 1) (rw holds_d.low omega) (sound_of holds_d) in
-      let calls_main = λ (back : ℕ) (low : back ≤ length W) (on : (d₃ : Core)
-            → Walks x W ends Goal trace starts_at [ Part.Straight (cond left [ load (reg 0) 0 ] []), Part.Jump none 0 ]
-                (λ d. Runs x Goal trace (drop (0 + length head) W) d) (At_line x W ends Goal trace starts_at [ length text ]) d₃
+      let calls_main = λ (back : ℕ) (low : back ≤ length W) (on : (trace : Trace) (d₃ : Core)
+            → Walks x W ends Goal starts_at trace [ Part.Straight (cond left [ load (reg 0) 0 ] []), Part.Jump none 0 ]
+                (λ trace d. Runs x Goal trace (drop (0 + length head) W) d) (At_line x W ends Goal starts_at [ length text ]) d₃
             → Runs x Goal trace (drop back W) d₃).
           let v = unsigned (address x (drop back W)) in
           let small : v < 2 ^ 64 = omega (address_is_low x (drop back W) (ends_at x W ends back)) in
@@ -181,24 +186,24 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
           let F' = under F.file 0 c₂ in
           let has : Has b.limit F' few fit x.fits gas e c₂ =
             record { slots = f; holds = again b.limit F f d v refl few small x.fits holds_d; over = over } in
-          let settled_by : (o : Out) → Want o → Settles bodies starts_at text rest placed x ends Goal trace F' back o = λ o. elim o as (λ o. Want o → Settles bodies starts_at text rest placed x ends Goal trace F' back o) [
+          let settled_by : (log : Log) (o : Out) → Want log o → Settles bodies starts_at text rest placed x ends Goal Quiet trace F' back o = λ log o. elim o as (λ o. Want log o → Settles bodies starts_at text rest placed x ends Goal Quiet trace F' back o) [
             | Out.Gives r bytes gas' ↦ λ want d₃ from.
                 let d₄ = cond left (set_gpr d₃ 0 (d₃.gpr 3)) d₃ in
                 let (top, value) = shown left d₃ r gas' from.gas_is from.value (from.top ∙ omega) in
-                on d₃ (inl (d₄, shows_gas left d₃, (length text, refl, omega (length-append text rest),
-                  subst (λ code. Runs x Goal trace code d₄) (sym (drop_past text rest)) (owes (Out.Gives r bytes gas') want d₄ top value))))
-            | Out.Trapped ↦ owes Out.Trapped
-            | Out.Spent ↦ owes Out.Spent
-            | Out.Deep ↦ owes Out.Deep
-            | Out.Outside ↦ owes Out.Outside
+                on trace d₃ (inl (d₄, shows_gas left d₃, (length text, refl, omega (length-append text rest),
+                  subst (λ code. Runs x Goal trace code d₄) (sym (drop_past text rest)) (owes log (Out.Gives r bytes gas') want d₄ top value))))
+            | Out.Trapped ↦ owes log Out.Trapped
+            | Out.Spent ↦ owes log Out.Spent
+            | Out.Deep ↦ owes log Out.Deep
+            | Out.Outside ↦ owes log Out.Outside
           ] in
-          let (aim, aim_is, aim_low, go) = any bodies starts_at text rest placed x ends Goal trace n b offsets fair some_slots emitted
+          let (aim, aim_is, aim_low, go) = any bodies starts_at text rest placed x ends Goal Quiet n trace b offsets fair some_slots emitted
             F' few fit x.fits back (the_word F.file 0 raised v raised_sound raised_top omega small x.fits) omega
-            elf-STACK_WORDS omega Want settled_by (record { pc = 0; e = e; gas = gas }) c₂ ran omega has in
-          let there : At_line x W ends Goal trace starts_at starts_at main c₂ = (aim, sym at_start ∙ aim_is, aim_low, go) in
+            elf-STACK_WORDS omega [] refl Want (λ log trace quiet o want. subst (λ t. Settles bodies starts_at text rest placed x ends Goal Quiet t F' back o) (sym quiet) (settled_by log o want)) (record { pc = 0; e = e; gas = gas }) c₂ ran omega has in
+          let there : At_line x W ends Goal starts_at starts_at trace main c₂ = (aim, sym at_start ∙ aim_is, aim_low, go) in
           there in
       let W_is : W ≡ [] ++ (head ++ (tail ++ rest)) = ap (λ l. l ++ rest) text_is ∙ append_assoc head tail rest in
-      let go : Runs x Goal trace W d = walk x W ends Goal trace starts_at [ length text ] (entering left main) 0 head d head_is
+      let go : Runs x Goal trace W d = walk x W ends Goal starts_at [ length text ] trace (entering left main) 0 head d head_is
         (cut_of W [] head (tail ++ rest) W_is)
         (inl (raised, raises 1 d (rw holds_d.low omega), (may_push F.file 0 raised 0 raised_sound raised_top omega omega x.fits, calls_main))) in
       let filling : Runs x Goal trace (setup ++ W) c =
@@ -216,12 +221,12 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
       shown false d r gas gas_is r_is top = (top, r_is)
 
   -- If all outcomes that `Want` holds for show the same, the program does.
-  pub behaves : (it : Says) → ((o : Out) → Want o → says left o ≡ it) → Behaves all_of_it it
+  pub behaves : (it : Says) → ((log : Log) (o : Out) → Want log o → says left o ≡ it) → Behaves all_of_it it
   unfolding Runs Owes
   behaves (Says.Stops status) all_say = λ x rest g process begins room.
       let post : Trace → ExitStatus → Type 0 = λ after ended. (after ≡ []) × (ended ≡ exited status) in
       total _ _ process (Ends x post) post
-        (runs x rest g process (Ends x post) begins λ o want. owed x rest o (all_say o want))
+        (runs x rest g process (Ends x post) begins λ log o want. owed x rest o (all_say log o want))
         λ _ it. it
     where
       stops_so : {s : ℕ} → Says.Stops s ≡ Says.Stops status → s ≡ status
@@ -247,7 +252,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
         | Out.Deep ↦ λ is. absurd cc
         | Out.Outside ↦ λ is. absurd cc
       ] in
-      runs x rest registers process Goal begins λ o want. owed o (all_say o want)
+      runs x rest registers process Goal begins λ log o want. owed o (all_say log o want)
     where
       number : {a b : ℕ} → Says.Prints a ≡ Says.Prints b → a ≡ b
       number e = cc

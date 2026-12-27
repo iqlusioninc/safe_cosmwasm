@@ -1,0 +1,87 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! One turn of a host whose contract runs in the same process. The contract's code asks with six words. `turn` gives them to `talk::next`, does
+//! what that wants with the contract's memory right there, and gives the six words that the code gets back.
+
+use crate::talk;
+use crate::talk::Session;
+use crate::wire;
+use crate::wire::WORDS;
+
+ghost { from Rattle.host.specs.Turn use Carried, Turn };
+
+/// Whether n bytes from p on are in a memory of `size` bytes
+#[total]
+fn fits(p: u64, n: u64, size: usize) -> bool
+    ensures { (result ≡ true → p + n ≤ size) × (result ≡ false → size < p + n) }
+{
+    n <= size as u64 && p <= size as u64 - n
+}
+
+/// What became of the messages of a step
+enum Done {
+    /// The code goes on with these words.
+    Answer { words: [u64; 6] },
+    /// The host wants these bytes of the memory.
+    Wants { bytes: Vec<u8> },
+    /// Something isn't in the memory, or it isn't a message.
+    Refused,
+}
+
+/// Does what the messages say, up to the first that isn't a `put`.
+#[total]
+fn carry(out: &[u8], memory: &mut [u8]) -> Done
+    ensures { Carried out.now memory.old memory.new result }
+{
+    let mut at = 0;
+    while out.len() - at >= WORDS {
+        let words = wire::read_words(&out[at..at + WORDS]);
+        let [kind, p, n, x, y, z] = words;
+        if kind != 1 && kind != 2 {
+            return Done::Answer { words };
+        }
+        if x != 0 || y != 0 || z != 0 {
+            return Done::Refused;
+        }
+        at += WORDS;
+        if kind == 1 {
+            if !fits(p, n, memory.len()) {
+                return Done::Refused;
+            }
+            return Done::Wants { bytes: memory[p as usize..p as usize + n as usize].to_vec() };
+        }
+        if n > (out.len() - at) as u64 || !fits(p, n, memory.len()) {
+            return Done::Refused;
+        }
+        let n = n as usize;
+        memory[p as usize..p as usize + n].copy_from_slice(&out[at..at + n]);
+        at += n;
+    }
+    Done::Refused
+}
+
+/// The code said `message`. This is what it gets back.
+#[total]
+pub fn turn(s: &mut Session<'_>, message: Vec<u8>, memory: &mut [u8]) -> [u64; 6]
+    ensures { Turn s.old message memory.old s.new memory.new result }
+{
+    let mut message = message;
+    loop {
+        let step = talk::next(s, message);
+        match carry(&step.out, memory) {
+            Done::Answer { words } => return words,
+            Done::Refused => {
+                talk::gone(s);
+                return [5, 0, 0, 0, 0, 0];
+            }
+            Done::Wants { bytes } => {
+                if step.wants == 0 {
+                    talk::gone(s);
+                    return [5, 0, 0, 0, 0, 0];
+                }
+                message = bytes;
+            }
+        }
+    }
+}

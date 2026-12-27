@@ -9,13 +9,13 @@ from Rattle.wasmc.crate.proofs.Lists use length-as_bytes
 from Rattle.wasmc.specs.Place use Code, Fits, HasFile, Place, Setting, TABLE, layout
 from Rattle.wasmc.specs.Process use as_bytes
 from Rattle.wasmc.types use elf-SPACE, elf-STACK
-from RattleLemmas.Memory use Permission, can_write
+from RattleLemmas.Memory use Permission, can_fetch, can_write
 from RattleX86Decoding.Decoding use Decodes
 from WasmThread.Instructions use IsCode
 from WasmThread.Setup use Setup
 use X86.Base.Bits
 from X86.Base.Bits use Byte
-from X86.Init use Fin, List, [], false, refl, some, ◌++◌, ◌∷◌, ◌≡◌
+from X86.Init use Fin, List, [], false, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌
 use X86.Std.BitVec
 from X86.Std.List use get?
 from native.List use get_elem?, length, length-append
@@ -30,13 +30,13 @@ found_inside [] _ _ found = absurd cc
 found_inside (_ ∷ _) zero _ _ = omega
 found_inside (_ ∷ rest) (suc index) byte found = omega only (found_inside rest index byte found)
 
-get_after : (before code : Code) (index : ℕ) → get_elem? (before ++ code) (length before + index) ≡ get_elem? code index
+pub get_after : (before code : Code) (index : ℕ) → get_elem? (before ++ code) (length before + index) ≡ get_elem? code index
 get_after [] code index = ap (get_elem? code) omega
 get_after (first ∷ before) code index =
     let same : suc (length before) + index ≡ suc (length before + index) = omega in
     rw same (get_after before code index)
 
-get-as_bytes : (code rest : Code) (index : ℕ) (byte : Byte)
+pub get-as_bytes : (code rest : Code) (index : ℕ) (byte : Byte)
     → get? (as_bytes code) index ≡ some byte
     → (number : ℕ) × (get_elem? (code ++ rest) index ≡ some number) × (Bits.toNat byte ≡ number % 256)
 get-as_bytes [] _ _ _ found = absurd cc
@@ -90,19 +90,19 @@ mod _ (p : Place) (fits : Fits p) where
   unfolding layout
   only_table a first last = grind_qf only (first, last)
 
-mod _ (x : Setting) (setup : Setup) (perm : setup.permissions ≡ layout x.place) where
+mod _ (x : Setting) where
   -- No instruction writes the file.
   pub file_is_fixed : (index byte : ℕ) → get_elem? x.file index ≡ some byte
       → can_write (layout x.place (x.place.code + index)) ≡ false
   file_is_fixed index byte found =
       rw (is_executable x.place x.fits index (omega only (x.sized, found_inside x.file index byte found))) refl
 
-  pub is_code_by : (memory : ℕ → ℕ) {instruction : _} (bytes rest : Code)
+  pub is_code_by : (setup : Setup) (fetches : (a : ℕ) → can_fetch (layout x.place a) ≡ true → can_fetch (setup.permissions a) ≡ true) (memory : ℕ → ℕ) {instruction : _} (bytes rest : Code)
       → HasFile memory x
       → EndsWith x (bytes ++ rest)
       → ((core : Fin (suc setup.config.lastCore)) → Decodes (setup.config.cfg.cpu core) (as_bytes bytes) instruction)
       → IsCode setup memory (address x (bytes ++ rest)) instruction (address x rest)
-  is_code_by _ bytes rest has_file here decodes =
+  is_code_by setup fetches _ bytes rest has_file here decodes =
       let first = address_is x (bytes ++ rest) here in
       let next = later x bytes rest here in
       record {
@@ -117,6 +117,7 @@ mod _ (x : Setting) (setup : Setup) (perm : setup.permissions ≡ layout x.place
               ap (λ file. get_elem? file offset) here.1 ∙ get_after here.0 _ index ∙ in_code in
             let place : address x (bytes ++ rest) + index ≡ x.place.code + offset =
               omega only first in
-            rw (place, perm, is_executable x.place x.fits offset (omega only (x.sized, found_inside x.file offset number in_file)))
-              (refl, value ∙ sym (has_file offset number in_file));
+            rw place
+              (fetches (x.place.code + offset) (rw (is_executable x.place x.fits offset (omega only (x.sized, found_inside x.file offset number in_file))) refl),
+                value ∙ sym (has_file offset number in_file));
       }

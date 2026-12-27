@@ -7,7 +7,8 @@ host, how it ends, and that it can run at any address.
     (echo execute; cat contract.wasm) | wasmc > code
 
 The output is only machine code, without a file format. It isn't a program that Linux could start: a host has to load it and jump into it.
-**This repository doesn't have such a host yet.** The one that the tests below used is a prototype in Rust, with `unsafe` code and a few lines of assembly, and nothing of it is proved.
+The few instructions that a host needs to get into the code and back are here too, as bytes, and proved. **The rest of such a host isn't in this repository yet.** The one that the tests below
+used is a prototype in Rust, with `unsafe` code, and nothing of it is proved.
 
 ## The place
 
@@ -29,6 +30,25 @@ It begins at the first byte of the code, with `r15` = `top`, `rsp` = `top` - 8, 
 
 The host reads and writes the contract's memory itself. So of the messages in HOST.md, `take` and `put` aren't used here, and one of them ends the run with status 6. So does a 33rd answer in one host call.
 
+## The switch
+
+`wasmc/specs/Switch.antt` has 124 bytes of machine code, `SWITCH`, with three places to go to. `go` is a C function, `uint64_t go(void *top)`, and the other two are what the table has to point to: they
+begin 43 and 94 bytes after `go`. A host has no callback: it calls `go`, which runs the code until it asks or ends, and then returns.
+
+- **1** is a question. The host answers it in the place, and calls `go` again to have the code go on.
+- **0** is the end.
+
+After the table there are six words for the switch, which the code can't touch:
+
+| at `top` + 0x2010000 | what | who sets it |
+|---|---|---|
+| + 16 | the host's stack pointer while the code runs | the switch |
+| + 24 | the code's stack pointer. First `top` - 8 | the host for the first call, then the switch |
+| + 32 | the code's gas. First anything | the same |
+| + 40 | where the code goes on. First the code's first byte | the same |
+| + 48 | the address of the question | the switch |
+| + 56 | the status | the switch |
+
 ## What is proved
 
 If `wasmc` gives code for a contract, then at any place that fits and that the host has prepared as above, whatever the host answers and does to the contract's memory, the code
@@ -39,33 +59,49 @@ If `wasmc` gives code for a contract, then at any place that fits and that the h
 - reads and writes nothing outside of its place, and doesn't write its own code or the table,
 - says and ends with what the WebAssembly rules say for the same gas, answers and changes.
 
-This is `hosted`'s contract in `wasmc/src/body.rt`. `wasmc/specs/Inside.antt` and `Place.antt` have its words. It is about the bytes of the code, by Rattle's model of x86-64.
+When it goes to its host, Linux's state and all memory that it can't write are also as they were when the host let it run.
+
+If a host that has prepared the place calls `go`, answers each question and calls again, then each call
+
+- returns, to where it was called from, with 1 for a question or 0 for the end,
+- gives back the host's stack pointer and `rbx`, `rbp` and `r12` to `r15`,
+- leaves all other memory of the process as it was, but for the place and the 48 bytes under the host's stack pointer,
+
+and the calls come to an end that is as the WebAssembly rules say. What the host owes for a call is `Called` in `wasmc/specs/Called.antt`: what has to be mapped, how much stack it has left, and what may
+not lie in what.
+
+This is `hosted`'s contract in `wasmc/src/body.rt`. `wasmc/specs/Called.antt`, `Inside.antt`, `Place.antt` and `Switch.antt` have its words. It is about the bytes of the code and of the switch, by Rattle's model of x86-64.
 
 ## What isn't
 
-- **The host.** The theorem takes for granted that the host prepares the place, comes back as described, and keeps what it has to keep. The switch between the two, the host's own accesses to the contract's memory and its answers
-  are outside of it. A mistake there isn't stopped by a process boundary, as it would be with [`../host`](../host/README.md).
+- **The host.** The theorem takes for granted that the host prepares the place, has the switch's bytes in memory, and keeps what it has to keep between two calls. The host's own accesses to the contract's memory and its answers
+  are outside of it. So is that a compiler's idea of a C function agrees with what is proved of `go`. A mistake there isn't stopped by a process boundary, as it would be with [`../host`](../host/README.md).
 - **The numbers of the layout.** `ROOM`, `SPACE` and `STACK` in `wasmc/src/elf.rt` are used in the theorem's statement too. With others the proof is about another layout. So the host has to use the same ones, and nothing checks that it does.
+- **The thread's float settings.** The theorem takes for granted that `MXCSR` is as Linux starts a process, but for the flags of past exceptions, and that the direction flag is clear. A Rust or C program has this unless something changes it. Code
+  built with `-ffast-math` may do that for the whole thread, and then a contract's floats could give other results than on another machine. So a host has to check it before each run. The prototype doesn't.
 - **Other threads.** The model has one thread. That no other thread touches the place while the code runs is up to the host.
 - **That there is such a place.** No theorem shows that a host can get to the state that the theorem begins with. The tests do it.
 - **What the processor does beside its results.** The model has no caches and no speculation, so nothing is said of what a contract could learn of its host's memory by timing.
 - **Which function runs, and which functions are compiled.** As in `../compiler`, that `job.rt` finds the right functions is only tested, and a function that isn't compiled ends the run with status 5 when it is called.
-- Everything that `../compiler` leaves out: signatures, `abort`, the start function, imports with more than 4 arguments, and the rest of its list. There is also no theorem on this code and a host together.
+- Everything that `../compiler` leaves out: signatures, `abort`, the start function, imports with more than 4 arguments, and the rest of its list. There is also no theorem on this code and a whole host together.
 
 ## What is tested
 
-With the prototype host, the verified `wasmc`'s code gives the same replies, storage and gas as the interpreter:
+With the prototype host, which calls `go`, the verified `wasmc`'s code gives the same replies, storage and gas as the interpreter:
 
 | | calls | again with just their gas, 1 less, and random limits |
 |---|---|---|
 | 27 real contracts | 113 | 1,582 |
-| random programs of storage and iterators | 3,000 | 3,000 |
-| addresses and requests to the chain | 12,023 | 1,200 |
+| random programs of storage and iterators | 3,000 | 6,000 |
+| addresses and requests to the chain | 12,023 | 3,000 |
 | argon2 | 8 | 40 |
 
 The interpreter's results for the first three are those of `cosmwasm-vm` 2.3.7. The 113 calls also gave the same on 1, 2, 4 and 8 threads at once that shared the code, and with 344 other runs inside of their host calls.
 
 `bugs.py` puts 363 errors into the compiler one at a time, and the proof refused each. 28 of them are in what is new here.
+
+`switch_bugs.py` puts 21 more into the switch and the description of its calls, and the proof refused each. 13 of them change the switch's bytes. The proof goes through the switch one instruction at a time, so it would also refuse a
+change that does no harm. Put into the prototype host, each of the 13 made a run of argon2 crash, go on forever or give a wrong end. The bytes are those that GNU as gives for the same instructions.
 
 ## Speed
 
@@ -80,8 +116,11 @@ module already in memory. The times don't include compiling, or loading the code
 
 A small message takes 0.40 times as long as with singlepass in the median, and 0.17 to 0.95 times in all of them. About 7 us of it are for clearing the place.
 
+These times are from a host that the code called as a function. With the switch, which returns to the host for each question, a host call takes about 20 ns more: 100,000 calls of `db_read` took 4.0 ms and not 1.9 to 2.0 ms.
+The 113 messages take as long as before: their median was 29 to 30 us with either.
+
 ## Checking it
 
     ../compiler/scripts/setup.sh TOOLCHAIN RATTLE NEW    # NEW: a toolchain with Rattle's model of x86-64
     ./try NEW WORK logic && ./try NEW WORK library && ./try NEW WORK prove
-    python3 bugs.py NEW WORK
+    python3 bugs.py NEW WORK && python3 switch_bugs.py NEW WORK

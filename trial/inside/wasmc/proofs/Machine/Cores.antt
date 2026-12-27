@@ -11,7 +11,8 @@ from Rattle.parts.specs.Spells use Encodable, bytes_of
 from Rattle.parts.specs.Table use Fit
 from Rattle.wasmc.crate.proofs.Machine.Memory use
     EndsWith, address, address_is_low, file_is_fixed, is_code_by, is_readable, later
-from Rattle.wasmc.specs.Place use Code, HasFile, HasTable, Setting, Stands_at, TABLE, layout
+from Rattle.wasmc.crate.proofs.Machine.Wider use exec-Wider
+from Rattle.wasmc.specs.Place use Code, HasFile, HasTable, Rest, Setting, Stands_at, TABLE, layout, wide
 from Rattle.wasmc.specs.Process use no_calls
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Instr use instr
@@ -25,6 +26,7 @@ from Rattle.x64_theory.specs.Lemmas.Keeps use exec-Kept
 from Rattle.x64_theory.specs.Lemmas.Left use Left, exec-Left, exec_low
 from RattleLemmas.Memory use can_write, load_bytes
 from RattleLemmas.Processor use set_flags
+from RattleLemmas.Processor use at as at_state
 from RattleLemmas.Proofs.Memory use load_bytes_alike
 from WasmThread.Cores use IsCore, Stands
 from WasmThread.Instructions use IsCode
@@ -42,18 +44,18 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, subst, sym, ◌∙◌
 
-is_still : IsStill no_calls
+pub is_still : IsStill no_calls
 is_still = record { never_moves = λ _ _ moves. moves; owes_nothing = λ _. refl }
 
 -- The process is about to run `code`, which ends the file, with this core.
-pub record AtCore (x : Setting) (code : Code) (core : Core) (process : Process) : Type 0 where
+pub record AtCore (x : Setting) (t : Rest) (code : Code) (core : Core) (process : Process) : Type 0 where
   pub ends : EndsWith x code
-  pub at : Stands_at x (address x code) core process
+  pub at : Stands_at x t (address x code) core process
 
 -- From this code and core, any process gets to the goal.
-unfoldable pub Runs : (x : Setting) (Goal : Process → Type 0) → Code → Core → Type 0
+unfoldable pub Runs : (x : Setting) (Goal : Rest → Process → Type 0) → Code → Core → Type 0
 Runs x Goal code core =
-    (start : Process) → AtCore x code core start → Reaches x.config no_calls start Goal
+    (start : Process) (t : Rest) → AtCore x t code core start → Reaches x.config no_calls start (Goal t)
 
 pub record Legit (i : Inst) : Type 0 where
   pub fit : Fit i
@@ -61,7 +63,7 @@ pub record Legit (i : Inst) : Type 0 where
   pub baseline : (beyond i ≡ []) ⊎ (beyond i ≡ [ Needed.sse41 ])
   pub legacy : state i ≡ Encoding.legacy
 
-mod _ (x : Setting) (Goal : Process → Type 0) (i : Inst) (legit : Legit i) (rest : Code) where
+mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Legit i) (rest : Code) where
   has_needs : (setup : Setup) → setup.config ≡ x.config → (cpu : Fin (suc setup.config.lastCore)) → Needs (setup.config.cfg.cpu cpu) i
   has_needs setup same cpu =
       let baseline : Supports setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ] =
@@ -74,10 +76,11 @@ mod _ (x : Setting) (Goal : Process → Type 0) (i : Inst) (legit : Legit i) (re
   -- One instruction, wherever it goes on, also out of the code.
   pub step_to : (core : Core) (after : State)
       → (EndsWith x (bytes_of i ++ rest) → exec i (address x rest) core ≡ some after)
-      → ((end : Process) → EndsWith x (bytes_of i ++ rest) → Stands_at x after.pc after.core end → Reaches x.config no_calls end Goal)
+      → ((end : Process) (t : Rest) → EndsWith x (bytes_of i ++ rest) → Stands_at x t after.pc after.core end → Reaches x.config no_calls end (Goal t))
       → Runs x Goal (bytes_of i ++ rest) core
   unfolding Runs
-  step_to core after means k start (record { ends = here; at = at }) =
+  step_to core after means k start t (record { ends = here; at = at }) =
+      let q = t.setup.permissions in
       let row = (performs i (record { fit = legit.fit; real = legit.real })).out in
       let dulled : Core = set_flags core (dull row.is_lost core.flags) in
       let (plain, stands, same) = at.is.seen in
@@ -87,20 +90,22 @@ mod _ (x : Setting) (Goal : Process → Type 0) (i : Inst) (legit : Legit i) (re
         exec-Left i _ core after (valid i legit.fit legit.real) ran in
       let low : after.pc < 2 ^ 47 =
         exec_low i _ core after (valid i legit.fit legit.real) ran (address_is_low x rest next) in
-      let spelled : IsCode at.setup core.mem (address x (bytes_of i ++ rest)) (instr i) (address x rest) =
-        is_code_by x at.setup at.perm core.mem (bytes_of i) rest at.has_file here
-          λ cpu. (encodes i legit.fit legit.real).0 _ (has_needs at.setup at.config cpu) in
+      let spelled : IsCode t.setup core.mem (address x (bytes_of i ++ rest)) (instr i) (address x rest) =
+        is_code_by x t.setup at.fetches core.mem (bytes_of i) rest at.has_file here
+          λ cpu. (encodes i legit.fit legit.real).0 _ (has_needs t.setup at.config cpu) in
+      let wider : exec i (address x rest) (wide q core) ≡ some (at_state after.pc (wide q after.core)) =
+        exec-Wider q i (address x rest) core after (λ a. let e = ap (λ p. p a) at.same_perm in rw e (at.allows a)) ran in
       let fixed : (a : ℕ) → can_write (layout x.place a) ≡ false → after.core.mem a ≡ core.mem a =
         λ a locked. left.mem a (rw at.same_perm locked) in
       let word : (n : ℕ) → n + 8 ≤ 16 → load_bytes after.core.mem 8 (x.place.top + TABLE + n) ≡ load_bytes core.mem 8 (x.place.top + TABLE + n) =
         λ n inside. load_bytes_alike after.core.mem core.mem 8 (x.place.top + TABLE + n) (x.place.top + TABLE + n) λ offset below.
           let there : x.place.top + TABLE + n + offset ≡ x.place.top + TABLE + (n + offset) = omega in
           fixed _ (rw (there, is_readable x.place x.fits (n + offset) omega) refl) in
-      subst (λ c. Reaches c no_calls start Goal) at.config (
-      then _ _ start (IsCore view at.setup at.trace after.core after.pc) Goal
-        (runs row at.setup {core = dulled} {pc = address x (bytes_of i ++ rest)} {next = address x rest} {after = after}
-          spelled (at.same_perm ∙ sym at.perm) (units_of i legit.real) legit.legacy
-          (dull_twice row.is_lost core.flags) (row.ignores_lost _ core ∙ ran) low no_calls at.trace start is_still
+      subst (λ c. Reaches c no_calls start (Goal t)) at.config (
+      then _ _ start (IsCore view t.setup t.trace (wide q after.core) after.pc) (Goal t)
+        (runs row t.setup {core = wide q dulled} {pc = address x (bytes_of i ++ rest)} {next = address x rest} {after = at_state after.pc (wide q after.core)}
+          spelled refl (units_of i legit.real) legit.legacy
+          (dull_twice row.is_lost core.flags) (row.ignores_lost _ (wide q core) ∙ wider) low no_calls t.trace start is_still
           (record {
             is_alone = at.is.is_alone;
             kernel = at.is.kernel;
@@ -118,15 +123,15 @@ mod _ (x : Setting) (Goal : Process → Type 0) (i : Inst) (legit : Legit i) (re
             }, same);
           }))
         λ end arrived.
-          subst (λ c. Reaches c no_calls end Goal) (sym at.config) (k end here (record {
-            setup = at.setup;
+          subst (λ c. Reaches c no_calls end (Goal t)) (sym at.config) (k end t here (record {
             config = at.config;
-            perm = at.perm;
+            allows = at.allows;
+            fetches = at.fetches;
             same_perm = left.perm ∙ at.same_perm;
             fits = (exec-Kept i _ core after at.fits ran).1;
-            has_file = λ index byte found. fixed _ (file_is_fixed x at.setup at.perm index byte found) ∙ at.has_file index byte found;
+            has_file = λ index byte found. fixed _ (file_is_fixed x index byte found) ∙ at.has_file index byte found;
             has_table = (first word ∙ at.has_table.0, word 8 omega ∙ at.has_table.1);
-            trace = at.trace;
+            outside = λ a locked. fixed a locked ∙ at.outside a locked;
             is = arrived;
           })))
     where
@@ -142,6 +147,6 @@ mod _ (x : Setting) (Goal : Process → Type 0) (i : Inst) (legit : Legit i) (re
       → Runs x Goal (bytes_of i ++ rest) core
   unfolding Runs
   step core after code means goes k =
-      step_to core after means λ end here arrived.
+      step_to core after means λ end t here arrived.
         let (there, lands) = goes here in
-        k end (record { ends = there; at = subst (λ pc. Stands_at x pc after.core end) lands arrived })
+        k end t (record { ends = there; at = subst (λ pc. Stands_at x t pc after.core end) lands arrived })

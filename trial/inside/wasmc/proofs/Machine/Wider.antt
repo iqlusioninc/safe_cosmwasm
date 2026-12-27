@@ -1,0 +1,184 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction that doesn't fault does the same if it may touch more. So what is proved of code with only the permissions that it needs holds in
+-- a process that has more in its memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.wasmc.specs.Place use Allows, wide
+from Rattle.x64.specs.Exec use Dst, Micro, Src, distance, exec, exec_op, goto, meaning, pop, push, synced
+from Rattle.x64.specs.State use Core, State, address, rsp
+from Rattle.x64.specs.Values use holds
+from Rattle.x64.types use Coding, Inst
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use
+    lane_addresses, perform, read, read_all, to_counted, to_gpr, to_mask, to_mem, to_spread, to_vec, to_whole, write, write_all
+use RattleLemmas.Instructions as Row
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use at, load, load_lanes, set_flags, set_gpr, set_high, set_mem, store, store_lanes
+from RattleLemmas.Widths use bytes
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- If the first gives a result, then so does the second, and they are related.
+abbrev Follows : {A : Type 0} → (A → A → Type 0) → Option A → Option A → Type 0
+Follows R none _ = Unit {0}
+Follows R (some a) none = ⊥
+Follows R (some a) (some b) = R a b
+
+bind : {A B : Type 0} {R : A → A → Type 0} {S : B → B → Type 0} (o p : Option A) (f g : A → Option B)
+    → Follows R o p → ((a b : A) → R a b → Follows S (f a) (g b)) → Follows S (o >>= f) (p >>= g)
+bind none p f g _ _ = tt
+bind (some a) none f g never _ = absurd never
+bind (some a) (some b) f g is next = next a b is
+
+tested : {A : Type 0} {R : A → A → Type 0} (t u : Bool) (a b : A) → (t ≡ true → u ≡ true) → R a b → Follows R (only_if t a) (only_if u b)
+tested false u a b _ _ = tt
+tested true true a b _ is = is
+tested true false a b more _ = absurd (let e : false ≡ true = more refl in cc)
+
+abbrev Alike : {A : Type 0} → A → A → Type 0
+Alike a b = b ≡ a
+
+same : {A : Type 0} (o : Option A) → Follows Alike o o
+same none = tt
+same (some a) = refl
+
+more_allowed : (test : Permission → Bool) (p q : ℕ → Permission) → ((a : ℕ) → test (p a) ≡ true → test (q a) ≡ true)
+    → (n a : ℕ) → allowed test p n a ≡ true → allowed test q n a ≡ true
+unfolding allowed
+more_allowed test p q more zero a is = refl
+more_allowed test p q more (suc n) a is = both (test (p a)) (test (q a)) _ _ (more a) (more_allowed test p q more n (suc a)) is
+  where
+    both : (b c d e : Bool) → (b ≡ true → c ≡ true) → (d ≡ true → e ≡ true) → (b && d) ≡ true → (c && e) ≡ true
+    both true c d e first rest is = rw (first refl) (rest is)
+    both false c d e first rest is = absurd (let e : false ≡ true = is in cc)
+
+mod _ (q : ℕ → Permission) where
+  -- The second core is the first with the permissions `q`, and they allow what the first may do.
+  abbrev Wider : Core → Core → Type 0
+  Wider d e = (e ≡ wide q d) × Allows d.perm q
+
+  loads : (d : Core) (n a : ℕ) → Allows d.perm q → Follows Alike (load d n a) (load (wide q d) n a)
+  loads d n a may = tested {R = Alike} _ _ _ _ (more_allowed can_read d.perm q (λ a. (may a).0) n a) refl
+
+  stores : (d : Core) (n a v : ℕ) → Allows d.perm q → Follows Wider (store d n a v) (store (wide q d) n a v)
+  stores d n a v may = tested {R = Wider} _ _ _ _ (more_allowed can_write d.perm q (λ a. (may a).1) n a) (refl, may)
+
+  loads_lanes : (d : Core) (n : ℕ) (places : List (Option ℕ)) → Allows d.perm q
+      → Follows Alike (load_lanes d n places) (load_lanes (wide q d) n places)
+  unfolding load_lanes
+  loads_lanes d n [] may = refl
+  loads_lanes d n (none ∷ rest) may = bind {R = Alike} {S = Alike} _ _ _ _ (loads_lanes d n rest may) λ a b is. ap (λ v. 256 ^ n * v) is
+  loads_lanes d n (some a ∷ rest) may =
+      bind {R = Alike} {S = Alike} _ _ _ _ (loads d n a may) λ v w is. bind {R = Alike} {S = Alike} _ _ _ _ (loads_lanes d n rest may) λ x y more.
+        ap (λ v. v + 256 ^ n * y) is ∙ ap (λ y. v + 256 ^ n * y) more
+
+  stores_lanes : (d : Core) (n : ℕ) (places : List (Option ℕ)) (v : ℕ) → Allows d.perm q
+      → Follows Wider (store_lanes d n places v) (store_lanes (wide q d) n places v)
+  unfolding store_lanes
+  stores_lanes d n [] v may = (refl, may)
+  stores_lanes d n (none ∷ rest) v may = stores_lanes d n rest (v / 256 ^ n) may
+  stores_lanes d n (some a ∷ rest) v may =
+      bind {R = Wider} {S = Wider} _ _ _ _ (stores d n a v may) λ x y (is, may). rw is (stores_lanes x n rest (v / 256 ^ n) may)
+
+  reads : (d : Core) (s : Src) → Allows d.perm q → Follows Alike (read d s) (read (wide q d) s)
+  reads d (Row.gpr r) may = refl
+  reads d (Row.vec r) may = refl
+  reads d (Row.mask r) may = refl
+  reads d (Row.literal v) may = refl
+  reads d (Row.whole r n) may = refl
+  reads d (Row.mem m n) may = loads d n _ may
+  reads d (Row.counted m r) may = loads d _ _ may
+  reads d (Row.spread it) may = loads_lanes d it.size _ may
+  reads d (Row.address_of m) may = refl
+
+  reads_all : (d : Core) (list : List Src) → Allows d.perm q → Follows Alike (read_all d list) (read_all (wide q d) list)
+  reads_all d [] may = refl
+  reads_all d (first ∷ rest) may =
+      bind {R = Alike} {S = Alike} _ _ _ _ (reads d first may) λ v w is. bind {R = Alike} {S = Alike} _ _ _ _ (reads_all d rest may) λ x y more.
+        ap (λ w. w ∷ y) is ∙ ap (λ y. v ∷ y) more
+
+  writes : (before : ℕ → ℕ) (d : Core) (p : Dst) (v : ℕ) → Allows d.perm q → Follows Wider (write before d p v) (write before (wide q d) p v)
+  writes before d (to_gpr r) v may = (refl, may)
+  writes before d (to_vec r) v may = (refl, may)
+  writes before d (to_whole r) v may = (refl, may)
+  writes before d (to_mask r) v may = (refl, may)
+  writes before d (to_mem m n) v may = stores d n _ v may
+  writes before d (to_counted m r) v may = stores d _ _ v may
+  writes before d (to_spread it) v may = stores_lanes d it.size _ v may
+
+  writes_all : (before : ℕ → ℕ) (list : List Dst) (values : List ℕ) (d : Core) → Allows d.perm q
+      → Follows Wider (write_all before list values d) (write_all before list values (wide q d))
+  writes_all before [] values d may = (refl, may)
+  writes_all before (p ∷ list) [] d may = tt
+  writes_all before (p ∷ list) (v ∷ values) d may =
+      bind {R = Wider} {S = Wider} _ _ _ _ (writes before d p v may) λ x y (is, may). rw is (writes_all before list values x may)
+
+  performs : (μ : Micro) (d : Core) → Allows d.perm q → Follows Wider (perform μ d) (perform μ (wide q d))
+  unfolding perform
+  performs μ d may =
+      bind {R = Alike} {S = Wider} _ _ _ _ (reads_all d μ.reads may) λ v w is. rw is (
+        bind {R = Alike} {S = Wider} _ _ _ _ (same (μ.run v d.flags)) λ x y is. rw is (writes_all d.gpr μ.writes x.0 (set_flags d x.1) may))
+
+  abbrev Later : State → State → Type 0
+  Later s t = t ≡ at s.pc (wide q s.core)
+
+  goes : (a : ℕ) (d : Core) → Follows Later (goto a d) (goto a (wide q d))
+  goes a d = tested {R = Later} (ltb a (2 ^ 47)) (ltb a (2 ^ 47)) (at a d) (at a (wide q d)) (λ is. is) refl
+
+  branches : (o : Option Bool) (a next : ℕ) (d : Core)
+      → Follows Later (o >>= λ t. cond t (goto a d) (some (at next d))) (o >>= λ t. cond t (goto a (wide q d)) (some (at next (wide q d))))
+  branches none a next d = tt
+  branches (some true) a next d = goes a d
+  branches (some false) a next d = refl
+
+  pushes : (d : Core) (v : ℕ) → Allows d.perm q → Follows Wider (push d v) (push (wide q d) v)
+  pushes d v may = stores (set_gpr d rsp _) 8 _ v may
+
+  abbrev Both : ℕ × Core → ℕ × Core → Type 0
+  Both a b = b ≡ (a.0, wide q a.1)
+
+  pops : (d : Core) → Allows d.perm q → Follows Both (pop d) (pop (wide q d))
+  pops d may = bind {R = Alike} {S = Both} _ _ _ _ (loads d 8 (d.gpr rsp) may) λ v w is. rw is refl
+
+  then_at : (o p : Option Core) (next : ℕ) (f : Core → Core) → ((d : Core) → f (wide q d) ≡ wide q (f d))
+      → Follows Wider o p → Follows Later (o >>= λ d. some (at next (f d))) (p >>= λ d. some (at next (f d)))
+  then_at o p next f through is = bind {R = Wider} {S = Later} o p _ _ is λ d e (is, _). rw is (ap (at next) (through d))
+
+  follows : (i : Inst) (next : ℕ) (d : Core) → Allows d.perm q → Follows Later (exec i next d) (exec i next (wide q d))
+  unfolding exec
+  follows (Inst.Op Coding.Plain o) next d may = then_at _ _ next (λ e. set_high e d.high) (λ e. refl) (performs (meaning o) d may)
+  follows (Inst.Op _ o) next d may = then_at _ _ next (λ e. e) (λ e. refl) (performs (meaning o) d may)
+  follows (Inst.Jmp r) next d may = goes _ d
+  follows (Inst.Jcc k r) next d may = branches (holds k d.flags) _ next d
+  follows (Inst.JmpTo r) next d may = goes _ d
+  follows (Inst.Call z) next d may = bind {R = Wider} {S = Later} _ _ _ _ (pushes d next may) λ x y (is, _). rw is (goes _ x)
+  follows (Inst.CallTo r) next d may = bind {R = Wider} {S = Later} _ _ _ _ (pushes d next may) λ x y (is, _). rw is (goes _ x)
+  follows Inst.Ret next d may = bind {R = Both} {S = Later} _ _ _ _ (pops d may) λ x y is. rw is (goes x.0 x.1)
+  follows (Inst.LeaRip r z) next d may = refl
+  follows Inst.Ud2 next d may = tt
+  follows Inst.Vzeroupper next d may = refl
+  follows Inst.Pause next d may = refl
+  follows (Inst.Sync o w m r) next d may = aligned (eqb (address d.gpr m % bytes (width w)) 0)
+    where
+      aligned : (t : Bool) → Follows Later (only_if t d >>= λ e. perform (synced o (width w) m r) e >>= λ d. some (at next d))
+          (only_if t (wide q d) >>= λ e. perform (synced o (width w) m r) e >>= λ d. some (at next d))
+      aligned false = tt
+      aligned true = then_at _ _ next (λ e. e) (λ e. refl) (performs (synced o (width w) m r) d may)
+  follows (Inst.Push r) next d may = then_at _ _ next (λ e. e) (λ e. refl) (pushes d (d.gpr r.n) may)
+  follows (Inst.Pop r) next d may = bind {R = Both} {S = Later} _ _ _ _ (pops d may) λ x y is. rw is refl
+
+  pub exec-Wider : (i : Inst) (next : ℕ) (d : Core) (s : State) → Allows d.perm q → exec i next d ≡ some s
+      → exec i next (wide q d) ≡ some (at s.pc (wide q s.core))
+  exec-Wider i next d s may is = found _ _ (follows i next d may) is
+    where
+      found : (o p : Option State) → Follows Later o p → o ≡ some s → p ≡ some (at s.pc (wide q s.core))
+      found none p _ is = absurd cc
+      found (some t) none never is = absurd never
+      found (some t) (some u) later is = let e : t ≡ s = cc in ap some (later ∙ ap (λ (s : State). at s.pc (wide q s.core)) e)

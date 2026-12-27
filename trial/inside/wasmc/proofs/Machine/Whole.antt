@@ -21,7 +21,7 @@ from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, Par
 from Rattle.wasmc.specs.Lines use Now
 from Rattle.wasmc.specs.Messages use Log
 from Rattle.wasmc.specs.Pieces use CodesAll, load, reg
-from Rattle.wasmc.specs.Place use Begins, Code, Setting, Stands_at
+from Rattle.wasmc.specs.Place use Begins, Code, Rest, Setting, Stands_at
 from Rattle.wasmc.specs.Process use no_calls
 from Rattle.wasmc.specs.Ran use Out, Ran
 from Rattle.wasmc.specs.Slots use Slots, far, with_far
@@ -83,7 +83,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
     (text : List ℕ) (program : Program bodies main left text)
     (Want : Log → Out → Type 0) (starts : Starts bodies b ops gas Want) where
   -- What is owed to an outcome, with `rest` after the program
-  Owes : (x : Setting) (Goal : Log → Process → Type 0) (rest : Code) → Log → Out → Type 0
+  Owes : (x : Setting) (Goal : Log → Rest → Process → Type 0) (rest : Code) → Log → Out → Type 0
   Owes x Goal rest log (Out.Gives r bytes g) = (d : Core) → AtTop d → Runs x (Goal log) rest d
   Owes x Goal rest log Out.Trapped = Stopped x (Goal log) TrapStatus
   Owes x Goal rest log Out.Spent = Stopped x (Goal log) SpentStatus
@@ -92,20 +92,20 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
   Owes x Goal rest log Out.Broken = Stopped x (Goal log) BrokenStatus
 
   -- From the start, the process gets to whatever the outcome calls for.
-  runs : (x : Setting) (rest : Code) → x.file ≡ setup ++ (text ++ rest) → (Goal : Log → Process → Type 0) → Asking x Goal
-      → (core : Core) (process : Process) → Begins x core process
+  runs : (x : Setting) (rest : Code) → x.file ≡ setup ++ (text ++ rest) → (Goal : Log → Rest → Process → Type 0) → Asking x Goal
+      → (t : Rest) (core : Core) (process : Process) → Begins x t core process
       → ((log : Log) (o : Out) → Want log o → Owes x Goal rest log o)
-      → Reaches x.config no_calls process (Goal [])
+      → Reaches x.config no_calls process (Goal [] t)
   unfolding Runs Owes
-  runs x rest file_is Goal asks core process begins owes =
+  runs x rest file_is Goal asks t core process begins owes =
       let W : Code = text ++ rest in
       let log : Log = [] in
       let top = x.place.top in
       let F : Frame = record { place = x.place; depth = 1; kept = core.mem } in
       let first : EndsWith x (setup ++ W) = ([], file_is) in
       let begins_at : address x (setup ++ W) ≡ x.place.code = address_is x (setup ++ W) first ∙ omega in
-      let at_core : AtCore x (setup ++ W) core process =
-        record { ends = first; at = subst (λ pc. Stands_at x pc core process) (sym begins_at) begins.at } in
+      let at_core : AtCore x t (setup ++ W) core process =
+        record { ends = first; at = subst (λ pc. Stands_at x t pc core process) (sym begins_at) begins.at } in
       let (starts_at, placed, head, tail, text_is, head_is) = program in
       let (fair, offsets, emitted, at_start) = placed main b found_main in
       let few : b.limit ≤ 1000000 = omega (fair) in
@@ -158,7 +158,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
         (cut_of W [] head (tail ++ rest) W_is)
         (inl (raised, raises 1 d (rw holds_d.low (omega (x.fits))), (may_push F.place 0 raised 0 raised_sound raised_top omega omega x.fits, calls_main))) in
       goes x (Goal log) ps setup W core (some d) spells acts
-        (λ d' core. subst (λ d. Runs x (Goal log) W d) (same core) go) (λ never. absurd cc) process at_core
+        (λ d' core. subst (λ d. Runs x (Goal log) W d) (same core) go) (λ never. absurd cc) process t at_core
     where
       kept_top : (left : Bool) (d : Core) → AtTop d → AtTop (cond left (set_gpr d 0 (d.gpr 3)) d)
       kept_top true d top = rw (update_other d.gpr 0 (d.gpr 3) 15 (λ same. omega)) top
@@ -166,12 +166,12 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
 
   -- With code after it that ends the run with 0
   pub concludes : (last : Code) → Exits last 0 → (x : Setting) → x.file ≡ setup ++ (text ++ last)
-      → (Goal : Log → Process → Type 0) → Asking x Goal
+      → (Goal : Log → Rest → Process → Type 0) → Asking x Goal
       → ((log : Log) (o : Out) → Want log o → Stopped x (Goal log) (status_out o))
-      → (core : Core) (process : Process) → Begins x core process → Reaches x.config no_calls process (Goal [])
+      → (t : Rest) (core : Core) (process : Process) → Begins x t core process → Reaches x.config no_calls process (Goal [] t)
   unfolding Owes
-  concludes last exits x file_is Goal asks leaves core process begins =
-      runs x last file_is Goal asks core process begins λ log o want. owed log o (leaves log o want)
+  concludes last exits x file_is Goal asks leaves t core process begins =
+      runs x last file_is Goal asks t core process begins λ log o want. owed log o (leaves log o want)
     where
       owed : (log : Log) (o : Out) → Stopped x (Goal log) (status_out o) → Owes x Goal last log o
       owed log (Out.Gives r bytes g) fine = λ d top.

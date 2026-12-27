@@ -1,0 +1,156 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a host gets that runs compiled code by calls of the switch's `go`. In words: if the host has made a place, and calls `go` as a C
+-- function is called, then the call returns, with a question or the end. It returns to where the host called it from, with the host's stack
+-- pointer and all registers that a C function has to keep. Of the memory only the place has changed, and the 48 bytes under the host's stack
+-- pointer. Linux's state is as it was. If the host answers each question and calls again, then there is an end, and it is as the WebAssembly rules say.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasm.types use module-Module
+from Rattle.wasmc.specs.Inside use Ruled_end, Runs_inside
+from Rattle.wasmc.specs.Messages use Bytes, Log, exchanged
+from Rattle.wasmc.specs.Module use Parts, funcs_of, hands_of
+from Rattle.wasmc.specs.Place use Allows, HasFile, HasTable, Setting, layout
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Speech use bytes_from
+from Rattle.wasmc.specs.Switch use END, ENTER, GAS_AT, HEAR, HOST_STACK, LEAVE, NEXT_AT, QUESTION_AT, STACK_AT, STATUS_AT, SWITCH
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleLemmas.Memory use can_fetch, can_read, can_write, load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from WasmThread.Cores use IsCore
+from WasmThread.Setup use Process, Setup, Trace
+from WasmThread.Thread use Reaches
+from native.List use get_elem?, get_or, length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- These two parts of memory have no byte in common. Each is given by its first byte and the one after its last.
+abbrev pub Apart : (a b c d : ℕ) → Type 0
+Apart a b c d = (b ≤ c) ⊎ (d ≤ a)
+
+abbrev pub Outside : (at a b : ℕ) → Type 0
+Outside at a b = (at < a) ⊎ (b ≤ at)
+
+-- A call of `go`: Linux's state, what was seen of the process, and the thread's core with its real permissions. All of this is the host's to choose.
+pub record Call : Type 0 where
+  pub setup : Setup
+  pub trace : Trace
+  pub core : Core
+
+-- Where the call returns to
+abbrev pub back_of : Call → ℕ
+back_of c = load_bytes c.core.mem 8 (c.core.gpr 4)
+
+abbrev pub low_of : Setting → ℕ
+low_of x = x.place.top - elf-STACK
+
+-- What the host owes for each call. The switch is at `sw`.
+pub record Called (x : Setting) (sw : ℕ) (c : Call) (process : Process) : Type 0 where
+  pub config : c.setup.config ≡ x.config
+  pub is : IsCore view c.setup c.trace c.core sw process
+  pub formed : IsWellFormed c.core
+  pub base : c.core.gpr 7 ≡ x.place.top
+  -- The place is mapped, and the contract's code and the table are there.
+  pub allows : Allows (layout x.place) c.setup.permissions
+  pub fetches : (a : ℕ) → can_fetch (layout x.place a) ≡ true → can_fetch (c.setup.permissions a) ≡ true
+  pub has_file : HasFile c.core.mem x
+  pub has_table : HasTable c.core.mem x
+  -- So are the switch, and its six words after the table.
+  pub hears : x.hears ≡ sw + length ENTER
+  pub leaves : x.leaves ≡ sw + length ENTER + length HEAR
+  pub low : sw + length SWITCH < 2 ^ 47
+  pub switch : (k byte : ℕ) → get_elem? SWITCH k ≡ some byte
+      → (can_fetch (c.setup.permissions (sw + k)) ≡ true) × (c.core.mem (sw + k) ≡ byte)
+  pub own : (a : ℕ) → x.place.top + HOST_STACK ≤ a → a < x.place.top + END → can_write (c.setup.permissions a) ≡ true
+  -- The host has 48 bytes of stack left under the way back.
+  pub stack : (112 ≤ c.core.gpr 4) × (c.core.gpr 4 + 8 ≤ 2 ^ 47)
+  pub room : (a : ℕ) → c.core.gpr 4 - 48 ≤ a → a < c.core.gpr 4 → can_write (c.setup.permissions a) ≡ true
+  pub way : (a : ℕ) → c.core.gpr 4 ≤ a → a < c.core.gpr 4 + 8 → can_read (c.setup.permissions a) ≡ true
+  pub back_low : back_of c < 2 ^ 47
+  -- And none of these lie in each other.
+  pub stack_place : Apart (c.core.gpr 4 - 48) (c.core.gpr 4 + 8) (low_of x) (x.place.top + END)
+  pub stack_code : Apart (c.core.gpr 4 - 48) (c.core.gpr 4 + 8) x.place.code (x.place.code + x.place.size)
+  pub switch_place : Apart sw (sw + length SWITCH) (low_of x) (x.place.top + END)
+  pub switch_code : Apart sw (sw + length SWITCH) x.place.code (x.place.code + x.place.size)
+  pub own_code : Apart (x.place.top + HOST_STACK) (x.place.top + END) x.place.code (x.place.code + x.place.size)
+
+-- What the host has when the call returns `how`
+pub record Returned (x : Setting) (c : Call) (how : ℕ) (r : Core) (process : Process) : Type 0 where
+  pub is : IsCore view c.setup c.trace r (back_of c) process
+  pub formed : IsWellFormed r
+  pub says : r.gpr 0 ≡ how
+  pub stack : r.gpr 4 ≡ c.core.gpr 4 + 8
+  pub rbx : r.gpr 3 ≡ c.core.gpr 3
+  pub rbp : r.gpr 5 ≡ c.core.gpr 5
+  pub r12 : r.gpr 12 ≡ c.core.gpr 12
+  pub r13 : r.gpr 13 ≡ c.core.gpr 13
+  pub r14 : r.gpr 14 ≡ c.core.gpr 14
+  pub r15 : r.gpr 15 ≡ c.core.gpr 15
+  pub others : (a : ℕ) → Outside a (low_of x) (x.place.top + elf-SPACE) → Outside a (x.place.top + HOST_STACK) (x.place.top + END)
+      → Outside a (c.core.gpr 4 - 48) (c.core.gpr 4) → r.mem a ≡ c.core.mem a
+
+-- ---- The first call
+
+-- The stack is empty, the code begins at its first byte, and the memory and all that follows it up to the table is zero.
+pub record Prepared (x : Setting) (h : Core) : Type 0 where
+  pub stack : load_bytes h.mem 8 (x.place.top + STACK_AT) ≡ x.place.top - 8
+  pub next : load_bytes h.mem 8 (x.place.top + NEXT_AT) ≡ x.place.code
+  pub blank : (a : ℕ) → a < elf-SPACE → h.mem (x.place.top + a) ≡ 0
+
+-- ---- A question
+
+-- Where the question is, and how many bytes the contract's memory has now
+abbrev pub question : Setting → Core → ℕ
+question x r = load_bytes r.mem 8 (x.place.top + QUESTION_AT)
+
+abbrev pub bytes_now : Setting → Core → ℕ
+bytes_now x r = load_bytes r.mem 8 (x.place.top + elf-ROOM)
+
+pub record Asked (x : Setting) (r : Core) : Type 0 where
+  pub above : low_of x ≤ question x r
+  pub below : question x r + 48 ≤ x.place.top
+  pub sized : bytes_now x r ≤ elf-ROOM
+
+-- What the host has made of the memory that `r` has when it calls again: the answer is where the question was, and the contract's memory may have
+-- new bytes, but as many as before. The rest of the place is as it was, and so are the switch's words. Nothing is asked of any other memory.
+pub record Answered (x : Setting) (r : Core) (bytes text : List ℕ) (h : Core) : Type 0 where
+  pub text_size : length text ≡ 48
+  pub text_bytes : Bytes text
+  pub text_there : (k : ℕ) → k < 48 → h.mem (question x r + k) ≡ get_or text k 0
+  pub bytes_size : length bytes ≡ bytes_now x r
+  pub bytes_bytes : Bytes bytes
+  pub bytes_there : (k : ℕ) → k < length bytes → h.mem (x.place.top + k) ≡ get_or bytes k 0
+  pub others : (a : ℕ) → low_of x ≤ a → a < x.place.top + elf-SPACE
+      → Outside a (question x r) (question x r + 48) → Outside a x.place.top (x.place.top + length bytes) → h.mem a ≡ r.mem a
+  pub own : (a : ℕ) → x.place.top + STACK_AT ≤ a → a < x.place.top + QUESTION_AT → h.mem a ≡ r.mem a
+
+-- ---- All calls
+
+-- `Good log c process` is any claim about processes back at the host after the call `c`. It has to be true of each end that the rules allow, and of
+-- each question if it is true after every answer and call. Then the host gets to such a process.
+abbrev pub Runs_called : Parts → World → (gas : ℕ) → (file : List ℕ) → Type 1
+Runs_called all w gas file =
+    (x : Setting) → x.file ≡ file → (sw : ℕ)
+    → (Good : Log → Call → Process → Type 0)
+    → ((log : Log) (c : Call) (r : Core) (process : Process) → Returned x c 0 r process
+        → Ruled_end all w gas log (load_bytes r.mem 8 (x.place.top + STATUS_AT)) → Good log c process)
+    → ((log : Log) (c : Call) (r : Core) (process : Process) → Returned x c 1 r process → Asked x r
+        → ((bytes text : List ℕ) (d : Call) (next : Process) → Answered x r bytes text d.core → Called x sw d next
+            → Reaches x.config no_calls next (Good (log ++ exchanged (bytes_from r.mem (question x r) 48) bytes text) d))
+        → Good log c process)
+    → (c : Call) (process : Process) → Called x sw c process → Prepared x c.core
+    → Reaches x.config no_calls process (Good [] c)
+
+-- What the compiler promises of a program: both that its code does this in its place, and that a host gets this from calls of the switch.
+abbrev pub Serves_inside : module-Module → (table offers : List ℕ) (w : World) (gas : ℕ) (file : List ℕ) → Type 1
+Serves_inside m table offers w gas file =
+    (sizes hand_sizes : List (Option ℕ))
+    × (let all : Parts = record { funcs = funcs_of m 0 sizes; hands = hands_of m table 0 hand_sizes; offers = offers } in
+      Runs_inside all w gas file × Runs_called all w gas file)

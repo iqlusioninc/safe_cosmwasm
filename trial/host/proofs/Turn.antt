@@ -1,0 +1,224 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `turn.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Turn {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.host.crate.needs {𝓁} as needs
+from RattleGenerated.Prelude use List, Some, [], drop, inl, inr, length, min, refl, take, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use drop-append_of_le, get_elem?, length-drop, length-take, take-append-drop, take-take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.host.specs.Messages use Tells, told, words
+from Rattle.host.specs.Talk use Next, all_told
+from Rattle.host.specs.Turn use Broken, Carried, Puts, Turn, Undoable
+from Rattle.wasm.specs.Access use slice, with_mem
+from Rattle.wasm.specs.Region use Bytes
+from Rattle.host.types use talk-Session as Session, talk-Step as Step, turn-Done as Done
+
+told_snoc : (a : List Tells) (x : Tells) → all_told (a ++ [ x ]) ≡ all_told a ++ told x
+told_snoc [] x = append-nil (told x)
+told_snoc (y ∷ a) x = ap (λ l. told y ++ l) (told_snoc a x) ∙ sym (append_assoc (told y) (all_told a) (told x))
+
+-- One more part
+puts_snoc : {m m' : Bytes} {puts : List Tells} (p : ℕ) (bytes : Bytes) → p + length bytes ≤ length m' → Puts m puts m'
+    → Puts m (puts ++ [ Tells.Put p bytes ]) (with_mem m' p bytes)
+puts_snoc p bytes fits (Puts.none m) = Puts.one m _ p bytes [] fits (Puts.none _)
+puts_snoc p bytes fits (Puts.one m m' q more rest there puts) = Puts.one m _ q more (rest ++ [ Tells.Put p bytes ]) there (puts_snoc p bytes fits puts)
+
+-- ---- The bytes of a message
+
+abbrev pub between : Bytes → (a b : ℕ) → Bytes
+between l a b = drop a (take b l)
+
+part : (l : Bytes) (a b : ℕ) → a ≤ b → b ≤ length l → drop a l ≡ between l a b ++ drop b l
+part l a b order fits =
+    let long : a ≤ length (take b l) = grind_qf (length-take b l, order, fits) in
+    ap (drop a) (sym (take-append-drop b l)) ∙ drop-append_of_le a (take b l) (drop b l) long
+
+long_as : (l : Bytes) (a n : ℕ) → a + n ≤ length l → length (between l a (a + n)) ≡ n
+long_as l a n fits = grind_qf (length-drop a (take (a + n) l), length-take (a + n) l, fits)
+
+six : (ws : List ℕ) {k p n x y z : ℕ} → length ws ≡ 6 → get_elem? ws 0 ≡ Some k → get_elem? ws 1 ≡ Some p → get_elem? ws 2 ≡ Some n
+    → get_elem? ws 3 ≡ Some x → get_elem? ws 4 ≡ Some y → get_elem? ws 5 ≡ Some z → ws ≡ [ k, p, n, x, y, z ]
+six (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) long h0 h1 h2 h3 h4 h5 = grind_qf (h0, h1, h2, h3, h4, h5)
+six [] long _ _ _ _ _ _ = absurd (omega long)
+six (_ ∷ []) long _ _ _ _ _ _ = absurd (omega long)
+six (_ ∷ _ ∷ []) long _ _ _ _ _ _ = absurd (omega long)
+six (_ ∷ _ ∷ _ ∷ []) long _ _ _ _ _ _ = absurd (omega long)
+six (_ ∷ _ ∷ _ ∷ _ ∷ []) long _ _ _ _ _ _ = absurd (omega long)
+six (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) long _ _ _ _ _ _ = absurd (omega long)
+six (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) long _ _ _ _ _ _ = absurd (omega long)
+
+-- The six words at `at`, and the rest after them
+reading : (out piece : Bytes) (at : ℕ) (ws : List ℕ) → at + 48 ≤ length out → piece ≡ between out at (at + 48) → piece ≡ words ws
+    → drop at out ≡ words ws ++ drop (at + 48) out
+reading out piece at ws fits is said = part out at (at + 48) omega fits ∙ ap (λ l. l ++ drop (at + 48) out) (sym is ∙ said)
+
+header : (out piece : Bytes) (at : ℕ) (ws : List ℕ) {k p n x y z : ℕ} → at + 48 ≤ length out → piece ≡ between out at (at + 48) → piece ≡ words ws
+    → length ws ≡ 6 → get_elem? ws 0 ≡ Some k → get_elem? ws 1 ≡ Some p → get_elem? ws 2 ≡ Some n
+    → get_elem? ws 3 ≡ Some x → get_elem? ws 4 ≡ Some y → get_elem? ws 5 ≡ Some z → drop at out ≡ words [ k, p, n, x, y, z ] ++ drop (at + 48) out
+header out piece at ws fits is said long h0 h1 h2 h3 h4 h5 =
+    reading out piece at ws fits is said ∙ ap (λ ws. words ws ++ drop (at + 48) out) (six ws long h0 h1 h2 h3 h4 h5)
+
+-- One more part is read.
+more_read : (out bytes all rest rest' : Bytes) (puts : List Tells) (p n : ℕ) → out ≡ all_told puts ++ all → all ≡ words [ 2, p, n, 0, 0, 0 ] ++ rest
+    → rest ≡ bytes ++ rest' → length bytes ≡ n → out ≡ all_told (puts ++ [ Tells.Put p bytes ]) ++ rest'
+more_read out bytes all rest rest' puts p n so_far head body long =
+    so_far ∙ ap (λ l. all_told puts ++ l) (head ∙ ap (λ l. words [ 2, p, n, 0, 0, 0 ] ++ l) body
+        ∙ ap (λ n. words [ 2, p, n, 0, 0, 0 ] ++ (bytes ++ rest')) (sym long) ∙ sym (append_assoc (words [ 2, p, length bytes, 0, 0, 0 ]) bytes rest'))
+    ∙ sym (append_assoc (all_told puts) (told (Tells.Put p bytes)) rest') ∙ ap (λ l. l ++ rest') (sym (told_snoc puts (Tells.Put p bytes)))
+
+-- The memory after one more part, as the borrow gives it
+placed : (m new bytes : Bytes) (p n : ℕ) → length bytes ≡ n → new ≡ (take p (take (p + n) m) ++ bytes) ++ drop (p + n) m → new ≡ with_mem m p bytes
+placed m new bytes p n long is = is ∙ append_assoc (take p (take (p + n) m)) bytes (drop (p + n) m)
+    ∙ ap (λ l. l ++ (bytes ++ drop (p + n) m)) (take-take p (p + n) m ∙ ap (λ k. take k m) small)
+    ∙ ap (λ k. take p m ++ (bytes ++ drop (p + k) m)) (sym long) ∙ sym (append_assoc (take p m) bytes (drop (p + length bytes) m))
+  where
+    small : min p (p + n) ≡ p
+    small = omega
+
+-- ---- Goals
+
+pub turn-carry-loop-out-init : needs.turn-carry-loop-out-init-goal
+turn-carry-loop-out-init it = (omega, ([], refl, Puts.none _))
+
+pub turn-carry-returns-then-kind-ne2 : needs.turn-carry-returns-then-kind-ne2-goal
+turn-carry-returns-then-kind-ne2 it =
+    let (short, (puts, so_far, done)) = it.loop-out.invariant in
+    let rest = reading it.args.out.now _ it.loop-out.at it.read_words-words.result (grind_qf (it.loop-out-test.is, it.len.ensures.value)) it.index.ensures.value it.read_words-words.ensures.value in
+    (puts, drop (it.loop-out.at + 48) it.args.out.now, so_far ∙ ap (λ l. all_told puts ++ l) rest
+        ∙ sym (append_assoc (all_told puts) (words it.read_words-words.result) (drop (it.loop-out.at + 48) it.args.out.now)), subst (λ m. Puts it.args.memory.old puts m) (sym it.end-memory) done)
+
+pub turn-carry-returns-then-z-ne0 : needs.turn-carry-returns-then-z-ne0-goal
+turn-carry-returns-then-z-ne0 it =
+    let (short, (puts, so_far, done)) = it.loop-out.invariant in
+    let head = header _ _ it.loop-out.at it.read_words-words.result (grind_qf (it.loop-out-test.is, it.len.ensures.value)) it.index.ensures.value it.read_words-words.ensures.value it.read_words-words.range-length
+        it.element-words.is it.element-words-2.is it.element-words-3.is it.element-words-4.is it.element-words-5.is it.element-words-6.is in
+    let which : (it.element-words.value ≡ 1) ⊎ (it.element-words.value ≡ 2) =
+        elim it.not-then-kind-ne1.branch [ inl way ↦ inl way.if-kind-ne1.is | inr way ↦ inr way.if-kind-ne2.is ] in
+    let wrong : (it.element-words-4.value ≢ 0) ⊎ (it.element-words-5.value ≢ 0) ⊎ (it.element-words-6.value ≢ 0) =
+        elim it.after-if-x-ne0-2.branch [
+            inl way ↦ elim way.after-if-x-ne0-3.branch [ inl more ↦ inl more.if-x-ne0.is | inr more ↦ inr (inl more.if-y-ne0.is) ]
+            | inr way ↦ inr (inr way.if-z-ne0.is) ] in
+    subst (λ m. Carried it.args.out.now it.args.memory.old m Done.Refused) (sym it.end-memory)
+        (puts, drop it.loop-out.at it.args.out.now, so_far, done, inr (inr (inr (inr (_, _, _, _, _, _, drop (it.loop-out.at + 48) it.args.out.now, head, which, wrong)))))
+
+pub turn-carry-returns-then-not-fits : needs.turn-carry-returns-then-not-fits-goal
+turn-carry-returns-then-not-fits it =
+    let (short, (puts, so_far, done)) = it.loop-out.invariant in
+    let head = header _ _ it.loop-out.at it.read_words-words.result (grind_qf (it.loop-out-test.is, it.len.ensures.value)) it.index.ensures.value it.read_words-words.ensures.value it.read_words-words.range-length
+        (it.element-words.is ∙ ap Some it.if-kind-eq1.is) it.element-words-2.is it.element-words-3.is (it.element-words-4.is ∙ ap Some it.if-x-ne0.is) (it.element-words-5.is ∙ ap Some it.if-y-ne0.is) (it.element-words-6.is ∙ ap Some it.if-z-ne0.is) in
+    let past : length it.loop-out.memory < it.element-words-2.value + it.element-words-3.value =
+        subst (λ k. k < it.element-words-2.value + it.element-words-3.value) it.len-then-kind-eq1.ensures.value (it.fits.ensures.value.1 it.if-not-fits.is) in
+    subst (λ m. Carried it.args.out.now it.args.memory.old m Done.Refused) (sym it.end-memory)
+        (puts, drop it.loop-out.at it.args.out.now, so_far, done, inl (it.element-words-2.value, it.element-words-3.value, drop (it.loop-out.at + 48) it.args.out.now, head, past))
+
+pub turn-carry-returns-then-kind-eq1 : needs.turn-carry-returns-then-kind-eq1-goal
+turn-carry-returns-then-kind-eq1 it =
+    let (short, (puts, so_far, done)) = it.loop-out.invariant in
+    let head = header _ _ it.loop-out.at it.read_words-words.result (grind_qf (it.loop-out-test.is, it.len.ensures.value)) it.index.ensures.value it.read_words-words.ensures.value it.read_words-words.range-length
+        (it.element-words.is ∙ ap Some it.if-kind-eq1.is) it.element-words-2.is it.element-words-3.is (it.element-words-4.is ∙ ap Some it.if-x-ne0.is) (it.element-words-5.is ∙ ap Some it.if-y-ne0.is) (it.element-words-6.is ∙ ap Some it.if-z-ne0.is) in
+    let there : it.element-words-2.value + it.element-words-3.value ≤ length it.loop-out.memory =
+        subst (λ k. it.element-words-2.value + it.element-words-3.value ≤ k) it.len-then-kind-eq1.ensures.value (it.fits.ensures.value.0 it.if-not-fits.is) in
+    subst (λ m. Carried it.args.out.now it.args.memory.old m (Done.Wants it.to_vec.result)) (sym it.end-memory)
+        (puts, it.element-words-2.value, it.element-words-3.value, drop (it.loop-out.at + 48) it.args.out.now, so_far ∙ ap (λ l. all_told puts ++ l) head
+            ∙ sym (append_assoc (all_told puts) (told (Tells.Take it.element-words-2.value it.element-words-3.value)) (drop (it.loop-out.at + 48) it.args.out.now)), there,
+         equal_clones _ _ it.to_vec.ensures.value ∙ it.index-then-kind-eq1.ensures.value, done)
+
+pub turn-carry-returns-then-not-fits-2 : needs.turn-carry-returns-then-not-fits-2-goal
+turn-carry-returns-then-not-fits-2 it =
+    let (short, (puts, so_far, done)) = it.loop-out.invariant in
+    let kind : it.element-words.value ≡ 2 =
+        elim it.not-then-kind-ne1.branch [ inl way ↦ absurd (it.if-kind-eq1.is way.if-kind-ne1.is) | inr way ↦ way.if-kind-ne2.is ] in
+    let more = drop (it.loop-out.at + 48) it.args.out.now in
+    let head = header _ _ it.loop-out.at it.read_words-words.result (grind_qf (it.loop-out-test.is, it.len.ensures.value)) it.index.ensures.value it.read_words-words.ensures.value it.read_words-words.range-length
+        (it.element-words.is ∙ ap Some kind) it.element-words-2.is it.element-words-3.is (it.element-words-4.is ∙ ap Some it.if-x-ne0.is) (it.element-words-5.is ∙ ap Some it.if-y-ne0.is) (it.element-words-6.is ∙ ap Some it.if-z-ne0.is) in
+    subst (λ m. Carried it.args.out.now it.args.memory.old m Done.Refused) (sym it.end-memory) (elim it.after-if-n-len-2.branch [
+        inl way ↦
+            let few : length more < it.element-words-3.value =
+                grind_qf (length-drop (it.loop-out.at + 48) it.args.out.now, way.if-n-len.is, it.at.is, it.len-2.ensures.value) in
+            (puts, drop it.loop-out.at it.args.out.now, so_far, done, inr (inr (inr (inl (_, _, more, head, few)))))
+        | inr way ↦
+            let n = it.element-words-3.value in
+            let after = it.loop-out.at + 48 in
+            let room : after + n ≤ length it.args.out.now = grind_qf (way.if-n-len.is, it.at.is, it.len-2.ensures.value, it.loop-out-test.is, it.len.ensures.value) in
+            let bytes = between it.args.out.now after (after + n) in
+            let long : length bytes ≡ n = long_as it.args.out.now after n room in
+            let body = part it.args.out.now after (after + n) omega room in
+            let whole = more_read (drop it.loop-out.at it.args.out.now) bytes (drop it.loop-out.at it.args.out.now) more (drop (after + n) it.args.out.now) []
+                it.element-words-2.value n refl head body long in
+            let past : length it.loop-out.memory < it.element-words-2.value + length bytes =
+                grind_qf (way.fits-else-n-len.ensures.value.1 way.if-not-fits-else-n-len.is, way.len-else-n-len.ensures.value, long) in
+            (puts, drop it.loop-out.at it.args.out.now, so_far, done,
+             inr (inl (it.element-words-2.value, bytes, drop (after + n) it.args.out.now,
+                whole ∙ ap (λ l. l ++ drop (after + n) it.args.out.now) (append-nil (told (Tells.Put it.element-words-2.value bytes))), past))) ])
+
+pub turn-carry-loop-out-preserved : needs.turn-carry-loop-out-preserved-goal
+turn-carry-loop-out-preserved it =
+    let (short, (puts, so_far, done)) = it.loop-out.invariant in
+    let kind : it.element-words.value ≡ 2 =
+        elim it.not-then-kind-ne1.branch [ inl way ↦ absurd (it.if-kind-eq1.is way.if-kind-ne1.is) | inr way ↦ way.if-kind-ne2.is ] in
+    let out = it.args.out.now in
+    let n = it.element-words-3.value in
+    let p = it.element-words-2.value in
+    let after = it.loop-out.at + 48 in
+    let bytes = it.index-3.result.now in
+    let head = header _ _ it.loop-out.at it.read_words-words.result (grind_qf (it.loop-out-test.is, it.len.ensures.value)) it.index.ensures.value it.read_words-words.ensures.value it.read_words-words.range-length
+        (it.element-words.is ∙ ap Some kind) it.element-words-2.is it.element-words-3.is (it.element-words-4.is ∙ ap Some it.if-x-ne0.is) (it.element-words-5.is ∙ ap Some it.if-y-ne0.is) (it.element-words-6.is ∙ ap Some it.if-z-ne0.is) in
+    let room : after + n ≤ length out = grind_qf (it.if-n-len.is, it.at.is, it.len-2.ensures.value, it.loop-out-test.is, it.len.ensures.value) in
+    let is : bytes ≡ between out after (after + n) = it.index-3.ensures.value ∙ ap (λ a. between out a (a + it.n.result)) it.at.is
+        ∙ ap (λ n. between out after (after + n)) it.n.is in
+    let long : length bytes ≡ n = ap length is ∙ long_as out after n room in
+    let body : drop after out ≡ bytes ++ drop (after + n) out = part out after (after + n) omega room ∙ ap (λ l. l ++ drop (after + n) out) (sym is) in
+    let end : after + n ≡ it.at-2.result = grind_qf (it.at-2.is, it.at.is, it.n.is) in
+    let there : p + length bytes ≤ length it.loop-out.memory =
+        grind_qf (it.fits-else-n-len.ensures.value.0 it.if-not-fits-else-n-len.is, it.len-else-n-len.ensures.value, long) in
+    let lent : it.borrow-index.new ≡ (take p (take (p + n) it.loop-out.memory) ++ bytes) ++ drop (p + n) it.loop-out.memory =
+        it.index-2.ensures.value.1 ∙ ap (λ l. (take p (take (p + it.n.result) it.loop-out.memory) ++ l) ++ drop (p + it.n.result) it.loop-out.memory) it.copy_from_slice.ensures.value
+        ∙ ap (λ n. (take p (take (p + n) it.loop-out.memory) ++ bytes) ++ drop (p + n) it.loop-out.memory) it.n.is in
+    let now : it.borrow-index.new ≡ with_mem it.loop-out.memory p bytes = placed it.loop-out.memory it.borrow-index.new bytes p n long lent in
+    (subst (λ k. k ≤ length out) end room,
+     (puts ++ [ Tells.Put p bytes ],
+      more_read out bytes (drop it.loop-out.at out) (drop after out) (drop (after + n) out) puts p n so_far head body long
+        ∙ ap (λ k. all_told (puts ++ [ Tells.Put p bytes ]) ++ drop k out) end,
+      subst (λ m. Puts it.args.memory.old (puts ++ [ Tells.Put p bytes ]) m) (sym now) (puts_snoc p bytes there done)))
+
+pub turn-turn-returns-in-Answer : needs.turn-turn-returns-in-Answer-goal
+turn-turn-returns-in-Answer it =
+    let step = it.next-step.result in
+    let carried : Carried step.out it.loop-step.memory it.borrow-carry.new (Done.Answer it.in-Answer.words) =
+        subst (λ o. Carried o it.loop-step.memory it.borrow-carry.new (Done.Answer it.in-Answer.words)) it.deref.ensures.value
+          (subst (λ d. Carried it.deref.result.now it.loop-step.memory it.borrow-carry.new d) it.in-Answer.is it.carry.ensures.value) in
+    subst (λ m. Turn it.args.s.old it.args.message it.args.memory.old it.args.s.new m it.in-Answer.words) (sym it.end-memory)
+      (subst (λ s. Turn it.args.s.old it.args.message it.args.memory.old s it.borrow-carry.new it.in-Answer.words) (sym it.end-s)
+        (it.loop-step.invariant _ _ _ (Turn.answers _ _ _ _ _ step it.in-Answer.words it.next-step.ensures.value carried)))
+
+pub turn-turn-returns-in-Refused : needs.turn-turn-returns-in-Refused-goal
+turn-turn-returns-in-Refused it =
+    let step = it.next-step.result in
+    let carried : Carried step.out it.loop-step.memory it.borrow-carry.new Done.Refused =
+        subst (λ o. Carried o it.loop-step.memory it.borrow-carry.new Done.Refused) it.deref.ensures.value
+          (subst (λ d. Carried it.deref.result.now it.loop-step.memory it.borrow-carry.new d) it.in-Refused.is it.carry.ensures.value) in
+    let (asked, gone) = it.gone.ensures.value in
+    subst (λ m. Turn it.args.s.old it.args.message it.args.memory.old it.args.s.new m [ 5, 0, 0, 0, 0, 0 ]) (sym it.end-memory)
+        (it.loop-step.invariant _ _ _ (Turn.refused _ _ _ _ _ _ step asked it.next-step.ensures.value (inl carried) gone))
+
+pub turn-turn-returns-then-wants-eq0 : needs.turn-turn-returns-then-wants-eq0-goal
+turn-turn-returns-then-wants-eq0 it =
+    let step = it.next-step.result in
+    let carried : Carried step.out it.loop-step.memory it.borrow-carry.new (Done.Wants it.in-Wants.bytes) =
+        subst (λ o. Carried o it.loop-step.memory it.borrow-carry.new (Done.Wants it.in-Wants.bytes)) it.deref.ensures.value
+          (subst (λ d. Carried it.deref.result.now it.loop-step.memory it.borrow-carry.new d) it.in-Wants.is it.carry.ensures.value) in
+    let (asked, gone) = it.gone-then-wants-eq0.ensures.value in
+    subst (λ m. Turn it.args.s.old it.args.message it.args.memory.old it.args.s.new m [ 5, 0, 0, 0, 0, 0 ]) (sym it.end-memory)
+        (it.loop-step.invariant _ _ _ (Turn.refused _ _ _ _ _ _ step asked it.next-step.ensures.value (inr (it.if-wants-eq0.is, _, carried)) gone))
+
+pub turn-turn-loop-step-preserved : needs.turn-turn-loop-step-preserved-goal
+turn-turn-loop-step-preserved it s' m' answer more =
+    let step = it.next-step.result in
+    let carried : Carried step.out it.loop-step.memory it.borrow-carry.new (Done.Wants it.in-Wants.bytes) =
+        subst (λ o. Carried o it.loop-step.memory it.borrow-carry.new (Done.Wants it.in-Wants.bytes)) it.deref.ensures.value
+          (subst (λ d. Carried it.deref.result.now it.loop-step.memory it.borrow-carry.new d) it.in-Wants.is it.carry.ensures.value) in
+    it.loop-step.invariant s' m' answer (Turn.reads _ _ s' _ _ _ m' step it.in-Wants.bytes answer it.next-step.ensures.value it.if-wants-eq0.is carried more)

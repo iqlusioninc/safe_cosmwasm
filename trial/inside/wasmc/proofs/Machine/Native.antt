@@ -1,0 +1,211 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A short list of instructions, run with all permissions that the process has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Lemmas.Valid use valid
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.wasmc.crate.proofs.Lists use length-as_bytes
+from Rattle.wasmc.crate.proofs.Machine.Cores use Legit, is_still
+from Rattle.wasmc.crate.proofs.Machine.Memory use found_inside, get-as_bytes, get_after
+from Rattle.wasmc.specs.Pieces use above, reg
+from Rattle.wasmc.specs.Place use Code
+from Rattle.wasmc.specs.Process use as_bytes, no_calls
+from Rattle.wasmc.specs.Switch use gets, puts, spelling
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Needs use Feature as Needed, Needs, beyond, state
+from Rattle.x64.specs.State use Core, State
+from Rattle.machine.types use Size
+from Rattle.x64.types use Coding, Inst, Op-Type as Op, Rm
+from Rattle.x64_performs.specs.Lemmas.All use performs
+from Rattle.x64_performs.specs.Lemmas.Performs use Known-dull, dull, dull_twice, view
+from Rattle.x64_performs.specs.Lemmas.Units use units_of
+from Rattle.x64_theory.specs.Lemmas.Keeps use exec-Kept
+from Rattle.x64_theory.specs.Lemmas.Left use Left, exec-Left, exec_low
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use Permission, allowed, can_fetch, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use IsWellFormed, at, set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use allowed_of_each
+from RattleLemmas.Proofs.Tests use Passes_of_true, true_of_Passes
+from WasmThread.Cores use IsCore
+from WasmThread.Instructions use IsCode
+from WasmThread.Proofs.Cores use runs
+from WasmThread.Proofs.Reaches use then
+from WasmThread.Setup use Process, Setup, Trace
+from WasmThread.Thread use Reaches
+use X86.Config.Feature
+from X86.Init use Fin
+from X86.Syntax.Operand use Encoding
+from X86User.Machine.UserConfig use Supports
+from native.Bool use ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub get_front : (code more : Code) (k b : ℕ) → get_elem? code k ≡ some b → get_elem? (code ++ more) k ≡ some b
+get_front [] more k b found = absurd cc
+get_front (c ∷ code) more zero b found = found
+get_front (c ∷ code) more (suc k) b found = get_front code more k b found
+
+not_both : (p : Permission) → can_fetch p ≡ true → can_write p ≡ false
+not_both Permission.executable _ = refl
+not_both Permission.unmapped _ = refl
+not_both Permission.shared _ = refl
+not_both Permission.readable _ = refl
+not_both Permission.writable never = absurd cc
+
+pub may : (test : Permission → Bool) (p : ℕ → Permission) (n a : ℕ) → ((k : ℕ) → k < n → test (p (a + k)) ≡ true) → allowed test p n a ≡ true
+may test p n a each = true_of_Passes _ (allowed_of_each test p n a λ k below. Passes_of_true _ (each k below))
+
+-- The instructions one after another. Only the last may go elsewhere.
+abbrev pub Walk : List Inst → (pc : ℕ) → Core → State → Type 0
+Walk [] pc c s = s ≡ at pc c
+Walk (i ∷ []) pc c s = exec i (pc + length (bytes_of i)) c ≡ some s
+Walk (i ∷ j ∷ rest) pc c s =
+    let next = pc + length (bytes_of i) in (d : Core) × (exec i next c ≡ some (at next d)) × Walk (j ∷ rest) next d s
+
+abbrev pub Legits : List Inst → Type 0
+Legits [] = Unit {0}
+Legits (i ∷ rest) = Legit i × Legits rest
+
+pub walk_formed : (list : List Inst) (pc : ℕ) (c : Core) (s : State) → Walk list pc c s → IsWellFormed c → IsWellFormed s.core
+walk_formed [] pc c s is formed = rw is formed
+walk_formed (i ∷ []) pc c s ran formed = (exec-Kept i _ c s formed ran).1
+walk_formed (i ∷ j ∷ rest) pc c s (d, ran, more) formed =
+    walk_formed (j ∷ rest) _ d s more (exec-Kept i _ c (at (pc + length (bytes_of i)) d) formed ran).1
+
+mod _ (setup : Setup) (trace : Trace) (baseline : Supports setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]) where
+  -- These bytes are there to be run.
+  abbrev pub Coded : (memory : ℕ → ℕ) (pc : ℕ) → Code → Type 0
+  Coded memory pc code = (k b : ℕ) → get_elem? code k ≡ some b → (can_fetch (setup.permissions (pc + k)) ≡ true) × (memory (pc + k) ≡ b % 256)
+
+  -- From this core and place, any process gets to the goal.
+  abbrev pub Goes : (pc : ℕ) → Core → (Goal : Process → Type 0) → Type 0
+  Goes pc c Goal = (start : Process) → IsCore view setup trace c pc start → Reaches setup.config no_calls start Goal
+
+  has_needs : (i : Inst) → Legit i → (cpu : Fin (suc setup.config.lastCore)) → Needs (setup.config.cfg.cpu cpu) i
+  has_needs i legit cpu = elim legit.baseline [
+    | inl is ↦ rw is (grind_qf only (baseline cpu))
+    | inr is ↦ rw is (baseline cpu)
+  ]
+
+  one : (i : Inst) → Legit i → (rest : Code) (pc : ℕ) (c : Core) (s : State) → Coded c.mem pc (bytes_of i ++ rest)
+      → pc + length (bytes_of i) < 2 ^ 47 → c.perm ≡ setup.permissions → exec i (pc + length (bytes_of i)) c ≡ some s
+      → (Goal : Process → Type 0) → Goes s.pc s.core Goal → Goes pc c Goal
+  one i legit rest pc c s coded low perm ran Goal on start here =
+      let row = (performs i (record { fit = legit.fit; real = legit.real })).out in
+      let dulled : Core = set_flags c (dull row.is_lost c.flags) in
+      let next = pc + length (bytes_of i) in
+      let (plain, stands, same) = here.seen in
+      let spelled : IsCode setup c.mem pc (instr i) next = record {
+        code = as_bytes (bytes_of i);
+        decodes = λ cpu. (encodes i legit.fit legit.real).0 _ (has_needs i legit cpu);
+        ends = ap (λ n. pc + n) (sym (length-as_bytes (bytes_of i)));
+        in_memory = λ k byte found.
+            let (b, there, value) = get-as_bytes (bytes_of i) rest k byte found in
+            let (fetched, is) = coded k b there in
+            (fetched, value ∙ sym is);
+      } in
+      let far : s.pc < 2 ^ 47 = exec_low i _ c s (valid i legit.fit legit.real) ran low in
+      then _ _ start (IsCore view setup trace s.core s.pc) Goal
+        (runs row setup {core = dulled} {pc = pc} {next = next} {after = s}
+          spelled perm (units_of i legit.real) legit.legacy
+          (dull_twice row.is_lost c.flags) (row.ignores_lost _ c ∙ ran) far no_calls trace start is_still
+          (record {
+            is_alone = here.is_alone;
+            kernel = here.kernel;
+            user = here.user;
+            thread = here.thread;
+            seen = (plain, record {
+              rip = stands.rip;
+              flags = Known-dull row.is_lost stands.flags;
+              gpr = stands.gpr;
+              vec = stands.vec;
+              vec_fits = stands.vec_fits;
+              mask = stands.mask;
+              shows = stands.shows;
+              perm = stands.perm;
+            }, same);
+          }))
+        on
+
+  pub walks : (list : List Inst) → Legits list → (pc : ℕ) (c : Core) (s : State) → Coded c.mem pc (spelling list)
+      → pc + length (spelling list) < 2 ^ 47 → c.perm ≡ setup.permissions → Walk list pc c s
+      → (Goal : Process → Type 0) → Goes s.pc s.core Goal → Goes pc c Goal
+  walks [] legits pc c s coded low perm is Goal on = subst (λ (s : State). Goes s.pc s.core Goal) is on
+  walks (i ∷ []) (legit, _) pc c s coded low perm ran Goal on =
+      one i legit [] pc c s coded (omega (length-append (bytes_of i) [])) perm ran Goal on
+  walks (i ∷ j ∷ rest) (legit, legits) pc c s coded low perm (d, ran, more) Goal on =
+      let next = pc + length (bytes_of i) in
+      let code = spelling (j ∷ rest) in
+      let long = length-append (bytes_of i) code in
+      let left : Left c d = exec-Left i _ c (at next d) (valid i legit.fit legit.real) ran in
+      let coded' : Coded d.mem next code = λ k b found.
+        let same : next + k ≡ pc + (length (bytes_of i) + k) = omega in
+        let (fetched, is) = coded (length (bytes_of i) + k) b (get_after (bytes_of i) code k ∙ found) in
+        (rw same fetched, rw same (left.mem (pc + (length (bytes_of i) + k))
+            (ap (λ p. can_write (p (pc + (length (bytes_of i) + k)))) perm ∙ not_both _ fetched) ∙ is)) in
+      one i legit code pc c (at next d) coded omega perm ran Goal
+        (walks (j ∷ rest) legits next d s coded' omega (left.perm ∙ perm) more Goal on)
+
+-- ---- What the instructions of the switch do
+
+abbrev pub push_to : Core → (s v : ℕ) → Core
+push_to c s v = set_mem (set_gpr c 4 s) (store_bytes c.mem 8 s v)
+
+pub pushes : (c : Core) (n s next : ℕ) → c.gpr 4 ≡ s + 8 → s + 8 < 2 ^ 64 → allowed can_write c.perm 8 s ≡ true
+    → exec (Inst.Push (reg n)) next c ≡ some (at next (push_to c s (c.gpr n)))
+unfolding exec
+pushes c n s next is low allows =
+    let down : (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 ≡ s = rw is omega in rw (down, allows) refl
+
+abbrev pub popped : Core → (n s : ℕ) → Core
+popped c n s = set_gpr (set_gpr c 4 (s + 8)) n (load_bytes c.mem 8 s)
+
+pub pops : (c : Core) (n s next : ℕ) → c.gpr 4 ≡ s → s + 8 < 2 ^ 64 → allowed can_read c.perm 8 s ≡ true
+    → exec (Inst.Pop (reg n)) next c ≡ some (at next (popped c n s))
+unfolding exec
+pops c n s next is low allows =
+    let up : (s + 8) % 2 ^ 64 ≡ s + 8 = omega in rw (is, allows, up) refl
+
+pub returns : (c : Core) (s next v : ℕ) → c.gpr 4 ≡ s → s + 8 < 2 ^ 64 → allowed can_read c.perm 8 s ≡ true
+    → load_bytes c.mem 8 s ≡ v → v < 2 ^ 47 → exec Inst.Ret next c ≡ some (at v (set_gpr c 4 (s + 8)))
+unfolding exec
+returns c s next v is low allows word near =
+    let up : (s + 8) % 2 ^ 64 ≡ s + 8 = omega in
+    let near : ltb v (2 ^ 47) ≡ true = grind_qf only near in rw (is, allows, up, word, near) refl
+
+pub jumps_to : (c : Core) (n next v : ℕ) → c.gpr n ≡ v → v < 2 ^ 47 → exec (Inst.JmpTo (reg n)) next c ≡ some (at v c)
+unfolding exec
+jumps_to c n next v is near = let near : ltb v (2 ^ 47) ≡ true = grind_qf only near in rw (is, near) refl
+
+pub puts_word : (c : Core) (place r next top : ℕ) → c.gpr 15 ≡ top → top + place < 2 ^ 64
+    → allowed can_write c.perm 8 (top + place) ≡ true
+    → exec (puts place r) next c ≡ some (at next (set_mem c (store_bytes c.mem 8 (top + place) (c.gpr r))))
+unfolding exec meaning perform
+puts_word c place r next top is low allows =
+    let there : (c.gpr 15 + place) % 2 ^ 64 ≡ top + place = rw is omega in
+    rw (there, allows) refl
+
+pub gets_word : (c : Core) (r place next top : ℕ) → c.gpr 15 ≡ top → top + place < 2 ^ 64
+    → allowed can_read c.perm 8 (top + place) ≡ true
+    → exec (gets r place) next c ≡ some (at next (set_gpr c r (load_bytes c.mem 8 (top + place))))
+unfolding exec meaning perform
+gets_word c r place next top is low allows =
+    let there : (c.gpr 15 + place) % 2 ^ 64 ≡ top + place = rw is omega in rw (there, allows) refl
+
+pub moves : (c : Core) (to from next : ℕ) → c.gpr from < 2 ^ 64
+    → exec (Inst.Op Coding.Plain (Op.Mov Size.S64 (reg to) (Rm.Reg (reg from)))) next c ≡ some (at next (set_gpr c to (c.gpr from)))
+unfolding exec meaning perform
+moves c to from next small = refl
+
+pub sets : (c : Core) (to v next : ℕ) → v < 2 ^ 64 → exec (Inst.Op Coding.Plain (Op.Const (reg to) v)) next c ≡ some (at next (set_gpr c to v))
+unfolding exec meaning perform
+sets c to v next small = let whole : v % 2 ^ 64 ≡ v = omega in rw whole refl

@@ -1,0 +1,555 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two ways through the switch: from the host's call to the code, and from the code back to where the host called.
+
+use Rattle.parts.specs.Lay
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.parts.specs.Lay use lay_head, lay_rm
+from Rattle.parts.specs.Spells use Encodable
+from Rattle.parts.specs.Table use Fit
+from Rattle.wasmc.crate.proofs.Machine.Cores use Legit
+from Rattle.x64.specs.Needs use beyond, state
+from Rattle.x64.types use Inst
+from X86.Syntax.Operand use Encoding
+from Rattle.wasmc.crate.proofs.Machine.Memory use found_inside, get_after
+from Rattle.wasmc.crate.proofs.Machine.Native use
+    Coded, Goes, Legits, Walk, get_front, gets_word, jumps_to, may, moves, popped, pops, push_to, pushes, puts_word, returns, sets, walk_formed, walks
+from Rattle.wasmc.specs.Called use Apart, Call, Called, Outside, Returned, back_of, low_of
+from Rattle.wasmc.specs.Place use Code, HasTable, Rest, Setting, Stands_at, TABLE, layout, wide
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Switch use
+    END, ENTER, GAS_AT, HEAR, HOST_STACK, LEAVE, NEXT_AT, QUESTION_AT, STACK_AT, STATUS_AT, SWITCH, ending, entering_code, gets, hearing, leaving_code, puts,
+    spelling
+from Rattle.wasmc.types use elf-SPACE, elf-STACK
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleLemmas.Memory use Permission, allowed, can_fetch, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use IsWellFormed, at, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use
+    load_bytes-lt, load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_order
+from WasmThread.Cores use IsCore
+from WasmThread.Proofs.Reaches use here as arrived_at
+from WasmThread.Setup use Process, Setup
+from WasmThread.Thread use Reaches
+use X86.Config.Feature
+from X86User.Machine.UserConfig use Supports
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The bytes are these instructions.
+
+entering_bytes : spelling entering_code ≡ ENTER
+unfolding lay_head lay_rm Lay.lay_disp Lay.little
+entering_bytes = refl
+
+hearing_bytes : spelling hearing ≡ HEAR
+unfolding lay_head lay_rm Lay.lay_disp Lay.little
+hearing_bytes = refl
+
+ending_bytes : spelling ending ≡ LEAVE
+unfolding lay_head lay_rm Lay.lay_disp Lay.little
+ending_bytes = refl
+
+legal : {i : Inst} → Fit i → Encodable i → (beyond i ≡ []) → (state i ≡ Encoding.legacy) → Legit i
+legal fit real none_more legacy = record { fit = fit; real = real; baseline = inl none_more; legacy = legacy }
+
+readable : (p : Permission) → can_write p ≡ true → can_read p ≡ true
+readable Permission.writable _ = refl
+readable Permission.unmapped never = absurd cc
+readable Permission.shared never = absurd cc
+readable Permission.readable never = absurd cc
+readable Permission.executable never = absurd cc
+
+mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x sw c process) where
+  abbrev h : Core
+  h = c.core
+  abbrev top : ℕ
+  top = x.place.top
+  -- The lowest byte of the host's stack that the switch uses
+  abbrev b : ℕ
+  b = h.gpr 4 - 48
+  abbrev P : ℕ → Permission
+  P = c.setup.permissions
+
+  up : (k : ℕ) → k ≤ 48 → b + k ≡ h.gpr 4 - (48 - k)
+  up k low = omega (called.stack)
+
+  whole : b + 48 ≡ h.gpr 4
+  whole = omega (called.stack)
+
+  same_perm : h.perm ≡ P
+  same_perm = let (_, stands, _) = called.is.seen in stands.perm
+
+  has_baseline : Supports c.setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]
+  has_baseline = subst (λ c. Supports c [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]) (sym called.config) x.has_baseline
+
+  -- What the switch may do
+  may_push : (s : ℕ) → b ≤ s → s + 8 ≤ b + 48 → allowed can_write P 8 s ≡ true
+  may_push s low high = may can_write P 8 s λ k below. called.room (s + k) omega (omega (whole))
+
+  may_pop : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → allowed can_read P 8 s ≡ true
+  may_pop s low high = may can_read P 8 s λ k below.
+      by_place (s + k) (omega) (omega)
+    where
+      by_place : (a : ℕ) → b ≤ a → a < b + 56 → can_read (P a) ≡ true
+      by_place a low high = by_order a (h.gpr 4)
+        (λ under. readable _ (called.room a low under))
+        λ over. called.way a over (omega (whole))
+
+  may_put : (at : ℕ) → HOST_STACK ≤ at → at + 8 ≤ END → allowed can_write P 8 (top + at) ≡ true
+  may_put at low high = may can_write P 8 (top + at) λ k below. called.own (top + at + k) omega omega
+
+  may_get : (at : ℕ) → HOST_STACK ≤ at → at + 8 ≤ END → allowed can_read P 8 (top + at) ≡ true
+  may_get at low high = may can_read P 8 (top + at) λ k below. readable _ (called.own (top + at + k) omega omega)
+
+  -- ---- Into the code
+
+  abbrev m₁ : ℕ → ℕ
+  m₁ = store_bytes h.mem 8 (b + 40) (h.gpr 3)
+  abbrev m₂ : ℕ → ℕ
+  m₂ = store_bytes m₁ 8 (b + 32) (h.gpr 5)
+  abbrev m₃ : ℕ → ℕ
+  m₃ = store_bytes m₂ 8 (b + 24) (h.gpr 12)
+  abbrev m₄ : ℕ → ℕ
+  m₄ = store_bytes m₃ 8 (b + 16) (h.gpr 13)
+  abbrev m₅ : ℕ → ℕ
+  m₅ = store_bytes m₄ 8 (b + 8) (h.gpr 14)
+  abbrev m₆ : ℕ → ℕ
+  m₆ = store_bytes m₅ 8 (b) (h.gpr 15)
+  abbrev entered : ℕ → ℕ
+  entered = store_bytes m₆ 8 (top + HOST_STACK) (b)
+
+  apart_own : Apart b (b + 56) (low_of x) (top + END)
+  apart_own = subst (λ n. Apart b n (low_of x) (top + END)) (omega (whole)) called.stack_place
+
+  own_far : (at : ℕ) → HOST_STACK ≤ at → at + 8 ≤ END → (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → Apart s (s + 8) (top + at) (top + at + 8)
+  own_far at low high s from to = elim apart_own [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr (omega) ]
+
+  entered_same : (a : ℕ) → Outside a b (b + 48) → Outside a (top + HOST_STACK) (top + HOST_STACK + 8) → entered a ≡ h.mem a
+  entered_same a out other =
+      store_bytes_outside m₆ 8 (top + HOST_STACK) b a other
+      ∙ store_bytes_outside m₅ 8 b (h.gpr 15) a (grind_qf only out)
+      ∙ store_bytes_outside m₄ 8 (b + 8) (h.gpr 14) a (grind_qf only out)
+      ∙ store_bytes_outside m₃ 8 (b + 16) (h.gpr 13) a (grind_qf only out)
+      ∙ store_bytes_outside m₂ 8 (b + 24) (h.gpr 12) a (grind_qf only out)
+      ∙ store_bytes_outside m₁ 8 (b + 32) (h.gpr 5) a (grind_qf only out)
+      ∙ store_bytes_outside h.mem 8 (b + 40) (h.gpr 3) a (grind_qf only out)
+
+  host_word : load_bytes entered 8 (top + HOST_STACK) ≡ b
+  host_word =
+      load_bytes-store_bytes m₆ 8 (top + HOST_STACK) (b) (omega (called.stack))
+
+  r15_word : load_bytes entered 8 (b) ≡ h.gpr 15
+  r15_word =
+      load_bytes-store_bytes_apart m₆ 8 (top + HOST_STACK) (b) 8 (b) (own_far HOST_STACK omega omega (b) omega omega)
+      ∙ load_bytes-store_bytes m₅ 8 (b) (h.gpr 15) (called.formed.0 15)
+
+  r14_word : load_bytes entered 8 (b + 8) ≡ h.gpr 14
+  r14_word =
+      load_bytes-store_bytes_apart m₆ 8 (top + HOST_STACK) (b) 8 (b + 8) (own_far HOST_STACK omega omega (b + 8) omega omega)
+      ∙ load_bytes-store_bytes_apart m₅ 8 (b) (h.gpr 15) 8 (b + 8) (inr omega)
+      ∙ load_bytes-store_bytes m₄ 8 (b + 8) (h.gpr 14) (called.formed.0 14)
+
+  r13_word : load_bytes entered 8 (b + 16) ≡ h.gpr 13
+  r13_word =
+      load_bytes-store_bytes_apart m₆ 8 (top + HOST_STACK) (b) 8 (b + 16) (own_far HOST_STACK omega omega (b + 16) omega omega)
+      ∙ load_bytes-store_bytes_apart m₅ 8 (b) (h.gpr 15) 8 (b + 16) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₄ 8 (b + 8) (h.gpr 14) 8 (b + 16) (inr omega)
+      ∙ load_bytes-store_bytes m₃ 8 (b + 16) (h.gpr 13) (called.formed.0 13)
+
+  r12_word : load_bytes entered 8 (b + 24) ≡ h.gpr 12
+  r12_word =
+      load_bytes-store_bytes_apart m₆ 8 (top + HOST_STACK) (b) 8 (b + 24) (own_far HOST_STACK omega omega (b + 24) omega omega)
+      ∙ load_bytes-store_bytes_apart m₅ 8 (b) (h.gpr 15) 8 (b + 24) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₄ 8 (b + 8) (h.gpr 14) 8 (b + 24) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₃ 8 (b + 16) (h.gpr 13) 8 (b + 24) (inr omega)
+      ∙ load_bytes-store_bytes m₂ 8 (b + 24) (h.gpr 12) (called.formed.0 12)
+
+  rbp_word : load_bytes entered 8 (b + 32) ≡ h.gpr 5
+  rbp_word =
+      load_bytes-store_bytes_apart m₆ 8 (top + HOST_STACK) (b) 8 (b + 32) (own_far HOST_STACK omega omega (b + 32) omega omega)
+      ∙ load_bytes-store_bytes_apart m₅ 8 (b) (h.gpr 15) 8 (b + 32) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₄ 8 (b + 8) (h.gpr 14) 8 (b + 32) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₃ 8 (b + 16) (h.gpr 13) 8 (b + 32) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₂ 8 (b + 24) (h.gpr 12) 8 (b + 32) (inr omega)
+      ∙ load_bytes-store_bytes m₁ 8 (b + 32) (h.gpr 5) (called.formed.0 5)
+
+  rbx_word : load_bytes entered 8 (b + 40) ≡ h.gpr 3
+  rbx_word =
+      load_bytes-store_bytes_apart m₆ 8 (top + HOST_STACK) (b) 8 (b + 40) (own_far HOST_STACK omega omega (b + 40) omega omega)
+      ∙ load_bytes-store_bytes_apart m₅ 8 (b) (h.gpr 15) 8 (b + 40) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₄ 8 (b + 8) (h.gpr 14) 8 (b + 40) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₃ 8 (b + 16) (h.gpr 13) 8 (b + 40) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₂ 8 (b + 24) (h.gpr 12) 8 (b + 40) (inr omega)
+      ∙ load_bytes-store_bytes_apart m₁ 8 (b + 32) (h.gpr 5) 8 (b + 40) (inr omega)
+      ∙ load_bytes-store_bytes h.mem 8 (b + 40) (h.gpr 3) (called.formed.0 3)
+
+  back_word : load_bytes entered 8 (b + 48) ≡ back_of c
+  back_word = load_bytes_alike entered h.mem 8 (b + 48) (h.gpr 4) λ k below.
+      let same : b + 48 + k ≡ h.gpr 4 + k = omega (whole) in
+      entered_same (b + 48 + k) (inr omega) (elim apart_own [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr omega ]) ∙ ap h.mem same
+
+  own_word : (at : ℕ) → STACK_AT ≤ at → at + 8 ≤ END → load_bytes entered 8 (top + at) ≡ load_bytes h.mem 8 (top + at)
+  own_word at low high = load_bytes_alike entered h.mem 8 (top + at) (top + at) λ k below.
+      entered_same (top + at + k) (elim apart_own [ inl under ↦ inr (omega (x.fits)) | inr over ↦ inl omega ]) (inr omega)
+
+  -- The cores between the instructions
+  abbrev a₁ : Core
+  a₁ = push_to h (b + 40) (h.gpr 3)
+  abbrev a₂ : Core
+  a₂ = push_to a₁ (b + 32) (h.gpr 5)
+  abbrev a₃ : Core
+  a₃ = push_to a₂ (b + 24) (h.gpr 12)
+  abbrev a₄ : Core
+  a₄ = push_to a₃ (b + 16) (h.gpr 13)
+  abbrev a₅ : Core
+  a₅ = push_to a₄ (b + 8) (h.gpr 14)
+  abbrev a₆ : Core
+  a₆ = push_to a₅ b (h.gpr 15)
+  abbrev a₇ : Core
+  a₇ = set_gpr a₆ 15 (h.gpr 7)
+  abbrev a₈ : Core
+  a₈ = set_mem a₇ entered
+  abbrev a₉ : Core
+  a₉ = set_gpr a₈ 4 (load_bytes entered 8 (top + STACK_AT))
+  abbrev a₁₀ : Core
+  a₁₀ = set_gpr a₉ 3 (load_bytes entered 8 (top + GAS_AT))
+  abbrev went : Core
+  went = set_gpr a₁₀ 0 (load_bytes entered 8 (top + NEXT_AT))
+
+  push_allowed : (s : ℕ) → b ≤ s → s + 8 ≤ b + 48 → allowed can_write h.perm 8 s ≡ true
+  push_allowed s low high = rw same_perm (may_push s low high)
+
+  walks_in : (v : ℕ) → load_bytes h.mem 8 (top + NEXT_AT) ≡ v → v < 2 ^ 47 → Walk entering_code sw h (at v went)
+  unfolding update
+  walks_in v is near =
+      (a₁, pushes h 3 (b + 40) _ (omega (whole)) (omega (called.stack)) (push_allowed (b + 40) omega omega),
+       (a₂, pushes a₁ 5 (b + 32) _ omega (omega (called.stack)) (push_allowed (b + 32) omega omega),
+        (a₃, pushes a₂ 12 (b + 24) _ omega (omega (called.stack)) (push_allowed (b + 24) omega omega),
+         (a₄, pushes a₃ 13 (b + 16) _ omega (omega (called.stack)) (push_allowed (b + 16) omega omega),
+          (a₅, pushes a₄ 14 (b + 8) _ omega (omega (called.stack)) (push_allowed (b + 8) omega omega),
+           (a₆, pushes a₅ 15 b _ omega (omega (called.stack)) (push_allowed b omega omega),
+            (a₇, moves a₆ 15 7 _ (called.formed.0 7),
+             (a₈, puts_word a₇ HOST_STACK 4 _ top called.base (omega (x.fits)) (rw same_perm (may_put HOST_STACK omega omega)),
+              (a₉, gets_word a₈ 4 STACK_AT _ top called.base (omega (x.fits)) (rw same_perm (may_get STACK_AT omega omega)),
+               (a₁₀, gets_word a₉ 3 GAS_AT _ top called.base (omega (x.fits)) (rw same_perm (may_get GAS_AT omega omega)),
+                (went, gets_word a₁₀ 0 NEXT_AT _ top called.base (omega (x.fits)) (rw same_perm (may_get NEXT_AT omega omega)),
+                 jumps_to went 0 _ v (own_word NEXT_AT omega omega ∙ is) near)))))))))))
+
+  -- What the code is given: only the place is its own.
+  abbrev pub rest : Rest
+  rest = record { setup = c.setup; trace = c.trace; others = entered }
+  abbrev pub begun : Core
+  begun = wide (layout x.place) went
+
+  -- The place is as the host left it.
+  pub place_same : (a : ℕ) → low_of x ≤ a → a < top + HOST_STACK → entered a ≡ h.mem a
+  place_same a from to = entered_same a (elim apart_own [ inl under ↦ inr omega | inr over ↦ inl omega ]) (inl omega)
+
+  pub own_same : (a : ℕ) → top + STACK_AT ≤ a → a < top + END → entered a ≡ h.mem a
+  own_same a from to = entered_same a (elim apart_own [ inl under ↦ inr (omega (x.fits)) | inr over ↦ inl omega ]) (inr omega)
+
+  file_same : (k : ℕ) → k < x.place.size → entered (x.place.code + k) ≡ h.mem (x.place.code + k)
+  file_same k inside = entered_same (x.place.code + k)
+      (elim called.stack_code [ inl under ↦ inr (omega (whole)) | inr over ↦ inl omega ])
+      (elim called.own_code [ inl under ↦ inr omega | inr over ↦ inl omega ])
+
+  pub begun_gas : begun.gpr 3 ≡ load_bytes h.mem 8 (top + GAS_AT)
+  unfolding update
+  begun_gas = own_word GAS_AT omega omega
+
+  pub begun_stack : begun.gpr 4 ≡ load_bytes h.mem 8 (top + STACK_AT)
+  unfolding update
+  begun_stack = own_word STACK_AT omega omega
+
+  pub begun_base : begun.gpr 15 ≡ top
+  unfolding update
+  begun_base = called.base
+
+  switch_there : (k byte : ℕ) → get_elem? SWITCH k ≡ some byte → (can_fetch (P (sw + k)) ≡ true) × (h.mem (sw + k) ≡ byte % 256)
+  switch_there k byte found =
+      let (fetched, is) = called.switch k byte found in
+      let small : h.mem (sw + k) < 256 = called.formed.2 (sw + k) in
+      let small : byte < 256 = rw is at small in
+      (fetched, is ∙ omega)
+
+  -- The host's call gets to the code, wherever that goes on.
+  pub enters : (v : ℕ) → load_bytes h.mem 8 (top + NEXT_AT) ≡ v → v < 2 ^ 47 → (Goal : Process → Type 0)
+      → ((end : Process) → Stands_at x rest v begun end → Reaches x.config no_calls end Goal)
+      → Reaches x.config no_calls process Goal
+  enters v is near Goal on =
+      let coded : Coded c.setup c.trace has_baseline h.mem sw (spelling entering_code) =
+        rw entering_bytes (λ k byte found. switch_there k byte (get_front ENTER (HEAR ++ LEAVE) k byte found)) in
+      let low : sw + length (spelling entering_code) < 2 ^ 47 = rw entering_bytes (omega (called.low)) in
+      let ran = walks_in v is near in
+      subst (λ g. Reaches g no_calls process Goal) called.config
+        (walks c.setup c.trace has_baseline entering_code legits sw h (at v went) coded low same_perm ran Goal
+          (λ end arrived. subst (λ g. Reaches g no_calls end Goal) (sym called.config) (on end (record {
+            config = called.config;
+            allows = called.allows;
+            fetches = called.fetches;
+            same_perm = refl;
+            fits = walk_formed entering_code sw h (at v went) ran called.formed;
+            has_file = λ k byte found. file_same k (rw x.sized (found_inside x.file k byte found)) ∙ called.has_file k byte found;
+            has_table = (first_word ∙ called.has_table.0, table_same 8 omega ∙ called.has_table.1);
+            outside = λ a _. refl;
+            is = subst (λ q. IsCore view c.setup c.trace (wide q went) v end) same_perm arrived;
+          }))) process called.is)
+    where
+      legits : Legits entering_code
+      legits = (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega) refl refl, tt))))))))))))
+      table_same : (n : ℕ) → n + 8 ≤ 16 → load_bytes entered 8 (top + TABLE + n) ≡ load_bytes h.mem 8 (top + TABLE + n)
+      table_same n low = load_bytes_alike entered h.mem 8 (top + TABLE + n) (top + TABLE + n) λ k below. place_same (top + TABLE + n + k) omega omega
+      first_word : load_bytes entered 8 (top + TABLE) ≡ load_bytes h.mem 8 (top + TABLE)
+      first_word = let none_on : top + TABLE + 0 ≡ top + TABLE = omega in rw none_on at (table_same 0 omega)
+
+  -- ---- Back to the host
+
+  locked : (a : ℕ) → Outside a (low_of x) (top + elf-SPACE) → can_write (layout x.place a) ≡ false
+  unfolding layout
+  locked a out = grind_qf only out
+
+  mod _ (pc : ℕ) (k : Core) (at_host : Process) (stands : Stands_at x rest pc k at_host) (base : k.gpr 15 ≡ top) where
+    -- The code's core with all that the process may touch
+    abbrev w : Core
+    w = wide P k
+
+    still : (a : ℕ) → Outside a (low_of x) (top + elf-SPACE) → k.mem a ≡ entered a
+    still a out = stands.outside a (locked a out)
+
+    stack_out : (a : ℕ) → b ≤ a → a < b + 56 → Outside a (low_of x) (top + elf-SPACE)
+    stack_out a from to = elim apart_own [ inl under ↦ inl omega | inr over ↦ inr omega ]
+
+    stack_word_still : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → load_bytes k.mem 8 s ≡ load_bytes entered 8 s
+    stack_word_still s from to = load_bytes_alike k.mem entered 8 s s λ j below. still (s + j) (stack_out (s + j) omega omega)
+
+    host_word_still : load_bytes k.mem 8 (top + HOST_STACK) ≡ b
+    host_word_still = load_bytes_alike k.mem entered 8 (top + HOST_STACK) (top + HOST_STACK) (λ j below. still (top + HOST_STACK + j) (inr omega)) ∙ host_word
+
+    switch_still : (j byte : ℕ) → get_elem? SWITCH j ≡ some byte → (can_fetch (P (sw + j)) ≡ true) × (k.mem (sw + j) ≡ byte % 256)
+    switch_still j byte found =
+        let inside : j < length SWITCH = found_inside SWITCH j byte found in
+        let (fetched, is) = switch_there j byte found in
+        (fetched, still (sw + j) (elim called.switch_place [ inl under ↦ inl omega | inr over ↦ inr omega ])
+          ∙ entered_same (sw + j)
+              (by_order (sw + j) b (λ under. inl under) λ over. by_order (b + 48) (sw + j + 1) (λ less. inr omega) λ more.
+                -- What the host may write is not code.
+                absurd (clash (P (sw + j)) fetched (called.room (sw + j) over (omega (whole)))))
+              (elim called.switch_place [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr omega ])
+          ∙ is)
+      where
+        clash : (p : Permission) → can_fetch p ≡ true → can_write p ≡ true → ⊥
+        clash Permission.executable _ never = cc
+        clash Permission.unmapped _ never = cc
+        clash Permission.shared _ never = cc
+        clash Permission.readable _ never = cc
+        clash Permission.writable never _ = cc
+
+    -- ---- The end of both ways out
+
+    mod _ (d : Core) (d_base : d.gpr 15 ≡ top) (d_perm : d.perm ≡ P)
+        (host : load_bytes d.mem 8 (top + HOST_STACK) ≡ b)
+        (stack : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → load_bytes d.mem 8 s ≡ load_bytes entered 8 s) where
+      abbrev f₁ : Core
+      f₁ = set_gpr d 4 (load_bytes d.mem 8 (top + HOST_STACK))
+      abbrev f₂ : Core
+      f₂ = popped f₁ 15 b
+      abbrev f₃ : Core
+      f₃ = popped f₂ 14 (b + 8)
+      abbrev f₄ : Core
+      f₄ = popped f₃ 13 (b + 16)
+      abbrev f₅ : Core
+      f₅ = popped f₄ 12 (b + 24)
+      abbrev f₆ : Core
+      f₆ = popped f₅ 5 (b + 32)
+      abbrev f₇ : Core
+      f₇ = popped f₆ 3 (b + 40)
+      abbrev left : Core
+      left = set_gpr f₇ 4 (b + 48 + 8)
+
+      pop_allowed : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → allowed can_read d.perm 8 s ≡ true
+      pop_allowed s low high = rw d_perm (may_pop s low high)
+
+      walks_out : (pc : ℕ) → Walk leaving_code pc d (at (back_of c) left)
+      unfolding update
+      walks_out pc =
+          (f₁, gets_word d 4 HOST_STACK _ top d_base (omega (x.fits)) (rw d_perm (may_get HOST_STACK omega omega)),
+           (f₂, pops f₁ 15 b _ host (omega (called.stack)) (pop_allowed b omega omega),
+            (f₃, pops f₂ 14 (b + 8) _ refl (omega (called.stack)) (pop_allowed (b + 8) omega omega),
+             (f₄, pops f₃ 13 (b + 16) _ omega (omega (called.stack)) (pop_allowed (b + 16) omega omega),
+              (f₅, pops f₄ 12 (b + 24) _ omega (omega (called.stack)) (pop_allowed (b + 24) omega omega),
+               (f₆, pops f₅ 5 (b + 32) _ omega (omega (called.stack)) (pop_allowed (b + 32) omega omega),
+                (f₇, pops f₆ 3 (b + 40) _ omega (omega (called.stack)) (pop_allowed (b + 40) omega omega),
+                 returns f₇ (b + 48) _ (back_of c) omega (omega (called.stack)) (pop_allowed (b + 48) omega omega)
+                   (stack (b + 48) omega omega ∙ back_word) called.back_low)))))))
+
+      -- What the host sees then
+      gives : (how : ℕ) (r : Process) → d.gpr 0 ≡ how → IsWellFormed left
+          → ((a : ℕ) → Outside a (top + HOST_STACK) (top + END) → d.mem a ≡ k.mem a)
+          → IsCore view c.setup c.trace left (back_of c) r → Returned x c how left r
+      unfolding update
+      gives how r says formed kept is = record {
+        is = is;
+        formed = formed;
+        says = says;
+        stack = omega (whole);
+        rbx = stack (b + 40) omega omega ∙ rbx_word;
+        rbp = stack (b + 32) omega omega ∙ rbp_word;
+        r12 = stack (b + 24) omega omega ∙ r12_word;
+        r13 = stack (b + 16) omega omega ∙ r13_word;
+        r14 = stack (b + 8) omega omega ∙ r14_word;
+        r15 = stack b omega omega ∙ r15_word;
+        others = λ a place own under. kept a own ∙ still a place ∙ entered_same a (subst (λ n. Outside a b n) (sym whole) under) (grind_qf only own);
+      }
+
+    leave_legits : Legits leaving_code
+    leave_legits = (legal tt (omega, omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl,
+      (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt (omega) refl refl, (legal tt tt refl refl, tt))))))))
+
+    -- What the switch leaves for the host of the core that asked
+    pub record Words (r : Core) : Type 0 where
+      pub question : load_bytes r.mem 8 (top + QUESTION_AT) ≡ k.gpr 6
+      pub stack : load_bytes r.mem 8 (top + STACK_AT) ≡ k.gpr 4
+      pub gas : load_bytes r.mem 8 (top + GAS_AT) ≡ k.gpr 3
+      pub next : load_bytes r.mem 8 (top + NEXT_AT) ≡ k.gpr 13
+      pub same : (a : ℕ) → Outside a (top + HOST_STACK) (top + END) → r.mem a ≡ k.mem a
+
+    -- ---- A question
+
+    abbrev n₁ : ℕ → ℕ
+    n₁ = store_bytes k.mem 8 (top + STACK_AT) (k.gpr 4)
+    abbrev n₂ : ℕ → ℕ
+    n₂ = store_bytes n₁ 8 (top + GAS_AT) (k.gpr 3)
+    abbrev n₃ : ℕ → ℕ
+    n₃ = store_bytes n₂ 8 (top + NEXT_AT) (k.gpr 13)
+    abbrev n₄ : ℕ → ℕ
+    n₄ = store_bytes n₃ 8 (top + QUESTION_AT) (k.gpr 6)
+    abbrev asking : Core
+    asking = set_gpr (set_mem w n₄) 0 1
+
+    asking_base : asking.gpr 15 ≡ top
+    unfolding update
+    asking_base = base
+
+    asked_same : (a : ℕ) → Outside a (top + HOST_STACK) (top + END) → n₄ a ≡ k.mem a
+    asked_same a out =
+        store_bytes_outside n₃ 8 (top + QUESTION_AT) (k.gpr 6) a (grind_qf only out)
+        ∙ store_bytes_outside n₂ 8 (top + NEXT_AT) (k.gpr 13) a (grind_qf only out)
+        ∙ store_bytes_outside n₁ 8 (top + GAS_AT) (k.gpr 3) a (grind_qf only out)
+        ∙ store_bytes_outside k.mem 8 (top + STACK_AT) (k.gpr 4) a (grind_qf only out)
+
+    asked_host : load_bytes n₄ 8 (top + HOST_STACK) ≡ b
+    asked_host =
+        load_bytes-store_bytes_apart n₃ 8 (top + QUESTION_AT) (k.gpr 6) 8 (top + HOST_STACK) (inl omega)
+        ∙ load_bytes-store_bytes_apart n₂ 8 (top + NEXT_AT) (k.gpr 13) 8 (top + HOST_STACK) (inl omega)
+        ∙ load_bytes-store_bytes_apart n₁ 8 (top + GAS_AT) (k.gpr 3) 8 (top + HOST_STACK) (inl omega)
+        ∙ load_bytes-store_bytes_apart k.mem 8 (top + STACK_AT) (k.gpr 4) 8 (top + HOST_STACK) (inl omega)
+        ∙ host_word_still
+
+    asked_stack : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → load_bytes n₄ 8 s ≡ load_bytes entered 8 s
+    asked_stack s from to =
+        load_bytes_alike n₄ k.mem 8 s s (λ j below. asked_same (s + j) (elim apart_own [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr omega ]))
+        ∙ stack_word_still s from to
+
+    walks_asking : Walk hearing pc w (at (back_of c) (left asking asking_base refl asked_host asked_stack))
+    unfolding update
+    walks_asking =
+        (set_mem w n₁, puts_word w STACK_AT 4 _ top base (omega (x.fits)) (may_put STACK_AT omega omega),
+         (set_mem w n₂, puts_word (set_mem w n₁) GAS_AT 3 _ top base (omega (x.fits)) (may_put GAS_AT omega omega),
+          (set_mem w n₃, puts_word (set_mem w n₂) NEXT_AT 13 _ top base (omega (x.fits)) (may_put NEXT_AT omega omega),
+           (set_mem w n₄, puts_word (set_mem w n₃) QUESTION_AT 6 _ top base (omega (x.fits)) (may_put QUESTION_AT omega omega),
+            (asking, sets (set_mem w n₄) 0 1 _ omega, walks_out asking asking_base refl asked_host asked_stack _)))))
+
+    -- From where the code asks, the host's call returns 1.
+    pub returns_question : pc ≡ x.hears → (Goal : Process → Type 0)
+        → ((r : Core) (end : Process) → Returned x c 1 r end → Words r → Goal end)
+        → Reaches x.config no_calls at_host Goal
+    unfolding update
+    returns_question here Goal on =
+        let ran = walks_asking in
+        let there : pc ≡ sw + length ENTER = here ∙ called.hears in
+        let coded : Coded c.setup c.trace has_baseline k.mem pc (spelling hearing) =
+          rw hearing_bytes (λ j byte found.
+            let place : pc + j ≡ sw + (length ENTER + j) = omega (there) in
+            rw place (switch_still (length ENTER + j) byte (get_after ENTER (HEAR ++ LEAVE) j ∙ get_front HEAR LEAVE j byte found))) in
+        let low : pc + length (spelling hearing) < 2 ^ 47 = rw hearing_bytes (omega (there, called.low)) in
+        let r = left asking asking_base refl asked_host asked_stack in
+        let fits : IsWellFormed w = stands.fits in
+        subst (λ g. Reaches g no_calls at_host Goal) called.config
+          (walks c.setup c.trace has_baseline hearing
+            (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl,
+              (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits)))))
+            pc w (at (back_of c) r) coded low refl ran Goal
+            (λ end arrived. arrived_at _ _ end Goal (on r end
+              (gives asking asking_base refl asked_host asked_stack 1 end refl (walk_formed hearing pc w (at (back_of c) r) ran fits) asked_same arrived)
+              (record {
+                question = load_bytes-store_bytes n₃ 8 (top + QUESTION_AT) (k.gpr 6) (fits.0 6);
+                stack = load_bytes-store_bytes_apart n₃ 8 (top + QUESTION_AT) (k.gpr 6) 8 (top + STACK_AT) (inl omega)
+                  ∙ load_bytes-store_bytes_apart n₂ 8 (top + NEXT_AT) (k.gpr 13) 8 (top + STACK_AT) (inl omega)
+                  ∙ load_bytes-store_bytes_apart n₁ 8 (top + GAS_AT) (k.gpr 3) 8 (top + STACK_AT) (inl omega)
+                  ∙ load_bytes-store_bytes k.mem 8 (top + STACK_AT) (k.gpr 4) (fits.0 4);
+                gas = load_bytes-store_bytes_apart n₃ 8 (top + QUESTION_AT) (k.gpr 6) 8 (top + GAS_AT) (inl omega)
+                  ∙ load_bytes-store_bytes_apart n₂ 8 (top + NEXT_AT) (k.gpr 13) 8 (top + GAS_AT) (inl omega)
+                  ∙ load_bytes-store_bytes n₁ 8 (top + GAS_AT) (k.gpr 3) (fits.0 3);
+                next = load_bytes-store_bytes_apart n₃ 8 (top + QUESTION_AT) (k.gpr 6) 8 (top + NEXT_AT) (inl omega)
+                  ∙ load_bytes-store_bytes n₂ 8 (top + NEXT_AT) (k.gpr 13) (fits.0 13);
+                same = asked_same;
+              }))) at_host stands.is)
+
+    -- ---- The end
+
+    abbrev n₅ : ℕ → ℕ
+    n₅ = store_bytes k.mem 8 (top + STATUS_AT) (k.gpr 7)
+    abbrev done : Core
+    done = set_gpr (set_mem w n₅) 0 0
+
+    done_base : done.gpr 15 ≡ top
+    unfolding update
+    done_base = base
+
+    done_same : (a : ℕ) → Outside a (top + HOST_STACK) (top + END) → n₅ a ≡ k.mem a
+    done_same a out = store_bytes_outside k.mem 8 (top + STATUS_AT) (k.gpr 7) a (grind_qf only out)
+
+    done_host : load_bytes n₅ 8 (top + HOST_STACK) ≡ b
+    done_host = load_bytes-store_bytes_apart k.mem 8 (top + STATUS_AT) (k.gpr 7) 8 (top + HOST_STACK) (inl omega) ∙ host_word_still
+
+    done_stack : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → load_bytes n₅ 8 s ≡ load_bytes entered 8 s
+    done_stack s from to =
+        load_bytes_alike n₅ k.mem 8 s s (λ j below. done_same (s + j) (elim apart_own [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr omega ]))
+        ∙ stack_word_still s from to
+
+    walks_done : Walk ending pc w (at (back_of c) (left done done_base refl done_host done_stack))
+    unfolding update
+    walks_done =
+        (set_mem w n₅, puts_word w STATUS_AT 7 _ top base (omega (x.fits)) (may_put STATUS_AT omega omega),
+         (done, sets (set_mem w n₅) 0 0 _ omega, walks_out done done_base refl done_host done_stack _))
+
+    -- From where the code ends, it returns 0, and the status is in its place.
+    pub returns_end : pc ≡ x.leaves → (Goal : Process → Type 0)
+        → ((r : Core) (end : Process) → Returned x c 0 r end → load_bytes r.mem 8 (top + STATUS_AT) ≡ k.gpr 7 → Goal end)
+        → Reaches x.config no_calls at_host Goal
+    unfolding update
+    returns_end here Goal on =
+        let ran = walks_done in
+        let there : pc ≡ sw + length ENTER + length HEAR = here ∙ called.leaves in
+        let coded : Coded c.setup c.trace has_baseline k.mem pc (spelling ending) =
+          rw ending_bytes (λ j byte found.
+            let place : pc + j ≡ sw + (length ENTER + (length HEAR + j)) = omega (there) in
+            rw place (switch_still (length ENTER + (length HEAR + j)) byte
+              (get_after ENTER (HEAR ++ LEAVE) (length HEAR + j) ∙ get_after HEAR LEAVE j ∙ found))) in
+        let low : pc + length (spelling ending) < 2 ^ 47 = rw ending_bytes (omega (there, called.low)) in
+        let r = left done done_base refl done_host done_stack in
+        let fits : IsWellFormed w = stands.fits in
+        subst (λ g. Reaches g no_calls at_host Goal) called.config
+          (walks c.setup c.trace has_baseline ending
+            (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits))
+            pc w (at (back_of c) r) coded low refl ran Goal
+            (λ end arrived. arrived_at _ _ end Goal (on r end
+              (gives done done_base refl done_host done_stack 0 end refl (walk_formed ending pc w (at (back_of c) r) ran fits) done_same arrived)
+              (load_bytes-store_bytes k.mem 8 (top + STATUS_AT) (k.gpr 7) (fits.0 7)))) at_host stands.is)

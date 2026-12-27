@@ -75,6 +75,9 @@ No proof uses an axiom beyond Rattle's own.
 
 A whole run is proved too: `Whole_run` in `specs/Talk.antt` says how the host goes from step to step for any messages. [`../joined`](../joined/README.md) puts it together with the theorem on the compiled program.
 
+**One turn of a host in the contract's own process** (`Turn` in `specs/Turn.antt`): `turn.rt` takes the six words that code from [`../inside`](../inside/README.md) asks with, does the steps of `Next`, and reads and writes the contract's memory itself. What it reads
+is what the memory has at that place, and each `put` is written where it says and nowhere else. A part that isn't in the memory ends the run. It always ends and never panics. **Nothing calls `turn` yet**: this program doesn't use it, and the host in one process that will isn't written in Rattle yet.
+
 **Not proved**, and only tested:
 
 - `start.rt`, which reads the job and writes the outcome, is proved to end and not to panic. No theorem says that the session it makes is that of the job, or that the output says how the run ended.

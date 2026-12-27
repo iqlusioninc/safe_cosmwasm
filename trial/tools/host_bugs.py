@@ -82,7 +82,23 @@ BUGS = [('control', W, '', ''),
  ('a value goes to a region at 0', T, 'Task::Give { ptr, value }, Vec::new()', 'Task::Give { ptr: 0, value }, Vec::new()'),
  ('an argument goes to a region at 0', T, 'Task::Argument { ptr }, Vec::new()', 'Task::Argument { ptr: 0 }, Vec::new()'),
  ('the beginning takes any entry point', T, '        s.gas = gas;\n    }\n    enter(s)', '        s.gas = gas;\n    }\n    s.fits = true;\n    enter(s)'),
- ('the beginning forgets the regions', T, '        s.gas = gas;\n    }\n    enter(s)', '        s.gas = gas;\n    }\n    s.ptrs = Vec::new();\n    enter(s)')]
+ ('the beginning forgets the regions', T, '        s.gas = gas;\n    }\n    enter(s)', '        s.gas = gas;\n    }\n    s.ptrs = Vec::new();\n    enter(s)'),
+ ('turn: a part may end one byte past the memory', 'turn.rt', 'p <= size as u64 - n', 'p <= size as u64 - n + 1'),
+ ('turn: any length fits', 'turn.rt', 'n <= size as u64 && p <= size as u64 - n', 'p <= size as u64'),
+ ('turn: nothing fits', 'turn.rt', 'n <= size as u64 && p <= size as u64 - n', 'n < size as u64 && p <= size as u64 - n'),
+ ('turn: a part is put where it was read', 'turn.rt', 'memory[p as usize..p as usize + n].copy', 'memory[n / 2..n / 2 + n / 2 + n % 2].copy'),
+ ('turn: another part of the message is put', 'turn.rt', 'copy_from_slice(&out[at..at + n])', 'copy_from_slice(&out[at - n % 2..at + n - n % 2])'),
+ ('turn: a part is put at 0', 'turn.rt', 'memory[p as usize..p as usize + n].copy', 'memory[0..n].copy'),
+ ('turn: the host reads another part', 'turn.rt', 'memory[p as usize..p as usize + n as usize].to_vec()', 'memory[0..n as usize].to_vec()'),
+ ('turn: the address and the length are swapped', 'turn.rt', 'let [kind, p, n, x, y, z] = words;', 'let [kind, n, p, x, y, z] = words;'),
+ ('turn: the code gets a message to the host', 'turn.rt', 'if kind != 1 && kind != 2 {', 'if kind != 1 && kind != 3 {'),
+ ('turn: a message is read again', 'turn.rt', '        at += n;\n', '        at += n / 2;\n'),
+ ('turn: words that should be 0 are not looked at', 'turn.rt', 'if x != 0 || y != 0 || z != 0 {', 'if x != 0 || y != 0 {'),
+ ('turn: a run that is refused begins again', 'turn.rt', '                talk::gone(s);\n                return', '                talk::gone(s);\n                s.now = crate::talk::Now::Begin;\n                return'),
+ ('turn: the code goes on after a refusal', 'turn.rt', 'return [5, 0, 0, 0, 0, 0];\n            }\n            Done::Wants', 'return [4, 0, 0, 0, 0, 0];\n            }\n            Done::Wants'),
+ ('turn: the code goes on after a run that is over', 'turn.rt', 'talk::gone(s);\n                    return [5,', 'talk::gone(s);\n                    return [4,'),
+ ('turn: the host gets the first message again', 'turn.rt', 'message = bytes;', 'message = Vec::new();'),
+ ('turn: the last message of a step is refused', 'turn.rt', 'while out.len() - at >= WORDS {', 'while out.len() - at >= WORDS + 1 {')]
 for name, file, old, new in BUGS:
     count = open(f'{crate}/src/{file}').read().count(old)
     if old and count != 1: sys.exit(f'{name}: found {count} times')
@@ -102,7 +118,7 @@ def tried(bug):
     said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     # A proof that only names what isn't there any more says nothing of the bug: it has to be put another way.
     errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
-    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
+    weak = bool(errors) and all(re.search('has no field|is not a field of record|has no `|projects from a|not in scope(?! here)|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
     fine = (p.returncode == 0) == (name == 'control' or name.startswith('not refused')) and (p.returncode == 0 or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
     return not fine

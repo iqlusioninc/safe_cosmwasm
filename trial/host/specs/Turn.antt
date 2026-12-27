@@ -1,0 +1,52 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One turn of a host in the contract's own process: from the words that the code says to the words that it gets back. The steps are those of
+-- `Next`, as for a program in a process of its own. Here the host itself reads and writes the memory, where that program would.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use length
+from Rattle.wasm.specs.Access use slice, with_mem
+from Rattle.wasm.specs.Region use Bytes
+from Rattle.host.specs.Messages use Tells, told, words
+from Rattle.host.specs.Talk use Next, all_told
+from Rattle.host.types use talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step, turn-Done as Done
+
+-- The memory after these parts were put into it, one after another, if each lies in it
+pub data Puts : (m : Bytes) → List Tells → (m' : Bytes) → Type 0 where
+  none : (m : Bytes) → Puts m [] m
+  one : (m m' : Bytes) (p : ℕ) (bytes : Bytes) (rest : List Tells) → p + length bytes ≤ length m → Puts (with_mem m p bytes) rest m'
+      → Puts m (Tells.Put p bytes ∷ rest) m'
+
+-- These bytes don't begin with a whole message.
+abbrev pub Broken : Bytes → Type 0
+Broken rest = (length rest < 48)
+    ⊎ ((p n : ℕ) × (more : Bytes) × (rest ≡ words [ 2, p, n, 0, 0, 0 ] ++ more) × (length more < n))
+    ⊎ ((kind p n x y z : ℕ) × (more : Bytes) × (rest ≡ words [ kind, p, n, x, y, z ] ++ more) × ((kind ≡ 1) ⊎ (kind ≡ 2))
+        × ((x ≢ 0) ⊎ (y ≢ 0) ⊎ (z ≢ 0)))
+
+-- They don't, or it wants a part that isn't in the memory.
+abbrev pub Undoable : (m rest : Bytes) → Type 0
+Undoable m rest = ((p n : ℕ) × (more : Bytes) × (rest ≡ told (Tells.Take p n) ++ more) × (length m < p + n))
+    ⊎ ((p : ℕ) × (bytes more : Bytes) × (rest ≡ told (Tells.Put p bytes) ++ more) × (length m < p + length bytes))
+    ⊎ Broken rest
+
+-- What became of the bytes that a step sends
+abbrev pub Carried : (out m m' : Bytes) → Done → Type 0
+Carried out m m' (Done.Answer ws) = (puts : List Tells) × (rest : Bytes) × (out ≡ all_told puts ++ words ws ++ rest) × Puts m puts m'
+Carried out m m' (Done.Wants bytes) = (puts : List Tells) × (p n : ℕ) × (rest : Bytes) × (out ≡ all_told puts ++ told (Tells.Take p n) ++ rest)
+    × (p + n ≤ length m') × (bytes ≡ slice m' p n) × Puts m puts m'
+-- Only at something that can't be done, which comes after these parts
+Carried out m m' Done.Refused = (puts : List Tells) × (rest : Bytes) × (out ≡ all_told puts ++ rest) × Puts m puts m' × Undoable m' rest
+
+-- The code of the contract said `message` with memory m. It gets `answer`, with memory m', and the host is in state s' then.
+pub data Turn : (s : Session) (message m : Bytes) (s' : Session) (m' : Bytes) (answer : List ℕ) → Type 0 where
+  answers : (s s' : Session) (message m m' : Bytes) (step : Step) (answer : List ℕ) → Next s s' message step → Carried step.out m m' (Done.Answer answer)
+      → Turn s message m s' m' answer
+  reads : (s t s' : Session) (message m m₁ m' : Bytes) (step : Step) (bytes : Bytes) (answer : List ℕ) → Next s t message step → step.wants ≢ 0
+      → Carried step.out m m₁ (Done.Wants bytes) → Turn t bytes m₁ s' m' answer → Turn s message m s' m' answer
+  -- Part of what the host wants isn't in the memory. The code traps.
+  refused : (s t s' : Session) (message m m' : Bytes) (step : Step) (asked : _) → Next s t message step
+      → Carried step.out m m' Done.Refused ⊎ ((step.wants ≡ 0) × (bytes : Bytes) × Carried step.out m m' (Done.Wants bytes))
+      → s' ≡ record t { now = Now.Over (End.Gone asked) } → Turn s message m s' m' [ 5, 0, 0, 0, 0, 0 ]

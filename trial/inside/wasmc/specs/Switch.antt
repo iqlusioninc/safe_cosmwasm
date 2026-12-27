@@ -1,0 +1,85 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The few instructions between a host and the compiled code in its process. The host calls `go` with the place's top in `rdi`, as it would any C
+-- function. That runs the code until it asks or ends, and then returns: 1 for a question, and 0 for the end. To answer, the host calls `go` again.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.wasmc.specs.Pieces use above, reg
+from Rattle.wasmc.specs.Place use Code, TABLE
+from Rattle.x64.types use Coding, Inst, Op-Type as Op, Rm
+from Rattle.machine.types use Size, Width
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- After the table there are six words for the switch. The code can't touch them.
+abbrev pub HOST_STACK : ℕ
+HOST_STACK = TABLE + 16
+abbrev pub STACK_AT : ℕ
+STACK_AT = TABLE + 24
+abbrev pub GAS_AT : ℕ
+GAS_AT = TABLE + 32
+abbrev pub NEXT_AT : ℕ
+NEXT_AT = TABLE + 40
+abbrev pub QUESTION_AT : ℕ
+QUESTION_AT = TABLE + 48
+abbrev pub STATUS_AT : ℕ
+STATUS_AT = TABLE + 56
+abbrev pub END : ℕ
+END = TABLE + 64
+
+abbrev pub puts : (at r : ℕ) → Inst
+puts at r = Inst.Op Coding.Plain (Op.Store Width.W64 (above at) (reg r))
+
+abbrev pub gets : (r at : ℕ) → Inst
+gets r at = Inst.Op Coding.Plain (Op.Mov Size.S64 (reg r) (Rm.Mem (above at)))
+
+-- The host's registers go to its stack, and the code's come from the place.
+abbrev pub entering_code : List Inst
+entering_code = [
+  Inst.Push (reg 3), Inst.Push (reg 5), Inst.Push (reg 12), Inst.Push (reg 13), Inst.Push (reg 14), Inst.Push (reg 15),
+  Inst.Op Coding.Plain (Op.Mov Size.S64 (reg 15) (Rm.Reg (reg 7))),
+  puts HOST_STACK 4, gets 4 STACK_AT, gets 3 GAS_AT, gets 0 NEXT_AT, Inst.JmpTo (reg 0)
+]
+
+abbrev pub leaving_code : List Inst
+leaving_code = [
+  gets 4 HOST_STACK,
+  Inst.Pop (reg 15), Inst.Pop (reg 14), Inst.Pop (reg 13), Inst.Pop (reg 12), Inst.Pop (reg 5), Inst.Pop (reg 3), Inst.Ret
+]
+
+-- Where the code goes to ask
+abbrev pub hearing : List Inst
+hearing = [ puts STACK_AT 4, puts GAS_AT 3, puts NEXT_AT 13, puts QUESTION_AT 6, Inst.Op Coding.Plain (Op.Const (reg 0) 1) ] ++ leaving_code
+
+-- And where it goes to end
+abbrev pub ending : List Inst
+ending = [ puts STATUS_AT 7, Inst.Op Coding.Plain (Op.Const (reg 0) 0) ] ++ leaving_code
+
+abbrev pub spelling : List Inst → Code
+spelling [] = []
+spelling (i ∷ rest) = bytes_of i ++ spelling rest
+
+-- The same as bytes, one after the other in memory
+abbrev pub ENTER : Code
+ENTER = [
+  83, 85, 65, 84, 65, 85, 65, 86, 65, 87, 76, 139, 255, 73, 137, 167, 16, 0, 1, 2, 73, 139, 167, 24,
+  0, 1, 2, 73, 139, 159, 32, 0, 1, 2, 73, 139, 135, 40, 0, 1, 2, 255, 224
+]
+
+abbrev pub HEAR : Code
+HEAR = [
+  73, 137, 167, 24, 0, 1, 2, 73, 137, 159, 32, 0, 1, 2, 77, 137, 175, 40, 0, 1, 2, 73, 137, 183,
+  48, 0, 1, 2, 184, 1, 0, 0, 0, 73, 139, 167, 16, 0, 1, 2, 65, 95, 65, 94, 65, 93, 65, 92,
+  93, 91, 195
+]
+
+abbrev pub LEAVE : Code
+LEAVE = [
+  73, 137, 191, 56, 0, 1, 2, 184, 0, 0, 0, 0, 73, 139, 167, 16, 0, 1, 2, 65, 95, 65, 94, 65,
+  93, 65, 92, 93, 91, 195
+]
+
+abbrev pub SWITCH : Code
+SWITCH = ENTER ++ (HEAR ++ LEAVE)

@@ -11,7 +11,7 @@ from Rattle.wasmc.crate.proofs.Machine.Cores use AtCore, Legit, Runs, step, step
 from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop, Stopped, at_top
 from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_is_low, is_readable, later, address_is
 from Rattle.wasmc.specs.Assembled use Loops, Spelled, Spells, TrapStatus, Exits, again, check, go, leave as leaves_by, leaving, skip, skip_if
-from Rattle.wasmc.specs.Place use Code, Setting, TABLE, layout
+from Rattle.wasmc.specs.Place use Code, Rest, Setting, TABLE, layout
 from Rattle.wasmc.specs.Pieces use above, acts, asking, cut, reg, turning, wide
 from WasmThread.Proofs.Reaches use here as arrived_at
 from WasmThread.Setup use Process
@@ -175,7 +175,7 @@ in_table x c n inside perm base =
       let same : x.place.top + TABLE + n + offset ≡ x.place.top + TABLE + (n + offset) = omega in
       Passes_of_true _ (rw (same, is_readable x.place x.fits (n + offset) omega) refl))))
 
-mod _ (x : Setting) (Goal : Process → Type 0) where
+mod _ (x : Setting) (Goal : Rest → Process → Type 0) where
   one : (i : Inst) (c d : Core) (rest : Code)
       → Does i c d
       → Fit i → Encodable i
@@ -198,7 +198,7 @@ mod _ (x : Setting) (Goal : Process → Type 0) where
       → Stopped x Goal status
       → Runs x Goal (out ++ rest) c
   unfolding Runs exec
-  stops status out rest c (first, is, spelled, fit, real) small top trap start here =
+  stops status out rest c (first, is, spelled, fit, real) small top trap start t here =
       let base = at_top x c here.at.same_perm top in
       let c₁ : Core = set_gpr c 7 (status % 2 ^ 64) in
       let base₁ : c₁.gpr 15 ≡ x.place.top = update_other c.gpr 7 (status % 2 ^ 64) 15 omega ∙ base in
@@ -212,15 +212,15 @@ mod _ (x : Setting) (Goal : Process → Type 0) where
         rw whole (all_of (leaving status) first _ c d spelled (c₁, constant c 7 status, (d, loaded c₁ 0 (elf-SPACE + 8) may, refl))
           (step_to x Goal go (record { fit = fit; real = real; baseline = inl refl; legacy = refl }) rest d (at x.leaves d)
             (λ _. rw (update_same c₁.gpr 0 v, word, near) refl)
-            λ end _ arrived. here_ end (trap end d (record {
+            λ end t _ arrived. here_ end t (trap end t d (record {
               at = arrived;
               says = update_other c₁.gpr 0 v 7 omega ∙ update_same c.gpr 7 (status % 2 ^ 64) ∙ omega only small;
               base = update_other c₁.gpr 0 v 15 omega ∙ base₁;
             })))) in
-      runs start here
+      runs start t here
     where
-      here_ : (end : Process) → Goal end → Reaches x.config no_calls end Goal
-      here_ end good = arrived_at _ _ end Goal good
+      here_ : (end : Process) (t : Rest) → Goal t end → Reaches x.config no_calls end (Goal t)
+      here_ end t good = arrived_at _ _ end (Goal t) good
 
   mod _ (r : Round) (rest : Code) (code first turn : List ℕ)
       (code_is : code ≡ first ++ (bytes_of (leaves_by (length turn)) ++ (turn ++ bytes_of (again (length first) (length turn)))))
@@ -299,11 +299,11 @@ mod _ (x : Setting) (Goal : Process → Type 0) where
     unfolding Runs
     rounds zero c d (asks, flag) k =
         rw whole (all_of (asking r) first _ c d asked asks (parts d true flag k))
-    rounds (suc n) c d (e, asks, flag, f, turns, more) k = λ start here.
+    rounds (suc n) c d (e, asks, flag, f, turns, more) k = λ start t here.
         let around : Runs x Goal (code ++ rest) c =
           rw whole (all_of (asking r) first _ c e asked asks
             (parts e false flag (all_of (turning r) turn _ e f turned turns (returns here.ends f (rounds n f d more k))))) in
-        around start here
+        around start t here
 
   -- From bytes that spell the code, any process gets to the goal, if it does so from the end, or after a trap.
   pub goes : (ps : List Piece) (code rest : Code) (c : Core) (result : Option Core)

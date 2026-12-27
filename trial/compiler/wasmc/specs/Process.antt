@@ -71,17 +71,27 @@ as_bytes = List.map (Bits.ofNat 8)
 unfoldable pub file : (bytes : List Nat) → File
 file bytes = File-ofList (as_bytes bytes)
 
--- Each write to standard output gets a reply, which takes at least one byte and raises no signal.
+-- The program's host is behind this descriptor, a socket.
+abbrev pub HOST : U64
+HOST = 3 # 64
+
+-- A `recvfrom` from there
+unfoldable pub receives : Request → Bool
+receives (Request.syscall Sysno.recvfrom (Arg.value file ∷ _) _) = file == HOST
+receives _ = false
+
+-- Each write to standard output gets a reply, which takes at least one byte. The host may give any reply to a `write` or
+-- a `recvfrom`: any bytes, fewer than were asked for, or an error. No reply raises a signal.
 -- The world never acts by itself, and covers no other call.
 abbrev pub writes_succeed : World interface (Unit {0})
 writes_succeed = record {
   Initial = λ _ w. w ≡ tt;
   input = λ w _. w;
-  describes = λ _ _. writes (1 # 64);
+  describes = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q);
   Replies = λ _ i q a _.
-      writes (1 # 64) q ≡ true
-      → (moved_nothing (Event.reply i q a) ≡ false) × (raised_signal (Event.reply i q a) ≡ none);
-  willReply = λ _ _. writes (1 # 64);
+      (writes (1 # 64) q ≡ true → moved_nothing (Event.reply i q a) ≡ false)
+      × (raised_signal (Event.reply i q a) ≡ none);
+  willReply = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q);
   Samples = λ w _ _ _ w'. w' ≡ w;
   Moves = λ _ _ _ _. ⊥;
   willMove = λ _ _. false;

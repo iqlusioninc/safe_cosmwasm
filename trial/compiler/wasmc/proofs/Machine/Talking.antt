@@ -1,0 +1,268 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A message to the program's host, and one from it, on the numeric core that compiled code works on.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Machine.Cores use AtCore, Runs
+from Rattle.wasmc.crate.proofs.Machine.Crossing use enter_with
+from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_after, file_is_fixed, is_code, later
+from Rattle.wasmc.crate.proofs.Machine.Output use is_still
+use Rattle.wasmc.specs.Assembler as x86
+from Rattle.wasmc.specs.Assembler use Encodes
+from Rattle.wasmc.specs.Machine use Code, HasFile, IsAt, Process, Setting, U64, unsigned
+from Rattle.wasmc.specs.Process use HOST, Passes, Trace, raised_signal, receives as is_receive, writes as is_send, writes_succeed
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Memory use can_read, can_write
+from WasmThread.Instructions use Accepts, AsksToReceive, AsksToWrite, IsCode, IsFilled, IsReceived, IsSent, Returns, Sends, receiving, writing
+from WasmThread.Proofs.Reaches use then
+from WasmThread.Proofs.Rules use Received, Wrote, receives, writes
+from WasmThread.Setup use IsInherited
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Init use List, [], eqBits, false, inl, inr, none, refl, some, true, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from X86.State.Regs use Gpr, Gpr-ofNumber, eqGpr
+use X86.State.Regs
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Limits use taskSize
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno
+use X86User.Linux.State as Linux
+from X86User.Linux.Interface use SyscallReply
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event
+from Rattle.wasmc.types use elf-BASE
+from WasmThread.Thread use IsReady
+from X86User.Linux.External.Signature use Param, Param-truncate
+from RattleX86Words.Proofs.Words use word_arithmetic
+from RattleLists.Cases use by_test
+from native.Bool use ltb
+from X86.State.Regs use UserRegs
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use false≢true
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a program with a host has besides: its socket, and the right to receive.
+pub record Hosted (x : Setting) : Type 0 where
+  pub may_receive : Passes (Linux.task x.setup.kernel 0).seccomp Sysno.recvfrom
+  pub has_host : IsInherited x.setup.kernel 3
+
+side : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+side a b = by_test (ltb a b) (λ is. inl (grind_qf only is)) (λ is. inr (grind_qf only is))
+
+-- Descriptor 3, as the kernel reads it
+is_host : Param-truncate (3 # 64) Param.int ≡ HOST
+unfolding Param-truncate word_arithmetic HOST
+is_host = refl
+
+mod _ {x : Setting} {trace : Trace} {code : Code} {c : Core} {process : Process} (at : AtCore x trace code c process) where
+  -- The process without a word on its stack
+  as_process : IsAt x process code at.is.user.gpr [] trace
+  as_process =
+      let (plain, stands, traced) = at.is.seen in
+      record {
+        user = at.is.user;
+        memory = c.mem;
+        is_ready = record {
+          is_alone = at.is.is_alone;
+          kernel = at.is.kernel;
+          thread = at.is.thread;
+          is_plain = plain;
+          shows = stands.shows;
+        };
+        earlier = at.ends.0;
+        ends_file = at.ends.1;
+        rip = BitVec.ext _ _ (stands.rip ∙ ap Bits.toNat (address_after x code at.ends));
+        gpr = refl;
+        has_file = at.has_file;
+        has_stack = tt;
+        stack_fits = omega;
+        traced = traced;
+      }
+
+  register : (n : ℕ) → n < 16 → (v : U64) → c.gpr n ≡ Bits.toNat v → Table.get at.is.user.gpr (Gpr-ofNumber n) ≡ v
+  register n low v is = BitVec.ext _ _ (at.is.seen.1.gpr n low ∙ is)
+
+-- What a call leaves of the registers: the result in `rax`, and `rcx` and `r11` as they come.
+abbrev pub Kept : (before after : Core) (result : ℕ) → Type 0
+Kept c d result =
+    (d.gpr 0 ≡ result)
+    × ((n : ℕ) → n < 16 → n ≢ 0 → n ≢ 1 → n ≢ 11 → d.gpr n ≡ c.gpr n)
+
+others : (n : ℕ) → n < 16 → n ≢ 0 → n ≢ 1 → n ≢ 11 → List.contains [ Gpr.rax, Gpr.rcx, Gpr.r11 ] (Gpr-ofNumber n) ≡ false
+unfolding Gpr-ofNumber X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat List.contains
+others zero _ a _ _ = absurd (a refl)
+others (suc zero) _ _ b _ = absurd (b refl)
+others (suc (suc zero)) _ _ _ _ = refl
+others (suc (suc (suc zero))) _ _ _ _ = refl
+others (suc (suc (suc (suc zero)))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc zero))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc zero)))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ _ _ c = absurd (c refl)
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))))) _ _ _ _ = refl
+others (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc n)))))))))))))))) low _ _ _ = absurd (omega only low)
+
+-- After a call that has stored `text`, if anything, the process is at the code that follows, with a core like the one before.
+mod _ {x : Setting} {trace : Trace} {bytes rest : Code} {c : Core} {process : Process}
+    (at : AtCore x trace (bytes ++ rest) c process) where
+  back : (end : Process) (after : UserRegs) (new : ℕ → ℕ) (first : ℕ) (text : List Byte) (result : U64) (seen : Trace)
+      → IsReady x.setup end after new
+      → IsFilled c.mem first text new
+      → ((index : ℕ) → index < length text → can_write (x.setup.permissions (first + index)) ≡ true)
+      → end.trace ≡ seen
+      → after.rip ≡ address x rest
+      → Returns at.is.user.gpr result after.gpr
+      → (d : Core) × AtCore x seen rest d end × Kept c d (Bits.toNat result) × IsFilled c.mem first text d.mem
+  unfolding Gpr-ofNumber Table.get X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat
+  back end after new first text result seen ready filled writable traced rip returns =
+      let ends = later x bytes rest at.ends in
+      let (d, there, memory, registers) = enter_with x end rest after.gpr seen (record {
+        user = after;
+        memory = new;
+        is_ready = ready;
+        earlier = ends.0;
+        ends_file = ends.1;
+        rip = rip ∙ address_after x rest ends;
+        gpr = refl;
+        has_file = λ index byte found.
+            filled.outside (elf-BASE + index) (apart index byte found) ∙ at.has_file index byte found;
+        has_stack = tt;
+        stack_fits = omega;
+        traced = traced;
+      }) in
+      (d, there,
+        (registers 0 ∙ ap Bits.toNat returns.has_result,
+          λ n low a b c'. registers n ∙ ap Bits.toNat (returns.keeps (Gpr-ofNumber n) (others n low a b c')) ∙ at.is.seen.1.gpr n low),
+        record {
+          inside = λ index byte found.
+              memory (first + index) ∙ ap (λ b. b % 256) (filled.inside index byte found) ∙ mod-eq_of_lt (BitVec.toNat_lt byte);
+          outside = λ a away.
+              memory a ∙ ap (λ b. b % 256) (filled.outside a away) ∙ mod-eq_of_lt (at.fits.2 a);
+        })
+    where
+      apart : (index byte : ℕ) → List.get? x.file index ≡ some byte
+          → (elf-BASE + index < first) ⊎ (first + length text ≤ elf-BASE + index)
+      apart index byte found =
+          elim (side (elf-BASE + index) first) [
+            | inl before ↦ inl before
+            | inr from ↦ elim (side (elf-BASE + index) (first + length text)) [
+                | inr past ↦ inr past
+                | inl within ↦
+                    let here : first + (elf-BASE + index - first) ≡ elf-BASE + index = omega only from in
+                    absurd (false≢true (sym (file_is_fixed x index byte found)
+                      ∙ sym (ap (λ a. can_write (x.setup.permissions a)) here)
+                      ∙ writable (elf-BASE + index - first) (omega only (from, within))))
+              ]
+          ]
+
+mod _ where
+  unfolding is_receive is_send HOST raised_signal
+
+  -- The host may give any reply that Linux passes on.
+  any_reply : (size : ℕ) (count : U64) → Sends writes_succeed HOST size count
+  unfolding isErrno BitVec.toNat BitVec.ofNat
+  any_reply size count = record {
+    describes = refl;
+    will_reply = refl;
+    can_reply = (record { result = 0 # 64; outputs = [ [] ]; signal = none }, [],
+        record { has_bytes = refl; fits = omega; counted = inr (omega, omega) }, (λ never. absurd (false≢true never), refl));
+    no_signal = λ _ replies. replies.1;
+  }
+
+  takes_any : (first : Byte) (text : List Byte) (count : U64) → Accepts writes_succeed HOST (first ∷ text) count
+  unfolding isErrno BitVec.toNat BitVec.ofNat
+  takes_any first text count = record {
+    describes = refl;
+    will_reply = refl;
+    can_reply = (record { result = 0 # 64; outputs = []; signal = none },
+        record { no_outputs = refl; at_most = inr omega }, (λ never. absurd (false≢true never), refl));
+    no_signal = λ _ replies. replies.1;
+  }
+
+mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) (hosted : Hosted x) (bytes rest : Code)
+    (encodes : Encodes bytes x86.syscall) (c : Core) where
+  fetched : {process : Process} (at : AtCore x trace (bytes ++ rest) c process)
+      → IsCode x.setup c.mem (Bits.toNat at.is.user.rip) x86.syscall (Bits.toNat (address x rest))
+  fetched at =
+      rw at.is.seen.1.rip (is_code x c.mem bytes rest at.has_file at.ends encodes)
+
+  -- `recvfrom` gets some bytes, which may be fewer than were asked for, or an error. Then bytes may still have been stored.
+  pub receive : (first size : ℕ)
+      → c.gpr 0 ≡ 45 → c.gpr 7 ≡ 3 → c.gpr 6 ≡ first → c.gpr 2 ≡ size → c.gpr 10 ≡ 256 → c.gpr 8 ≡ 0
+      → first ≤ taskSize
+      → ((index : ℕ) → index < size → can_write (x.setup.permissions (first + index)) ≡ true)
+      → ((reply : SyscallReply) (text : List Byte) (d : Core) (count : U64)
+          → Bits.toNat count ≡ size
+          → IsReceived size reply text
+          → Kept c d (Bits.toNat reply.result)
+          → IsFilled c.mem first text d.mem
+          → let call = receiving HOST size count in
+            Runs x Goal ((trace ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ]) rest d)
+      → Runs x Goal trace (bytes ++ rest) c
+  unfolding Runs Gpr-ofNumber X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat as_process
+  receive first size rax rdi rsi rdx r10 r8 low writable k process at =
+      let it = as_process at in
+      let place : Bits.toNat (Table.get at.is.user.gpr Gpr.rsi) ≡ first = at.is.seen.1.gpr 6 omega ∙ rsi in
+      let count = Table.get at.is.user.gpr Gpr.rdx in
+      let many : Bits.toNat count ≡ size = at.is.seen.1.gpr 2 omega ∙ rdx in
+      let went = receives is_still it.is_ready (address x rest) (fetched at) {fd = HOST} {size = size}
+          (record {
+            call = register at 0 omega (45 # 64) rax;
+            file = rw (register at 7 omega (3 # 64) rdi) is_host;
+            count = many;
+            waits = register at 10 omega (256 # 64) r10;
+            nameless = register at 8 omega (0 # 64) r8;
+            is_low = rw place low;
+            is_writable = rw place writable;
+          }) (unfold Sysno.number Sysno.numbers in hosted.may_receive) hosted.has_host (any_reply size count) in
+      then _ _ process (Received is_still it.is_ready (address x rest) (fetched at) HOST size) Goal went
+        λ end (reply, text, after, new, ready, received, _, filled, seen, rip, returns).
+          let (d, there, kept, stored) = back at end after new first text reply.result _ ready (rw place at filled)
+            (λ index inside. writable index (omega only (inside, received.fits))) (seen ∙ ap (λ t. (t ++ [ Event.request 0 (receiving HOST size count) ]) ++ [ Event.reply 0 (receiving HOST size count) reply ]) at.is.seen.2) rip returns in
+          k reply text d count many received kept stored end there
+
+  -- `write` sends some of these bytes to the host, or gives an error.
+  pub send : (first : ℕ) (byte : Byte) (more : List Byte)
+      → c.gpr 0 ≡ 1 → c.gpr 7 ≡ 3 → c.gpr 6 ≡ first → c.gpr 2 ≡ length (byte ∷ more)
+      → first ≤ taskSize
+      → ((index : ℕ) (b : Byte) → List.get? (byte ∷ more) index ≡ some b
+          → (can_read (x.setup.permissions (first + index)) ≡ true) × (Bits.toNat b ≡ c.mem (first + index)))
+      → ((reply : SyscallReply) (d : Core) (count : U64)
+          → Bits.toNat count ≡ length (byte ∷ more)
+          → IsSent (length (byte ∷ more)) reply
+          → Kept c d (Bits.toNat reply.result)
+          → ((a : ℕ) → d.mem a ≡ c.mem a)
+          → let call = writing HOST (byte ∷ more) count in
+            Runs x Goal ((trace ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ]) rest d)
+      → Runs x Goal trace (bytes ++ rest) c
+  unfolding Runs Gpr-ofNumber X86.State.Regs.Gpr-ofBits BitVec.toNat BitVec.ofNat as_process
+  send first byte more rax rdi rsi rdx low there_in k process at =
+      let it = as_process at in
+      let text = byte ∷ more in
+      let place : Bits.toNat (Table.get at.is.user.gpr Gpr.rsi) ≡ first = at.is.seen.1.gpr 6 omega ∙ rsi in
+      let count = Table.get at.is.user.gpr Gpr.rdx in
+      let many : Bits.toNat count ≡ length text = at.is.seen.1.gpr 2 omega ∙ rdx in
+      let went = writes is_still it.is_ready (address x rest) (fetched at) {fd = HOST} {text = text}
+          (record {
+            call = register at 0 omega (1 # 64) rax;
+            file = rw (register at 7 omega (3 # 64) rdi) is_host;
+            count = many;
+            is_low = rw place low;
+            in_memory = rw place there_in;
+          }) (unfold Sysno.number Sysno.numbers in x.may_write) hosted.has_host (takes_any byte more count) in
+      then _ _ process (Wrote is_still it.is_ready (address x rest) (fetched at) HOST text) Goal went
+        λ end (reply, after, ready, sent, _, seen, rip, returns).
+          let (d, there, kept, stored) = back at end after c.mem first [] reply.result _ ready
+            (record { inside = λ _ _ found. absurd (cc found); outside = λ _ _. refl })
+            (λ index none. absurd (omega only none)) (seen ∙ ap (λ t. (t ++ [ Event.request 0 (writing HOST text count) ]) ++ [ Event.reply 0 (writing HOST text count) reply ]) at.is.seen.2) rip returns in
+          k reply d count many sent kept (λ a. stored.outside a (elim (side a first) [ | inl b ↦ inl b | inr b ↦ inr (omega only b) ])) end there

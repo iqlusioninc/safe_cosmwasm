@@ -129,6 +129,7 @@ its slot, and in the mixing most slots are in memory.
 - `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes.
 - `../tools/compiler_bugs.py` puts 155 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
+- `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. The compiler doesn't use these rules yet either.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use
   that rule yet.
 - `../tools/argon2.py` runs argon2 in a real contract, as above.

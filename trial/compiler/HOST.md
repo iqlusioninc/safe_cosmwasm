@@ -9,17 +9,13 @@ The compiled program stays an ordinary Linux process with one thread. It talks t
 it gets as an open descriptor. The host is a Rattle program that uses the interpreter's own functions in `../runtime/wasm/src/host.rt`,
 so what a host call means is written down once.
 
-An import becomes a small function that the compiler makes, as it already does for the types of indirect calls. It
-
-1. pays the price of the call, `gas::HOST_CALL`, like any other instruction;
-2. sends the number of the import, its arguments, and the gas that is left;
-3. does what the host asks, one request after another:
-   - *send me n bytes of memory from p on*,
-   - *put these n bytes into memory from p on*,
-   - *the call is done*, with its result and the gas that is left, or with a trap.
+An import becomes a small function that the compiler makes, as it already does for the types of indirect calls. It sends the number of the
+host function, its arguments, and the gas that is left. Then it does what the host asks, one message after another, until the host gives a
+result and the gas that is left, or ends the run.
 
 The program compares p and n with the size of its memory before it sends or stores anything, and traps if they don't fit. So the box
 holds even if the host is wrong. The gas that comes back may not be more than was sent, and the program checks that too.
+The host takes all gas for a host call, its flat price as well, so that these prices are in one place.
 
 Functions that give the contract bytes (`db_read`, `query_chain`, `db_next`, and an address that is refused) need room that only
 the contract can make. For them the compiled code calls the contract's `allocate` like any other function, and then asks the host to fill the
@@ -28,17 +24,65 @@ region. The interpreter does this in the same order (`give` and `finish_read` in
 `recvfrom` with `MSG_WAITALL` on a socket pair is the call for receiving. `read` would do, but Linux's `read` also takes records of signals from some files,
 which the model follows with state of its own. A round trip between two processes takes about 10 us here.
 
+## The messages
+
+`wasmc/specs/Messages.antt` defines them, and both theorems are about its bytes. Each side sends and then waits for the other. A message begins with six
+words of 64 bits, little-endian; words that aren't named here are 0, and the reader needn't check that they are.
+
+| from the program | words |
+|---|---|
+| host function `id` was called | id, a, b, c, d, gas |
+| the function that the host called gave r | 0, r, 0, 0, 0, gas |
+| the program has begun | 255, 0, 0, 0, 0, gas |
+| the bytes that the host asked for | just the bytes |
+
+| from the host | words | what the program does |
+|---|---|---|
+| take | 1, p, n | sends n bytes of memory from p on |
+| put | 2, p, n, then n bytes | stores them from p on, and waits for the next message |
+| call | 3, which, a, b, c, gas | runs one of its functions, of which 0 is `allocate`, 1 the entry point and 2 `deallocate`, and says what it gave |
+| give | 4, r, 0, 0, 0, gas | returns r from the host call; ends the run, if it had only begun |
+| trap | 5 | exits with 2 |
+| spent | 6 | exits with 3 |
+
+- A range that isn't in the memory is a trap (2). The host isn't told, as in the interpreter this always ends the run.
+- Anything else exits with a status of its own (6): another first word, a function that isn't there, more gas than was sent, a short message, an error
+  of the socket, or a 65th message in one host call.
+- A range of 0 bytes is checked like any other, and then nothing is sent or received for it. A host that has to know whether an empty region
+  at p fits takes the byte at p - 1 instead; p isn't 0 in a region.
+- `allocate` may call the host too. While the host waits for a function that it called, it takes a new host call as it comes, and goes on with the
+  outer one after it. The gas in the last message is always the gas that is left.
+- To run a contract, the host waits for the program to begin, has it call `allocate` and stores each argument, calls the entry point, takes the reply's region, calls `deallocate`, and
+  gives. So this needs nothing besides.
+
+The interpreter's functions, in these messages, with their numbers in `host.rt`. Reading a region takes 12 bytes at its address and then its data.
+Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the data, and puts its length at the address + 8.
+
+| function | messages from the host, the last included |
+|---|---|
+| `db_read` 7, `query_chain` 13 | reads one region, gives one: at most 7 |
+| `db_write` 8 | reads two: 5 |
+| `db_remove` 9, `debug` 11 | reads one: 3 |
+| `addr_validate` 10 | reads one, gives one if the address is wrong: at most 7 |
+| `addr_canonicalize` 14, `addr_humanize` 15 | reads one, and then fills one that the contract has made, or gives one: at most 7 |
+| `db_scan` 16 | reads up to two: at most 5 |
+| `db_next` 17, `db_next_key` 18, `db_next_value` 19 | gives one: at most 5 |
+| `print` 1 and the functions for a plugin's input 2 to 5 | at most 2 |
+| the others 12, among them `abort` | trap: 1 |
+
 ## What has to be proved
 
 | | state |
 |---|---|
 | Linux stores a reply's bytes where the program asked for them, and nowhere else: `receives` in `WasmThread/Proofs/Rules.antt` | proved |
-| Sending a part of memory: `writes`, the same file | proved, used so far for one byte at a time |
-| The machine code for a request and a reply, with a world in which the host may reply anything | not started |
+| Sending a part of memory: `writes`, the same file | proved |
+| A world in which the host may reply anything, or an error: `writes_succeed` in `wasmc/specs/Process.antt` | done, and the compiler proves with it |
+| What the two system calls do to the core that compiled code works on: `receive` and `send` in `wasmc/proofs/Machine/Talking.antt` | proved, not used yet |
+| The machine code for a request and a reply | not started |
 | Host calls in `specs/Module.antt`, with the host's messages | not started |
 | That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | not started |
 | Bodies for the imports, with `allocate` | not started |
-| The host program | not started |
+| The host program | started |
 
 The theorem will not assume that the host is right. The world may give any reply to `recvfrom`: any bytes, fewer than were asked for, or an
 error. The rules in `specs/Module.antt` get the host's messages as an argument, and the theorem says that whatever messages came in a run, the

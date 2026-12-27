@@ -1,57 +1,73 @@
 # wasmc: a small proved compiler
 
-`wasmc` compiles one WebAssembly function, with its arguments, to a Linux program for x86-64 that prints its result.
-So far it takes straight-line integer code. It is a first step to running contracts as machine code instead of
-interpreting them, held to the same rules as the interpreter.
+`wasmc` compiles one WebAssembly function, with its arguments and an amount of gas, to a Linux program for x86-64 that
+prints its result. So far it takes integer code with blocks, loops and branches. It is a step to running contracts as
+machine code instead of interpreting them, held to the same rules as the interpreter.
 
-    (echo "NAME 1 2"; cat module.wasm) | wasmc > program && chmod +x program && ./program
+    (echo "NAME GAS 0 1 2"; cat module.wasm) | wasmc > program && chmod +x program && ./program
 
-The arguments and the result are the numbers' bits. The result is printed as a signed 64-bit number. A trap prints
-nothing and exits with 2.
+The arguments, here 1 and 2, and the result are the numbers' bits. The result is printed as a signed 64-bit number. With a
+1 in place of the 0, the program prints the gas that is left instead. A trap prints nothing and exits with 2, and so does a
+program that runs out of gas, which exits with 3.
 
 ## What is proved
 
-If `wasmc` compiles a function, then whatever the function's code and arguments are, the program it writes
+If `wasmc` compiles a function, then whatever the function's code, the arguments and the gas are, the code comes to
+an end as `specs/Flow.antt` defines it, and the program that `wasmc` writes
 
-- prints the number that the code leaves, as `specs/Straight.antt` defines it, and exits with 0, or
-- prints nothing and exits with 2, if the code traps.
+- prints the number that the code leaves, or if asked the gas that is left then, and exits with 0, or
+- prints nothing and exits with 2, if the code traps, or
+- prints nothing and exits with 3, if the gas runs out before that.
 
 This is `compile`'s contract in `wasmc/src/body.rt`. It is about the bytes of the program: how Linux loads them,
 how the processor decodes them, and what each instruction does, by Rattle's model of x86-64. The program could also be
 stopped from outside or fail to write its output, and then it exits with another status or by a signal.
 
-`specs/Straight.antt` takes the meaning of every numeric instruction from the interpreter's `specs/Numerics.antt`.
-`proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction. That
-is proved for the outermost function, whose locals are at the bottom of the stack.
+These are the interpreter's rules:
 
-**Only tested:** that `job.rt` finds the function that was named, and reads the arguments and the number of
+- `specs/Straight.antt` takes the meaning of every numeric instruction from the interpreter's `specs/Numerics.antt`.
+  `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
+- `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches and returns, from the interpreter's
+  `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
+- The prices are those that the decoder gives, which are proved to follow the runtime's `specs/Gas.antt`. The price of each
+  instruction is paid before it runs. In code with these prices every loop costs gas, so all code ends.
+
+Both are proved for the outermost function, whose locals are at the bottom of the stack, and for one instruction at a
+time. There is no theorem that joins them to one about a whole run of the interpreter.
+
+**Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the number of
 locals right. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** signed division and remainder, `clz`, `ctz` and `popcnt`, for which it refuses the function, and floats,
-blocks, branches, calls, memory, globals and gas. There is no gas here because this code can't loop: the program's size
-bounds its work. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
-`specs/Straight.antt` says.
+**Not done:** signed division and remainder, `clz`, `ctz`, `popcnt`, `br_table`, and branches that carry more than one number,
+for which it refuses the function, and floats, calls, memory and globals. The runtime doesn't check types, and neither
+does this: for an invalid module the program still does what `specs/Flow.antt` says.
 
 ## How it works
 
-`slots.rt` gives every local and every place on the operand stack a fixed slot. `pieces.rt` makes instructions for one
-operation at a time: load the slots into scratch registers, compute, store. The first 12 slots are registers, and the others are
-words below the stack pointer. `assemble.rt` encodes them with Rattle's own encoder, and `link.rt` adds the code that
-prints and makes the ELF file. There is no other optimization.
+`slots.rt` gives every local and every place on the operand stack a fixed slot. `flow.rt` makes one line for each
+instruction: its price, what it does to the slots, and which line comes next. A block's height is the same whenever the code
+gets there, so labels need no code. `pieces.rt` makes instructions for one operation at a time: load the slots into
+scratch registers, compute, store. The first 12 slots are registers, and the others are words below the stack pointer. The
+first slot of all has the gas. `emit.rt` puts the lines one after another with the jumps, `assemble.rt` encodes them with Rattle's own encoder, and
+`link.rt` adds the code that prints and makes the ELF file. There is no other optimization.
+
+`flow.rt` and `emit.rt` each find something out first, the depths and where each line begins, of which nothing is proved, and
+then check it line by line.
 
 ## Speed
 
-`../tools/speed.py` runs argon2's mixing of 16 words, 40 times over in a straight line, 25,631 instructions, on one core
-of an Intel Xeon Gold 6334 CPU @ 3.60GHz. It counts the code alone, without starting a process:
+`../tools/speed.py` runs three functions on one core of an Intel Xeon Gold 6334 CPU @ 3.60GHz: argon2's mixing of 16 words, 40
+times over, in a straight line and in a loop, and a small loop with a branch in it, 1,000 times around. It counts the code
+alone, without starting a process:
 
-| | one call | against singlepass |
-|---|---|---|
-| Wasmer 7.6.0's singlepass, without gas | 3.0 us | 1 |
-| `wasmc` | 12.1 us | 4.1 times as long |
-| the interpreter | 99.0 us | 33 times as long |
+| one call, and against singlepass | straight line | mixing in a loop | small loop |
+|---|---|---|---|
+| Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.79 us | 1.81 us |
+| `wasmc`, with gas | 12.24 us, 4.1 times | 12.26 us, 4.4 times | 3.22 us, 1.8 times |
+| the interpreter | 102 us, 34 times | 133 us, 48 times | 130 us, 72 times |
 
 Singlepass keeps operands in registers and puts constants into the instructions. `wasmc` moves every operand through
-its slot, and here most slots are in memory.
+its slot, and in the mixing most slots are in memory.
 
 ## Building and checking
 
@@ -59,5 +75,6 @@ its slot, and here most slots are in memory.
     ./try NEW WORK dev                       # without proofs
     ./try NEW WORK logic && ./try NEW WORK library && ./try NEW WORK prove
 
-- `../tools/compiled.py` compares compiled programs with the interpreter, and with WebAssembly's own tests.
-- `../tools/compiler_bugs.py` puts bugs into the compiler one at a time. The proof has to refuse each.
+- `../tools/compiled.py` compares random compiled programs with the interpreter: the result, the gas left, and where they
+  stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
+- `../tools/compiler_bugs.py` puts 61 bugs into the compiler one at a time. The proof has to refuse each.

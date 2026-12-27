@@ -1,0 +1,218 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code of a body's lines does what the lines do, however often they run.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Machine.Cores use Runs
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
+from Rattle.wasmc.crate.proofs.Machine.Jumps use Cut, Line as At_line, Walks, cut_of, drop_past, first_of, stops, walk
+from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith
+from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Has, gives, operates, pays, tests
+from Rattle.wasmc.specs.Assembled use TrapStatus
+from Rattle.wasmc.specs.Emitted use Emitted, LineIn, Next, Part, Pays, SpentStatus, Steps, Within, Written, carrying, pay
+from Rattle.wasmc.specs.Flow use End
+from Rattle.wasmc.specs.Lines use Now, Then, carried, follow, goes, steps
+from Rattle.wasmc.specs.Machine use Code, Process, Setting
+from Rattle.wasmc.specs.Process use Trace, exited
+from Rattle.wasmc.specs.Slots use Slots, does
+from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, flow-Carry as Carry, flow-Line as Line, flow-Step as Step
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Cond
+from RattleLemmas.Proofs.Tests use by_equality
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+found_below : (list : List Line) (k : ℕ) (l : Line) → get_elem? list k ≡ some l → k < length list
+found_below [] k l is = absurd cc
+found_below (v ∷ list) zero l is = omega
+found_below (v ∷ list) (suc k) l is = omega (found_below list k l is)
+
+none_there : (list : List Line) (k : ℕ) → get_elem? list k ≡ none → length list ≤ k
+none_there [] k is = omega
+none_there (v ∷ list) zero is = absurd cc
+none_there (v ∷ list) (suc k) is = omega (none_there list k is)
+
+-- What is owed to each way in which a body can end, with `rest` after it.
+pub record Settles (x : Setting) (Goal : Process → Type 0) (trace : Trace) (rest : Code) (left : Bool) (end : End) : Type 0 where
+  pub gives : (r gas : ℕ) (d : Core) → end ≡ End.Gives r gas → AtTop d → d.gpr 0 ≡ cond left gas r → Runs x Goal trace rest d
+  pub trapped : end ≡ End.Trapped → (start : Process)
+      → Ends x (λ after status. (after ≡ trace) × (status ≡ exited TrapStatus)) start → Goal start
+  pub spent : end ≡ End.Spent → (start : Process)
+      → Ends x (λ after status. (after ≡ trace) × (status ≡ exited SpentStatus)) start → Goal start
+
+mod _ (limit : ℕ) (few : limit ≤ 1000000) (some_slots : 1 ≤ limit) (left : Bool) (lines : List Line) (offsets body rest : List ℕ)
+    (emitted : Emitted limit left lines offsets body)
+    (x : Setting) (room : limit ≤ length x.file) (whole : EndsWith x (body ++ rest)) (Goal : Process → Type 0) (trace : Trace)
+    (end : End) (settles : Settles x Goal trace rest left end) where
+  abbrev W : Code
+  W = body ++ rest
+
+  abbrev count : ℕ
+  count = length lines
+
+  abbrev Has' : ℕ → Slots → Core → Type 0
+  Has' = Has limit (length x.file) few room x.fits
+
+  abbrev To : ℕ → Core → Type 0
+  To = At_line x W whole Goal trace offsets
+
+  -- A line, or a way out, is where `offsets` says.
+  placed : {k : ℕ} {bytes : List ℕ} {Stop : ℕ → Type 0} (it : Within offsets body k bytes Stop) → Cut W (length it.0) bytes
+  placed {bytes} (before, after, is, at, stop) =
+      cut_of W before bytes (after ++ rest) (rw is (append_assoc before (bytes ++ after) rest ∙ ap (λ l. before ++ l) (append_assoc bytes after rest)))
+
+  has_top : {gas : ℕ} {e : Slots} {c : Core} → Has' gas e c → AtTop c
+  has_top has = has.holds.top
+
+  out_of_code : (c : Core) → AtTop c → end ≡ End.Trapped → To count c
+  out_of_code c top is =
+      let (trap, inside, exits) = emitted.1 in
+      let cut = placed {Stop = Next offsets count} inside in
+      (length inside.0, inside.3, omega (cut.low), stops x W whole Goal trace TrapStatus (length inside.0) trap c exits cut top (settles.trapped is))
+
+  out_of_gas : (c : Core) → AtTop c → end ≡ End.Spent → To (count + 1) c
+  out_of_gas c top is =
+      let (spent, inside, exits) = emitted.2 in
+      let cut = placed {Stop = Next offsets (count + 1)} inside in
+      (length inside.0, inside.3, omega (cut.low), stops x W whole Goal trace SpentStatus (length inside.0) spent c exits cut top (settles.spent is))
+
+  done : (r gas : ℕ) (c : Core) → AtTop c → c.gpr 0 ≡ cond left gas r → end ≡ End.Gives r gas → To (count + 2) c
+  done r gas c top value is =
+      (length body, emitted.3, omega (length-append body rest),
+        subst (λ code. Runs x Goal trace code c) (sym (drop_past body rest)) (settles.gives r gas c is top value))
+
+  -- From any line, with these slots, if the lines come to the end.
+  abbrev Good : ℕ → Type 0
+  Good n = (m : Now) (c : Core) → goes n lines m ≡ some end → m.pc ≤ count → Has' m.gas m.e c → To m.pc c
+
+  abbrev on : ℕ → Then → Option End
+  on n it = elim it [ Then.Goes after ↦ goes n lines after | Then.Ends e ↦ some e ]
+
+  -- What the step's parts do, when running on goes to the next line.
+  mod _ (n : ℕ) (good : Good n) (pc gas : ℕ) (inside : pc < count) (e : Slots) (c : Core) (has : Has' gas e c)
+      (Falls : Core → Type 0) (falls : (d : Core) → To (pc + 1) d → Falls d) where
+    abbrev Walks' : List Part → Core → Type 0
+    Walks' parts = Walks x W whole Goal trace parts Falls To
+
+    carries : (carry : Carry) → does (carrying carry) e ≡ some (carried carry e)
+    carries Carry.Nothing = refl
+    carries (Carry.One to from) = refl
+
+    moves : (carry : Carry) (to : ℕ) (d : Core) → on n (Then.Goes (record { pc = to; e = carried carry e; gas = gas })) ≡ some end
+        → to ≤ count → Has' gas (carried carry e) d → To to d
+    moves carry to d is low has' = good (record { pc = to; e = carried carry e; gas = gas }) d is low has'
+
+    next : (d : Core) → on n (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) ≡ some end → Has' gas e d → To (pc + 1) d
+    next d is has' = good (record { pc = pc + 1; e = e; gas = gas }) d is omega has'
+
+    pub does_step : (it : Step) (parts : List Part) → Steps limit left count pc it parts → on n (steps it pc e gas) ≡ some end → Walks' parts c
+    does_step Step.Dead parts parts_are is = rw parts_are (out_of_code c (has_top has) (sym (same is)))
+    does_step Step.Trap parts parts_are is = rw parts_are (out_of_code c (has_top has) (sym (same is)))
+    does_step (Step.Plain op) parts (ps, codes, parts_are) is =
+        rw parts_are (go (does op e) (operates limit (length x.file) few room x.fits op ps gas e c codes has) is)
+      where
+        go : (it : Option Slots) → Rattle.wasmc.crate.proofs.Machine.Shifted.Then limit (length x.file) few room x.fits ps c gas it
+            → on n (elim it [
+                | some after ↦ Then.Goes (record { pc = pc + 1; e = after; gas = gas })
+                | none ↦ Then.Ends End.Trapped
+              ]) ≡ some end
+            → Walks' [ Part.Straight ps ] c
+        go none acts is = inr (acts, settles.trapped (sym (same is)))
+        go (some after) (d, acts, has') is =
+            inl (d, acts, falls d (good (record { pc = pc + 1; e = after; gas = gas }) d is omega has'))
+    does_step (Step.Goto to carry) parts (ps, codes, low, parts_are) is =
+        let (d, acts, has') = rw (carries carry) at (operates limit (length x.file) few room x.fits (carrying carry) ps gas e c codes has) in
+        rw parts_are (inl (d, acts, moves carry to d is low has'))
+    does_step (Step.Unless at to) parts (near, low, parts_are) is =
+        let (d, acts, has', flag) = tests limit (length x.file) few room x.fits at gas e c near has in
+        rw parts_are (inl (d, acts, (eqb (e at % 4294967296) 0, flag, go d has' (eqb (e at % 4294967296) 0) is)))
+      where
+        go : (d : Core) → Has' gas e d → (b : Bool) → on n (Then.Goes (record { pc = cond b to (pc + 1); e = e; gas = gas })) ≡ some end
+            → cond b (To to d) (Falls d)
+        go d has' true is = good (record { pc = to; e = e; gas = gas }) d is low has'
+        go d has' false is = falls d (next d is has')
+    does_step (Step.When at to carry) parts (ps, codes, near, low, parts_are) is =
+        let (d, acts, has', flag) = tests limit (length x.file) few room x.fits at gas e c near has in
+        rw parts_are (inl (d, acts, (eqb (e at % 4294967296) 0, flag, go d has' (eqb (e at % 4294967296) 0) is)))
+      where
+        go : (d : Core) → Has' gas e d → (b : Bool)
+            → on n (cond b (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+                (Then.Goes (record { pc = to; e = carried carry e; gas = gas }))) ≡ some end
+            → cond b (To (pc + 1) d) (Walks' [ Part.Straight ps, Part.Jump none to ] d)
+        go d has' true is = next d is has'
+        go d has' false is =
+            let (d', acts, has₂) = rw (carries carry) at (operates limit (length x.file) few room x.fits (carrying carry) ps gas e d codes has') in
+            inl (d', acts, moves carry to d' is low has₂)
+    does_step (Step.Return from) parts (near, parts_are) is =
+        let (d, acts, top, value) = gives limit (length x.file) few room x.fits left from gas e c near has in
+        rw parts_are (inl (d, acts, done (e from) gas d top value (sym (same is))))
+    does_step (Step.ReturnWhen at from) parts (near, near', parts_are) is =
+        let (d, acts, has', flag) = tests limit (length x.file) few room x.fits at gas e c near has in
+        rw parts_are (inl (d, acts, (eqb (e at % 4294967296) 0, flag, go d has' (eqb (e at % 4294967296) 0) is)))
+      where
+        go : (d : Core) → Has' gas e d → (b : Bool)
+            → on n (cond b (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) (Then.Ends (End.Gives (e from) gas))) ≡ some end
+            → cond b (To (pc + 1) d) (Walks' [ Part.Straight (Rattle.wasmc.specs.Emitted.giving left from), Part.Jump none (count + 2) ] d)
+        go d has' true is = next d is has'
+        go d has' false is =
+            let (d', acts, top, value) = gives limit (length x.file) few room x.fits left from gas e d near' has' in
+            inl (d', acts, done (e from) gas d' top value (sym (same is)))
+
+  -- ---- Any number of lines
+
+  good_line : (n : ℕ) → Good n → (m : Now) (c : Core) (l : Line) → get_elem? lines m.pc ≡ some l
+      → on n (cond (ltb m.gas l.cost) (Then.Ends End.Spent) (steps l.step m.pc m.e (m.gas - l.cost))) ≡ some end
+      → Has' m.gas m.e c → To m.pc c
+  good_line n good m c l found is has =
+      let (at, at_is, paying, doing, within, first, then, wrote₁, paid, wrote₂, stepped) = emitted.0 m.pc l found in
+      let start : length within.0 ≡ at = same (sym within.3 ∙ at_is) in
+      let whole_cut : Cut W at (paying ++ doing) = rw start at (placed {Stop = Next offsets m.pc} within) in
+      let (cut₁, cut₂) = first_of paying doing whole_cut in
+      let ends : length within.0 + length (paying ++ doing) ≡ at + length paying + length doing =
+        omega (start, length-append paying doing) in
+      let low : m.pc < count = found_below lines m.pc l found in
+      let Falls : Core → Type 0 = λ d. Runs x Goal trace (drop (at + length paying + length doing) W) d in
+      let falls : (d : Core) → To (m.pc + 1) d → Falls d = λ d (aim, aim_is, _, runs).
+        subst (λ a. Runs x Goal trace (drop a W) d) (same (sym aim_is ∙ within.4) ∙ ends) runs in
+      let rest_of : (g : ℕ) (d : Core) → Has' g m.e d → on n (steps l.step m.pc m.e g) ≡ some end
+          → Runs x Goal trace (drop (at + length paying) W) d = λ g d has' is'.
+        walk x W whole Goal trace offsets then (at + length paying) doing d wrote₂ cut₂
+          (does_step n good m.pc g low m.e d has' Falls falls l.step then stepped is') in
+      (at, at_is, omega (cut₁.low), walk x W whole Goal trace offsets first at paying c wrote₁ cut₁ (elim paid [
+        | inl (free, parts_are) ↦
+            let none_owed : ltb m.gas l.cost ≡ false = rw free (grind_qf) in
+            let all_left : m.gas - l.cost ≡ m.gas = omega (free) in
+            rw parts_are (rest_of m.gas c has (rw (none_owed, all_left) at is))
+        | inr (small, parts_are) ↦
+            let (d, acts, top, flag, after) = pays limit (length x.file) few room x.fits l.cost m.gas m.e c small some_slots has in
+            rw parts_are (inl (d, acts, (ltb m.gas l.cost, flag, go d top (rest_of (m.gas - l.cost) d) (ltb m.gas l.cost) after is)))
+      ]))
+    where
+      go : {Rest : Type 0} (d : Core) → AtTop d
+          → (Has' (m.gas - l.cost) m.e d → on n (steps l.step m.pc m.e (m.gas - l.cost)) ≡ some end → Rest)
+          → (b : Bool) → (b ≡ false → Has' (m.gas - l.cost) m.e d)
+          → on n (cond b (Then.Ends End.Spent) (steps l.step m.pc m.e (m.gas - l.cost))) ≡ some end
+          → cond b (To (count + 1) d) Rest
+      go d top on_ true after is = out_of_gas d top (sym (same is))
+      go d top on_ false after is = on_ (after refl) is
+
+  pub any : (n : ℕ) → Good n
+  any zero m c is low has = absurd cc
+  any (suc n) m c is low has = go (get_elem? lines m.pc) refl (any n)
+    where
+      go : (it : Option Line) → get_elem? lines m.pc ≡ it → Good n → To m.pc c
+      go none found good =
+          let last : count ≡ m.pc = omega (none_there lines m.pc found, low) in
+          subst (λ k. To k c) last (out_of_code c (has_top has) (sym (same (rw found at is))))
+      go (some l) found good = good_line n good m c l found (rw found at is) has

@@ -1,0 +1,242 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every line fits its instruction.
+from RattleGenerated.Prelude use ThisTarget
+mod Flow {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Blocks use after, open_at, opener, outer, outward
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last, get_outward, length-outward, outward_outer
+from Rattle.wasmc.crate.proofs.Ends use next_open
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Flow use Label, label
+from Rattle.wasmc.specs.Lines use Carries, Deep, Exits, Fits, Home, Lined, Live, Out, named
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step
+from RattleLemmas.Proofs.Tests use by_order
+from native.List use get_elem?, length, length-append
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+never : {A P : Type 0} {a : A} → none ≡ some a → P
+never e = absurd cc
+
+pub flow-exit-returns-then-levels-len : needs.flow-exit-returns-then-levels-len-goal
+flow-exit-returns-then-levels-len it blocks e «open» is =
+    subst (Exits it.args.code.now it.args.depths.now blocks it.args.levels it.args.depth) (same is)
+      (omega (ap length «open», length-outward blocks, it.len.ensures.value, it.if-levels-len.is))
+
+pub flow-exit-returns : needs.flow-exit-returns-goal
+flow-exit-returns it blocks e «open» is =
+    let long : it.len-2.result ≡ length blocks =
+      it.len-2.ensures.value ∙ ap length «open» ∙ length-outward blocks in
+    let below : it.args.levels < length blocks = omega (it.if-levels-len.is, it.len.ensures.value, it.len-2.ensures.value, long) in
+    let place : length blocks - 1 - it.args.levels ≡ it.len-2.result - 1 - it.args.levels = omega (long) in
+    let found : get_elem? blocks it.args.levels ≡ some it.element-open.value =
+      sym (get_outward blocks it.args.levels below) ∙ rw (place, ← «open») it.element-open.is in
+    subst (Exits it.args.code.now it.args.depths.now blocks it.args.levels it.args.depth) (same is)
+      (it.element-open.value, l, found, (j, n, it.element-code.is, deep, refl), carries, to_is,
+        (rw sum at (it.is_deep.ensures.value it.if-not-is_deep.is)))
+  where
+    j : module-Ins
+    j = it.element-code.value
+    n : ℕ
+    n = it.n.result
+    deep : Deep it.args.depths.now it.element-open.value n
+    deep = let more : it.element-depths.value ≡ n + 1 = omega (it.if-depths-eq0.is, it.n.is) in it.element-depths.is ∙ ap some more
+    l : Label
+    l = label j (cond (eqb j.op 4) (n - 1) n)
+    size : it.if-op-eq4.n ≡ cond (eqb j.op 4) (n - 1) n
+    size = grind_qf
+    height : it.saturating_sub-height.result ≡ l.height
+    height = grind_qf
+    arity : it.if-op-eq3.arity ≡ l.arity
+    arity = grind_qf
+    to_is : it.to.result ≡ l.cont
+    to_is = it.to.is
+    sum : it.saturating_sub-height.result + it.if-op-eq3.arity ≡ l.height + l.arity
+    sum = omega (height, arity)
+    carries : Carries it.if-arity-eq0.carry l it.args.depth
+    carries = grind_qf
+
+-- What is left to say of a line that branches.
+branches : (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
+    → i.op ≡ 12
+    → (Home code p i.a × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
+      ⊎ ((to : ℕ) × (carry : Carry) × (it ≡ Step.Goto to carry) × Out code depths (open_at code p) i.a d to carry)
+    → Live code depths p i d it
+branches code depths p i d it op way = record {
+  plain = λ is. absurd (not_named (rw op at is));
+  traps = λ is. absurd (omega (op, is));
+  opens = λ is. absurd (elim is [ inl is ↦ omega (op, is) | inr is ↦ omega (op, is) ]);
+  if = λ is. absurd (omega (op, is));
+  else = λ is. absurd (omega (op, is));
+  ends = λ is. absurd (omega (op, is));
+  br = λ _. way;
+  br_if = λ is. absurd (omega (op, is));
+  returns = λ is. absurd (omega (op, is));
+}
+  where
+    not_named : true ≡ false → ⊥
+    not_named e = cc
+
+branches_if : (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
+    → i.op ≡ 13
+    → Deep depths (p + 1) (d - 1)
+        × ((Home code p i.a × (2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
+          ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
+             × Out code depths (open_at code p) i.a (d - 1) to carry))
+    → Live code depths p i d it
+branches_if code depths p i d it op way = record {
+  plain = λ is. absurd (not_named (rw op at is));
+  traps = λ is. absurd (omega (op, is));
+  opens = λ is. absurd (elim is [ inl is ↦ omega (op, is) | inr is ↦ omega (op, is) ]);
+  if = λ is. absurd (omega (op, is));
+  else = λ is. absurd (omega (op, is));
+  ends = λ is. absurd (omega (op, is));
+  br = λ is. absurd (omega (op, is));
+  br_if = λ _. way;
+  returns = λ is. absurd (omega (op, is));
+}
+  where
+    not_named : true ≡ false → ⊥
+    not_named e = cc
+
+depth_is : (value d : ℕ) (list : List ℕ) (p : ℕ) → get_elem? list p ≡ some value → get_elem? list p ≡ some (d + 1) → value - 1 ≡ d
+depth_is value d list p found deep = let same : value ≡ d + 1 = cc in omega (same)
+
+pub flow-step-returns-then-op-eq12 : needs.flow-step-returns-then-op-eq12-goal
+flow-step-returns-then-op-eq12 it d s «open» is deep =
+    let depth : it.d.result ≡ d = it.d.is ∙ depth_is it.element-depths.value d it.args.depths.now it.args.pc it.element-depths.is deep in
+    let levels : it.a.result ≡ it.args.i.a = it.a.is in
+    let Code = it.args.code.now in
+    let D = it.args.depths.now in
+    let blocks = open_at Code it.args.pc in
+    let exits = it.exit.ensures.value blocks _ «open» it.in_ok-exit.is in
+    branches Code D it.args.pc it.args.i d s it.if-op-eq12.is
+      (elim it.match-exit.branch [
+        | inl way ↦ elim way.if-d-eq0.branch [
+            | inl empty ↦ never (sym (way.value-is ∙ empty.value-is) ∙ is)
+            | inr some_there ↦
+                let home : length blocks ≤ it.a.result = rw way.in-Home.is at exits in
+                inl (rw levels at home, omega (some_there.if-d-eq0.is, depth),
+                  rw depth at (sym (same (sym (way.value-is ∙ some_there.value-is) ∙ is))))
+          ]
+        | inr way ↦
+            let out : Out Code D blocks it.a.result it.d.result way.in-To.to way.in-To.carry =
+              rw way.in-To.is at exits in
+            inr (way.in-To.to, way.in-To.carry, sym (same (sym way.value-is ∙ is)), rw (levels, depth) at out)
+      ])
+
+pub flow-step-returns-then-op-eq13 : needs.flow-step-returns-then-op-eq13-goal
+flow-step-returns-then-op-eq13 it d s «open» is deep =
+    let depth : it.d.result ≡ d = it.d.is ∙ depth_is it.element-depths.value d it.args.depths.now it.args.pc it.element-depths.is deep in
+    let levels : it.a.result ≡ it.args.i.a = it.a.is in
+    let Code = it.args.code.now in
+    let D = it.args.depths.now in
+    let blocks = open_at Code it.args.pc in
+    let exits = it.exit-then-op-eq13.ensures.value blocks _ «open» it.in_ok-exit-2.is in
+    let next : Deep D (it.args.pc + 1) (d - 1) =
+      rw depth at (it.is_deep-then-op-eq13.ensures.value it.if-not-is_deep-then-op-eq13.is) in
+    branches_if Code D it.args.pc it.args.i d s it.if-op-eq13.is
+        (next, elim it.match-exit-then-op-eq13.branch [
+          | inl way ↦ elim way.if-d-ge2.branch [
+              | inl big ↦
+                  let home : length blocks ≤ it.a.result = rw way.in-Home-exit.is at exits in
+                  inl (rw levels at home, omega (big.if-d-ge2.is, depth),
+                    rw depth at (sym (same (sym (way.value-is ∙ big.value-is) ∙ is))))
+              | inr small ↦ never (sym (way.value-is ∙ small.value-is) ∙ is)
+            ]
+          | inr way ↦
+              let out : Out Code D blocks it.a.result (it.d.result - 1) way.in-To-exit.to way.in-To-exit.carry =
+                rw way.in-To-exit.is at exits in
+              inr (omega (it.if-d-eq0-2.is, depth), way.in-To-exit.to, way.in-To-exit.carry,
+                rw depth at (sym (same (sym way.value-is ∙ is))), rw (levels, depth) at out)
+        ])
+
+-- ---- One more line
+
+more_lines : (code : List module-Ins) (depths : List ℕ) (out : List Line) (n : ℕ) (i : module-Ins) (l : Line)
+    → get_elem? code n ≡ some i
+    → Fits code depths n i l
+    → Lined n code depths out
+    → Lined (suc n) code depths (out ++ [ l ])
+more_lines code depths out n i l here fits (long, all) =
+    (omega (length-append out [ l ], long), λ p j below there.
+      by_order p n
+        (λ before. let (k, found, right) = all p j before there in
+          (k, get_front out [ l ] p (omega (long, before)) ∙ found, right))
+        λ not_before.
+          let last : p ≡ n = omega (below, not_before) in
+          let same_i : i ≡ j = same (sym here ∙ rw last at there) in
+          let place : p ≡ length out = omega (last, long) in
+          (l, rw place (get_last out l), rw (last, ← same_i) fits))
+
+pub flow-lines-loop-pc-preserved : needs.flow-lines-loop-pc-preserved-goal
+flow-lines-loop-pc-preserved it =
+    let (inside, blocks, lined) = it.loop-pc.invariant in
+    let code = it.args.code.now in
+    let pc = it.loop-pc.pc in
+    let i = it.element-code.value in
+    let next : it.pc.result ≡ suc pc = omega (it.pc.is) in
+    let now = next_open code pc i it.element-code.is in
+    (omega (next, it.loop-pc-test.is, it.len.ensures.value),
+      rw it.pc.is (stacks now),
+      rw (next, it.push.ensures.value)
+        (more_lines code it.args.depths.now it.loop-pc.out pc i _ it.element-code.is
+          (refl, λ d deep. it.step-step.ensures.value d _ (it.deref.ensures.value ∙ blocks) it.in-Some.is deep) lined))
+  where
+    code : List module-Ins
+    code = it.args.code.now
+    pc : ℕ
+    pc = it.loop-pc.pc
+    old : it.loop-pc.open ≡ outward (open_at code pc)
+    old = it.loop-pc.invariant.1
+
+    stacks : open_at code (pc + 1) ≡ after it.element-code.value.op pc (open_at code pc)
+        → it.after-if-op-eq2.open ≡ outward (open_at code (pc + 1))
+    stacks now = now_is now (elim it.after-if-op-eq2.branch [
+      | inl way ↦
+          let begins : opener op ≡ true = elim way.after-if-op-eq2-2.branch [
+            | inl two ↦ elim two.after-if-op-eq2-3.branch [
+                | inl at ↦ ap opener at.if-op-eq2.is
+                | inr at ↦ ap opener at.if-op-eq3.is
+              ]
+            | inr at ↦ ap opener at.if-op-eq4.is
+          ] in
+          way.open-is ∙ way.push-then-op-eq4.ensures.value ∙ rw old refl
+            ∙ ap outward (sym (into begins))
+      | inr way ↦ elim way.if-op-eq11.branch [
+        | inl ends ↦
+            way.open-is ∙ ends.open-is ∙ ends.pop.ensures.rest
+              ∙ rw old (sym (outward_outer blocks)) ∙ ap outward (sym (out ends.if-op-eq11.is))
+        | inr goes ↦
+            way.open-is ∙ goes.open-is ∙ old
+              ∙ ap outward (sym (stays (grind_qf only (way.if-op-eq2.is, way.if-op-eq3.is, way.if-op-eq4.is)) goes.if-op-eq11.is))
+      ]
+    ])
+      where
+        op : ℕ
+        op = it.element-code.value.op
+        blocks : List ℕ
+        blocks = open_at code pc
+
+        now_is : open_at code (pc + 1) ≡ after op pc blocks → it.after-if-op-eq2.open ≡ outward (after op pc blocks)
+            → it.after-if-op-eq2.open ≡ outward (open_at code (pc + 1))
+        now_is now is = is ∙ ap outward (sym now)
+
+        into : opener op ≡ true → after op pc blocks ≡ pc ∷ blocks
+        into is = rw is refl
+
+        out : op ≡ 11 → after op pc blocks ≡ outer blocks
+        out is = rw is refl
+
+        stays : opener op ≡ false → op ≢ 11 → after op pc blocks ≡ blocks
+        stays is differs = grind_qf only (is, differs)

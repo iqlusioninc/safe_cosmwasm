@@ -1,0 +1,160 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pieces of a line do to a core that has the gas in slot 0 and the body's slots after it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size, Width
+from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Calculations use zero_answer, zero_test
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
+from Rattle.wasmc.crate.proofs.Machine.Operations use Leaves, fetch, one
+from Rattle.wasmc.crate.proofs.Machine.Places use Holds, flagged, held, in_register, number
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
+from Rattle.wasmc.specs.Emitted use giving, pay, testing, up
+from Rattle.wasmc.specs.Pieces use Codes, act, cut, load, rcx, reg
+from Rattle.wasmc.specs.Slots use Slots, does, with
+from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64.types use AluOp, Coding, Cond, Imm, Inst, Op-Type as Does_op, Rm
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_cut, sub_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLemmas.Widths use w32, w64
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- f is e with the gas before it.
+pub record Over (f : Slots) (gas : ℕ) (e : Slots) : Type 0 where
+  pub first : f 0 ≡ gas
+  pub others : (k : ℕ) → f (k + 1) ≡ e k
+
+abbrev OverAll : Option Slots → (gas : ℕ) → Option Slots → Type 0
+OverAll (some f) gas (some e) = Over f gas e
+OverAll none gas none = Unit {0}
+OverAll _ gas _ = ⊥
+
+over_with : (f : Slots) (gas : ℕ) (e : Slots) (to v : ℕ) → Over f gas e → Over (with f (to + 1) v) gas (with e to v)
+over_with f gas e to v over = record {
+  first = with_other f (to + 1) v 0 (λ same. omega) ∙ over.first;
+  others = λ k. by_equality k to
+    (λ same. rw same (with_same f (to + 1) v ∙ sym (with_same e to v)))
+    λ differs. with_other f (to + 1) v (k + 1) (λ same. differs omega) ∙ over.others k ∙ sym (with_other e to v k differs);
+}
+
+over_given : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (it : Option ℕ) → Over f gas e
+    → OverAll (elim it [ some r ↦ some (with f (to + 1) r) | none ↦ none ]) gas (elim it [ some r ↦ some (with e to r) | none ↦ none ])
+over_given f gas e to none over = tt
+over_given f gas e to (some r) over = over_with f gas e to r over
+
+over_does : (op : Op) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e → OverAll (does (up op) f) gas (does op e)
+over_does Op.Keep f gas e over = over
+over_does (Op.Const to v) f gas e over = over_with f gas e to v over
+over_does (Op.Move to from) f gas e over = rw (over.others from) (over_with f gas e to (e from) over)
+over_does (Op.Un op to from) f gas e over = rw (over.others from) (over_given f gas e to (unop op (e from)) over)
+over_does (Op.Bin op to a b) f gas e over =
+    rw (over.others a, over.others b) (over_given f gas e to (binop op (e a) (e b)) over)
+over_does (Op.Select to a b c) f gas e over =
+    rw (over.others a, over.others b, over.others c)
+      (over_with f gas e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)) over)
+
+mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP) where
+  -- The core has this gas and these slots.
+  pub record Has (gas : ℕ) (e : Slots) (c : Core) : Type 0 where
+    pub slots : Slots
+    pub holds : Holds limit size slots c
+    pub over : Over slots gas e
+
+  abbrev pub Then : List Piece → Core → (gas : ℕ) → Option Slots → Type 0
+  Then ps c gas (some e) = (d : Core) × Acts ps c (some d) × Has gas e d
+  Then ps c gas none = Acts ps c none
+
+  pub operates : (op : Op) (ps : List Piece) (gas : ℕ) (e : Slots) (c : Core)
+      → Codes limit (up op) ps → Has gas e c → Then ps c gas (does op e)
+  operates op ps gas e c codes has =
+      pair (does (up op) has.slots) (does op e) (one limit size few room fits (up op) ps has.slots c codes has.holds)
+        (over_does op has.slots gas e has.over)
+    where
+      pair : (a b : Option Slots) → Leaves limit size few room fits ps c a → OverAll a gas b → Then ps c gas b
+      pair none none leaves over = leaves
+      pair none (some e) leaves over = absurd over
+      pair (some f) none leaves over = absurd over
+      pair (some f) (some e) (d, acts, holds) over = (d, acts, record { slots = f; holds = holds; over = over })
+
+  -- After the test, `E` holds if the slot is 0 as an i32.
+  pub tests : (at gas : ℕ) (e : Slots) (c : Core) → at + 1 < limit → Has gas e c
+      → (d : Core) × Acts (testing at) c (some d) × Has gas e d
+        × (Rattle.x64.specs.Flags.holds Cond.E d.flags ≡ some (eqb (e at % 4294967296) 0))
+  tests at gas e c inside has =
+      let f = has.slots in
+      let (acts, held₁, small) = fetch limit size few room fits 1 (at + 1) f c has.holds omega inside in
+      let c₁ = set_gpr c 1 (f (at + 1)) in
+      let one_is : c₁.gpr 1 ≡ f (at + 1) = update_same c.gpr 1 (f (at + 1)) in
+      let flags = alu_flags AluOp.And 0 w32 (cut Size.S32 (c₁.gpr 1)) (cut Size.S32 (c₁.gpr 1)) in
+      (set_flags c₁ flags,
+        acts_then [ load (reg 1) (at + 1) ] [ act (Does_op.Test Width.W32 rcx (reg 1)) ] c c₁ _ acts
+          (_, zero_test c₁ Size.S32 1, refl),
+        record { slots = f; holds = flagged limit size few room fits f c₁ flags held₁; over = has.over },
+        holds_is Cond.E flags ∙ zero_answer limit size few room fits f Size.S32 1 c₁ (rw one_is small)
+          ∙ ap (λ n. some (eqb (n % 4294967296) 0)) (one_is ∙ has.over.others at))
+
+  pub gives : (left : Bool) (from gas : ℕ) (e : Slots) (c : Core) → from + 1 < limit → Has gas e c
+      → (d : Core) × Acts (giving left from) c (some d) × AtTop d × (d.gpr 0 ≡ cond left gas (e from))
+  gives left from gas e c inside has =
+      let at = cond left 0 (from + 1) in
+      let (acts, held₁, small) = fetch limit size few room fits 0 at has.slots c has.holds omega (low left) in
+      (set_gpr c 0 (has.slots at), acts, held₁.top, update_same c.gpr 0 (has.slots at) ∙ which left)
+    where
+      low : (left : Bool) → cond left 0 (from + 1) < limit
+      low true = omega
+      low false = inside
+
+      which : (left : Bool) → has.slots (cond left 0 (from + 1)) ≡ cond left gas (e from)
+      which true = has.over.first
+      which false = has.over.others from
+
+  pub pays : (cost gas : ℕ) (e : Slots) (c : Core) → cost < 2147483648 → 1 ≤ limit → Has gas e c
+      → (d : Core) × Acts [ pay cost ] c (some d) × AtTop d
+        × (Rattle.x64.specs.Flags.holds Cond.B d.flags ≡ some (ltb gas cost))
+        × (ltb gas cost ≡ false → Has (gas - cost) e d)
+  unfolding held number exec meaning perform update
+  pays cost gas e c small inside has =
+      let gas_is : c.gpr 3 ≡ gas = has.holds.values 0 inside ∙ has.over.first in
+      let word : gas < 2 ^ 64 = subst (λ n. n < 2 ^ 64) gas_is (has.holds.formed.0 3) in
+      let flags = alu_flags AluOp.Sub 0 w64 (c.gpr 3) (cost % 2 ^ 64) in
+      let v = alu_val AluOp.Sub 0 w64 (c.gpr 3) (cost % 2 ^ 64) in
+      let d = set_gpr (set_flags c flags) 3 v in
+      let cost_is : cost % 2 ^ 64 ≡ cost = omega in
+      let carry : flags.cf ≡ some (ltb gas cost) =
+        ap (λ f. f.cf) (alu_flags_cut AluOp.Sub false w64 (c.gpr 3) (cost % 2 ^ 64))
+        ∙ rw (gas_is, cost_is, cost_is, mod-eq_of_lt word) refl in
+      (d, (d, record { baseline = refl; legacy = refl; ran = λ next. refl }, refl),
+        update_other c.gpr 3 v 4 (λ same. omega) ∙ has.holds.top,
+        holds_is Cond.B flags ∙ carry,
+        λ enough.
+          let less : cost ≤ gas = grind_qf only enough in
+          let v_is : v ≡ gas - cost =
+            sub_is w64 (c.gpr 3) (cost % 2 ^ 64) omega ∙ rw (gas_is, cost_is) omega in
+          record {
+            slots = with has.slots 0 v;
+            holds = in_register limit size few room fits has.slots (set_flags c flags) 0 v
+              (flagged limit size few room fits has.slots c flags has.holds) omega (rw v_is omega);
+            over = record {
+              first = with_same has.slots 0 v ∙ v_is;
+              others = λ k. with_other has.slots 0 v (k + 1) (λ same. omega) ∙ has.over.others k;
+            };
+          })

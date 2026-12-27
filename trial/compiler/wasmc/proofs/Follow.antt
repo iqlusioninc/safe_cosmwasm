@@ -1,0 +1,461 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines of a body do what the body does, one instruction for one line.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Blocks use EndOf, Whole, Within, blocks_at, op_of, open_at, opener, outer
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Ends use Stacked, arms, has_end, its_end, less_open, more_open, next_open, past_end, says, skips, stacked
+from Rattle.wasmc.crate.proofs.Frames use dropped, pushed, shorter, topmost
+from Rattle.wasmc.specs.Flow use At, End, Label, Next, acts, begin, branch, label, move, run
+from Rattle.wasmc.specs.Lines use Carries, Deep, Fits, Lined, Live, LabelAt, Now, Out, Then, carried, follow, goes, named, steps
+from Rattle.wasmc.specs.Slots use Alike, Follows, Slots, does, with
+from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Line as Line, flow-Step as Step, slots-Op as Op
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, ltb
+from native.List use drop, drop_of_length-le, get_elem?, get_or, get_or-take, length, length-append, length-take_of_le, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+never : {A P : Type 0} {a : A} → none ≡ some a → P
+never e = absurd cc
+
+-- ---- Which instruction it is
+
+pub data What (op : ℕ) : Type 0 where
+  unreachable : op ≡ 0 → What op
+  block : op ≡ 2 → What op
+  loop : op ≡ 3 → What op
+  if_ : op ≡ 4 → What op
+  else_ : op ≡ 5 → What op
+  end_ : op ≡ 11 → What op
+  br : op ≡ 12 → What op
+  br_if : op ≡ 13 → What op
+  return : op ≡ 15 → What op
+  plain : named op ≡ false → What op
+
+pub what : (op : ℕ) → What op
+what op =
+    by_equality op 0 unreachable λ a. by_equality op 2 block λ b. by_equality op 3 loop λ c.
+    by_equality op 4 if_ λ d. by_equality op 5 else_ λ e. by_equality op 11 end_ λ f.
+    by_equality op 12 br λ g. by_equality op 13 br_if λ h. by_equality op 15 return λ i. plain (rest a b c d e f g h i)
+  where
+    rest : op ≢ 0 → op ≢ 2 → op ≢ 3 → op ≢ 4 → op ≢ 5 → op ≢ 11 → op ≢ 12 → op ≢ 13 → op ≢ 15 → named op ≡ false
+    rest a b c d e f g h i = grind_qf
+
+pub acts_plain : (i : module-Ins) (p : ℕ) (s : List ℕ) (labels : List Label) (gas : ℕ) → named i.op ≡ false
+    → acts i p s labels gas ≡ elim (step i s) [
+        | some after ↦ Next.Goes (record { pc = p + 1; s = after; labels = labels; gas = gas })
+        | none ↦ Next.Ends End.Trapped
+      ]
+acts_plain i p s labels gas is =
+    let differs = λ (k : ℕ) (one : named k ≡ true). apart k one in
+    rw (differs 0 refl, differs 2 refl, differs 3 refl, differs 4 refl, differs 5 refl, differs 11 refl,
+        differs 12 refl, differs 13 refl, differs 15 refl) refl
+  where
+    apart : (k : ℕ) → named k ≡ true → eqb i.op k ≡ false
+    apart k one = by_equality i.op k (λ same. absurd (both (sym one ∙ ap named (sym same) ∙ is))) λ differs. grind_qf only differs
+      where
+        both : true ≡ false → ⊥
+        both e = cc
+
+-- ---- Labels, by the blocks
+
+nowhere : Label
+nowhere = record { cont = 0; height = 0; arity = 0; again = false }
+
+abbrev under_if : module-Ins → ℕ → ℕ
+under_if j n = cond (eqb j.op 4) (n - 1) n
+
+-- The label of the block that begins at o.
+abbrev tag : List module-Ins → List ℕ → ℕ → Label
+tag code depths o = elim (get_elem? code o) [
+  | some j ↦ label j (under_if j (get_or depths o 0 - 1))
+  | none ↦ nowhere
+]
+
+deep_or : (list : List ℕ) (p v : ℕ) → get_elem? list p ≡ some v → get_or list p 0 ≡ v
+deep_or [] p v is = absurd cc
+deep_or (x ∷ list) zero v is = same is
+deep_or (x ∷ list) (suc p) v is = deep_or list p v is
+
+mod _ (code : List module-Ins) (depths : List ℕ) where
+  tag_is : (o n : ℕ) (j : module-Ins) → get_elem? code o ≡ some j → Deep depths o n
+      → tag code depths o ≡ label j (under_if j n)
+  tag_is o n j there deep =
+      let depth : get_or depths o 0 - 1 ≡ n = omega (deep_or depths o (n + 1) deep) in
+      rw (there, depth) refl
+
+  labelled : (o : ℕ) (l : Label) → LabelAt code depths o l → l ≡ tag code depths o
+  labelled o l (j, n, there, deep, is) = is ∙ sym (tag_is o n j there deep)
+
+  abbrev tags : List ℕ → List Label
+  tags blocks = map (tag code depths) blocks
+
+  drop_tags : (blocks : List ℕ) (k : ℕ) → drop k (tags blocks) ≡ tags (drop k blocks)
+  drop_tags blocks zero = refl
+  drop_tags [] (suc k) = refl
+  drop_tags (o ∷ rest) (suc k) = drop_tags rest k
+
+  -- ---- The two machines
+
+  record Related (m : At) (t : Now) : Type 0 where
+    at : m.pc ≡ t.pc
+    paid : m.gas ≡ t.gas
+    deep : Deep depths m.pc (length m.s)
+    follows : Follows m.s t.e
+    labels : m.labels ≡ tags (open_at code m.pc)
+
+  abbrev Agree : Next → Then → Type 0
+  Agree (Next.Goes m) (Then.Goes t) = Related m t
+  Agree (Next.Goes m) (Then.Ends b) = ⊥
+  Agree (Next.Ends a) (Then.Goes t) = ⊥
+  Agree (Next.Ends a) (Then.Ends b) = a ≡ b
+
+  -- ---- Leaving blocks
+
+  nested : (blocks : List ℕ) (k o : ℕ) → Stacked (map op_of code) blocks → get_elem? blocks k ≡ some o
+      → (drop k blocks ≡ o ∷ open_at code o) × Within o blocks
+  nested [] k o so is = absurd cc
+  nested (x ∷ rest) zero o so is =
+      let it : x ≡ o = same is in
+      (ap (x ∷◌) (sym so.0) ∙ ap (λ o. o ∷ open_at code o) it, inl (sym it))
+  nested (x ∷ rest) (suc k) o so is =
+      let (cut, within) = nested rest k o so.1 is in (cut, inr within)
+
+  there_below : (p : ℕ) (i : module-Ins) (list : List module-Ins) → get_elem? list p ≡ some i → p < length list
+  there_below p i [] is = absurd cc
+  there_below zero i (x ∷ list) is = omega
+  there_below (suc p) i (x ∷ list) is = omega (there_below p i list is)
+
+  -- Where a branch lands, the blocks are those that the label says.
+  lands : Whole code → (p o : ℕ) (i : module-Ins) (l : Label) → get_elem? code p ≡ some i → Within o (open_at code p)
+      → LabelAt code depths o l
+      → open_at code l.cont ≡ cond l.again (o ∷ open_at code o) (open_at code o)
+  lands whole p o i l here within (j, n, there, deep, is) =
+      let inside = there_below p i code here in
+      let (e, k, _, at_e, ends, close) = has_end code whole (length code - p) o p omega within in
+      let is_j = says code o e k j close there in
+      let opens : opener j.op ≡ true = ap (λ j. opener j.op) is_j ∙ close.closed.2 in
+      rw is (by_equality j.op 3
+        (λ loop.
+          let again : eqb j.op 3 ≡ true = rw loop refl in
+          rw (again, whole.placed.loops o j there loop) (more_open code o j there opens))
+        λ block.
+          let again : eqb j.op 3 ≡ false = grind_qf only block in
+          let to : j.x ≡ e = ap (λ j. j.x) is_j ∙ close.closed.3.to_end (λ loop. block (ap (λ j. j.op) is_j ∙ loop)) in
+          rw (again, to) (past_end code o e k at_e ends close))
+
+  -- The numbers that a branch keeps.
+  kept_below : (s : List ℕ) (e : Slots) (carry : Carry) (l : Label) → Follows s e → Carries carry l (length s)
+      → Follows (take l.height s ++ drop (length s - l.arity) s) (carried carry e)
+        × (length (take l.height s ++ drop (length s - l.arity) s) ≡ l.height + l.arity)
+  kept_below s e Carry.Nothing l follows (none_kept, low) =
+      let all : length s ≤ length s - l.arity = omega (none_kept) in
+      rw (drop_of_length-le s all, append-nil)
+        ((λ k below. get_or-take l.height s k 0 (omega (below, length-take_of_le l.height s low))
+            ∙ follows k (omega (below, low, length-take_of_le l.height s low))),
+          omega (length-take_of_le l.height s low, none_kept))
+  kept_below s e (Carry.One to from) l follows (one_kept, low, to_is, from_is) =
+      let size : length (take l.height s) ≡ l.height = length-take_of_le l.height s omega in
+      let last : drop (length s - l.arity) s ≡ [ e from ] =
+        rw one_kept (last_one s omega) ∙ ap (λ n. [ n ]) (follows (length s - 1) omega ∙ ap e (sym from_is)) in
+      rw (last, to_is)
+        (pushed (take l.height s) e
+            (λ k below. get_or-take l.height s k 0 (omega (below, size)) ∙ follows k (omega (below, low, size)))
+            (e from) l.height size,
+          omega (length-append (take l.height s) [ e from ], size, one_kept))
+    where
+      last_one : (s : List ℕ) → 1 ≤ length s → drop (length s - 1) s ≡ [ get_or s (length s - 1) 0 ]
+      last_one [] some_there = absurd omega
+      last_one (x ∷ []) some_there = refl
+      last_one (x ∷ y ∷ s) some_there =
+          let one : suc (suc (length s)) - 1 ≡ suc (length s) = omega in
+          let two : suc (length s) - 1 ≡ length s = omega in
+          rw one (rw two at (last_one (y ∷ s) omega))
+
+  -- ---- One instruction
+
+  mod _ (whole : Whole code) (i : module-Ins) (p : ℕ) (s : List ℕ) (e : Slots) (gas : ℕ)
+      (here : get_elem? code p ≡ some i) (deep : Deep depths p (length s)) (follows : Follows s e) where
+    abbrev blocks : List ℕ
+    blocks = open_at code p
+
+    stays : opener i.op ≡ false → i.op ≢ 11 → open_at code (p + 1) ≡ blocks
+    stays no_open no_end = next_open code p i here ∙ grind_qf only (no_open, no_end)
+
+    into : opener i.op ≡ true → label i (under_if i (length s)) ∷ tags blocks ≡ tags (open_at code (p + 1))
+    into opens = rw (more_open code p i here opens) (ap (◌∷ tags blocks) (sym (tag_is p (length s) i here deep)))
+
+    -- A branch out of so many blocks, over a frame t.
+    branches : (t : List ℕ) (levels to : ℕ) (carry : Carry) → Follows t e
+        → Out code depths blocks levels (length t) to carry
+        → Agree (branch levels t (tags blocks) gas) (Then.Goes (record { pc = to; e = carried carry e; gas = gas }))
+    branches t levels to carry follows (o, l, at, labelled_, carries, to_is, lands_deep) =
+        let (cut, within) = nested blocks levels o (stacked (map op_of code) p) at in
+        let (now, size) = kept_below t e carry l follows carries in
+        let is : drop levels (tags blocks) ≡ l ∷ tags (open_at code o) =
+          drop_tags blocks levels ∙ ap tags cut ∙ ap (◌∷ tags (open_at code o)) (sym (labelled o l labelled_)) in
+        let land = lands whole p o i l here within labelled_ in
+        rw is (record {
+          at = sym to_is;
+          paid = refl;
+          deep = rw (size, ← to_is) lands_deep;
+          follows = now;
+          labels = rw land (outside l.again o l (labelled o l labelled_));
+        })
+      where
+        outside : (again : Bool) (o : ℕ) (l : Label) → l ≡ tag code depths o
+            → cond again (l ∷ tags (open_at code o)) (tags (open_at code o))
+              ≡ tags (cond again (o ∷ open_at code o) (open_at code o))
+        outside true o l is = ap (◌∷ tags (open_at code o)) is
+        outside false o l is = refl
+
+    home : (t : List ℕ) (levels : ℕ) → length blocks ≤ levels
+        → branch levels t (tags blocks) gas ≡ Next.Ends (End.Gives (top 0 t) gas)
+    home t levels far = rw (drop_tags blocks levels ∙ ap tags (drop_of_length-le blocks far)) refl
+
+    one : (it : Step) → Live code depths p i (length s) it → Agree (acts i p s (tags blocks) gas) (steps it p e gas)
+    one it live = elim (what i.op) [
+      | What.unreachable is ↦ rw (live.traps is) (rw is refl)
+      | What.block is ↦ opening is (inl is) (ap opener is)
+      | What.loop is ↦ opening is (inr is) (ap opener is)
+      | What.if_ is ↦ choosing is
+      | What.else_ is ↦
+          let (step_is, next) = live.else is in
+          let (o, around, past) = skips code whole p i here is in
+          rw step_is (rw is (record {
+            at = refl; paid = refl; deep = next; follows = follows;
+            labels = ap (λ b. drop 1 (tags b)) around ∙ sym (ap tags past);
+          }))
+      | What.end_ is ↦ ending is (live.ends is) blocks refl
+      | What.br is ↦ elim (live.br is) [
+          | inl (far, some_there, step_is) ↦
+              rw step_is (rw (is, home s i.a far) (ap (λ r. End.Gives r gas) (topmost s e follows 0 (length s - 1) omega)))
+          | inr (to, carry, step_is, out) ↦ rw step_is (rw is (branches s i.a to carry follows out))
+        ]
+      | What.br_if is ↦ maybe is
+      | What.return is ↦
+          let (some_there, step_is) = live.returns is in
+          rw step_is (rw is (ap (λ r. End.Gives r gas) (topmost s e follows 0 (length s - 1) omega)))
+      | What.plain is ↦
+          let (op, next, step_is, alike, deeper) = live.plain is in
+          rw (step_is, acts_plain i p s (tags blocks) gas is) (stepped is (step i s) (does op e) next (alike s e refl follows) deeper)
+    ]
+      where
+        opening : {k : ℕ} → i.op ≡ k → (i.op ≡ 2) ⊎ (i.op ≡ 3) → opener i.op ≡ true
+            → Agree (acts i p s (tags blocks) gas) (steps it p e gas)
+        opening is which opens =
+            let (step_is, low, next) = live.opens which in
+            rw step_is (elim which [
+              | inl two ↦ rw (as_block two) (record {
+                  at = refl; paid = refl; deep = next; follows = follows; labels = mine (rw two refl);
+                })
+              | inr three ↦ rw (as_loop three) (record {
+                  at = refl; paid = refl; deep = next; follows = follows; labels = mine (rw three refl);
+                })
+            ])
+          where
+            mine : under_if i (length s) ≡ length s → label i (length s) ∷ tags blocks ≡ tags (open_at code (p + 1))
+            mine none_less = ap (λ n. label i n ∷ tags blocks) (sym none_less) ∙ into opens
+
+            as_block : i.op ≡ 2 → acts i p s (tags blocks) gas
+                ≡ Next.Goes (record { pc = p + 1; s = s; labels = label i (length s) ∷ tags blocks; gas = gas })
+            as_block is = rw is refl
+
+            as_loop : i.op ≡ 3 → acts i p s (tags blocks) gas
+                ≡ Next.Goes (record { pc = p + 1; s = s; labels = label i (length s) ∷ tags blocks; gas = gas })
+            as_loop is = rw is refl
+
+        choosing : i.op ≡ 4 → Agree (acts i p s (tags blocks) gas) (steps it p e gas)
+        choosing is =
+            let (some_there, low, to, to_is, step_is, next, other) = live.if is in
+            let c_is : top 0 s ≡ e (length s - 1) = topmost s e follows 0 (length s - 1) omega in
+            rw (as_if, step_is, c_is) (arm some_there to to_is next other (eqb (e (length s - 1) % 4294967296) 0))
+          where
+            below : List ℕ
+            below = under 1 s
+
+            as_if : acts i p s (tags blocks) gas ≡
+                cond (eqb (top 0 s % 4294967296) 0)
+                  (cond (ltb i.x i.v) (Next.Goes (record { pc = i.v; s = under 1 s; labels = tags blocks; gas = gas }))
+                    (Next.Goes (record { pc = i.v; s = under 1 s; labels = label i (length (under 1 s)) ∷ tags blocks; gas = gas })))
+                  (Next.Goes (record { pc = p + 1; s = under 1 s; labels = label i (length (under 1 s)) ∷ tags blocks; gas = gas }))
+            as_if = rw is refl
+
+            opened : 1 ≤ length s → label i (length (under 1 s)) ∷ tags blocks ≡ tags (p ∷ blocks)
+            opened some_there =
+                let less : length (under 1 s) ≡ under_if i (length s) = shorter s e follows 1 some_there ∙ rw is refl in
+                ap (λ n. label i n ∷ tags blocks) less ∙ into (ap opener is) ∙ ap tags (more_open code p i here (ap opener is))
+
+            arm : 1 ≤ length s → (to : ℕ) → to ≡ i.v → Deep depths (p + 1) (length s - 1) → Deep depths to (length s - 1)
+                → (zeroed : Bool)
+                → Agree
+                    (cond zeroed
+                      (cond (ltb i.x i.v) (Next.Goes (record { pc = i.v; s = under 1 s; labels = tags blocks; gas = gas }))
+                        (Next.Goes (record { pc = i.v; s = under 1 s; labels = label i (length (under 1 s)) ∷ tags blocks; gas = gas })))
+                      (Next.Goes (record { pc = p + 1; s = under 1 s; labels = label i (length (under 1 s)) ∷ tags blocks; gas = gas })))
+                    (Then.Goes (record { pc = cond zeroed to (p + 1); e = e; gas = gas }))
+            arm some_there to to_is next other false = record {
+              at = refl; paid = refl; deep = rw (shorter s e follows 1 some_there) next;
+              follows = dropped s e follows 1 some_there;
+              labels = opened some_there ∙ sym (ap tags (more_open code p i here (ap opener is)));
+            }
+            arm some_there to to_is next other true = elim (arms code whole p i here is) [
+              | inl (past, there) ↦
+                  let past : ltb i.x i.v ≡ true = grind_qf only past in
+                  rw past (record {
+                    at = sym to_is; paid = refl; deep = rw (shorter s e follows 1 some_there, ← to_is) other;
+                    follows = dropped s e follows 1 some_there; labels = sym (ap tags there);
+                  })
+              | inr (inside, there) ↦
+                  let inside : ltb i.x i.v ≡ false = grind_qf only inside in
+                  rw inside (record {
+                    at = sym to_is; paid = refl; deep = rw (shorter s e follows 1 some_there, ← to_is) other;
+                    follows = dropped s e follows 1 some_there; labels = opened some_there ∙ sym (ap tags there);
+                  })
+            ]
+
+        maybe : i.op ≡ 13 → Agree (acts i p s (tags blocks) gas) (steps it p e gas)
+        maybe is =
+            let (next, way) = live.br_if is in
+            elim way [
+              | inl (far, enough, step_is) ↦
+                  rw (as_br_if, step_is, topmost s e follows 0 (length s - 1) omega)
+                    (leaves enough next far (eqb (e (length s - 1) % 4294967296) 0))
+              | inr (some_there, to, carry, step_is, out) ↦
+                  rw (as_br_if, step_is, topmost s e follows 0 (length s - 1) omega)
+                    (goes_out some_there next to carry out (eqb (e (length s - 1) % 4294967296) 0))
+            ]
+          where
+            as_br_if : acts i p s (tags blocks) gas ≡
+                cond (eqb (top 0 s % 4294967296) 0)
+                  (Next.Goes (record { pc = p + 1; s = under 1 s; labels = tags blocks; gas = gas }))
+                  (branch i.a (under 1 s) (tags blocks) gas)
+            as_br_if = rw is refl
+
+            on : 1 ≤ length s → Deep depths (p + 1) (length s - 1)
+                → Related (record { pc = p + 1; s = under 1 s; labels = tags blocks; gas = gas }) (record { pc = p + 1; e = e; gas = gas })
+            on some_there next = record {
+              at = refl; paid = refl; deep = rw (shorter s e follows 1 some_there) next;
+              follows = dropped s e follows 1 some_there;
+              labels = ap tags (sym (stays (ap opener is) (λ last. absurd (omega (is, last)))));
+            }
+
+            leaves : 2 ≤ length s → Deep depths (p + 1) (length s - 1) → length blocks ≤ i.a → (zeroed : Bool)
+                → Agree
+                    (cond zeroed (Next.Goes (record { pc = p + 1; s = under 1 s; labels = tags blocks; gas = gas }))
+                      (branch i.a (under 1 s) (tags blocks) gas))
+                    (cond zeroed (Then.Goes (record { pc = p + 1; e = e; gas = gas }))
+                      (Then.Ends (End.Gives (e (length s - 2)) gas)))
+            leaves enough next far true = on omega next
+            leaves enough next far false =
+                let size = shorter s e follows 1 omega in
+                rw (home (under 1 s) i.a far)
+                  (ap (λ r. End.Gives r gas)
+                    (topmost (under 1 s) e (dropped s e follows 1 omega) 0 (length s - 2) (omega size)))
+
+            goes_out : 1 ≤ length s → Deep depths (p + 1) (length s - 1) → (to : ℕ) (carry : Carry)
+                → Out code depths blocks i.a (length s - 1) to carry → (zeroed : Bool)
+                → Agree
+                    (cond zeroed (Next.Goes (record { pc = p + 1; s = under 1 s; labels = tags blocks; gas = gas }))
+                      (branch i.a (under 1 s) (tags blocks) gas))
+                    (cond zeroed (Then.Goes (record { pc = p + 1; e = e; gas = gas }))
+                      (Then.Goes (record { pc = to; e = carried carry e; gas = gas })))
+            goes_out some_there next to carry out true = on some_there next
+            goes_out some_there next to carry out false =
+                branches (under 1 s) i.a to carry (dropped s e follows 1 some_there)
+                  (rw (shorter s e follows 1 some_there) out)
+
+        ending : i.op ≡ 11
+            → ((blocks ≡ []) × (1 ≤ length s) × (it ≡ Step.Return (length s - 1)))
+              ⊎ ((blocks ≢ []) × (it ≡ Step.Plain Op.Keep) × Deep depths (p + 1) (length s))
+            → (open_ : List ℕ) → blocks ≡ open_
+            → Agree (acts i p s (tags blocks) gas) (steps it p e gas)
+        ending is (inl (none_open, some_there, step_is)) open_ opens =
+            rw step_is (rw (is, none_open) (ap (λ r. End.Gives r gas) (topmost s e follows 0 (length s - 1) omega)))
+        ending is (inr (differs, step_is, next)) [] opens = absurd (differs opens)
+        ending is (inr (differs, step_is, next)) (o ∷ rest) opens =
+            rw step_is (rw (is, opens) (record {
+              at = refl; paid = refl; deep = next; follows = follows;
+              labels = sym (ap tags (less_open code p i here is ∙ ap outer opens));
+            }))
+
+        stepped : named i.op ≡ false → (after : Option (List ℕ)) (then : Option Slots) (next : ℕ) → Alike next after then → Deep depths (p + 1) next
+            → Agree
+                (elim after [
+                  | some after ↦ Next.Goes (record { pc = p + 1; s = after; labels = tags blocks; gas = gas })
+                  | none ↦ Next.Ends End.Trapped
+                ])
+                (elim then [
+                  | some after ↦ Then.Goes (record { pc = p + 1; e = after; gas = gas })
+                  | none ↦ Then.Ends End.Trapped
+                ])
+        stepped is none none next alike deeper = refl
+        stepped is none (some e') next alike deeper = absurd cc
+        stepped is (some s') none next alike deeper = absurd alike
+        stepped is (some s') (some e') next (long, follows') deeper =
+            record { at = refl; paid = refl; deep = rw long deeper; follows = follows'; labels = ap tags (sym (stays (grind_qf only is) (λ last. absurd (grind_qf only (is, last))))) }
+
+  -- ---- A whole run
+
+  not_below : (list : List module-Ins) (p : ℕ) → get_elem? list p ≡ none → length list ≤ p
+  not_below [] p is = omega
+  not_below (x ∷ list) zero is = absurd cc
+  not_below (x ∷ list) (suc p) is = omega (not_below list p is)
+
+  past_it : (list : List Line) (p : ℕ) → length list ≤ p → get_elem? list p ≡ none
+  past_it [] p far = refl
+  past_it (x ∷ list) zero far = absurd omega
+  past_it (x ∷ list) (suc p) far = past_it list p omega
+
+  one_step : (lines : List Line) (m : At) (t : Now) → Whole code → Lined (length code) code depths lines
+      → Related m t → Agree (move code m) (follow lines t)
+  one_step lines m t whole (long, all) related = found (get_elem? code m.pc) refl
+    where
+      found : (it : Option module-Ins) → get_elem? code m.pc ≡ it → Agree (move code m) (follow lines t)
+      found none here =
+          let past : get_elem? lines m.pc ≡ none = past_it lines m.pc (rw long (not_below code m.pc here)) in
+          rw (here, ← related.at, past) refl
+      found (some i) here =
+          let (l, there, (costs, live)) = all m.pc i (there_below m.pc i code here) here in
+          rw (here, ← related.at, there, ← related.paid, costs, related.labels) (paid_for l live (ltb m.gas i.cost))
+        where
+          paid_for : (l : Line) → ((d : ℕ) → get_elem? depths m.pc ≡ some (d + 1) → Live code depths m.pc i d l.step) → (short : Bool)
+              → Agree
+                  (cond short (Next.Ends End.Spent) (acts i m.pc m.s (tags (open_at code m.pc)) (m.gas - i.cost)))
+                  (cond short (Then.Ends End.Spent) (steps l.step m.pc t.e (m.gas - i.cost)))
+          paid_for l live true = refl
+          paid_for l live false =
+              one whole i m.pc m.s t.e (m.gas - i.cost) here related.deep related.follows l.step (live (length m.s) related.deep)
+
+  whole_run : (n : ℕ) (lines : List Line) (m : At) (t : Now) → Whole code → Lined (length code) code depths lines
+      → Related m t → run n code m ≡ goes n lines t
+  whole_run zero lines m t whole lined related = refl
+  whole_run (suc n) lines m t whole lined related =
+      next (λ m' t' related'. whole_run n lines m' t' whole lined related') (move code m) (follow lines t)
+        (one_step lines m t whole lined related)
+    where
+      next : ((m' : At) (t' : Now) → Related m' t' → run n code m' ≡ goes n lines t') → (a : Next) (b : Then) → Agree a b
+          → elim a [ Next.Goes after ↦ run n code after | Next.Ends e ↦ some e ]
+            ≡ elim b [ Then.Goes after ↦ goes n lines after | Then.Ends e ↦ some e ]
+      next on (Next.Goes m') (Then.Goes t') related' = on m' t' related'
+      next on (Next.Goes m') (Then.Ends b) related' = absurd related'
+      next on (Next.Ends a) (Then.Goes t') related' = absurd related'
+      next on (Next.Ends a) (Then.Ends b) is = ap some is
+
+  -- From the start, where the slots hold the frame.
+  pub from_start : (n : ℕ) (lines : List Line) (frame : List ℕ) (e : Slots) (gas : ℕ) → Whole code
+      → Lined (length code) code depths lines → Deep depths 0 (length frame) → Follows frame e
+      → run n code (begin frame gas) ≡ goes n lines (record { pc = 0; e = e; gas = gas })
+  from_start n lines frame e gas whole lined deep follows =
+      whole_run n lines (begin frame gas) (record { pc = 0; e = e; gas = gas }) whole lined
+        (record { at = refl; paid = refl; deep = deep; follows = follows; labels = refl })

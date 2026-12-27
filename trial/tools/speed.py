@@ -1,5 +1,5 @@
-"""speed.py WASMC INTERPRETER HARNESS DIR: how fast one straight-line function runs when compiled by WASMC, in Wasmer's
-singlepass and in the interpreter. The function is argon2's mixing of 16 words, 40 times over. WASMC's code is cut out
+"""speed.py WASMC INTERPRETER HARNESS DIR: how fast functions run when compiled by WASMC, in Wasmer's singlepass and in
+the interpreter: argon2's mixing of 16 words, 40 times over in a straight line and in a loop, and a small loop with a branch. WASMC's code is cut out
 of the program that it writes and called in a loop here, so starting a process isn't counted. DIR needs wasmjob.py."""
 import ctypes, mmap, os, random, struct, subprocess, sys, time
 wasmc, interpreter, harness, work = sys.argv[1:]
@@ -16,36 +16,44 @@ def mix(a, b, c, d):
     return add(a, b) + turn(d, a, 32) + add(c, d) + turn(b, c, 24) + add(a, b) + turn(d, a, 16) + add(c, d) + turn(b, c, 63)
 # add: 14 instructions and turn: 6
 round_ = b''.join(mix(*q) for q in [(0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15), (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14)])
-code = round_ * 40 + get(0) + b''.join(get(k) + b'\x85' for k in range(1, 16)); instructions = 40 * 8 * 4 * (14 + 6) + 31
-m = module([I64] * 16, [I64], [], code); path = f'{work}/speed.wasm'; open(path, 'wb').write(m)
-rnd = random.Random(5); args = [rnd.getrandbits(64) for _ in range(16)]
-t = time.perf_counter(); p = subprocess.run([wasmc], input=b'f ' + ' '.join(map(str, args)).encode() + b'\n' + m, capture_output=True, check=True); took = time.perf_counter() - t
-exe = p.stdout; program = f'{work}/speed'; open(program, 'wb').write(exe); os.chmod(program, 0o755)
-want = int(subprocess.run([program], capture_output=True, check=True).stdout)
-# The body lies between `mov rsp, STACK_TOP` and the code that prints, which starts by pushing a newline.
-start = exe.index(b'\x48\xbc') + 10
-end = exe.rindex(b'\x48\xc7\xc2\x0a\0\0\0\x52')
-body = exe[start:end]
-save = bytes.fromhex('53 55 41 54 41 55 41 56 41 57'); load = bytes.fromhex('41 5f 41 5e 41 5d 41 5c 5d 5b c3')
-# push rdi (the count); body; dec qword [rsp]; jnz body; pop rdi
-loop = b'\x57' + body + b'\x48\xff\x0c\x24' + b'\x0f\x85' + struct.pack('<i', -(len(body) + 4 + 6)) + b'\x5f'
-area = mmap.mmap(-1, len(save + loop + load) + 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
-area.write(save + loop + load)
-f = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(ctypes.addressof(ctypes.c_char.from_buffer(area)))
-calls = 2000; best = 1e9
-for _ in range(9):
-    t = time.perf_counter(); got = f(calls); best = min(best, (time.perf_counter() - t) / calls * 1e9)
-assert got == want, (got, want)
-r = subprocess.run([harness, 'singlepass', path, str(calls), *map(str, args)], capture_output=True, text=True, check=True).stdout.split()
-assert int(r[0]) == want, (r, want)
-call = ('invoke', 'f', [(I64, a) for a in args], 10 ** 9)
-def interpreted(n):
-    data = W.job(m, [call] * n); times = []
-    for _ in range(9):
-        t = time.perf_counter(); p = subprocess.run([interpreter], input=data, capture_output=True); times.append(time.perf_counter() - t)
-    assert f'ok i64:{want % 2 ** 64}' in p.stdout.decode() or f'ok i64:{want}' in p.stdout.decode(), p.stdout[:200]
-    return min(times)
-slow = (interpreted(201) - interpreted(1)) / 200 * 1e9
-print(f'{instructions} instructions, {len(m)} bytes; wasmc took {took * 1e3:.0f} ms and made {len(body)} bytes of code')
-for name, ns in (('wasmc', best), ('singlepass', float(r[1])), ('interpreter', slow)):
-    print(f'{name:12} {ns / 1e3:9.2f} us a call, {ns / instructions:6.3f} ns an instruction, {ns / float(r[1]):6.2f} x singlepass')
+ends = get(0) + b''.join(get(k) + b'\x85' for k in range(1, 16))
+small = (b'\x42\xe8\x07\x21\x01' + b'\x03\x40' + get(0) + b'\x42\x0d\x7e\x42\x07\x7c' + b'\x22\x00' + b'\x42\x01\x83\x50' + b'\x04\x40' + get(0) + get(1) + b'\x85' + put(0) + b'\x0b'
+    + get(1) + b'\x42\x01\x7d\x22\x01\x42\x00\x52\x0d\x00\x0b' + get(0))
+# In the small loop: 18 instructions, and 4 more every other time
+KINDS = [('straight line', [I64] * 16, [], round_ * 40 + ends, 40 * 8 * 4 * 20 + 31),
+    ('mixing in a loop', [I64] * 16, [I64], b'\x42\x28' + put(16) + b'\x03\x40' + round_ + get(16) + b'\x42\x01\x7d\x22\x10\x42\x00\x52\x0d\x00\x0b' + ends, 40 * (8 * 4 * 20 + 7) + 34),
+    ('small loop', [I64], [I64], small, 1000 * 20 + 4)]
+def measure(kind, params, local, code, instructions):
+  m = module(params, [I64], local, code); path = f'{work}/speed.wasm'; open(path, 'wb').write(m)
+  rnd = random.Random(5); args = [rnd.getrandbits(64) for _ in params]
+  t = time.perf_counter(); p = subprocess.run([wasmc], input=b'f %d 0 ' % 10 ** 12 + ' '.join(map(str, args)).encode() + b'\n' + m, capture_output=True, check=True); took = time.perf_counter() - t
+  exe = p.stdout; program = f'{work}/speed'; open(program, 'wb').write(exe); os.chmod(program, 0o755)
+  want = int(subprocess.run([program], capture_output=True, check=True).stdout)
+  # The body lies between `mov rsp, STACK_TOP` and the code that prints, which starts by pushing a newline.
+  start = exe.index(b'\x48\xbc') + 10
+  end = exe.rindex(b'\x48\xc7\xc2\x0a\0\0\0\x52')
+  body = exe[start:end]
+  save = bytes.fromhex('53 55 41 54 41 55 41 56 41 57'); load = bytes.fromhex('41 5f 41 5e 41 5d 41 5c 5d 5b c3')
+  # push rdi (the count); body; dec qword [rsp]; jnz body; pop rdi
+  loop = b'\x57' + body + b'\x48\xff\x0c\x24' + b'\x0f\x85' + struct.pack('<i', -(len(body) + 4 + 6)) + b'\x5f'
+  area = mmap.mmap(-1, len(save + loop + load) + 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+  area.write(save + loop + load)
+  f = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(ctypes.addressof(ctypes.c_char.from_buffer(area)))
+  calls = 2000; best = 1e9
+  for _ in range(9):
+      t = time.perf_counter(); got = f(calls); best = min(best, (time.perf_counter() - t) / calls * 1e9)
+  assert got == want, (got, want)
+  r = subprocess.run([harness, 'singlepass', path, str(calls), *map(str, args)], capture_output=True, text=True, check=True).stdout.split()
+  assert int(r[0]) == want, (r, want)
+  call = ('invoke', 'f', [(I64, a) for a in args], 10 ** 9)
+  def interpreted(n):
+      data = W.job(m, [call] * n); times = []
+      for _ in range(9):
+          t = time.perf_counter(); p = subprocess.run([interpreter], input=data, capture_output=True); times.append(time.perf_counter() - t)
+      assert f'ok i64:{want % 2 ** 64}' in p.stdout.decode() or f'ok i64:{want}' in p.stdout.decode(), p.stdout[:200]
+      return min(times)
+  slow = (interpreted(201) - interpreted(1)) / 200 * 1e9
+  print(f'{kind}: {instructions} instructions, {len(m)} bytes; wasmc took {took * 1e3:.0f} ms and made {len(body)} bytes of code')
+  for name, ns in (('wasmc', best), ('singlepass', float(r[1])), ('interpreter', slow)):
+      print(f'{name:12} {ns / 1e3:9.2f} us a call, {ns / instructions:6.3f} ns an instruction, {ns / float(r[1]):6.2f} x singlepass')
+for kind in KINDS: measure(*kind)

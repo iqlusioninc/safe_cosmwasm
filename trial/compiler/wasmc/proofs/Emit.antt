@@ -1,0 +1,266 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The emitter's bytes are what `specs/Emitted.antt` describes.
+from RattleGenerated.Prelude use ThisTarget
+mod Emit {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.wasmc.crate.proofs.Lists use appended
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Assembled use Spells
+from Rattle.wasmc.specs.Emitted use Aimed, Emitted, LineIn, Next, Part, Pays, Steps, Within, Written, giving, jump, pay, testing
+from Rattle.wasmc.types use flow-Line as Line, flow-Step as Step, pieces-Piece as Piece
+from Rattle.x64.types use Cond
+from RattleIntegers.Integer use pos, ◌+ℤ◌, ◌-ℤ◌
+from RattleLemmas.Proofs.Integers use +ℤ_comm, -ℤ_cancel
+from RattleLemmas.Proofs.Tests use by_equality
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One part after another
+
+-- `new` is `old` with these parts.
+record Adding (offsets old new : List ℕ) (parts : List Part) : Type 0 where
+  bytes : List ℕ
+  is : new ≡ old ++ bytes
+  written : Written offsets (length old) bytes parts
+
+join : (offsets : List ℕ) (at : ℕ) (a b : List ℕ) (first second : List Part)
+    → Written offsets at a first → Written offsets (at + length a) b second → Written offsets at (a ++ b) (first ++ second)
+join offsets at a b [] second is more =
+    let same : at + length a ≡ at = rw is omega in rw is (rw same at more)
+join offsets at a b (Part.Straight ps ∷ rest) second (x, y, is, spells, then) more =
+    let far : at + length a ≡ at + length x + length y = omega (ap length is, length-append x y) in
+    (x, y ++ b, rw is (append_assoc x y b), spells, join offsets (at + length x) y b rest second then (rw far at more))
+join offsets at a b (Part.Jump how to ∷ rest) second (x, y, is, aimed, then) more =
+    let far : at + length a ≡ at + length x + length y = omega (ap length is, length-append x y) in
+    (x, y ++ b, rw is (append_assoc x y b), aimed, join offsets (at + length x) y b rest second then (rw far at more))
+
+chain : {offsets old mid new : List ℕ} {first second : List Part}
+    → Adding offsets old mid first → Adding offsets mid new second → Adding offsets old new (first ++ second)
+chain {offsets} {old} {mid} {new} {first} {second} one two =
+    let far : length mid ≡ length old + length one.bytes = ap length one.is ∙ length-append old one.bytes in
+    record {
+      bytes = one.bytes ++ two.bytes;
+      is = two.is ∙ ap (λ l. l ++ two.bytes) one.is ∙ append_assoc old one.bytes two.bytes;
+      written = join offsets (length old) one.bytes two.bytes first second one.written (rw far at two.written);
+    }
+
+pieces : (offsets : List ℕ) (ps : List Piece) {old new : List ℕ} (bytes : List ℕ)
+    → new ≡ old ++ bytes → Spells bytes ps → Adding offsets old new [ Part.Straight ps ]
+pieces offsets ps bytes is spells =
+    record { bytes = bytes; is = is; written = (bytes, [], sym (append-nil bytes), spells, refl) }
+
+leap : (offsets : List ℕ) (how : Option Cond) (to : ℕ) {old new : List ℕ}
+    → (bytes : List ℕ) × (new ≡ old ++ bytes) × Aimed offsets (length old) how to bytes
+    → Adding offsets old new [ Part.Jump how to ]
+leap offsets how to (bytes, is, aimed) =
+    record { bytes = bytes; is = is; written = (bytes, [], sym (append-nil bytes), aimed, refl) }
+
+-- ---- The contracts
+
+pub emit-jump-returns : needs.emit-jump-returns-goal
+emit-jump-returns it good =
+    let by = pos it.element-offsets.value -ℤ pos it.end.result in
+    let inst_is : it.match-how.inst ≡ jump it.args.how by = elim it.match-how.branch [
+      | inl way ↦ rw way.in-Some.is way.inst-is
+      | inr way ↦ rw way.in-None.is way.inst-is
+    ] in
+    let (fit, real, added) = it.add.ensures.value it.if-not-add.is in
+    let new_is = it.end-code ∙ added ∙ append-nil _ in
+    let ends : it.len-3.result ≡ it.end.result = grind_qf only good in
+    let far : length it.args.code.old + length (bytes_of it.match-how.inst) ≡ it.end.result =
+      sym (length-append it.args.code.old _) ∙ ap length (sym (added ∙ append-nil _)) ∙ sym it.len-3.ensures.value ∙ ends in
+    (bytes_of it.match-how.inst, new_is,
+      (by, it.element-offsets.value, ap bytes_of inst_is, (rw inst_is at fit, rw inst_is at real), it.element-offsets.is,
+        rw far (+ℤ_comm (pos it.end.result) by ∙ -ℤ_cancel (pos it.element-offsets.value) (pos it.end.result))))
+
+pub emit-operate-returns : needs.emit-operate-returns-goal
+emit-operate-returns it good =
+    let (ps, made, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let (bytes, is, spells) = it.straight.ensures.value good in
+    let ps_is : it.deref.result.now ≡ ps = it.deref.ensures.value ∙ made ∙ rw it.new-pieces.ensures.value refl in
+    (bytes, is, ps, rw ps_is at spells, rw (it.up-op.ensures.value _ it.in-Some.is) at codes)
+
+pub emit-charge-returns-then-cost-eq0 : needs.emit-charge-returns-then-cost-eq0-goal
+emit-charge-returns-then-cost-eq0 it good =
+    ([], it.end-code ∙ sym (append-nil _), [], refl, inl (it.if-cost-eq0.is, refl))
+
+regroup : {offsets old new : List ℕ} {parts : List Part} (Kind : List Part → Type 0) → Kind parts
+    → Adding offsets old new parts
+    → (bytes : List ℕ) × (new ≡ old ++ bytes) × (parts : List Part) × Written offsets (length old) bytes parts × Kind parts
+regroup {parts} Kind kind it = (it.bytes, it.is, parts, it.written, kind)
+
+pub emit-charge-returns : needs.emit-charge-returns-goal
+emit-charge-returns it good =
+    let O = it.args.offsets.now in
+    let (bytes, is, spells) = rw it.pay.ensures.value at (it.straight.ensures.value it.if-not-straight.is) in
+    regroup (Pays it.args.count it.args.cost) (inr (it.if-cost.is, refl))
+      (chain (pieces O [ pay it.args.cost ] bytes is spells)
+        (leap O (some Cond.B) (it.args.count + 1) (it.jump.ensures.value good)))
+
+pub emit-step-returns : needs.emit-step-returns-goal
+emit-step-returns it good =
+    let O = it.args.offsets.now in
+    let count = it.args.count in
+    let next = it.args.pc + 1 in
+    let left = it.args.left in
+    let Kind = Steps it.args.limit left count it.args.pc in
+    elim it.match-it.branch [
+      | inl way ↦
+          let gone = leap O none count (way.jump.ensures.value (sym way.value-is ∙ good)) in
+          elim way.in-Dead.is [
+            | inl is ↦ rw is.is (regroup (Kind Step.Dead) refl gone)
+            | inr is ↦ rw is.is (regroup (Kind Step.Trap) refl gone)
+          ]
+      | inr (inl way) ↦
+          let (bytes, is, ps, spells, codes) = way.operate.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Plain.is
+            (regroup (Kind (Step.Plain way.in-Plain.op)) (ps, codes, refl) (pieces O ps bytes is spells))
+      | inr (inr (inl way)) ↦
+          let to = way.in-Goto.to in
+          let (bytes, is, ps, spells, codes) = way.operate-else-to-count.ensures.value way.if-not-operate.is in
+          rw way.in-Goto.is
+            (regroup (Kind (Step.Goto to way.in-Goto.carry))
+              (ps, rw way.carrying.ensures.value at codes, way.if-to-count.is, refl)
+              (chain (pieces O ps bytes is spells)
+                (leap O none to (way.jump-in-Goto.ensures.value (sym way.value-is ∙ good)))))
+      | inr (inr (inr (inl way))) ↦
+          let c = way.in-Unless.c in
+          let to = way.in-Unless.to in
+          let (bytes, is, spells, near) = way.test.ensures.value way.if-not-test.is in
+          rw way.in-Unless.is
+            (regroup (Kind (Step.Unless c to)) (near, way.if-to-count-in-Unless.is, refl)
+              (chain (pieces O (testing c) bytes is spells)
+                (leap O (some Cond.E) to (way.jump-in-Unless.ensures.value (sym way.value-is ∙ good)))))
+      | inr (inr (inr (inr (inl way)))) ↦
+          let c = way.in-When.c in
+          let to = way.in-When.to in
+          let (bytes, is, spells, near) = way.test-else-to-count.ensures.value way.if-not-test-else-to-count.is in
+          let (bytes', is', ps, spells', codes) = way.operate-in-When.ensures.value way.if-not-operate-in-When.is in
+          rw way.in-When.is
+            (regroup (Kind (Step.When c to way.in-When.carry))
+              (ps, rw way.carrying-in-When.ensures.value at codes, near, way.if-to-count-in-When.is, refl)
+              (chain (pieces O (testing c) bytes is spells)
+                (chain (leap O (some Cond.E) next (way.jump-else-not-test.ensures.value way.if-not-jump.is))
+                  (chain (pieces O ps bytes' is' spells')
+                    (leap O none to (way.jump-in-When.ensures.value (sym way.value-is ∙ good)))))))
+      | inr (inr (inr (inr (inr (inl way))))) ↦
+          let from = way.in-Return.from in
+          let (bytes, is, spells, near) = way.give.ensures.value way.if-not-give.is in
+          rw way.in-Return.is
+            (regroup (Kind (Step.Return from)) (near, refl)
+              (chain (pieces O (giving left from) bytes is spells)
+                (leap O none (count + 2) (way.jump-in-Return.ensures.value (sym way.value-is ∙ good)))))
+      | inr (inr (inr (inr (inr (inr way))))) ↦
+          let c = way.in-ReturnWhen.c in
+          let from = way.in-ReturnWhen.from in
+          let (bytes, is, spells, near) = way.test-in-ReturnWhen.ensures.value way.if-not-test-in-ReturnWhen.is in
+          let (bytes', is', spells', near') = way.give-in-ReturnWhen.ensures.value way.if-not-give-in-ReturnWhen.is in
+          rw way.in-ReturnWhen.is
+            (regroup (Kind (Step.ReturnWhen c from)) (near, near', refl)
+              (chain (pieces O (testing c) bytes is spells)
+                (chain (leap O (some Cond.E) next (way.jump-else-not-test-2.ensures.value way.if-not-jump-else-not-test.is))
+                  (chain (pieces O (giving left from) bytes' is' spells')
+                    (leap O none (count + 2) (way.jump-in-ReturnWhen.ensures.value (sym way.value-is ∙ good)))))))
+    ]
+
+-- ---- The lines so far
+
+-- More code after a line leaves it.
+stays : (offsets code : List ℕ) (k : ℕ) (bytes : List ℕ) (Stop Then : ℕ → Type 0) (more : List ℕ)
+    → ((at : ℕ) → Stop at → Then at)
+    → Within offsets code k bytes Stop → Within offsets (code ++ more) k bytes Then
+stays offsets code k bytes Stop Then more on (before, after, is, at, stop) =
+    (before, after ++ more, rw is (simp append_assoc), at, on _ stop)
+
+line_stays : {limit : ℕ} {left : Bool} {count : ℕ} {offsets code : List ℕ} {k : ℕ} {l : Line} {Stop Then : ℕ → Type 0}
+    (more : List ℕ) → ((at : ℕ) → Stop at → Then at)
+    → LineIn limit left count offsets code k l Stop → LineIn limit left count offsets (code ++ more) k l Then
+line_stays {offsets} {code} {k} {Stop} {Then} more on (at, is, paying, doing, inside, first, then, written₁, pays, written₂, steps) =
+    (at, is, paying, doing, stays offsets code k (paying ++ doing) Stop Then more on inside, first, then, written₁, pays, written₂, steps)
+
+below : (k pc : ℕ) → k < pc + 1 → (k ≡ pc) ⊎ (k < pc)
+below k pc low = by_equality k pc inl λ differs. inr (omega (low, differs))
+
+pub emit-emit-loop-pc-preserved : needs.emit-emit-loop-pc-preserved-goal
+emit-emit-loop-pc-preserved it =
+    let (inside, all, front) = it.loop-pc.invariant in
+    let (paying, is₁, first, written₁, pays) = it.charge.ensures.value it.if-not-charge.is in
+    let (doing, is₂, then, written₂, steps) = it.step.ensures.value it.if-not-step.is in
+    let old = it.loop-pc.code in
+    let new_is : it.borrow-step.new ≡ old ++ (paying ++ doing) = is₂ ∙ ap (λ l. l ++ doing) is₁ ∙ append_assoc old paying doing in
+    let here : get_elem? it.args.offsets.now it.loop-pc.pc ≡ some (length old) =
+      it.element-offsets.is ∙ ap some (it.if-offsets-len.is ∙ it.len-2.ensures.value) in
+    let far : length it.borrow-charge.new ≡ length old + length paying = ap length is₁ ∙ length-append old paying in
+    (omega (it.pc.is, it.loop-pc-test.is), λ k l low found.
+      elim (below k it.loop-pc.pc (omega (low, it.pc.is))) [
+        | inl same ↦
+            let l_is : it.element-lines.value ≡ l = one (sym it.element-lines.is ∙ rw same at found) in
+            rw (← l_is, same) (length old, here, paying, doing,
+              (old, [], new_is ∙ ap (λ l. old ++ l) (sym (append-nil _)), here,
+                inr (sym it.pc.is, sym (ap length new_is ∙ length-append old _))),
+              first, then, written₁, pays, rw far at written₂, steps)
+        | inr less ↦
+            rw new_is (line_stays {left = it.args.left}
+              {Stop = λ at. Next it.args.offsets.now k at ⊎ ((k + 1 ≡ it.loop-pc.pc) × (at ≡ length old))}
+              {Then = λ at. Next it.args.offsets.now k at ⊎ ((k + 1 ≡ it.pc.result) × (at ≡ length (old ++ (paying ++ doing))))}
+              (paying ++ doing)
+              (λ at stop. inl (elim stop [ | inl next ↦ next | inr (last, at_is) ↦ rw (last, at_is) here ]))
+              (all k l less found))
+      ], inr (elim front [ | inl (none_yet, empty) ↦ rw (none_yet, empty) at here | inr is ↦ is ]))
+  where
+    one : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+    one e = cc
+
+pub emit-emit-returns : needs.emit-emit-returns-goal
+emit-emit-returns it code is =
+    let (inside, all, front) = it.loop-pc.invariant in
+    let count_is : length it.args.lines.now ≡ it.len-count.result = sym it.len-count.ensures.value in
+    let over : it.loop-pc.pc ≡ it.len-count.result = omega (inside, it.loop-pc-test.is) in
+    let offsets = it.args.offsets.now in
+    let old = it.loop-pc.code in
+    let trap = it.exit.result in
+    let spent = it.exit-2.result in
+    let mid_is : it.borrow-extend_from_slice.new ≡ old ++ trap =
+      appended it.extend_from_slice.ensures.value ∙ rw it.deref.ensures.value refl in
+    let new_is : it.borrow-extend_from_slice-2.new ≡ it.borrow-extend_from_slice.new ++ spent =
+      appended it.extend_from_slice-2.ensures.value ∙ rw it.deref-2.ensures.value refl in
+    let both : it.borrow-extend_from_slice-2.new ≡ old ++ (trap ++ spent) =
+      new_is ∙ ap (λ l. l ++ spent) mid_is ∙ append_assoc old trap spent in
+    let first : get_elem? offsets it.len-count.result ≡ some (length old) =
+      it.element-offsets.is ∙ ap some (it.if-offsets-len-2.is ∙ it.len-3.ensures.value) in
+    let second : get_elem? offsets (it.len-count.result + 1) ≡ some (length it.borrow-extend_from_slice.new) =
+      it.element-offsets-2.is ∙ ap some (it.if-offsets-len-3.is ∙ it.len-4.ensures.value) in
+    let third : get_elem? offsets (it.len-count.result + 2) ≡ some (length it.borrow-extend_from_slice-2.new) =
+      it.element-offsets-3.is ∙ ap some (it.if-offsets-len-4.is ∙ it.len-5.ensures.value) in
+    let two : it.len-count.result + 1 + 1 ≡ it.len-count.result + 2 = omega in
+    rw (← is_code is, count_is) (
+      (λ k l found.
+        let low : k < it.loop-pc.pc = omega (there k l it.args.lines.now found, count_is, over) in
+        rw both (line_stays {left = it.args.left}
+          {Stop = λ at. Next offsets k at ⊎ ((k + 1 ≡ it.loop-pc.pc) × (at ≡ length old))} {Then = Next offsets k}
+          (trap ++ spent)
+          (λ at stop. elim stop [
+            | inl next ↦ next
+            | inr (last, at_is) ↦ rw (last ∙ over, at_is) first
+          ])
+          (all k l low found))),
+      (trap, (old, spent, both, first, second ∙ ap some (ap length mid_is ∙ length-append old trap)), it.exit.ensures.runs),
+      (spent, (it.borrow-extend_from_slice.new, [], new_is ∙ ap (λ l. it.borrow-extend_from_slice.new ++ l) (sym (append-nil spent)),
+          second, rw two (third ∙ ap some (ap length new_is ∙ length-append _ spent))), it.exit-2.ensures.runs),
+      third, elim front [ | inl (none_yet, empty) ↦ rw (← over, none_yet, empty) at first | inr is ↦ is ])
+  where
+    is_code : {a b : List ℕ} → some a ≡ some b → a ≡ b
+    is_code e = cc
+
+    there : (k : ℕ) (l : Line) (lines : List Line) → get_elem? lines k ≡ some l → k < length lines
+    there k l [] found = absurd cc
+    there zero l (x ∷ lines) found = omega
+    there (suc k) l (x ∷ lines) found = omega (there k l lines found)

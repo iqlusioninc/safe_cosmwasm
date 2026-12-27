@@ -1,43 +1,61 @@
 // Copyright 2026 Varun Chopra
+// Copyright 2026 iqlusion
 // SPDX-License-Identifier: Apache-2.0
 
-//! A program that runs one WebAssembly function on fixed arguments and prints what it gives.
+//! A program that runs one WebAssembly function on fixed arguments, with so much gas, and prints what it gives or the
+//! gas that is left.
 
 use crate::assemble::assemble;
+use crate::emit::{emit, measure};
+use crate::flow::{depths, is_deep, lines};
 use crate::link::link;
-use crate::pieces::{MOST_SLOTS, Piece, generate, load};
-use crate::slots::{Op, translate};
+use crate::pieces::{MOST_SLOTS, Piece, generate};
+use crate::slots::Op;
 use wasm::module::Ins;
-use x64::RAX;
 
-ghost { from Rattle.wasmc.specs.Machine use slot };
-ghost { from Rattle.wasmc.specs.Numbers use line };
-ghost { from Rattle.wasmc.specs.Pieces use CodesAll, load as loading, reg };
-ghost { from Rattle.wasmc.specs.Process use Prints, Traps };
+ghost { from Rattle.wasm.specs.Blocks use Whole };
+ghost { from Rattle.wasm.specs.Gas use Priced };
+ghost { from Rattle.wasmc.specs.Flow use Comes_to };
+ghost { from Rattle.wasmc.specs.Pieces use CodesAll };
+ghost { from Rattle.wasmc.specs.Shows use Shows };
 ghost { from Rattle.wasmc.specs.Slots use setting };
-ghost { from Rattle.wasmc.specs.Straight use run };
 
 /// `frame` holds the arguments, and a zero for each other local.
-pub fn compile(code: &[Ins], frame: &[u64]) -> Option<Vec<u8>>
+pub fn compile(code: &[Ins], frame: &[u64], gas: u64, left: bool) -> Option<Vec<u8>>
+    requires { Whole code.now × (locals : ℕ) × Priced code.now locals }
     ensures {
         (exe : _) → result ≡ Option.some exe
-        → elim (run code.now frame.now) [ Some r ↦ Prints exe (line (slot r)) | None ↦ Traps exe ]
+        → (end : _) × Comes_to code.now frame.now gas end × Shows exe left end
     }
 {
-    let Some(ops) = translate(code, frame.len()) else {
+    let depths = depths(code, frame.len());
+    if !is_deep(&depths, 0, frame.len()) {
+        return None;
+    }
+    let Some(lines) = lines(code, frame.len(), &depths) else {
         return None
     };
-    // Nothing is claimed of this number: `generate` refuses any slot past it.
-    let limit = reach(&ops).max(frame.len().saturating_add(1));
+    // Nothing is claimed of this number: code for any slot past it is refused.
+    let limit = most(&depths).saturating_add(1);
     if limit > MOST_SLOTS || frame.len() >= limit {
         return None;
     }
-    let Some(pieces) = generate_all(frame, &ops, limit) else {
+    let mut all = Vec::new();
+    all.push(gas);
+    all.extend_from_slice(frame);
+    let Some(pieces) = fill(&all, limit) else {
         return None
     };
-    let Some(body) = assemble(&pieces) else {
+    let Some(mut body) = assemble(&pieces) else {
         return None
     };
+    let Some(offsets) = measure(&lines, limit, left) else {
+        return None
+    };
+    let Some(more) = emit(&lines, &offsets, limit, left) else {
+        return None
+    };
+    body.extend_from_slice(&more);
     // The file's stack has a word for each of its bytes.
     if body.len() < limit {
         return None;
@@ -45,49 +63,28 @@ pub fn compile(code: &[Ins], frame: &[u64]) -> Option<Vec<u8>>
     Some(link(&body))
 }
 
-/// The code that fills the frame, does the operations, and leaves in `rax` what is just past the frame then.
-fn generate_all(frame: &[u64], ops: &[Op], limit: usize) -> Option<Vec<Piece>>
-    requires { (limit ≤ 1000000) × (length frame.now < limit) }
-    ensures {
-        (ps : _) → result ≡ Option.some ps
-        → (qs : _) × (ps ≡ qs ++ [ loading (reg 0) (length frame.now) ])
-          × CodesAll limit (setting 0 frame.now ++ ops.now) qs
-    }
+/// The code that puts these numbers in the first slots.
+fn fill(all: &[u64], limit: usize) -> Option<Vec<Piece>>
+    requires { limit ≤ 1000000 }
+    ensures { (ps : _) → result ≡ Option.some ps → CodesAll limit (setting 0 all.now) ps }
 {
     let mut pieces = Vec::new();
     let mut k = 0;
-    while k < frame.len() {
-        if !generate(&mut pieces, Op::Const { to: k, value: frame[k] }, limit) {
+    while k < all.len() {
+        if !generate(&mut pieces, Op::Const { to: k, value: all[k] }, limit) {
             return None;
         }
         k += 1;
     }
-    let mut next = 0;
-    while next < ops.len() {
-        if !generate(&mut pieces, ops[next], limit) {
-            return None;
-        }
-        next += 1;
-    }
-    pieces.push(load(RAX, frame.len()));
     Some(pieces)
 }
 
-/// One more than the last slot of these operations.
-fn reach(ops: &[Op]) -> usize {
+fn most(numbers: &[usize]) -> usize {
     let mut most = 0;
     let mut next = 0;
-    while next < ops.len() {
-        let last = match ops[next] {
-            Op::Keep => 0,
-            Op::Const { to, value: _ } => to,
-            Op::Move { to, from } => to.max(from),
-            Op::Un { op: _, to, from } => to.max(from),
-            Op::Bin { op: _, to: _, a, b } => a.max(b),
-            Op::Select { to: _, a, b: _, c } => a.max(c),
-        };
-        most = most.max(last);
+    while next < numbers.len() {
+        most = most.max(numbers[next]);
         next += 1;
     }
-    most.saturating_add(1)
+    most
 }

@@ -1,0 +1,126 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lines of a body do, and when a line fits its instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Blocks use open_at, outward
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Flow use End, Label, label
+from Rattle.wasmc.specs.Slots use Simulates, Slots, does, with
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
+
+-- ---- What they do
+
+pub record Now : Type 0 where
+  pub pc : ℕ
+  pub e : Slots
+  pub gas : ℕ
+
+pub data Then : Type 0 where
+  Goes : Now → Then
+  Ends : End → Then
+
+abbrev pub carried : Carry → Slots → Slots
+carried Carry.Nothing e = e
+carried (Carry.One to from) e = with e to (e from)
+
+abbrev pub steps : Step → (pc : ℕ) (e : Slots) (gas : ℕ) → Then
+steps Step.Dead pc e gas = Then.Ends End.Trapped
+steps (Step.Plain op) pc e gas =
+    elim (does op e) [
+      | Some after ↦ Then.Goes (record { pc = pc + 1; e = after; gas = gas })
+      | None ↦ Then.Ends End.Trapped
+    ]
+steps (Step.Goto to carry) pc e gas = Then.Goes (record { pc = to; e = carried carry e; gas = gas })
+steps (Step.Unless c to) pc e gas =
+    Then.Goes (record { pc = cond (eqb (e c % 4294967296) 0) to (pc + 1); e = e; gas = gas })
+steps (Step.When c to carry) pc e gas =
+    cond (eqb (e c % 4294967296) 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Goes (record { pc = to; e = carried carry e; gas = gas }))
+steps (Step.Return from) pc e gas = Then.Ends (End.Gives (e from) gas)
+steps (Step.ReturnWhen c from) pc e gas =
+    cond (eqb (e c % 4294967296) 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Ends (End.Gives (e from) gas))
+steps Step.Trap pc e gas = Then.Ends End.Trapped
+
+abbrev pub follow : List Line → Now → Then
+follow lines m = elim (get_elem? lines m.pc) [
+  | None ↦ Then.Ends End.Trapped
+  | Some l ↦ cond (ltb m.gas l.cost) (Then.Ends End.Spent) (steps l.step m.pc m.e (m.gas - l.cost))
+]
+
+abbrev pub goes : (n : ℕ) → List Line → Now → Option End
+goes zero lines m = None
+goes (suc n) lines m = elim (follow lines m) [ Then.Goes after ↦ goes n lines after | Then.Ends e ↦ Some e ]
+
+-- ---- When a line fits
+
+-- The frame has d numbers when the code gets to p.
+abbrev pub Deep : (depths : List ℕ) (p d : ℕ) → Type 0
+Deep depths p d = get_elem? depths p ≡ Some (d + 1)
+
+-- What a branch to the label takes along, from a frame of d numbers.
+abbrev pub Carries : Carry → (l : Label) (d : ℕ) → Type 0
+Carries Carry.Nothing l d = (l.arity ≡ 0) × (l.height ≤ d)
+Carries (Carry.One to from) l d = (l.arity ≡ 1) × (l.height + 1 ≤ d) × (to ≡ l.height) × (from ≡ d - 1)
+
+-- The label of the open block that begins at o.
+abbrev pub LabelAt : List module-Ins → (depths : List ℕ) (o : ℕ) (l : Label) → Type 0
+LabelAt code depths o l =
+    (j : module-Ins) × (n : ℕ) × (get_elem? code o ≡ Some j) × Deep depths o n
+    × (l ≡ label j (cond (eqb j.op 4) (n - 1) n))
+
+-- A branch of so many levels, out of a frame of d numbers where these blocks are open, goes to `to`.
+abbrev pub Out : List module-Ins → (depths blocks : List ℕ) (levels d : ℕ) → (to : ℕ) → Carry → Type 0
+Out code depths blocks levels d to carry =
+    (o : ℕ) × (l : Label) × (get_elem? blocks levels ≡ Some o) × LabelAt code depths o l
+    × Carries carry l d × (to ≡ l.cont) × Deep depths to (l.height + l.arity)
+
+abbrev pub Exits : List module-Ins → (depths blocks : List ℕ) (levels d : ℕ) → Exit → Type 0
+Exits code depths blocks levels d Exit.Home = length blocks ≤ levels
+Exits code depths blocks levels d (Exit.To to carry) = Out code depths blocks levels d to carry
+
+-- It leaves the function.
+abbrev pub Home : List module-Ins → (p levels : ℕ) → Type 0
+Home code p levels = length (open_at code p) ≤ levels
+
+abbrev pub named : ℕ → Bool
+named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (eqb op 15))))
+
+-- The line for the instruction i at p, where the frame has d numbers.
+pub record Live (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
+  pub plain : named i.op ≡ false
+      → (op : Op) × (next : ℕ) × (it ≡ Step.Plain op) × Simulates i d op next × Deep depths (p + 1) next
+  pub traps : i.op ≡ 0 → it ≡ Step.Trap
+  pub opens : (i.op ≡ 2) ⊎ (i.op ≡ 3) → (it ≡ Step.Plain Op.Keep) × (i.a ≤ d) × Deep depths (p + 1) d
+  pub if : i.op ≡ 4
+      → (1 ≤ d) × (i.a ≤ d - 1) × (to : ℕ) × (to ≡ i.v) × (it ≡ Step.Unless (d - 1) to)
+        × Deep depths (p + 1) (d - 1) × Deep depths to (d - 1)
+  pub else : i.op ≡ 5 → (it ≡ Step.Goto (i.x + 1) Carry.Nothing) × Deep depths (i.x + 1) d
+  pub ends : i.op ≡ 11
+      → ((open_at code p ≡ []) × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
+        ⊎ ((open_at code p ≢ []) × (it ≡ Step.Plain Op.Keep) × Deep depths (p + 1) d)
+  pub br : i.op ≡ 12
+      → (Home code p i.a × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
+        ⊎ ((to : ℕ) × (carry : Carry) × (it ≡ Step.Goto to carry) × Out code depths (open_at code p) i.a d to carry)
+  pub br_if : i.op ≡ 13
+      → Deep depths (p + 1) (d - 1)
+        × ((Home code p i.a × (2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
+          ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
+             × Out code depths (open_at code p) i.a (d - 1) to carry))
+  pub returns : i.op ≡ 15 → (1 ≤ d) × (it ≡ Step.Return (d - 1))
+
+abbrev pub Fits : List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
+Fits code depths p i l =
+    (l.cost ≡ i.cost) × ((d : ℕ) → get_elem? depths p ≡ Some (d + 1) → Live code depths p i d l.step)
+
+-- Every instruction so far has its line.
+abbrev pub Lined : (n : ℕ) → List module-Ins → (depths : List ℕ) → List Line → Type 0
+Lined n code depths lines =
+    (length lines ≡ n)
+    × ((p : ℕ) (i : module-Ins) → p < n → get_elem? code p ≡ Some i
+      → (l : Line) × (get_elem? lines p ≡ Some l) × Fits code depths p i l)

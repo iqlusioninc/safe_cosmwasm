@@ -1,0 +1,131 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code of a body's lines, and where each begins.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size, Width
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
+from Rattle.wasmc.specs.Machine use Exits
+from Rattle.wasmc.specs.Pieces use Codes, act, load, rcx, reg
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.types use AluOp, Cond, Imm, Inst, Op-Type as Does, Rel, Rm
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, ◌++◌, ◌∷◌, ◌≡◌
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
+
+-- ---- One slot further on: slot 0 has the gas
+
+abbrev pub up : Op → Op
+up Op.Keep = Op.Keep
+up (Op.Const to v) = Op.Const (to + 1) v
+up (Op.Move to from) = Op.Move (to + 1) (from + 1)
+up (Op.Un op to from) = Op.Un op (to + 1) (from + 1)
+up (Op.Bin op to a b) = Op.Bin op (to + 1) (a + 1) (b + 1)
+up (Op.Select to a b c) = Op.Select (to + 1) (a + 1) (b + 1) (c + 1)
+
+abbrev pub carrying : Carry → Op
+carrying Carry.Nothing = Op.Keep
+carrying (Carry.One to from) = Op.Move to from
+
+-- ---- Pieces that only lines have
+
+abbrev pub pay : ℕ → Piece
+pay cost = act (Does.AluImm AluOp.Sub (Rm.Reg (reg 3)) (Imm.I64 (pos cost)))
+
+abbrev pub low_test : Piece
+low_test = act (Does.Test Width.W32 rcx (reg 1))
+
+abbrev pub testing : ℕ → List Piece
+testing c = [ load (reg 1) (c + 1), low_test ]
+
+abbrev pub giving : Bool → ℕ → List Piece
+giving left from = [ load (reg 0) (cond left 0 (from + 1)) ]
+
+-- ---- Jumps
+
+abbrev pub jump : Option Cond → ℤ → Inst
+jump None by = Inst.Jmp (Rel.Near by)
+jump (Some k) by = Inst.Jcc k (Rel.Near by)
+
+-- These bytes, so far into the body, are a jump to the line `to`, on this condition if there is one.
+abbrev pub Aimed : (offsets : List ℕ) (at : ℕ) → Option Cond → (to : ℕ) (bytes : List ℕ) → Type 0
+Aimed offsets at how to bytes =
+    (by : ℤ) × (aim : ℕ) × (bytes ≡ bytes_of (jump how by)) × (Fit (jump how by) × Encodable (jump how by))
+    × (get_elem? offsets to ≡ Some aim) × (pos (at + length bytes) +ℤ by ≡ pos aim)
+
+pub data Part : Type 0 where
+  Straight : List Piece → Part
+  Jump : Option Cond → (to : ℕ) → Part
+
+abbrev pub Written : (offsets : List ℕ) (at : ℕ) (bytes : List ℕ) → List Part → Type 0
+Written offsets at bytes [] = bytes ≡ []
+Written offsets at bytes (Part.Straight ps ∷ rest) =
+    (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Spells first ps
+    × Written offsets (at + length first) after rest
+Written offsets at bytes (Part.Jump how to ∷ rest) =
+    (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Aimed offsets at how to first
+    × Written offsets (at + length first) after rest
+
+-- ---- What a line is made of. Line `count` is the way out for a trap, the next is the one for spent gas, and the one
+-- after that is what follows the body.
+
+abbrev pub Pays : (count cost : ℕ) → List Part → Type 0
+Pays count cost parts =
+    ((cost ≡ 0) × (parts ≡ []))
+    ⊎ ((cost < 2147483648) × (parts ≡ [ Part.Straight [ pay cost ], Part.Jump (Some Cond.B) (count + 1) ]))
+
+abbrev pub Steps : (limit : ℕ) (left : Bool) (count pc : ℕ) → Step → List Part → Type 0
+Steps limit left count pc Step.Dead parts = parts ≡ [ Part.Jump None count ]
+Steps limit left count pc Step.Trap parts = parts ≡ [ Part.Jump None count ]
+Steps limit left count pc (Step.Plain op) parts =
+    (ps : List Piece) × Codes limit (up op) ps × (parts ≡ [ Part.Straight ps ])
+Steps limit left count pc (Step.Goto to carry) parts =
+    (ps : List Piece) × Codes limit (up (carrying carry)) ps × (to ≤ count)
+    × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
+Steps limit left count pc (Step.Unless c to) parts =
+    (c + 1 < limit) × (to ≤ count) × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) to ])
+Steps limit left count pc (Step.When c to carry) parts =
+    (ps : List Piece) × Codes limit (up (carrying carry)) ps × (c + 1 < limit) × (to ≤ count)
+    × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1), Part.Straight ps, Part.Jump None to ])
+Steps limit left count pc (Step.Return from) parts =
+    (from + 1 < limit) × (parts ≡ [ Part.Straight (giving left from), Part.Jump None (count + 2) ])
+Steps limit left count pc (Step.ReturnWhen c from) parts =
+    (c + 1 < limit) × (from + 1 < limit)
+    × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1),
+                 Part.Straight (giving left from), Part.Jump None (count + 2) ])
+
+-- ---- A body
+
+abbrev pub SpentStatus : ℕ
+SpentStatus = 3
+
+-- In `code`, these bytes are line k, where `offsets` says. What follows them begins at a place of this kind.
+abbrev pub Within : (offsets code : List ℕ) (k : ℕ) (bytes : List ℕ) (Stop : ℕ → Type 0) → Type 0
+Within offsets code k bytes Stop =
+    (before : List ℕ) × (after : List ℕ) × (code ≡ before ++ (bytes ++ after))
+    × (get_elem? offsets k ≡ Some (length before))
+    × Stop (length before + length bytes)
+
+-- The next line begins there.
+abbrev pub Next : (offsets : List ℕ) (k at : ℕ) → Type 0
+Next offsets k at = get_elem? offsets (k + 1) ≡ Some at
+
+abbrev pub LineIn : (limit : ℕ) (left : Bool) (count : ℕ) (offsets code : List ℕ) (k : ℕ) → Line → (Stop : ℕ → Type 0) → Type 0
+LineIn limit left count offsets code k l Stop =
+    (at : ℕ) × (get_elem? offsets k ≡ Some at)
+    × (paying : List ℕ) × (doing : List ℕ) × Within offsets code k (paying ++ doing) Stop
+    × (first : List Part) × (then : List Part)
+    × Written offsets at paying first × Pays count l.cost first
+    × Written offsets (at + length paying) doing then × Steps limit left count k l.step then
+
+abbrev pub Emitted : (limit : ℕ) (left : Bool) → List Line → (offsets code : List ℕ) → Type 0
+Emitted limit left lines offsets code =
+    ((k : ℕ) (l : Line) → get_elem? lines k ≡ Some l → LineIn limit left (length lines) offsets code k l (Next offsets k))
+    × ((trap : List ℕ) × Within offsets code (length lines) trap (Next offsets (length lines)) × Exits trap TrapStatus)
+    × ((spent : List ℕ) × Within offsets code (length lines + 1) spent (Next offsets (length lines + 1)) × Exits spent SpentStatus)
+    × (get_elem? offsets (length lines + 2) ≡ Some (length code))
+    × (get_elem? offsets 0 ≡ Some 0)

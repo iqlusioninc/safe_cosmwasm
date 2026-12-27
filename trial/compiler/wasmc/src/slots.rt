@@ -6,8 +6,7 @@
 
 use wasm::module::Ins;
 
-ghost { from Rattle.wasmc.specs.Slots use Follows, Simulates, results };
-ghost { from Rattle.wasmc.specs.Straight use run };
+ghost { from Rattle.wasmc.specs.Slots use Simulates };
 ghost { from Rattle.wasm.specs.Numerics use on_i32, on_i64, takes_one };
 
 /// The operations name WebAssembly's opcodes.
@@ -23,42 +22,14 @@ pub enum Op {
 }
 
 const NOP: u8 = 1;
-const END: u8 = 11;
 const DROP: u8 = 26;
 const SELECT: u8 = 27;
 const LOCAL_GET: u8 = 32;
 const LOCAL_SET: u8 = 33;
 const LOCAL_TEE: u8 = 34;
 
-/// The operations of a function's body, whose one result is left just past its locals, or nothing if the body does
-/// more than this compiler knows, or doesn't leave one value.
-pub fn translate(code: &[Ins], count: usize) -> Option<Vec<Op>>
-    ensures {
-        (ops : _) → result ≡ Option.some ops
-        → (s : List ℕ) (e : ℕ → ℕ) → length s ≡ count → Follows s e
-        → run code.now s ≡ results ops e count
-    }
-{
-    let mut ops = Vec::new();
-    let mut depth = count;
-    let mut pc = 0;
-    while pc < code.len() {
-        let i = code[pc];
-        if i.op == END {
-            return if depth - count == 1 { Some(ops) } else { None };
-        }
-        let Some((op, next)) = one(i, count, depth) else {
-            return None
-        };
-        ops.push(op);
-        depth = next;
-        pc += 1;
-    }
-    None
-}
-
 /// One instruction, where the frame has so many numbers, and how many it has afterwards.
-fn one(i: Ins, count: usize, depth: usize) -> Option<(Op, usize)>
+pub fn one(i: Ins, count: usize, depth: usize) -> Option<(Op, usize)>
     requires { count ≤ depth }
     ensures fits { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → count ≤ next }
     ensures same { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → i.op ≢ 11 → Simulates i depth op next }

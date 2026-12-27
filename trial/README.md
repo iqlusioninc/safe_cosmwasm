@@ -13,7 +13,7 @@ First result, with stubbed host functions, for VarunChopra261/rattle-wasm at 369
 against 208 ms in wasmi and 39 ms in Wasmer's singlepass.
 
 `compiler/` is a small compiler to machine code, proved against the same rules as the interpreter in `runtime/`. So far
-it takes straight-line integer code. See its README.
+it takes integer code with blocks, loops, branches and gas. See its README.
 
 ## Storage
 

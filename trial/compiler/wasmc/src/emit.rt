@@ -1,0 +1,277 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The machine code of a body's lines, one after another. Slot 0 has the gas that is left, and the body's slots come
+//! after it. Past the lines there is a way out for a trap and one for spent gas, and then what follows the body.
+//!
+//! The code is made twice: first to see where each line begins, and then with the jumps. Nothing is claimed of the
+//! first time. The second checks that each line begins where the jumps say.
+
+use crate::assemble::{TRAPPED, add, assemble};
+use crate::flow::{Carry, Line, Step};
+use crate::link::exit;
+use crate::pieces::{Piece, generate, load, low_test, pay};
+use crate::slots::Op;
+use x64::{Cond, Inst, RAX, RCX, Rel};
+
+ghost { from Rattle.wasmc.specs.Assembled use Spells };
+ghost { use Rattle.wasmc.specs.Emitted as model };
+ghost { from Rattle.wasmc.specs.Pieces use Codes };
+
+/// What a program exits with when its gas runs out. It prints nothing then.
+pub const SPENT: u64 = 3;
+
+/// The lines past a body's own
+pub const EXTRA: usize = 3;
+
+/// Bodies this long are refused, so that each jump's distance fits.
+const MOST_BYTES: usize = 1 << 30;
+
+fn straight(code: &mut Vec<u8>, pieces: &[Piece]) -> bool
+    ensures { result ≡ true → (bytes : _) × (code.new ≡ code.old ++ bytes) × Spells bytes pieces.now }
+{
+    let Some(more) = assemble(pieces) else {
+        return false
+    };
+    code.extend_from_slice(&more);
+    true
+}
+
+fn jump(code: &mut Vec<u8>, how: Option<Cond>, to: usize, offsets: &[usize]) -> bool
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × model.Aimed offsets.now (length code.old) how to bytes
+    }
+{
+    if to >= offsets.len() {
+        return false;
+    }
+    let aim = offsets[to];
+    if aim > MOST_BYTES || code.len() > MOST_BYTES {
+        return false;
+    }
+    let end = code.len() + if how.is_some() { 6 } else { 5 };
+    let by = Rel::Near { by: aim as i32 - end as i32 };
+    let inst = match how {
+        Some(cond) => Inst::Jcc { cond, to: by },
+        None => Inst::Jmp { to: by },
+    };
+    if !add(code, inst) {
+        return false;
+    }
+    code.len() == end
+}
+
+/// The operation one slot further on, if there are such slots
+fn up(op: Op) -> Option<Op>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ model.up op }
+{
+    Some(match op {
+        Op::Keep => Op::Keep,
+        Op::Const { to, value } => Op::Const { to: to.checked_add(1)?, value },
+        Op::Move { to, from } => Op::Move { to: to.checked_add(1)?, from: from.checked_add(1)? },
+        Op::Un { op, to, from } => Op::Un { op, to: to.checked_add(1)?, from: from.checked_add(1)? },
+        Op::Bin { op, to, a, b } => {
+            Op::Bin { op, to: to.checked_add(1)?, a: a.checked_add(1)?, b: b.checked_add(1)? }
+        }
+        Op::Select { to, a, b, c } => Op::Select {
+            to: to.checked_add(1)?,
+            a: a.checked_add(1)?,
+            b: b.checked_add(1)?,
+            c: c.checked_add(1)?,
+        },
+    })
+}
+
+fn operate(code: &mut Vec<u8>, op: Op, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × Spells bytes ps × Codes limit (model.up op) ps
+    }
+{
+    let Some(op) = up(op) else {
+        return false
+    };
+    let mut pieces = Vec::new();
+    if !generate(&mut pieces, op, limit) {
+        return false;
+    }
+    straight(code, &pieces)
+}
+
+fn carrying(carry: Carry) -> Op
+    ensures { result ≡ model.carrying carry }
+{
+    match carry {
+        Carry::Nothing => Op::Keep,
+        Carry::One { to, from } => Op::Move { to, from },
+    }
+}
+
+/// Code after which `E` holds if the slot is 0, as an i32
+fn test(code: &mut Vec<u8>, c: usize, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × Spells bytes (model.testing c) × (c + 1 < limit)
+    }
+{
+    if c >= limit || c + 1 >= limit {
+        return false;
+    }
+    straight(code, &[load(RCX, c + 1), low_test()])
+}
+
+/// Leaves in `rax` what the program is to print: the gas that is left, or this slot
+fn give(code: &mut Vec<u8>, from: usize, left: bool, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × Spells bytes (model.giving left from) × (from + 1 < limit)
+    }
+{
+    if from >= limit || from + 1 >= limit {
+        return false;
+    }
+    let slot = if left { 0 } else { from + 1 };
+    straight(code, &[load(RAX, slot)])
+}
+
+fn charge(code: &mut Vec<u8>, cost: u32, count: usize, offsets: &[usize]) -> bool
+    requires { count + 3 < 2 ^ 64 }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × model.Written offsets.now (length code.old) bytes parts × model.Pays count cost parts
+    }
+{
+    if cost == 0 {
+        return true;
+    }
+    if cost >= 1 << 31 {
+        return false;
+    }
+    if !straight(code, &[pay(cost)]) {
+        return false;
+    }
+    jump(code, Some(Cond::B), count + 1, offsets)
+}
+
+/// The code of one step of the line at `pc`, in a body of `count` lines
+fn step(code: &mut Vec<u8>, it: Step, pc: usize, count: usize, offsets: &[usize], limit: usize, left: bool) -> bool
+    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) × (pc < count) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × model.Written offsets.now (length code.old) bytes parts
+          × model.Steps limit left count pc it parts
+    }
+{
+    match it {
+        Step::Dead | Step::Trap => jump(code, None, count, offsets),
+        Step::Plain { op } => operate(code, op, limit),
+        Step::Goto { to, carry } => {
+            if to > count || !operate(code, carrying(carry), limit) {
+                return false;
+            }
+            jump(code, None, to, offsets)
+        }
+        Step::Unless { c, to } => {
+            if to > count || !test(code, c, limit) {
+                return false;
+            }
+            jump(code, Some(Cond::E), to, offsets)
+        }
+        Step::When { c, to, carry } => {
+            if to > count || !test(code, c, limit) || !jump(code, Some(Cond::E), pc + 1, offsets) {
+                return false;
+            }
+            if !operate(code, carrying(carry), limit) {
+                return false;
+            }
+            jump(code, None, to, offsets)
+        }
+        Step::Return { from } => {
+            if !give(code, from, left, limit) {
+                return false;
+            }
+            jump(code, None, count + 2, offsets)
+        }
+        Step::ReturnWhen { c, from } => {
+            if !test(code, c, limit) || !jump(code, Some(Cond::E), pc + 1, offsets) {
+                return false;
+            }
+            if !give(code, from, left, limit) {
+                return false;
+            }
+            jump(code, None, count + 2, offsets)
+        }
+    }
+}
+
+/// Where each line begins, if the jumps have the sizes that are expected. Nothing is claimed of it.
+pub fn measure(lines: &[Line], limit: usize, left: bool) -> Option<Vec<usize>>
+    requires { limit ≤ 1000000 }
+{
+    let count = lines.len();
+    if count > MOST_BYTES {
+        return None;
+    }
+    let mut guess = Vec::new();
+    while guess.len() < count + EXTRA {
+        guess.push(0);
+    }
+    let mut offsets = Vec::new();
+    let mut code = Vec::new();
+    let mut pc = 0;
+    while pc < count {
+        offsets.push(code.len());
+        let l = lines[pc];
+        if !charge(&mut code, l.cost, count, &guess) || !step(&mut code, l.step, pc, count, &guess, limit, left) {
+            return None;
+        }
+        pc += 1;
+    }
+    let trapped = code.len();
+    let spent = trapped.saturating_add(exit(TRAPPED).len());
+    offsets.push(trapped);
+    offsets.push(spent);
+    offsets.push(spent.saturating_add(exit(SPENT).len()));
+    Some(offsets)
+}
+
+/// The code of all lines, and of the two ways out.
+pub fn emit(lines: &[Line], offsets: &[usize], limit: usize, left: bool) -> Option<Vec<u8>>
+    requires { limit ≤ 1000000 }
+    ensures { (code : _) → result ≡ Option.some code → model.Emitted limit left lines.now offsets.now code }
+{
+    let count = lines.len();
+    if count > MOST_BYTES || offsets.len() != count + EXTRA {
+        return None;
+    }
+    let mut code = Vec::new();
+    let mut pc = 0;
+    while pc < count {
+        let l = lines[pc];
+        if offsets[pc] != code.len()
+            || !charge(&mut code, l.cost, count, offsets)
+            || !step(&mut code, l.step, pc, count, offsets, limit, left)
+        {
+            return None;
+        }
+        pc += 1;
+    }
+    if offsets[count] != code.len() {
+        return None;
+    }
+    code.extend_from_slice(&exit(TRAPPED));
+    if offsets[count + 1] != code.len() {
+        return None;
+    }
+    code.extend_from_slice(&exit(SPENT));
+    if offsets[count + 2] != code.len() {
+        return None;
+    }
+    Some(code)
+}

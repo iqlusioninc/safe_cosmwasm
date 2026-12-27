@@ -312,24 +312,114 @@ fn push_binary(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, b:
     let here = is_aimed(to, b);
     let at = if here { Reg { n: to as u32 + 4 } } else { RAX };
     match direct(how, s, at, place(b)) {
-        Some(op) => {
-            if !here {
-                out.push(load(RAX, a));
-                out.push(act(op));
-                out.push(keep(to));
-            } else {
-                if a != to {
-                    out.push(load(at, a));
-                }
-                out.push(act(op));
-            }
-        }
+        Some(op) => push_in_place(out, to, a, here, at, op),
         None => {
             out.push(load(RAX, a));
             out.push(load(RCX, b));
             push_calc(out, s, how);
             out.push(keep(to));
         }
+    }
+}
+
+/// An operation in register `dst` with a number that is known
+fn immediate(how: Calc, s: Size, dst: Reg, value: u64) -> Option<Does>
+    ensures { result ≡ model.immediate how s dst value }
+{
+    let bits = match s {
+        Size::S32 => 32,
+        Size::S64 => 64,
+    };
+    let count = value % bits;
+    match how {
+        Calc::Alu { op } => if halves(s, op, value) {
+            Some(Does::Mov { s: Size::S32, dst, src: Rm::Reg { reg: dst } })
+        } else {
+            match imm(s, value) {
+                Some(imm) => Some(Does::AluImm { op: alu(op), dst: Rm::Reg { reg: dst }, imm }),
+                None => None,
+            }
+        },
+        Calc::Shift { op } => if count == 0 {
+            None
+        } else {
+            Some(Does::Shift { op, s, dst: Rm::Reg { reg: dst }, count: count as u8 })
+        },
+        Calc::RotateRight => if count == 0 {
+            None
+        } else {
+            Some(Does::Shift { op: ShiftOp::Rol, s, dst: Rm::Reg { reg: dst }, count: (bits - count) as u8 })
+        },
+        _ => None,
+    }
+}
+
+/// The number in an instruction, which has room for 32 bits
+fn imm(s: Size, value: u64) -> Option<Imm>
+    requires { value < 2 ^ 64 }
+    ensures { result ≡ cond (model.fits_in s value) (Option.some (model.imm_of s value)) Option.none }
+{
+    match s {
+        Size::S32 => Some(Imm::I32 { bits: (value % 4294967296) as u32 }),
+        Size::S64 => if value < 2147483648 { Some(Imm::I64 { value: value as i32 }) } else { None },
+    }
+}
+
+/// Whether this leaves the low half of a number
+fn halves(s: Size, op: Arith, value: u64) -> bool
+    ensures { result ≡ model.halving_with s op value }
+{
+    match (s, op) {
+        (Size::S64, Arith::And) => value == 4294967295,
+        _ => false,
+    }
+}
+
+/// The answer in `rax` for the number in it and one that is known
+fn push_knowing(out: &mut Vec<Piece>, s: Size, how: Calc, value: u64)
+    ensures { out.new ≡ out.old ++ model.knowing how s value }
+{
+    if let Calc::Is { test } = how {
+        if let Some(imm) = imm(s, value) {
+            out.push(act(Does::AluImm { op: AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm }));
+            push_flag(out, cond(test));
+            return;
+        }
+    }
+    out.push(act(Does::Const { dst: RCX, value }));
+    push_calc(out, s, how);
+}
+
+fn push_binary_with(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, value: u64)
+    requires { (to < 1000000) × (a < 1000000) }
+    ensures { out.new ≡ out.old ++ model.binary_with how s to a value }
+{
+    let here = is_aimed(to, 0);
+    let at = if here { Reg { n: to as u32 + 4 } } else { RAX };
+    match immediate(how, s, at, value) {
+        Some(op) => push_in_place(out, to, a, here, at, op),
+        None => {
+            out.push(load(RAX, a));
+            push_knowing(out, s, how, value);
+            out.push(keep(to));
+        }
+    }
+}
+
+/// An operation in the register of slot `to`, or in `rax` if it can't be there
+fn push_in_place(out: &mut Vec<Piece>, to: usize, a: usize, here: bool, at: Reg, op: Does)
+    requires { (to < 1000000) × (a < 1000000) × (here ≡ true → at ≡ model.reg (to + 4)) }
+    ensures { out.new ≡ out.old ++ model.placing here to a op }
+{
+    if !here {
+        out.push(load(RAX, a));
+        out.push(act(op));
+        out.push(keep(to));
+    } else {
+        if a != to {
+            out.push(load(at, a));
+        }
+        out.push(act(op));
     }
 }
 
@@ -387,6 +477,16 @@ pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
                 return false
             };
             push_binary(out, s, how, to, a, b);
+            true
+        }
+        Op::Imm { op, to, a, value } => {
+            if to >= limit || a >= limit {
+                return false;
+            }
+            let Some((s, how)) = calc(op) else {
+                return false
+            };
+            push_binary_with(out, s, how, to, a, value);
             true
         }
         Op::Select { to, a, b, c } => {

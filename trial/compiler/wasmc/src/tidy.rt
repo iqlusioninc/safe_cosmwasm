@@ -22,6 +22,8 @@ pub enum Where {
     /// It isn't kept.
     Gone,
     At { slot: usize },
+    /// It is this number, and it may be in no slot.
+    Is { value: u64 },
 }
 
 /// How many lines ahead are looked at
@@ -140,7 +142,20 @@ fn seen(now: &[Where], k: usize) -> Option<usize>
     }
     match now[k] {
         Where::At { slot } => Some(slot),
-        Where::Gone => None,
+        _ => None,
+    }
+}
+
+/// The number that the slot had, if it is known
+fn known(now: &[Where], k: usize) -> Option<u64>
+    ensures { (v : _) → result ≡ Option.some v → get_elem? now.now k ≡ Option.some (Where.Is v) }
+{
+    if k >= now.len() {
+        return None;
+    }
+    match now[k] {
+        Where::Is { value } => Some(value),
+        _ => None,
     }
 }
 
@@ -151,6 +166,7 @@ fn put(now: &mut Vec<Where>, to: usize, at: usize) -> bool
         → (length now.new ≡ length now.old) × (to < length now.old) × (at < length now.old)
           × ((k s : ℕ) → get_elem? now.new k ≡ Option.some (Where.At s)
               → ((k ≡ to) × (s ≡ at)) ⊎ ((k ≢ to) × (s ≢ at) × (get_elem? now.old k ≡ Option.some (Where.At s))))
+          × ((k v : ℕ) → get_elem? now.new k ≡ Option.some (Where.Is v) → (k ≢ to) × (get_elem? now.old k ≡ Option.some (Where.Is v)))
     }
 {
     if to >= now.len() || at >= now.len() {
@@ -198,7 +214,11 @@ fn is_own(now: &[Where], k: usize) -> bool
 
 /// The numbers of a frame of `many` are in their own slots, out of `size`.
 fn plain(size: usize, many: usize) -> Vec<Where>
-    ensures { (length result ≡ size) × ((k s : ℕ) → get_elem? result k ≡ Option.some (Where.At s) → (s ≡ k) × (k < many) × (k < size)) }
+    ensures {
+        (length result ≡ size)
+        × ((k s : ℕ) → get_elem? result k ≡ Option.some (Where.At s) → (s ≡ k) × (k < many) × (k < size))
+        × ((k v : ℕ) → get_elem? result k ≢ Option.some (Where.Is v))
+    }
 {
     let mut now = Vec::new();
     while now.len() < size {
@@ -217,7 +237,13 @@ fn operation(now: &mut Vec<Where>, op: Op, at: usize, stays: bool) -> Option<Op>
 {
     match op {
         Op::Keep => Some(op),
-        Op::Const { to, value } => if put(now, to, at) { Some(Op::Const { to: at, value }) } else { None },
+        Op::Const { to, value } => if stays {
+            if to >= now.len() {
+                return None;
+            }
+            now[to] = Where::Is { value };
+            Some(Op::Keep)
+        } else if put(now, to, at) { Some(Op::Const { to: at, value }) } else { None },
         Op::Move { to, from } => {
             let from = seen(now, from)?;
             if stays || from == to {
@@ -238,8 +264,15 @@ fn operation(now: &mut Vec<Where>, op: Op, at: usize, stays: bool) -> Option<Op>
         }
         Op::Bin { op, to, a, b } => {
             let a = seen(now, a)?;
+            if let Some(value) = known(now, b) {
+                return if put(now, to, at) { Some(Op::Imm { op, to: at, a, value }) } else { None };
+            }
             let b = seen(now, b)?;
             if put(now, to, at) { Some(Op::Bin { op, to: at, a, b }) } else { None }
+        }
+        Op::Imm { op, to, a, value } => {
+            let a = seen(now, a)?;
+            if put(now, to, at) { Some(Op::Imm { op, to: at, a, value }) } else { None }
         }
         Op::Select { to, a, b, c } => {
             let a = seen(now, a)?;
@@ -288,6 +321,7 @@ fn target(op: Op) -> usize {
         Op::Move { to, .. } => to,
         Op::Un { to, .. } => to,
         Op::Bin { to, .. } => to,
+        Op::Imm { to, .. } => to,
         Op::Select { to, .. } => to,
         Op::Load { to, .. } => to,
         Op::Size { to } => to,
@@ -361,6 +395,7 @@ fn called(now: &mut Vec<Where>, first: usize, params: usize) -> bool
           × ((k : ℕ) → k < params → get_elem? now.old (first + k) ≡ Option.some (Where.At (first + k)))
           × ((k s : ℕ) → get_elem? now.new k ≡ Option.some (Where.At s)
               → ((k ≡ first) × (s ≡ first)) ⊎ ((k < first) × (s < first) × (get_elem? now.old k ≡ Option.some (Where.At s))))
+          × ((k v : ℕ) → get_elem? now.new k ≡ Option.some (Where.Is v) → (k < first) × (get_elem? now.old k ≡ Option.some (Where.Is v)))
     }
 {
     if first >= now.len() || params > now.len() - first {
@@ -377,6 +412,7 @@ fn called(now: &mut Vec<Where>, first: usize, params: usize) -> bool
     while k < now.len() {
         let stays = match now[k] {
             Where::At { slot } => k < first && slot < first,
+            Where::Is { .. } => k < first,
             Where::Gone => true,
         };
         if !stays {
@@ -388,7 +424,18 @@ fn called(now: &mut Vec<Where>, first: usize, params: usize) -> bool
     true
 }
 
-/// The slot for the result of an operation, and whether a number can stay where it is.
+/// Whether line `pc` computes with the number of slot `d` on the right
+fn waits(lines: &[Line], marks: &[bool], pc: usize, d: usize) -> bool {
+    if pc >= lines.len() || pc >= marks.len() || marks[pc] {
+        return false;
+    }
+    match &lines[pc].step {
+        Step::Plain { op: Op::Bin { a, b, .. } } => *b == d && *a != d,
+        _ => false,
+    }
+}
+
+/// The slot for the result of an operation, and whether a number can stay where it is or needs no slot.
 fn choose(now: &[Where], lines: &[Line], depths: &[usize], marks: &[bool], pc: usize, op: Op) -> (usize, bool)
     requires { pc < length lines.now }
 {
@@ -397,6 +444,7 @@ fn choose(now: &[Where], lines: &[Line], depths: &[usize], marks: &[bool], pc: u
             Some(x) => to > from && x < to && lasts(lines, depths, marks, pc + 1, to, x),
             None => false,
         }),
+        Op::Const { to, .. } if waits(lines, marks, pc + 1, to) => (to, true),
         _ => {
             let to = target(op);
             (if to == NONE { 0 } else { aim(lines, depths, marks, pc, to) }, false)

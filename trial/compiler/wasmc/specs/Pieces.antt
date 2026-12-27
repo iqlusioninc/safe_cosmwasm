@@ -456,9 +456,12 @@ aimed to b = cond (eqb to 0) false (cond (ltb to 11) (cond (eqb to b) false true
 abbrev pub target : (to b : ℕ) → Reg
 target to b = cond (aimed to b) (reg (to + 4)) (reg 0)
 
+abbrev pub placing : (here : Bool) (to a : ℕ) → Does → List Piece
+placing here to a op =
+    cond here (cond (eqb a to) [ act op ] [ load (reg (to + 4)) a, act op ]) [ load (reg 0) a, act op, keep to ]
+
 abbrev pub in_place : (to a b : ℕ) → Does → List Piece
-in_place to a b op =
-    cond (aimed to b) (cond (eqb a to) [ act op ] [ load (reg (to + 4)) a, act op ]) [ load (reg 0) a, act op, keep to ]
+in_place to a b op = placing (aimed to b) to a op
 
 abbrev pub by_rax : Calc → Size → (to a b : ℕ) → List Piece
 by_rax how s to a b = load (reg 0) a ∷ load (reg 1) b ∷ calculating how s ++ [ keep to ]
@@ -467,6 +470,69 @@ abbrev pub binary : Calc → Size → (to a b : ℕ) → List Piece
 binary how s to a b = elim (direct how s (target to b) (place b)) [
   | Some op ↦ in_place to a b op
   | None ↦ by_rax how s to a b
+]
+
+-- ---- The same with a number v that is known. An instruction can have it if it's not too large.
+
+abbrev pub fits_in : Size → (v : ℕ) → Bool
+fits_in Size.S32 v = true
+fits_in Size.S64 v = ltb v 2147483648
+
+abbrev pub imm_of : Size → (v : ℕ) → Imm
+imm_of Size.S32 v = Imm.I32 (v % 4294967296)
+imm_of Size.S64 v = Imm.I64 (pos v)
+
+-- The low half of a number
+abbrev pub halving_with : Size → Arith → (v : ℕ) → Bool
+halving_with Size.S32 op v = false
+halving_with Size.S64 Arith.And v = eqb v 4294967295
+halving_with Size.S64 Arith.Add v = false
+halving_with Size.S64 Arith.Sub v = false
+halving_with Size.S64 Arith.Or v = false
+halving_with Size.S64 Arith.Xor v = false
+
+abbrev pub shifting_by : ShiftOp → Size → Reg → (count : ℕ) → Option Does
+shifting_by op s r count = cond (eqb count 0) None (Some (Does.Shift op s (Rm.Reg r) count))
+
+abbrev pub immediate : Calc → Size → Reg → (v : ℕ) → Option Does
+immediate (Calc.Alu op) s r v =
+    cond (halving_with s op v) (Some (Does.Mov Size.S32 r (Rm.Reg r)))
+      (cond (fits_in s v) (Some (Does.AluImm (alu_of op) (Rm.Reg r) (imm_of s v))) None)
+immediate (Calc.Shift op) s r v = shifting_by op s r (v % bits_of s)
+immediate Calc.RotateRight s r v = shifting_by ShiftOp.Rol s r ((bits_of s - v % bits_of s) % bits_of s)
+immediate Calc.Mul s r v = None
+immediate (Calc.Is t) s r v = None
+immediate Calc.Div s r v = None
+immediate Calc.Rem s r v = None
+immediate Calc.DivSigned s r v = None
+immediate Calc.RemSigned s r v = None
+immediate Calc.CopySign s r v = None
+immediate (Calc.Float op) s r v = None
+immediate (Calc.Compare how) s r v = None
+immediate (Calc.Pick least) s r v = None
+
+-- The answer in `rax` for the number in it and v
+abbrev pub knowing : Calc → Size → (v : ℕ) → List Piece
+knowing (Calc.Is t) s v =
+    cond (fits_in s v) (act (Does.AluImm AluOp.Cmp rax (imm_of s v)) ∷ flag (cond_of t))
+      (act (Does.Const (reg 1) v) ∷ calculating (Calc.Is t) s)
+knowing (Calc.Alu op) s v = act (Does.Const (reg 1) v) ∷ calculating (Calc.Alu op) s
+knowing Calc.Mul s v = act (Does.Const (reg 1) v) ∷ calculating Calc.Mul s
+knowing (Calc.Shift op) s v = act (Does.Const (reg 1) v) ∷ calculating (Calc.Shift op) s
+knowing Calc.RotateRight s v = act (Does.Const (reg 1) v) ∷ calculating Calc.RotateRight s
+knowing Calc.Div s v = act (Does.Const (reg 1) v) ∷ calculating Calc.Div s
+knowing Calc.Rem s v = act (Does.Const (reg 1) v) ∷ calculating Calc.Rem s
+knowing Calc.DivSigned s v = act (Does.Const (reg 1) v) ∷ calculating Calc.DivSigned s
+knowing Calc.RemSigned s v = act (Does.Const (reg 1) v) ∷ calculating Calc.RemSigned s
+knowing Calc.CopySign s v = act (Does.Const (reg 1) v) ∷ calculating Calc.CopySign s
+knowing (Calc.Float op) s v = act (Does.Const (reg 1) v) ∷ calculating (Calc.Float op) s
+knowing (Calc.Compare how) s v = act (Does.Const (reg 1) v) ∷ calculating (Calc.Compare how) s
+knowing (Calc.Pick least) s v = act (Does.Const (reg 1) v) ∷ calculating (Calc.Pick least) s
+
+abbrev pub binary_with : Calc → Size → (to a v : ℕ) → List Piece
+binary_with how s to a v = elim (immediate how s (target to 0) v) [
+  | Some op ↦ in_place to a 0 op
+  | None ↦ load (reg 0) a ∷ knowing how s v ++ [ keep to ]
 ]
 
 abbrev pub moving : (to from : ℕ) → List Piece
@@ -647,6 +713,10 @@ Codes limit (Op.Bin op to a b) ps =
     (to < limit) × (a < limit) × (b < limit)
     × (s : Size) × (how : Calc) × ((x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y))
     × (ps ≡ binary how s to a b)
+Codes limit (Op.Imm op to a v) ps =
+    (to < limit) × (a < limit) × (v < 2 ^ 64)
+    × (s : Size) × (how : Calc) × ((x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y))
+    × (ps ≡ binary_with how s to a v)
 Codes limit (Op.Select to a b c) ps =
     (to < limit) × (a < limit) × (b < limit) × (c < limit)
     × (ps ≡ [ load (reg 0) a, load (reg 2) b, load (reg 1) c, act (Does.Test Width.W32 rcx (reg 1)),

@@ -28,7 +28,7 @@ imported functions in between ([HOST.md](HOST.md)). It prints nothing, and exits
 couldn't compile, and with 6 if the host is gone or asks for what it may not. Start it with SIGPIPE ignored, as [the host's README](../host/README.md) says.
 
 `../tools/contracts.py` compares such programs, with the proved host, with the interpreter: how a call ends, its reply, all of its storage, the gas
-that is left, and what it asks the chain. All are the same:
+that is left, and what it asks the chain. All are the same, also with the numbers left in place, constants in instructions and results made in registers (see below):
 
 | | calls | again with just their gas, 1 less, and random limits |
 |---|---|---|
@@ -39,8 +39,8 @@ that is left, and what it asks the chain. All are the same:
 
 The interpreter's results for the first three are those of cosmwasm-vm. `../tools/rogue_host.py` tries a compiled contract with a host that breaks the rules in 35 ways.
 
-A message that computes much is much faster than in the interpreter: before `tidy.rt`, argon2 with a `mem_cost` of 256 and a `time_cost` of 20 took 95 to 100 ms with the host, and 1,069 to 1,082 ms
-there, with starting the processes. A small message takes longer than there, 1.17 times in the median of the 113 calls, since nearly all
+A message that computes much is much faster than in the interpreter: argon2 with a `mem_cost` of 256 and a `time_cost` of 20 takes 66 to 72 ms with the host,
+and 1,088 to 1,098 ms there, with starting the processes. A small message takes longer than there, 1.2 times in the median of the 113 calls, since nearly all
 of its time, about 15 ms, is for starting two processes and for the host to decode the contract. Compiling isn't in these times.
 
 ## What is proved
@@ -106,6 +106,7 @@ a move. So for each line `tidy.rt` keeps where the number of every slot is at th
 that the number is still in the local, the operation reads it there, and it writes its result straight into the local that the next line would pop it into. Where code
 is jumped to, and at a call for the arguments, all numbers have to be back in their own slots. If they aren't, or a function sends messages to the
 host, its lines stay as they were. That is about 18 to 28 functions in a contract, most of them the ones that `wasmc` makes for the imports.
+A constant that the next line computes with on the right is only noted, and goes into the instruction (`Op::Imm`) if it has room: 32 bits, or 31 for an `i64`.
 What a line may read is checked by code with proofs. Which slot is best for a result is a guess that nothing is claimed of. `proofs/Remade.antt` proves that whatever holds
 at each end of a run of the first lines, with its messages and its gas, holds at each end of a run of the new ones, so the theorem about the program is the same as before.
 
@@ -151,7 +152,8 @@ with a branch in it, 1,000 times around; and a loop of 1,000 times five float op
 | one call, and against singlepass | straight line | mixing in a loop | mixing in memory | small loop | floats |
 |---|---|---|---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.79 us | 1.03 us | 1.78 us | 15.5 to 15.9 us |
-| `wasmc`, with gas | 6.5 us, 2.2 times | 6.5 us, 2.3 times | 1.36 us, 1.3 times | 2.2 us, 1.3 times | 21.8 us, 1.4 times |
+| `wasmc`, with gas | 5.1 us, 1.7 times | 5.1 us, 1.8 times | 1.11 us, 1.1 times | 1.8 us, 1.03 times | 21.5 us, 1.4 times |
+| `wasmc` before it put constants into instructions | 6.5 us, 2.2 times | 6.5 us, 2.3 times | 1.36 us, 1.3 times | 2.2 us, 1.3 times | 21.8 us, 1.4 times |
 | `wasmc` before it computed in the slots' registers | 6.5 us, 2.2 times | 6.6 us, 2.4 times | 1.35 us, 1.3 times | 2.9 us, 1.7 times | 21.9 us, 1.4 times |
 | `wasmc` before `tidy.rt` | 12.1 to 12.4 us, 4.1 times | 12.1 to 12.4 us, 4.4 times | 2.7 us, 2.6 times | 3.2 us, 1.8 times | 22.0 us, 1.4 times |
 | the interpreter | 98 to 148 us | 139 to 142 us | 27 to 38 us | 108 to 121 us | 87 to 129 us |
@@ -163,15 +165,17 @@ All three give the same reply. `wasmc` and the interpreter take the same gas, 39
 | one message | time | against singlepass |
 |---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 34 to 35 ms | |
-| `wasmc`, with gas and starting the process | 48 to 56 ms | 1.4 to 1.6 times |
+| `wasmc`, with gas and starting the process | 43 to 50 ms | 1.2 to 1.4 times |
+| `wasmc` before it put constants into instructions | 48 to 56 ms | 1.4 to 1.6 times |
 | `wasmc` before it computed in the slots' registers | 50 to 59 ms | 1.4 to 1.7 times |
 | `wasmc` before `tidy.rt` | 75 to 82 ms | 2.2 to 2.3 times |
 | the interpreter, with starting the process | 1,050 to 1,060 ms | 30 to 31 times |
 
 `wasmc` takes about 70 ms to compile it, to a program of 2.1 MB.
 
-Singlepass puts constants into the instructions. `wasmc` has a slot for each constant. It computes integer arithmetic in the registers of slots, but not yet
-shifts, comparisons, loads and stores: they go through scratch registers. In the mixing most slots are in memory.
+`wasmc` has registers for the first 11 slots only, and in the mixing most slots are in memory.
+Shifts by a count that isn't constant, comparisons, loads and stores still go through scratch registers, and a comparison is made into a number
+before a branch tests it.
 
 ## Building and checking
 
@@ -185,7 +189,7 @@ shifts, comparisons, loads and stores: they go through scratch registers. In the
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own results and with singlepass, and
   runs WebAssembly's own tests for floats: 12,513 assertions pass, and 46 aren't tried since they depend on earlier calls.
-- `../tools/compiler_bugs.py` puts 348 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 363 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names. For some of them the compiler's own description of its code has the same error, so that the proofs about the processor have to refuse it.
 - `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

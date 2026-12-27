@@ -7,14 +7,15 @@ mod Tidy {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasmc.crate.proofs.Held use
-    Placed, at_slot, carries_none, carries_one, does_bin, does_const, does_copy, does_fill, does_get, does_grow, does_load, does_move, does_put, does_select,
-    does_size, does_store, does_un, call_agrees, goto_agrees, inside, leaves, not_gone, plain_agrees, reads, return_agrees, return_when_agrees, set_at, table_agrees, unless_agrees, when_agrees
+    Placed, at_slot, carries_none, carries_one, does_bin, does_const, does_copy, does_fill, does_get, does_grow, does_imm, does_known, does_load, does_move, does_put, does_select,
+    does_size, does_store, does_un, call_agrees, goto_agrees, inside, leaves, not_both, not_gone, not_lost, noted, plain_agrees, reads, return_agrees, return_when_agrees, set_at, table_agrees, unless_agrees, when_agrees
 from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last
 from Rattle.wasmc.specs.Lines use Now, Then, carried, steps
 from Rattle.wasmc.specs.Slots use Slots, does
 from Rattle.wasmc.specs.Tidy use Agree, Alike, Fits_line, Held, Known, Level, Marked, On, Remade_as, Same_way, Tidied_to, depth_at, known_if
 from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, tidy-Where as Where
 from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use ltb
 from native.List use get_elem?, length, length-append, length-set, set, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -56,9 +57,16 @@ gone_or old k P now is all j s there = elim (set_at old k Where.Gone j (Where.At
   | inr (other, was) ↦ (other, all j s was)
 ]
 
+gone_number : (old : List Where) (k : ℕ) (now : List Where) → now ≡ set old k Where.Gone
+    → (j v : ℕ) → get_elem? now j ≡ some (Where.Is v) → (j ≢ k) × (get_elem? old j ≡ some (Where.Is v))
+gone_number old k now is j v there = elim (set_at old k Where.Gone j (Where.Is v) (rw is at there)) [
+  | inl (_, gone) ↦ absurd (not_lost gone)
+  | inr other ↦ other
+]
+
 pub tidy-put-loop-k-preserved : needs.tidy-put-loop-k-preserved-goal
 tidy-put-loop-k-preserved it =
-    let (size, all) = it.loop-k.invariant in
+    let (size, all, numbers) = it.loop-k.invariant in
     let k = it.loop-k.k in
     let old = it.loop-k.now in
     let now_is : it.deref.result.now ≡ old = it.deref.ensures.value in
@@ -75,7 +83,8 @@ tidy-put-loop-k-preserved it =
                   way.now-is ∙ hit.now-is ∙ sym hit.deref_mut.ensures.after ∙ hit.end-value ∙ rw hit.deref_mut.ensures.before refl in
                 (rw new_is (length-set old k Where.Gone ∙ size), λ j s there.
                   let (other, (fine, was)) = gone_or old k _ _ new_is all j s there in
-                  ((λ low. fine (omega (low, it.k.is, other))), was))
+                  ((λ low. fine (omega (low, it.k.is, other))), was),
+                  λ j v there. numbers j v (gone_number old k _ new_is j v there).1)
             | inr miss ↦
                 let same_now : it.after-match-deref.now ≡ old = way.now-is ∙ miss.now-is in
                 (rw same_now size, λ j s there.
@@ -83,20 +92,25 @@ tidy-put-loop-k-preserved it =
                   let (fine, was) = all j s there in
                   ((λ low. by_equality j k
                     (λ here e. miss.if-slot-at.is (at_slot (same (sym at_k ∙ (rw here at there))) ∙ e))
-                    λ other. fine (omega (low, it.k.is, other))), was))
+                    λ other. fine (omega (low, it.k.is, other))), was),
+                  λ j v there. numbers j v (rw same_now at there))
           ]
       | inr way ↦
           (rw way.now-is size, λ j s there.
             let there = rw way.now-is at there in
             let (fine, was) = all j s there in
             ((λ low. by_equality j k
-              (λ here. absurd (not_gone (same (sym (rw here at there) ∙ value ∙ ap some way.in-Gone.is))))
-              λ other. fine (omega (low, it.k.is, other))), was))
+              (λ here. elim way.in_default.is [
+                | inl gone ↦ absurd (not_gone (same (sym (rw here at there) ∙ value ∙ ap some gone.is)))
+                | inr known_ ↦ absurd (not_both (same (sym (rw here at there) ∙ value ∙ ap some known_.is)))
+              ])
+              λ other. fine (omega (low, it.k.is, other))), was),
+            λ j v there. numbers j v (rw way.now-is at there))
     ]
 
 pub tidy-put-returns : needs.tidy-put-returns-goal
 tidy-put-returns it done =
-    let (size, all) = it.loop-k.invariant in
+    let (size, all, numbers) = it.loop-k.invariant in
     let old = it.loop-k.now in
     let new_is : it.args.now.new ≡ set old it.args.to (Where.At it.args.at) =
       sym it.deref_mut-2.ensures.after ∙ it.end-value ∙ rw it.deref_mut-2.ensures.before refl in
@@ -107,11 +121,15 @@ tidy-put-returns it done =
         | inr (other, was) ↦
             let (fine, before) = all k s was in
             inr (other, fine (omega (inside old k (Where.At s) was, it.loop-k-test.is, it.len-2.ensures.value)), before)
+      ],
+      λ k v there. elim (set_at old it.args.to (Where.At it.args.at) k (Where.Is v) (rw new_is at there)) [
+        | inl (_, both) ↦ absurd (not_both (sym both))
+        | inr (other, was) ↦ (other, numbers k v was)
       ])
 
 pub tidy-plain-loop-now-preserved : needs.tidy-plain-loop-now-preserved-goal
 tidy-plain-loop-now-preserved it =
-    let (small, all) = it.loop-now.invariant in
+    let (small, all, none_) = it.loop-now.invariant in
     let now = it.loop-now.now in
     let v = it.if-slot-many.value in
     let new_is : it.borrow-push.new ≡ now ++ [ v ] = it.push.ensures.value in
@@ -129,11 +147,23 @@ tidy-plain-loop-now-preserved it =
                 let s_is = at_slot (sym v_is ∙ way.value-is) in
                 (omega (s_is, last, it.len-slot.ensures.value), omega (way.if-slot-many.is, last, it.len-slot.ensures.value), omega (last, size))
             | inr way ↦ absurd (not_gone (sym v_is ∙ way.value-is))
-          ])
+          ],
+      λ k w there.
+        let there = rw new_is at there in
+        by_order k (length now)
+          (λ before. none_ k w (sym (get_front now [ v ] k before) ∙ there))
+          λ past.
+            let low : k < length (now ++ [ v ]) = inside (now ++ [ v ]) k (Where.Is w) there in
+            let last : k ≡ length now = omega (past, low, length-append now [ v ]) in
+            let v_is : v ≡ Where.Is w = same (sym (get_last now v) ∙ rw last at there) in
+            elim it.if-slot-many.branch [
+              | inl way ↦ not_both (sym way.value-is ∙ v_is)
+              | inr way ↦ not_lost (sym v_is ∙ way.value-is)
+            ])
 
 pub tidy-called-loop-k-preserved : needs.tidy-called-loop-k-preserved-goal
 tidy-called-loop-k-preserved it =
-    let (size, all) = it.loop-k.invariant in
+    let (size, all, numbers) = it.loop-k.invariant in
     let k = it.loop-k.k in
     let old = it.loop-k.now in
     let value : get_elem? old k ≡ some it.element-value.value = rw it.deref-2.ensures.value at it.element-value.is in
@@ -143,7 +173,11 @@ tidy-called-loop-k-preserved it =
             way.now-is ∙ sym way.deref_mut.ensures.after ∙ way.end-value ∙ rw way.deref_mut.ensures.before refl in
           (rw new_is (length-set old k Where.Gone ∙ size), λ j s there.
             let (other, (fine, was)) = gone_or old k _ _ new_is all j s there in
-            ((λ low. fine (omega (low, it.k.is, other))), was))
+            ((λ low. fine (omega (low, it.k.is, other))), was),
+            λ j v there.
+              let (other, was) = gone_number old k _ new_is j v there in
+              let (fine, before) = numbers j v was in
+              ((λ low. fine (omega (low, it.k.is, other))), before))
       | inr way ↦
           (rw way.now-is size, λ j s there.
             let there = rw way.now-is at there in
@@ -156,17 +190,33 @@ tidy-called-loop-k-preserved it =
                       | inl both ↦ (omega (here, both.if-k-first.is), omega (at_slot (sym is_at ∙ found.in-At.is), both.if-slot-first.is))
                       | inr not_both ↦ absurd (differ (sym way.if-not-stays.is ∙ found.stays-is ∙ not_both.stays-is))
                     ]
-                  | inr lost ↦ absurd (not_gone (sym is_at ∙ lost.in-Gone.is))
+                  | inr (inl known_) ↦ absurd (not_both (sym is_at ∙ known_.in-Is.is))
+                  | inr (inr lost) ↦ absurd (not_gone (sym is_at ∙ lost.in-Gone.is))
                 ])
-              λ other. fine (omega (low, it.k.is, other))), was))
+              λ other. fine (omega (low, it.k.is, other))), was),
+            λ j v there.
+              let there = rw way.now-is at there in
+              let (fine, was) = numbers j v there in
+              ((λ low. by_equality j k
+                (λ here.
+                  let is_number : it.element-value.value ≡ Where.Is v = same (sym value ∙ rw here at there) in
+                  elim it.match-deref.branch [
+                    | inl found ↦ absurd (not_both (sym found.in-At.is ∙ is_number))
+                    | inr (inl known_) ↦ omega (here, below (sym known_.stays.is ∙ sym known_.stays-is ∙ way.if-not-stays.is))
+                    | inr (inr lost) ↦ absurd (not_lost (sym is_number ∙ lost.in-Gone.is))
+                  ])
+                λ other. fine (omega (low, it.k.is, other))), was))
     ]
   where
     differ : true ≡ false → ⊥
     differ e = cc
 
+    below : {a b : ℕ} → ltb a b ≡ true → a < b
+    below e = grind_qf only e
+
 pub tidy-called-returns : needs.tidy-called-returns-goal
 tidy-called-returns it done =
-    let (size, all) = it.loop-k.invariant in
+    let (size, all, numbers) = it.loop-k.invariant in
     let old = it.loop-k.now in
     let first = it.args.first in
     let new_is : it.args.now.new ≡ set old first (Where.At first) =
@@ -179,9 +229,29 @@ tidy-called-returns it done =
             let (fine, before) = all k s was in
             let (a, b) = fine (omega (inside old k (Where.At s) was, it.loop-k-test.is, it.len-2.ensures.value)) in
             inr (a, b, before)
+      ],
+      λ k v there. elim (set_at old first (Where.At first) k (Where.Is v) (rw new_is at there)) [
+        | inl (_, both) ↦ absurd (not_both (sym both))
+        | inr (other, was) ↦
+            let (fine, before) = numbers k v was in
+            (fine (omega (inside old k (Where.Is v) was, it.loop-k-test.is, it.len-2.ensures.value)), before)
       ])
 
 -- ---- An operation
+
+pub tidy-operation-returns-in-Some : needs.tidy-operation-returns-in-Some-goal
+tidy-operation-returns-in-Some it op' is =
+    let old = it.args.now.old in
+    let new = it.args.now.new in
+    let P : Op → Type 0 = λ made. (length new ≡ length old) × ((e f : ℕ → ℕ) → Held old e f → Alike new (does it.args.op e) (does made f)) in
+    elim it.if-put-in-Some.branch [
+      | inr lost ↦ no_answer lost.value-is is
+      | inl done ↦
+          let put = it.put-in-Some.ensures.value done.if-put-in-Some.is in
+          let a = rw it.deref-in-Bin.ensures.value at (it.seen-a.ensures.value _ it.in_ok-a.is) in
+          let b = rw it.deref-in-Bin-2.ensures.value at (it.known.ensures.value _ it.in-Some.is) in
+          answers P done.value-is is (put.0, λ e f held. rw it.in-Bin.is (does_known _ _ put held it.in-Bin.op _ _ _ _ a b))
+    ]
 
 pub tidy-operation-returns : needs.tidy-operation-returns-goal
 tidy-operation-returns it op' is =
@@ -191,19 +261,28 @@ tidy-operation-returns it op' is =
     let same_now = λ (e : new ≡ old). ap length e in
     elim it.match-op.branch [
       | inl way ↦ answers P way.value-is is (ap length way.end-now, λ e f held. rw (way.in-Keep.is, way.end-now) held)
-      | inr (inl way) ↦ elim way.if-put.branch [
-          | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
-          | inl done ↦
-              let put = way.put.ensures.value done.if-put.is in
-              answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Const.is (does_const _ _ put held way.in-Const.value))
+      | inr (inl way) ↦ elim way.if-stays.branch [
+          | inl stay ↦
+              let new_is : new ≡ set old way.in-Const.to (Where.Is way.in-Const.value) =
+                sym stay.deref_mut.ensures.after ∙ stay.end-value ∙ rw stay.deref_mut.ensures.before refl in
+              let low : way.in-Const.to < length old = omega (stay.if-to-len.is, stay.len.ensures.value) in
+              answers P (way.value-is ∙ stay.value-is) is
+                (rw new_is (length-set old way.in-Const.to (Where.Is way.in-Const.value)),
+                  λ e f held. rw (way.in-Const.is, new_is) (noted way.in-Const.to way.in-Const.value low held))
+          | inr go ↦ elim go.if-put.branch [
+              | inr lost ↦ no_answer (way.value-is ∙ go.value-is ∙ lost.value-is) is
+              | inl done ↦
+                  let put = go.put.ensures.value done.if-put.is in
+                  answers P (way.value-is ∙ go.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Const.is (does_const _ _ put held way.in-Const.value))
+            ]
         ]
       | inr (inr (inl way)) ↦
           let there = rw way.deref.ensures.value at (way.seen-from.ensures.value _ way.in_ok-from.is) in
           elim way.after-if-stays.branch [
             | inl stay ↦
                 let new_is : new ≡ set old way.in-Move.to (Where.At way.in_ok-from.field-0) =
-                  sym stay.deref_mut.ensures.after ∙ stay.end-value ∙ rw stay.deref_mut.ensures.before refl in
-                let low : way.in-Move.to < length old = omega (stay.if-to-len.is, stay.len.ensures.value) in
+                  sym stay.deref_mut-then-from-to.ensures.after ∙ stay.end-value ∙ rw stay.deref_mut-then-from-to.ensures.before refl in
+                let low : way.in-Move.to < length old = omega (stay.if-to-len-then-from-to.is, stay.len-then-from-to.ensures.value) in
                 answers P (way.value-is ∙ stay.value-is) is
                   (rw new_is (length-set old way.in-Move.to (Where.At way.in_ok-from.field-0)),
                     λ e f held. rw (way.in-Move.is, new_is) (leaves way.in-Move.to way.in-Move.from way.in_ok-from.field-0 low there held))
@@ -227,62 +306,69 @@ tidy-operation-returns it op' is =
           | inl done ↦
               let put = way.put-in-Bin.ensures.value done.if-put-in-Bin.is in
               let a = rw way.deref-in-Bin.ensures.value at (way.seen-a.ensures.value _ way.in_ok-a.is) in
-              let b = rw way.deref-in-Bin-2.ensures.value at (way.seen-b.ensures.value _ way.in_ok-b.is) in
+              let b = rw way.deref-in-Bin-3.ensures.value at (way.seen-b.ensures.value _ way.in_ok-b.is) in
               answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Bin.is (does_bin _ _ put held way.in-Bin.op _ _ _ _ a b))
         ]
-      | inr (inr (inr (inr (inr (inl way))))) ↦ elim way.if-put-in-Select.branch [
+      | inr (inr (inr (inr (inr (inl way))))) ↦ elim way.if-put-in-Imm.branch [
+          | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
+          | inl done ↦
+              let put = way.put-in-Imm.ensures.value done.if-put-in-Imm.is in
+              let a = rw way.deref-in-Imm.ensures.value at (way.seen-a-in-Imm.ensures.value _ way.in_ok-a-2.is) in
+              answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Imm.is (does_imm _ _ put held way.in-Imm.op _ way.in-Imm.value _ a))
+        ]
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ elim way.if-put-in-Select.branch [
           | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
           | inl done ↦
               let put = way.put-in-Select.ensures.value done.if-put-in-Select.is in
-              let a = rw way.deref-in-Select.ensures.value at (way.seen-a-in-Select.ensures.value _ way.in_ok-a-2.is) in
+              let a = rw way.deref-in-Select.ensures.value at (way.seen-a-in-Select.ensures.value _ way.in_ok-a-3.is) in
               let b = rw way.deref-in-Select-2.ensures.value at (way.seen-b-in-Select.ensures.value _ way.in_ok-b-2.is) in
               let c = rw way.deref-in-Select-3.ensures.value at (way.seen-c.ensures.value _ way.in_ok-c.is) in
               answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Select.is (does_select _ _ put held _ _ _ _ _ _ a b c))
         ]
-      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦ elim way.if-put-in-Load.branch [
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦ elim way.if-put-in-Load.branch [
           | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
           | inl done ↦
               let put = way.put-in-Load.ensures.value done.if-put-in-Load.is in
               let there = rw way.deref-in-Load.ensures.value at (way.seen-from-in-Load.ensures.value _ way.in_ok-from-3.is) in
               answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Load.is (does_load _ _ put held way.in-Load.op _ way.in-Load.offset _ there))
         ]
-      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦
           let a = rw way.deref-in-Store.ensures.value at (way.seen-at.ensures.value _ way.in_ok-at.is) in
           let b = rw way.deref-in-Store-2.ensures.value at (way.seen-from-in-Store.ensures.value _ way.in_ok-from-4.is) in
           answers P way.value-is is (same_now way.end-now, λ e f held. rw (way.in-Store.is, way.end-now) (does_store held way.in-Store.op _ _ way.in-Store.offset _ _ a b))
-      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ elim way.if-put-in-Size.branch [
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ elim way.if-put-in-Size.branch [
           | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
           | inl done ↦
               let put = way.put-in-Size.ensures.value done.if-put-in-Size.is in
               answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Size.is (does_size _ _ put held))
         ]
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦ elim way.if-put-in-Grow.branch [
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ elim way.if-put-in-Grow.branch [
           | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
           | inl done ↦
               let put = way.put-in-Grow.ensures.value done.if-put-in-Grow.is in
               let there = rw way.deref-in-Grow.ensures.value at (way.seen-from-in-Grow.ensures.value _ way.in_ok-from-5.is) in
               answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Grow.is (does_grow _ _ put held _ way.in-Grow.most _ there))
         ]
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦ elim way.if-put-in-Get.branch [
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦ elim way.if-put-in-Get.branch [
           | inr lost ↦ no_answer (way.value-is ∙ lost.value-is) is
           | inl done ↦
               let put = way.put-in-Get.ensures.value done.if-put-in-Get.is in
               answers P (way.value-is ∙ done.value-is) is (put.0, λ e f held. rw way.in-Get.is (does_get _ _ put held way.in-Get.global))
         ]
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦
           let there = rw way.deref-in-Put.ensures.value at (way.seen-from-in-Put.ensures.value _ way.in_ok-from-6.is) in
           answers P way.value-is is (same_now way.end-now, λ e f held. rw (way.in-Put.is, way.end-now) (does_put held way.in-Put.global _ _ there))
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦
           let a = rw way.deref-in-Copy.ensures.value at (way.seen-to.ensures.value _ way.in_ok-to.is) in
           let b = rw way.deref-in-Copy-2.ensures.value at (way.seen-from-in-Copy.ensures.value _ way.in_ok-from-7.is) in
           let c = rw way.deref-in-Copy-3.ensures.value at (way.seen-count.ensures.value _ way.in_ok-count.is) in
           answers P way.value-is is (same_now way.end-now, λ e f held. rw (way.in-Copy.is, way.end-now) (does_copy held _ _ _ _ _ _ a b c))
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))) ↦
           let a = rw way.deref-in-Fill.ensures.value at (way.seen-to-in-Fill.ensures.value _ way.in_ok-to-2.is) in
           let b = rw way.deref-in-Fill-2.ensures.value at (way.seen-value.ensures.value _ way.in_ok-value.is) in
           let c = rw way.deref-in-Fill-3.ensures.value at (way.seen-count-in-Fill.ensures.value _ way.in_ok-count-2.is) in
           answers P way.value-is is (same_now way.end-now, λ e f held. rw (way.in-Fill.is, way.end-now) (does_fill held _ _ _ _ _ _ a b c))
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way))))))))))))) ↦ no_answer way.value-is is
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))))))) ↦ no_answer way.value-is is
     ]
 
 -- ---- Branches
@@ -436,9 +522,9 @@ tidy-step-returns it st goes is =
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
           answers P way.value-is is (from Step.Outside (Step.Outside, false) way.in-Outside.is (ap length way.end-now) λ e f gas held. refl)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
-          let (size, low, args, rest) = way.called.ensures.value way.if-not-called.is in
+          let (size, low, args, rest, still) = way.called.ensures.value way.if-not-called.is in
           answers P way.value-is is (from (Step.Call way.in-Call.f way.in-Call.first) (Step.Call way.in-Call.f way.in-Call.first, true) way.in-Call.is size
-            λ e f gas held. call_agrees bodies marks depths pc gas {new = new} {e = e} {f = f} _ _ way.in-Some.field-0 (way.element-bodies.is ∙ ap some way.in-Some.is) held size low args rest)
+            λ e f gas held. call_agrees bodies marks depths pc gas {new = new} {e = e} {f = f} _ _ way.in-Some.field-0 (way.element-bodies.is ∙ ap some way.in-Some.is) held size low args rest still)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))) ↦ no_answer way.value-is is
     ]
 
@@ -497,11 +583,12 @@ one_more_line bodies marks depths lines out n known it l t all here fits low sta
 
 -- What `plain` gives
 plain_held : (now : List Where) (size many : ℕ) → (length now ≡ size) × ((k s : ℕ) → get_elem? now k ≡ some (Where.At s) → (s ≡ k) × (k < many) × (k < size))
+      × ((k v : ℕ) → get_elem? now k ≢ some (Where.Is v))
     → size ≤ 1000000 → (e f : Slots) → Level many e f → Held now e f
-plain_held now size many (long, all) few e f (level, bytes) =
+plain_held now size many (long, all, none_) few e f (level, bytes) =
     (omega (long, few), (λ k s is.
       let (here, low, in_) = all k s is in
-      (omega (here, in_, long), rw here (level k low))), bytes)
+      (omega (here, in_, long), rw here (level k low))), bytes, λ k v is. absurd (none_ k v is))
 
 pub tidy-tidy-loop-pc-init : needs.tidy-tidy-loop-pc-init-goal
 tidy-tidy-loop-pc-init it =

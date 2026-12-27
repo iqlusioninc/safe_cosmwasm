@@ -144,6 +144,8 @@ pub record Waits (task : Task) (pieces : List Piece) (s s' : Session) (step : St
   pub out : step.out ≡ told (Tells.Take at n)
   pub wants : step.wants ≡ n
   pub not_empty : n ≢ 0
+  -- Both have 32 bits.
+  pub small : (at < 4294967296) × (n < 4294967296)
   pub host : s'.host ≡ s.host
   pub gas : s'.gas ≡ s.gas
   pub waiting : s'.waiting ≡ s.waiting
@@ -172,17 +174,17 @@ pub record Takes_up (s t : Session) (left gas : ℕ) : Type 0 where
 
 -- What follows once a function of the program has given r to the one that waits for it
 abbrev pub Resumes : Waiting → (r : ℕ) (t s' : Session) → Step → Type 0
-Resumes (Waiting.Value value) r t s' step = Does_step (Task.Give r value) [] t s' step
-Resumes Waiting.Room r t s' step = Does_step (Task.Argument r) [] t s' step
+Resumes (Waiting.Value value) r t s' step = (r ≢ 0) × Does_step (Task.Give r value) [] t s' step
+Resumes Waiting.Room r t s' step = (r ≢ 0) × Does_step (Task.Argument r) [] t s' step
 Resumes Waiting.Entry r t s' step = Does_step (Task.Reply r) [] t s' step
 Resumes (Waiting.Free reply) r t s' step =
-    (s'.now ≡ Now.Over (End.Reply reply)) × (step.out ≡ told (Tells.Gives 0 t.gas)) × (step.wants ≡ 0) × (s'.host ≡ t.host)
+    (s'.now ≡ Now.Over (End.Reply reply)) × (step.out ≡ told (Tells.Gives 0 t.gas)) × (step.wants ≡ 0) × (s'.host ≡ t.host) × (s'.gas ≡ t.gas)
 
 pub record Next (s s' : Session) (message : Bytes) (step : Step) : Type 0 where
   -- The program begins with some gas, and has no more than the job gave.
   pub begins : (gas : ℕ) → s.now ≡ Now.Begin → s.left ≢ 0 → U64 gas → message ≡ said (Says.Begins gas)
       → (t : Session) × (least : ℕ) × (least ≤ gas) × (least ≤ s.gas) × ((least ≡ gas) ⊎ (least ≡ s.gas)) × Takes_up s t (s.left - 1) least
-          × (t.waiting ≡ s.waiting) × (Enters t s' step [] t.ptrs ⊎ Ends t s' step)
+          × (t.waiting ≡ s.waiting) × Same t s' × (s'.ptrs ≡ t.ptrs) × (Enters t s' step [] t.ptrs ⊎ Ends t s' step)
   -- It calls a host function.
   pub asks : (id a b c d gas : ℕ) → s.now ≡ Now.Runs → s.left ≢ 0 → (1 ≤ id) × (id ≤ 19) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.gas)
       → message ≡ said (Says.Asks id a b c d gas)
@@ -253,8 +255,15 @@ pub data Talked (s : Session) (n : ℕ) : (heard sent : Bytes) (t : Session) (w 
 abbrev pub Whole_run : (s s' : Session) (heard sent : Bytes) → Type 0
 Whole_run s s' heard sent = (t : Session) × (w : ℕ) × (all said : Bytes) × (more unsent : Bytes)
     × Talked s (opening s.now) all said t w × (heard ≡ all ++ more) × (sent ++ unsent ≡ said)
-    × (((s' ≡ t) × (w ≡ 0) × (more ≡ [])) ⊎ ((asked : _) × (s' ≡ record t { now = Now.Over (End.Gone asked) })))
+    × (((s' ≡ t) × (w ≡ 0) × (more ≡ [])) ⊎ ((asked : _) × (w ≢ 0) × (s' ≡ record t { now = Now.Over (End.Gone asked) })))
+
+-- A run begins like this: nothing waits, and the program has no argument yet.
+pub record Fresh (s : Session) : Type 0 where
+  pub now : (s.now ≡ Now.Begin) ⊎ (s.now ≡ Now.Over End.Idle)
+  pub waiting : s.waiting ≡ []
+  pub ptrs : s.ptrs ≡ []
+  pub iterators : s.host.iterators ≡ []
 
 -- What came and went on the socket is a run of some session, or there was nothing to run.
 abbrev pub Conversation : (heard sent : Bytes) → Type 0
-Conversation heard sent = ((heard ≡ []) × (sent ≡ [])) ⊎ ((s : Session) × (s' : Session) × Whole_run s s' heard sent)
+Conversation heard sent = ((heard ≡ []) × (sent ≡ [])) ⊎ ((s : Session) × (s' : Session) × Fresh s × Whole_run s s' heard sent)

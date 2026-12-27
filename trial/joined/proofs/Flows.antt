@@ -1,0 +1,180 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run adds to what was said and forgets nothing of it, and what it heard is what came.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.joined.crate.proofs.Bytes use flat, saids, tolds, tolds_app
+from Rattle.wasm.specs.Access use slice, with_mem
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Flow use At, End, Next, acts
+from Rattle.wasmc.specs.Messages use Line, Log, MOST, said
+use Rattle.wasmc.specs.Messages as Messages
+from Rattle.wasmc.specs.Module use
+    Finish, Func, Hand, Import, Part, Parts, Result, Runs, Talk, answers, asked, below, calls, entering, finish, found, hears, params_of, passed, returned, run, says, serves, words_of
+from Rattle.wasmc.specs.Speech use word_of
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World, with_memory
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, refl, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop, get_elem?, get_or, length, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- From t to t' these lines were added, and what they have of the host's is what came meanwhile.
+pub record Flows (t t' : Talk) : Type 0 where
+  pub more : Log
+  pub log_is : t'.log ≡ t.log ++ more
+  pub came : flat t.coming ≡ tolds more ++ flat t'.coming
+
+pub flows_none : (t : Talk) → Flows t t
+flows_none t = record { more = []; log_is = sym (append-nil t.log); came = refl }
+
+pub flows_then : {a b c : Talk} → Flows a b → Flows b c → Flows a c
+flows_then {a} {b} {c} one two = record {
+    more = one.more ++ two.more;
+    log_is = two.log_is ∙ ap (λ l. l ++ two.more) one.log_is ∙ append_assoc a.log one.more two.more;
+    came = one.came ∙ ap (λ l. tolds one.more ++ l) two.came ∙ sym (append_assoc (tolds one.more) (tolds two.more) (flat c.coming))
+      ∙ ap (λ l. l ++ flat c.coming) (sym (tolds_app one.more two.more));
+  }
+
+pub flows_says : (it : Messages.Says) (t : Talk) → Flows t (says it t)
+flows_says it t = record { more = [ Line.Said (said it) ]; log_is = refl; came = refl }
+
+-- All that something comes to flows on from t.
+abbrev pub On : (t : Talk) → Result → Type 0
+On t it = (e : Finish) (t' : Talk) → it ≡ Some (e, t') → Flows t t'
+
+on_end : (t : Talk) (e : Finish) → On t (Some (e, t))
+on_end t e e' t' is = let same : t ≡ t' = cc in subst (λ t'. Flows t t') same (flows_none t)
+
+on_none : (t : Talk) → On t None
+on_none t e t' is = absurd (grind_qf (is))
+
+on_from : {t u : Talk} {it : Result} → Flows t u → On u it → On t it
+on_from flows on e t' is = flows_then flows (on e t' is)
+
+on_cond : (b : Bool) {x y : Result} {t : Talk} → On t x → On t y → On t (cond b x y)
+on_cond true one other = one
+on_cond false one other = other
+
+on_found : {A : Type 0} (it : Option (Option A)) (missing : Result) (next : A → Result) (t : Talk) → On t missing → ((a : A) → On t (next a)) → On t (found it missing next)
+on_found None missing next t one other = one
+on_found (Some None) missing next t one other = one
+on_found (Some (Some a)) missing next t one other = other a
+
+on_passed : (it : Result) (back : ℕ → World → ℕ → Talk → Result) (t : Talk) → On t it → ((r : ℕ) (w : World) (gas : ℕ) (u : Talk) → On u (back r w gas u)) → On t (passed it back)
+on_passed None back t on next = on_none t
+on_passed (Some (Finish.Gives r w gas, u)) back t on next = on_from (on (Finish.Gives r w gas) u refl) (next r w gas u)
+on_passed (Some (Finish.Trapped, u)) back t on next = on_from (on Finish.Trapped u refl) (on_end u Finish.Trapped)
+on_passed (Some (Finish.Spent, u)) back t on next = on_from (on Finish.Spent u refl) (on_end u Finish.Spent)
+on_passed (Some (Finish.Deep, u)) back t on next = on_from (on Finish.Deep u refl) (on_end u Finish.Deep)
+on_passed (Some (Finish.Outside, u)) back t on next = on_from (on Finish.Outside u refl) (on_end u Finish.Outside)
+on_passed (Some (Finish.Broken, u)) back t on next = on_from (on Finish.Broken u refl) (on_end u Finish.Broken)
+
+on_hears : (n : ℕ) (coming : List (List ℕ)) (log : Log) (then : List ℕ → Talk → Result) → ((text : List ℕ) (u : Talk) → On u (then text u))
+    → On (record { coming = coming; log = log }) (hears n (record { coming = coming; log = log }) then)
+on_hears n [] log then next = on_end _ Finish.Broken
+on_hears n (text ∷ rest) log then next =
+    let u : Talk = record { coming = rest; log = log ++ [ Line.Told text ] } in
+    on_from (record { more = [ Line.Told text ]; log_is = refl; came = ap (λ l. l ++ flat rest) (sym (append-nil text)) })
+      (on_cond (eqb (length text) n) (next text u) (on_end u Finish.Broken))
+
+-- The functions that are run do so.
+abbrev pub All_on : Runs → Type 0
+All_on go = (f : Func) (room : ℕ) (m : At) (t : Talk) → On t (go f room m t)
+
+mod _ (all : Parts) (go : Runs) (on : All_on go) where
+  on_answers : (again : World → ℕ → Talk → Result) → ((w : World) (gas : ℕ) (u : Talk) → On u (again w gas u))
+      → (words room : ℕ) (w : World) (gas : ℕ) (text : List ℕ) (t : Talk) → On t (answers all go again words room w gas text t)
+  on_answers again next words room w gas text t =
+      let kind = word_of text 0 % 4294967296 in
+      let p = word_of text 1 % 4294967296 in
+      let n = word_of text 2 % 4294967296 in
+      let left_gas = word_of text 5 in
+      on_cond (eqb kind 1)
+        (on_cond (ltb (length w.memory) (p + n)) (on_end t Finish.Trapped) (sends (eqb n 0) (Messages.Says.Sends (slice w.memory p n)))) (
+      on_cond (eqb kind 2)
+        (on_cond (ltb (length w.memory) (p + n)) (on_end t Finish.Trapped)
+          (on_cond (eqb n 0) (next w gas t) (on_hears n t.coming t.log _ λ bytes u. next (with_memory w (with_mem w.memory p bytes)) gas u))) (
+      on_cond (eqb kind 3)
+        (on_cond (ltb gas left_gas) (on_end t Finish.Broken) (offered (get_elem? all.offers p))) (
+      on_cond (eqb kind 4) (on_cond (ltb gas left_gas) (on_end t Finish.Broken) (on_end t (Finish.Gives (word_of text 1) w left_gas))) (
+      on_cond (eqb kind 5) (on_end t Finish.Trapped) (on_cond (eqb kind 6) (on_end t Finish.Spent) (on_end t Finish.Broken))))))
+    where
+      sends : (b : Bool) (it : Messages.Says) → On t (again w gas (cond b t (says it t)))
+      sends true it = next w gas t
+      sends false it = on_from (flows_says it t) (next w gas (says it t))
+      part : (it : Part) → On t (elim it [
+            | Part.Host _ ↦ Some (Finish.Outside, t)
+            | Part.Code g ↦ cond (ltb room (words + 1 + g.words)) (Some (Finish.Deep, t))
+                (passed (go g (room - (words + 1)) (entering g (take g.params [ word_of text 2, word_of text 3, word_of text 4 ]) w (word_of text 5)) t)
+                  (λ r w gas t. again w gas (says (Messages.Says.Returns (cond g.gives r 0) gas) t)))
+          ])
+      part (Part.Host _) = on_end t Finish.Outside
+      part (Part.Code g) = on_cond (ltb room (words + 1 + g.words)) (on_end t Finish.Deep) (on_passed _ _ t (on g _ _ t)
+          λ r w gas u. on_from (flows_says (Messages.Says.Returns (cond g.gives r 0) gas) u) (next w gas _))
+      offered : (it : Option ℕ) → On t (elim it [
+            | None ↦ Some (Finish.Broken, t)
+            | Some k ↦ found (get_elem? all.funcs k) (Some (Finish.Outside, t)) λ it. elim it [
+                | Part.Host _ ↦ Some (Finish.Outside, t)
+                | Part.Code g ↦ cond (ltb room (words + 1 + g.words)) (Some (Finish.Deep, t))
+                    (passed (go g (room - (words + 1)) (entering g (take g.params [ word_of text 2, word_of text 3, word_of text 4 ]) w (word_of text 5)) t)
+                      (λ r w gas t. again w gas (says (Messages.Says.Returns (cond g.gives r 0) gas) t)))
+              ]
+          ])
+      offered None = on_end t Finish.Broken
+      offered (Some k) = on_found (get_elem? all.funcs k) _ _ t (on_end t Finish.Outside) part
+
+  pub on_serves : (left words room : ℕ) (w : World) (gas : ℕ) (t : Talk) → On t (serves all go left words room w gas t)
+  on_serves zero words room w gas t = on_end t Finish.Broken
+  on_serves (suc left) words room w gas t =
+      on_hears 48 t.coming t.log _ λ text u. on_answers (serves all go left words room) (on_serves left words room) words room w gas text u
+
+  on_calls : (g : Part) (room : ℕ) (s : List ℕ) (w : World) (gas : ℕ) (t : Talk) → On t (calls all go g room s w gas t)
+  on_calls (Part.Code g) room s w gas t = on g room (entering g s w gas) t
+  on_calls (Part.Host h) room s w gas t = on_from (flows_says (asked h s gas) t) (on_serves MOST h.words room w gas _)
+
+on_step : (all : Parts) (n : ℕ) → All_on (run all n) → All_on (run all (suc n))
+on_step all n on f room m t = at (get_elem? f.code m.pc)
+  where
+    next : (it : Next) → On t (elim it [ | Next.Goes after ↦ run all n f room after t | Next.Ends e ↦ Some (finish m.w e, t) ])
+    next (Next.Goes after) = on f room after t
+    next (Next.Ends e) = on_end t (finish m.w e)
+    at : (it : Option module-Ins) → On t (elim it [
+      | None ↦ Some (Finish.Trapped, t)
+      | Some i ↦
+          let gas = m.gas - i.cost in
+          cond (ltb m.gas i.cost) (Some (Finish.Spent, t)) (
+          cond (eqb i.op 16)
+            (found (get_elem? all.funcs i.a) (Some (Finish.Outside, t)) λ g.
+              cond (ltb room (f.words + 1 + words_of g)) (Some (Finish.Deep, t))
+                (passed (calls all (run all n) g (room - (f.words + 1)) m.s m.w gas t) (λ r w gas t. run all n f room (returned g r w gas m) t))) (
+          cond (eqb i.op 17)
+            (found (get_elem? all.hands i.a) (Some (Finish.Outside, t)) λ h.
+              cond (ltb room (f.words + 1 + h.words)) (Some (Finish.Deep, t))
+                (found (get_elem? h.aims (top 0 m.s % 4294967296)) (Some (Finish.Trapped, t)) λ k.
+                  found (get_elem? all.funcs k) (Some (Finish.Outside, t)) λ g.
+                    cond (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) (Some (Finish.Deep, t))
+                      (passed (calls all (run all n) g (room - (f.words + 1) - (h.words + 1)) (under 1 m.s) m.w gas t)
+                        (λ r w gas t. run all n f room (returned g r w gas (below m)) t))))
+            (elim (acts f.targets i m.pc m.s m.w m.labels gas) [
+              | Next.Goes after ↦ run all n f room after t
+              | Next.Ends e ↦ Some (finish m.w e, t)
+            ])))
+      ])
+    at None = on_end t Finish.Trapped
+    at (Some i) =
+        on_cond (ltb m.gas i.cost) (on_end t Finish.Spent) (
+        on_cond (eqb i.op 16)
+          (on_found (get_elem? all.funcs i.a) _ _ t (on_end t Finish.Outside) λ g. on_cond (ltb room (f.words + 1 + words_of g)) (on_end t Finish.Deep)
+            (on_passed _ _ t (on_calls all (run all n) on g _ _ _ _ t) λ r w gas u. on f room _ u)) (
+        on_cond (eqb i.op 17)
+          (on_found (get_elem? all.hands i.a) _ _ t (on_end t Finish.Outside) λ h. on_cond (ltb room (f.words + 1 + h.words)) (on_end t Finish.Deep)
+            (on_found (get_elem? h.aims (top 0 m.s % 4294967296)) _ _ t (on_end t Finish.Trapped) λ k.
+              on_found (get_elem? all.funcs k) _ _ t (on_end t Finish.Outside) λ g. on_cond (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) (on_end t Finish.Deep)
+                (on_passed _ _ t (on_calls all (run all n) on g _ _ _ _ t) λ r w gas u. on f room _ u)))
+          (next (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost)))))
+
+pub on_run : (all : Parts) (n : ℕ) → All_on (run all n)
+on_run all zero f room m t = on_none t
+on_run all (suc n) f room m t = on_step all n (on_run all n) f room m t

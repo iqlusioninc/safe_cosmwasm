@@ -1,0 +1,76 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a compiled contract and its host come to together. The compiler's theorem is about one process and the host's about the other. Here
+-- their system calls are put together, by what a socket pair does.
+
+use X86.Base.Bits
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌≤◌
+from Rattle.host.specs.Calls use Host
+from Rattle.host.specs.Talk use Fresh, Whole_run
+from Rattle.host.types use talk-End as End, talk-Now as Now, talk-Session as Session
+from Rattle.joined.specs.Contract use Contract_run, Result, Stops
+from Rattle.wasmc.specs.Conversation use numbers
+from Rattle.wasmc.specs.Module use Finish, Part, Parts
+from Rattle.wasmc.specs.Process use ExitStatus, HOST, Trace, exited, output
+from Rattle.wasmc.specs.Served use starter, status_of
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-STACK_WORDS
+from X86.Base.Bits use Byte
+from X86.Init use List, eqBits, some, [], if◌then◌else◌, ◌==◌, ◌&&◌, !◌, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, Request, interface
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌, ◌≢◌
+
+-- The bytes that the program got from its host by a call
+unfoldable pub bytes_heard : Event interface → List Byte
+bytes_heard (Event.reply _ (Request.syscall Sysno.recvfrom (Arg.value file ∷ _) _) a) =
+    if file == HOST && ! isErrno a.result then List.take (Bits.toNat a.result) (List.flatten a.outputs) else []
+bytes_heard _ = []
+
+-- `trace` has the program's system calls, and the host got `heard` from its end of the socket pair and sent `sent` there. Each side gets what
+-- the other one sent, in that order. The last of it may not have come. This is what is assumed of Linux's stream sockets.
+pub record Socket_pair (trace : Trace) (heard sent : List ℕ) : Type 0 where
+  pub to_host : (rest : List ℕ) × (heard ++ rest ≡ numbers (output HOST trace))
+  pub to_program : (rest : List ℕ) × (numbers (List.flatMap bytes_heard trace) ++ rest ≡ sent)
+
+-- The memory is some whole pages, and no larger than it may get, which is at most 4 GiB.
+abbrev pub Fits_in : World → Type 0
+Fits_in w = (length w.memory ≤ w.most * 65536) × (w.most ≤ 65536) × (length w.memory % 65536 ≡ 0)
+
+-- The imports are the interpreter's host functions.
+abbrev pub Imports_named : Parts → Type 0
+Imports_named all = (k : ℕ) (id params words : ℕ) (gives : _) → get_elem? all.funcs k ≡ some (some (Part.Host (record { id = id; params = params; gives = gives; words = words })))
+    → (1 ≤ id) × (id ≤ 19)
+
+-- The host began in state s, with the entry point's arguments, the storage and the gas limit, and is in state s' at the end. The program ended with `end`.
+mod _ (all : Parts) (w : World) (gas : ℕ) (s s' : Session) (end : Finish) where
+  -- What the contract came to, by the rules that know nothing of messages
+  abbrev pub Comes_to : Result → (h : Host) → Type 0
+  Comes_to = Contract_run all starter.words elf-STACK_WORDS s.args w (min gas s.gas) s.host
+
+  -- If the host has a reply, then the contract gave it, and the storage and the gas are as the contract left them.
+  abbrev pub Replied : Type 0
+  Replied = (reply : List ℕ) × (s'.now ≡ Now.Over (End.Reply reply)) × Comes_to (Result.Replies reply s'.gas) s'.host
+
+  abbrev pub No_reply : Type 0
+  No_reply = (reply : List ℕ) → s'.now ≢ Now.Over (End.Reply reply)
+
+  -- The contract failed. The storage has what it wrote until then.
+  abbrev pub Failed : Type 0
+  Failed = No_reply × Stops end × (end ≢ Finish.Broken) × (h : Host) × (h.store ≡ s'.host.store) × Comes_to (Result.Fails end) h
+
+  -- One of the two was gone, or the host asked for what it may not, before there was a reply.
+  abbrev pub Cut_off : Type 0
+  Cut_off = No_reply × (end ≡ Finish.Broken)
+
+-- What the two come to together, if `status` is the program's.
+abbrev pub Together : (all : Parts) (w : World) (gas : ℕ) (status : ExitStatus) (heard sent : List ℕ) → Type 0
+Together all w gas status heard sent = (end : Finish) × (status ≡ exited (status_of end))
+    × (((heard ≡ []) × (sent ≡ []))
+      ⊎ ((s : Session) × (s' : Session) × Fresh s × Whole_run s s' heard sent
+          × (Replied all w gas s s' end ⊎ Failed all w gas s s' end ⊎ Cut_off all w gas s s' end)))

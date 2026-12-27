@@ -73,10 +73,11 @@ No proof uses an axiom beyond Rattle's own.
 
 **A whole host call** (`host_call` in `proofs/Whole.antt`): if the program answers every `take` from a memory `m`, then after the last answer either the run has ended with the storage as it was, or `Does` holds: the result, gas, storage and iterators are those of the interpreter's contract for that function on `m`, and the host sends that result. `gives_region` says the same of the messages after `allocate` returns: applied to the memory then, they leave the value in the region that it gave.
 
+A whole run is proved too: `Whole_run` in `specs/Talk.antt` says how the host goes from step to step for any messages. [`../joined`](../joined/README.md) puts it together with the theorem on the compiled program.
+
 **Not proved**, and only tested:
 
 - `start.rt`, which reads the job and writes the outcome, is proved to end and not to panic. No theorem says that the session it makes is that of the job, or that the output says how the run ended.
-- The theorems are about one host call and about what follows an `allocate`. They aren't joined into one on a whole run, or with the theorem on the compiled program, which says the same of the program's side for any messages (`../compiler/wasmc/specs/Served.antt`).
 - An ending isn't shown to be the interpreter's. If the host ends a run, the theorem only says that the storage stays. That the interpreter ends there too, with the same words and gas, is tested. A host that wrongly ended every run would still be proved, and `host_bugs.py` shows it with one such bug.
 - What the address functions answer has no contract in the interpreter either, but for the gas, the region and the length.
 - `debug`, `print` and the input's functions have only what `Does` says of them.
@@ -84,6 +85,6 @@ No proof uses an axiom beyond Rattle's own.
 ## Tests
 
     python3 ../tools/host.py WORK HOST INTERPRETER [N]
-    python3 ../tools/host_bugs.py TOOLCHAIN WORK
+    den1-heavy python3 ../tools/host_bugs.py TOOLCHAIN WORK [PATTERN] [K/N] [WORKERS]
 
-`host.py` runs jobs in the interpreter and in the host, with `program.py` as the compiled program: a small interpreter in Python that counts gas and sends the messages. Outcome, gas and storage have to be the same, with all the gas, exactly enough, one less, and limits at each host call. Then it breaks the rules in about 30 ways, and sends random messages. `host_bugs.py` puts one bug at a time into the host, and the proof has to refuse it, but for the one named `not refused`.
+`host.py` runs jobs in the interpreter and in the host, with `program.py` as the compiled program: a small interpreter in Python that counts gas and sends the messages. Outcome, gas and storage have to be the same, with all the gas, exactly enough, one less, and limits at each host call. Then it breaks the rules in about 30 ways, and sends random messages. `host_bugs.py` puts one bug at a time into the host, and the proof has to refuse it, but for the one named `not refused`. It tries 4 at once, and K/N takes only a part of them. `den1-heavy` is our queue for heavy commands. Leave it out elsewhere.

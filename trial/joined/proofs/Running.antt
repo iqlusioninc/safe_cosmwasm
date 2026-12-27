@@ -1,0 +1,171 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function of the program comes to with a host on the socket is what the rules without messages say.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.host.specs.Calls use Host
+from Rattle.host.types use talk-Session as Session
+from Rattle.joined.crate.proofs.Bytes use saids
+from Rattle.joined.crate.proofs.Flows use All_on, Flows, On, on_run
+from Rattle.joined.crate.proofs.Hosted use Keep, Ready, Ready_end, Sim_runs, Simulated, host_calls, keep_self, not_ready, sim_map, stopped, stops_as
+from Rattle.joined.crate.proofs.Meet use Fin, Sync
+from Rattle.joined.crate.proofs.Stays use Steady, steady
+from Rattle.joined.crate.proofs.Steps use fin_at, fin_gives
+from Rattle.joined.specs.Contract use Outcomes, Stops, just, picked, then
+use Rattle.joined.specs.Contract as Rules
+from Rattle.joined.specs.Together use Imports_named
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Flow use At, End, Next, acts
+from Rattle.wasmc.specs.Module use Finish, Func, Hand, Import, Part, Parts, Result, Talk, below, calls, finish, found, passed, returned, run, words_of
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, ltb, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ (all : Parts) (named : Imports_named all) (last : Session) (S : List ℕ) where
+  -- How a call of the next function goes, and then the rest of this one
+  abbrev Goes : (s : Session) (O : Outcomes) → Result → Type 0
+  Goes s O it = (e : Finish) (t' : Talk) → Fin S e t' → it ≡ Some (e, t') → Simulated last S s O e t'
+
+  sim_end : (n : ℕ) (sim : Sim_runs last S (run all n) (Rules.runs all n)) (it : Finish) (s : Session) (t : Talk) → Stops it → Sync last S s 48 [] t
+      → Goes s (just it s.host) (Some (it, t))
+  sim_end n sim it s t stops sync e t' fin is =
+      inr (inl (stopped all (run all n) (on_run all n) (Rules.runs all n) last S sim e t' fin 0 0 {t = t} it s.host (just it s.host) stops sync (λ zero_. absurd (omega (zero_)))
+        refl cc (ap (λ (t : Talk). saids t.log) (let so : t' ≡ t = cc in so)) (refl, refl)))
+
+  sim_cond : (b : Bool) {s : Session} {O P : Outcomes} {x y : Result} → Goes s O x → Goes s P y → Goes s (cond b O P) (cond b x y)
+  sim_cond true one other = one
+  sim_cond false one other = other
+
+  sim_found : {A : Type 0} (it : Option (Option A)) {s : Session} {O : Outcomes} {P : A → Outcomes} {missing : Result} {next : A → Result} → Goes s O missing
+      → ((a : A) → it ≡ Some (Some a) → Goes s (P a) (next a)) → Goes s (picked it O P) (found it missing next)
+  sim_found None one other = one
+  sim_found (Some None) one other = one
+  sim_found (Some (Some a)) one other = other a refl
+
+  sim_passed : (it : Result) (back : ℕ → World → ℕ → Talk → Result) (s : Session) (first : Outcomes) (next : ℕ → World → ℕ → Host → Outcomes)
+      → ((r : ℕ) (w : World) (gas : ℕ) (u : Talk) → On u (back r w gas u)) → Goes s first it
+      → ((r : ℕ) (w : World) (gas : ℕ) (u : Talk) (s' : Session) → Ready s' w gas → Sync last S s' 48 [] u → Goes s' (next r w gas s'.host) (back r w gas u))
+      → Goes s (then first next) (passed it back)
+  sim_passed it back s first next on one other e t' fin is = by it refl is
+    where
+      ends : (e₁ : Finish) (u : Talk) → Stops e₁ → it ≡ Some (e₁, u) → ◌≡◌ {A = Result} (Some (e₁, u)) (Some (e, t')) → Simulated last S s (then first next) e t'
+      ends e₁ u stops comes is = elim (one e t' fin (comes ∙ is)) [
+          | inl lost ↦ inl lost
+          | inr (inl (stops, silence, h, store, out)) ↦ inr (inl (stops, silence, h, store, inl (stops, out)))
+          | inr (inr (s', _, ready, _, _)) ↦ absurd (not_ready e s' (stops_as e₁ cc stops) ready) ]
+      by : (r : Result) → it ≡ r → passed r back ≡ Some (e, t') → Simulated last S s (then first next) e t'
+      by None comes is = absurd (grind_qf (is))
+      by (Some (Finish.Trapped, u)) comes is = ends Finish.Trapped u tt comes is
+      by (Some (Finish.Spent, u)) comes is = ends Finish.Spent u tt comes is
+      by (Some (Finish.Deep, u)) comes is = ends Finish.Deep u tt comes is
+      by (Some (Finish.Outside, u)) comes is = ends Finish.Outside u tt comes is
+      by (Some (Finish.Broken, u)) comes is = ends Finish.Broken u tt comes is
+      by (Some (Finish.Gives r w gas, u)) comes is =
+          elim (one (Finish.Gives r w gas) u (fin_gives {r = r} {w = w} {gas = gas} {u = u} (fin_at (on r w gas u e t' is) fin)) comes) [
+            | inl (gone, _) ↦ absurd (grind_qf (gone))
+            | inr (inl (stops, _, _, _, _)) ↦ absurd stops
+            | inr (inr (s', keep, ready, sync, out)) ↦ sim_map {P = then first next} keep (λ e h it. inr (r, w, gas, s'.host, out, it)) (other r w gas u s' ready sync e t' fin is) ]
+
+  sim_calls : (n : ℕ) → Sim_runs last S (run all n) (Rules.runs all n) → (g : Part) (k room : ℕ) (stack : List ℕ) (w : World) (gas : ℕ) (s : Session) (t : Talk)
+      → get_elem? all.funcs k ≡ Some (Some g) → Ready s w gas → Sync last S s 48 [] t
+      → Goes s (Rules.calls all (Rules.runs all n) g room stack w gas s.host) (calls all (run all n) g room stack w gas t)
+  sim_calls n sim (Part.Code g) k room stack w gas s t there ready sync e t' fin is =
+      sim g room _ s t e t' fin (record { now = ready.now; ordered = ready.ordered; small = ready.small; fits = ready.fits }) sync is
+  sim_calls n sim (Part.Host it) k room stack w gas s t there ready sync e t' fin is =
+      host_calls all (run all n) (on_run all n) (Rules.runs all n) last S sim e t' fin it.words room it.id it.params it.gives stack w gas s t
+        (named k it.id it.params it.words it.gives there) ready sync is
+
+  sim_step : (n : ℕ) → Sim_runs last S (run all n) (Rules.runs all n) → Sim_runs last S (run all (suc n)) (Rules.runs all (suc n))
+  sim_step n sim f room m s t e t' fin ready sync is = at (get_elem? f.code m.pc) e t' fin is
+    where
+      stop : (it : Finish) → Stops it → Goes s (just it s.host) (Some (it, t))
+      stop it stops = sim_end n sim it s t stops sync
+      less : (cost : ℕ) → Ready s m.w (m.gas - cost)
+      less cost = record { now = ready.now; ordered = omega (ready.ordered); small = ready.small; fits = ready.fits }
+      onward : (after : At) (s : Session) (t : Talk) → Ready s after.w after.gas → Sync last S s 48 [] t → Goes s (Rules.runs all n f room after s.host) (run all n f room after t)
+      onward after s t ready sync e t' fin is = sim f room after s t e t' fin ready sync is
+      next : (gas : ℕ) (it : Next) → Ready s m.w gas → Steady gas it
+          → Goes s (elim it [ | Next.Goes after ↦ Rules.runs all n f room after s.host | Next.Ends e ↦ just (finish m.w e) s.host ])
+              (elim it [ | Next.Goes after ↦ run all n f room after t | Next.Ends e ↦ Some (finish m.w e, t) ])
+      next gas (Next.Goes after) ready (fits, same) = onward after s t (record { now = ready.now; ordered = omega (ready.ordered, same); small = ready.small; fits = fits }) sync
+      next gas (Next.Ends End.Trapped) ready _ = stop Finish.Trapped tt
+      next gas (Next.Ends End.Spent) ready _ = stop Finish.Spent tt
+      next gas (Next.Ends (End.Gives r left)) ready same = λ e t' fin is.
+          let e_is : Finish.Gives r m.w left ≡ e = cc in
+          let t_is : t ≡ t' = cc in
+          inr (inr (s, keep_self s, subst (λ e. Ready_end s e) e_is (record { now = ready.now; ordered = omega (ready.ordered, same); small = ready.small; fits = ready.fits }),
+            subst (λ t. Sync last S s 48 [] t) t_is sync, (sym e_is, refl)))
+      at : (it : Option module-Ins) → Goes s (elim it [
+            | None ↦ just Finish.Trapped s.host
+            | Some i ↦
+                let gas = m.gas - i.cost in
+                cond (ltb m.gas i.cost) (just Finish.Spent s.host) (
+                cond (eqb i.op 16)
+                  (picked (get_elem? all.funcs i.a) (just Finish.Outside s.host) λ g.
+                    cond (ltb room (f.words + 1 + words_of g)) (just Finish.Deep s.host)
+                      (then (Rules.calls all (Rules.runs all n) g (room - (f.words + 1)) m.s m.w gas s.host) (λ r w gas h. Rules.runs all n f room (returned g r w gas m) h))) (
+                cond (eqb i.op 17)
+                  (picked (get_elem? all.hands i.a) (just Finish.Outside s.host) λ t.
+                    cond (ltb room (f.words + 1 + t.words)) (just Finish.Deep s.host)
+                      (picked (get_elem? t.aims (top 0 m.s % 4294967296)) (just Finish.Trapped s.host) λ k.
+                        picked (get_elem? all.funcs k) (just Finish.Outside s.host) λ g.
+                          cond (ltb (room - (f.words + 1)) (t.words + 1 + words_of g)) (just Finish.Deep s.host)
+                            (then (Rules.calls all (Rules.runs all n) g (room - (f.words + 1) - (t.words + 1)) (under 1 m.s) m.w gas s.host)
+                              (λ r w gas h. Rules.runs all n f room (returned g r w gas (below m)) h))))
+                  (elim (acts f.targets i m.pc m.s m.w m.labels gas) [
+                    | Next.Goes after ↦ Rules.runs all n f room after s.host
+                    | Next.Ends e ↦ just (finish m.w e) s.host
+                  ])))
+          ]) (elim it [
+            | None ↦ Some (Finish.Trapped, t)
+            | Some i ↦
+                let gas = m.gas - i.cost in
+                cond (ltb m.gas i.cost) (Some (Finish.Spent, t)) (
+                cond (eqb i.op 16)
+                  (found (get_elem? all.funcs i.a) (Some (Finish.Outside, t)) λ g.
+                    cond (ltb room (f.words + 1 + words_of g)) (Some (Finish.Deep, t))
+                      (passed (calls all (run all n) g (room - (f.words + 1)) m.s m.w gas t) (λ r w gas t. run all n f room (returned g r w gas m) t))) (
+                cond (eqb i.op 17)
+                  (found (get_elem? all.hands i.a) (Some (Finish.Outside, t)) λ h.
+                    cond (ltb room (f.words + 1 + h.words)) (Some (Finish.Deep, t))
+                      (found (get_elem? h.aims (top 0 m.s % 4294967296)) (Some (Finish.Trapped, t)) λ k.
+                        found (get_elem? all.funcs k) (Some (Finish.Outside, t)) λ g.
+                          cond (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) (Some (Finish.Deep, t))
+                            (passed (calls all (run all n) g (room - (f.words + 1) - (h.words + 1)) (under 1 m.s) m.w gas t)
+                              (λ r w gas t. run all n f room (returned g r w gas (below m)) t))))
+                  (elim (acts f.targets i m.pc m.s m.w m.labels gas) [
+                    | Next.Goes after ↦ run all n f room after t
+                    | Next.Ends e ↦ Some (finish m.w e, t)
+                  ])))
+          ])
+      at None = stop Finish.Trapped tt
+      at (Some i) =
+          let gas : ℕ = m.gas - i.cost in
+          sim_cond (ltb m.gas i.cost) (stop Finish.Spent tt) (
+          sim_cond (eqb i.op 16)
+            (sim_found (get_elem? all.funcs i.a) (stop Finish.Outside tt) λ g there.
+              sim_cond (ltb room (f.words + 1 + words_of g)) (stop Finish.Deep tt)
+                (sim_passed _ (λ r w gas t. run all n f room (returned g r w gas m) t) s _ (λ r w gas h. Rules.runs all n f room (returned g r w gas m) h)
+                  (λ r w gas u. on_run all n f room _ u)
+                  (sim_calls n sim g i.a (room - (f.words + 1)) m.s m.w gas s t there (less i.cost) sync)
+                  (λ r w gas u s' ready' sync'. onward (returned g r w gas m) s' u
+                    (record { now = ready'.now; ordered = ready'.ordered; small = ready'.small; fits = ready'.fits }) sync'))) (
+          sim_cond (eqb i.op 17)
+            (sim_found (get_elem? all.hands i.a) (stop Finish.Outside tt) λ h _.
+              sim_cond (ltb room (f.words + 1 + h.words)) (stop Finish.Deep tt)
+                (sim_found (get_elem? h.aims (top 0 m.s % 4294967296)) (stop Finish.Trapped tt) λ k _.
+                  sim_found (get_elem? all.funcs k) (stop Finish.Outside tt) λ g there.
+                    sim_cond (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) (stop Finish.Deep tt)
+                      (sim_passed _ (λ r w gas t. run all n f room (returned g r w gas (below m)) t) s _ (λ r w gas h. Rules.runs all n f room (returned g r w gas (below m)) h)
+                        (λ r w gas u. on_run all n f room _ u)
+                        (sim_calls n sim g k (room - (f.words + 1) - (h.words + 1)) (under 1 m.s) m.w gas s t there (less i.cost) sync)
+                        (λ r w gas u s' ready' sync'. onward (returned g r w gas (below m)) s' u
+                          (record { now = ready'.now; ordered = ready'.ordered; small = ready'.small; fits = ready'.fits }) sync'))))
+            (next gas (acts f.targets i m.pc m.s m.w m.labels gas) (less i.cost) (steady f.targets i m.pc m.s m.w m.labels gas ready.fits))))
+
+  pub sim_run : (n : ℕ) → Sim_runs last S (run all n) (Rules.runs all n)
+  sim_run zero f room m s t e t' fin ready sync is = absurd (grind_qf (is))
+  sim_run (suc n) f room m s t e t' fin ready sync is = sim_step n (sim_run n) f room m s t e t' fin ready sync is

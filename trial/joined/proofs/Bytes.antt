@@ -1,0 +1,104 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes, one part after another, and the words of a message.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.specs.Messages use Line, Log, Tells, told, words
+from Rattle.wasmc.specs.Speech use word_of
+from RattleGenerated.Prelude use List, [], inl, inr, refl, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from RattleLemmas.Memory use load_bytes
+from native.List use get_or, length, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What was said, and what was heard
+abbrev pub saids : Log → List ℕ
+saids [] = []
+saids (Line.Said bytes ∷ rest) = bytes ++ saids rest
+saids (Line.Told _ ∷ rest) = saids rest
+
+abbrev pub tolds : Log → List ℕ
+tolds [] = []
+tolds (Line.Said _ ∷ rest) = tolds rest
+tolds (Line.Told bytes ∷ rest) = bytes ++ tolds rest
+
+abbrev pub flat : List (List ℕ) → List ℕ
+flat [] = []
+flat (one ∷ rest) = one ++ flat rest
+
+pub saids_app : (a b : Log) → saids (a ++ b) ≡ saids a ++ saids b
+saids_app [] b = refl
+saids_app (Line.Said bytes ∷ a) b = ap (λ l. bytes ++ l) (saids_app a b) ∙ sym (append_assoc bytes (saids a) (saids b))
+saids_app (Line.Told bytes ∷ a) b = saids_app a b
+
+pub tolds_app : (a b : Log) → tolds (a ++ b) ≡ tolds a ++ tolds b
+tolds_app [] b = refl
+tolds_app (Line.Said bytes ∷ a) b = tolds_app a b
+tolds_app (Line.Told bytes ∷ a) b = ap (λ l. bytes ++ l) (tolds_app a b) ∙ sym (append_assoc bytes (tolds a) (tolds b))
+
+-- a is how b begins.
+abbrev pub Pre : (a b : List ℕ) → Type 0
+Pre a b = (rest : List ℕ) × (a ++ rest ≡ b)
+
+pub pre_nil : (a : List ℕ) → Pre a [] → a ≡ []
+pre_nil [] _ = refl
+pre_nil (x ∷ a) (rest, is) = absurd (grind_qf (is))
+
+pub pre_trans : {a b c : List ℕ} → Pre a b → Pre b c → Pre a c
+pre_trans {a} {b} {c} (r, is) (s, so) = (r ++ s, sym (append_assoc a r s) ∙ ap (λ l. l ++ s) is ∙ so)
+
+pub pre_of : (a b : List ℕ) → Pre a (a ++ b)
+pre_of a b = (b, refl)
+
+-- Equal parts at the front, if they are equally long
+pub same_front : (m n a b : List ℕ) → length m ≡ length n → m ++ a ≡ n ++ b → (m ≡ n) × (a ≡ b)
+same_front [] [] a b long is = (refl, is)
+same_front [] (y ∷ n) a b long is = absurd (omega (long))
+same_front (x ∷ m) [] a b long is = absurd (omega (long))
+same_front (x ∷ m) (y ∷ n) a b long is =
+    let tail : m ++ a ≡ n ++ b = cc in
+    let head : x ≡ y = cc in
+    let (front, back) = same_front m n a b (omega (long)) tail in
+    (rw (head, front) refl, back)
+
+pub pre_drop : (m n a b : List ℕ) → length m ≡ length n → Pre (m ++ a) (n ++ b) → (m ≡ n) × Pre a b
+pre_drop m n a b long (rest, is) =
+    let (same, more) = same_front m n (a ++ rest) b long (sym (append_assoc m a rest) ∙ is) in
+    (same, (rest, more))
+
+-- ---- Words
+
+digits : (w : ℕ) → w % 256 + 256 * (w / 256 % 256 + 256 * (w / 256 / 256 % 256 + 256 * (w / 256 / 256 / 256 % 256
+    + 256 * (w / 256 / 256 / 256 / 256 % 256 + 256 * (w / 256 / 256 / 256 / 256 / 256 % 256
+    + 256 * (w / 256 / 256 / 256 / 256 / 256 / 256 % 256 + 256 * (w / 256 / 256 / 256 / 256 / 256 / 256 / 256 % 256 + 256 * 0)))))))
+    ≡ w % 18446744073709551616
+digits w = omega
+
+mod _ (a b c d e f : ℕ) where
+  abbrev text : List ℕ
+  text = words [ a, b, c, d, e, f ]
+
+  pub word_0 : word_of text 0 ≡ a % 18446744073709551616
+  unfolding word_of load_bytes
+  word_0 = digits a
+
+  pub word_1 : word_of text 1 ≡ b % 18446744073709551616
+  unfolding word_of load_bytes
+  word_1 = digits b
+
+  pub word_2 : word_of text 2 ≡ c % 18446744073709551616
+  unfolding word_of load_bytes
+  word_2 = digits c
+
+  pub word_3 : word_of text 3 ≡ d % 18446744073709551616
+  unfolding word_of load_bytes
+  word_3 = digits d
+
+  pub word_4 : word_of text 4 ≡ e % 18446744073709551616
+  unfolding word_of load_bytes
+  word_4 = digits e
+
+  pub word_5 : word_of text 5 ≡ f % 18446744073709551616
+  unfolding word_of load_bytes
+  word_5 = digits f

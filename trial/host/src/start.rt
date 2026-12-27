@@ -17,6 +17,8 @@ use wasm::text::{push_dec, push_hex, push_str};
 use crate::calls::WRITE_ROOM;
 use crate::talk::{End, Now, Session};
 
+ghost { from Rattle.host.specs.Talk use Fresh };
+
 /// A run, and the rest of its job.
 #[derive(Drop)]
 pub struct Plan<'a> {
@@ -45,7 +47,9 @@ fn has(m: &Module, name: &[u8], params: &[u8], results: &[u8]) -> bool {
 
 /// Reads the job up to and with the call of an entry point, or gives the output if there is nothing to run.
 #[total]
-pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>> {
+pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
+    ensures { (plan : _) → result ≡ Ok plan → Fresh plan.session }
+{
     let mut pos = 0;
     if !job::is_job(bytes, &mut pos) {
         return Err(says(b"error: not a job\n"));
@@ -96,7 +100,9 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>> {
 
 /// Reads the call of an entry point. Gives false if the job is malformed.
 #[total]
-fn entry(bytes: &[u8], plan: &mut Plan<'_>, m: &Module) -> bool {
+fn entry(bytes: &[u8], plan: &mut Plan<'_>, m: &Module) -> bool
+    ensures { Fresh plan.old.session → Fresh plan.new.session }
+{
     let Some(name) = sized(bytes, &mut plan.pos) else { return false };
     let Some(argc) = u32_le(bytes, &mut plan.pos) else { return false };
     if argc > 3 {

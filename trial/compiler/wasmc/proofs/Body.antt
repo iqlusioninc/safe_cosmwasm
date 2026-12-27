@@ -22,7 +22,9 @@ from Rattle.wasmc.crate.proofs.Remade use other_form, starts_too
 from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
 from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, Program, SpentStatus
 from Rattle.wasmc.specs.Flow use begin
-from Rattle.wasmc.specs.Conversation use Spoken
+from Rattle.wasmc.crate.proofs.Reached use Reached
+use Rattle.wasmc.crate.proofs.Held as Held
+from RattleLemmas.Proofs.Tests use by_order
 from Rattle.wasmc.specs.Machine use Concludes, slot
 from Rattle.wasmc.specs.Messages use Log
 from Rattle.wasmc.specs.Process use Ends_so, Trace, exited
@@ -326,13 +328,36 @@ code_is m base bodies tried k f there = which (get_elem? bodies k) (sym (funcs_a
     which (some none) is = absurd cc
     which (some (some b)) is = (b.words, same is)
 
-at_end : (all : Parts) (w : World) (gas : ℕ) (log : Log) (trace : Trace) (o : Out) → Spoken log trace → Ruled all w gas log o
-    → Served_by all w gas trace (exited (status_out o))
-at_end all w gas log trace o spoken it =
-    subst (λ t. Served_by all w gas t (exited (status_out o))) (append-nil trace) (so_served all w gas log trace [] o spoken (inl refl) (inl refl) it)
+pub body-named-loop-k-init : needs.body-named-loop-k-init-goal
+body-named-loop-k-init it = (omega, λ j i below. absurd omega)
 
-pub body-hosted-returns : needs.body-hosted-returns-goal
-body-hosted-returns it exe is =
+pub body-named-in_bounds-value : needs.body-named-in_bounds-value-goal
+body-named-in_bounds-value it =
+    subst (λ l. it.loop-k.k < length l) (sym it.deref-id.ensures.value) (omega (it.loop-k-test.is, it.len.ensures.value))
+
+pub body-named-loop-k-preserved : needs.body-named-loop-k-preserved-goal
+body-named-loop-k-preserved it =
+    let (inside, so_far) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    let here : get_elem? it.args.m.now.imports it.loop-k.k ≡ some it.element-value.value =
+      subst (λ l. get_elem? l it.loop-k.k ≡ some it.element-value.value) it.deref-id.ensures.value it.element-value.is in
+    (omega (next, it.loop-k-test.is, it.len.ensures.value),
+      λ j i below there. by_order j it.loop-k.k (λ low. so_far j i low there)
+        λ past.
+          let last : j ≡ it.loop-k.k = omega (past, below, next) in
+          let one : it.element-value.value ≡ i = same (sym here ∙ ap (λ j. get_elem? it.args.m.now.imports j) (sym last) ∙ there) in
+          subst (λ i. (1 ≤ i.host) × (i.host ≤ 19)) one (grind, grind))
+
+pub body-named-returns : needs.body-named-returns-goal
+body-named-returns it _ k i there =
+    let (inside, so_far) = it.loop-k.invariant in
+    so_far k i (omega (it.loop-k-test.is, it.len.ensures.value, Held.inside it.args.m.now.imports k i there)) there
+
+pub body-named-overflow_add-k : needs.body-named-overflow_add-k-goal
+body-named-overflow_add-k it = grind
+
+pub body-hosted-returns-clause-serves : needs.body-hosted-returns-clause-serves-goal
+body-hosted-returns-clause-serves it exe is =
     let m = it.args.m.now in
     let gas = it.args.begin.gas in
     let memory = it.args.begin.memory.now in
@@ -384,10 +409,10 @@ body-hosted-returns it exe is =
     (sizes fs, sizes hs, subst (λ exe. Ends_so exe (Served_by all w gas)) (same is)
       (it.conclude.ensures.ends all w gas (subst (λ code. Concludes code (Served_by all w gas)) (sym whole_code) concludes)))
   where
-    settled : (all : Parts) (w : World) (gas : ℕ) (log : Log) (trace : Trace) (o : Out) → Spoken log trace → Ruled all w gas log o → Settled (Served_by all w gas) trace o
-    settled all w gas log trace (Out.Gives r bytes g) spoken it = at_end all w gas log trace (Out.Gives r bytes g) spoken it
-    settled all w gas log trace Out.Trapped spoken it = at_end all w gas log trace Out.Trapped spoken it
-    settled all w gas log trace Out.Spent spoken it = at_end all w gas log trace Out.Spent spoken it
-    settled all w gas log trace Out.Deep spoken it = at_end all w gas log trace Out.Deep spoken it
-    settled all w gas log trace Out.Outside spoken it = at_end all w gas log trace Out.Outside spoken it
-    settled all w gas log trace Out.Broken spoken it = λ more cut. so_served all w gas log trace more Out.Broken spoken cut (inr refl) it
+    settled : (all : Parts) (w : World) (gas : ℕ) (log : Log) (trace : Trace) (o : Out) → Reached o log trace → Ruled all w gas log o → Settled (Served_by all w gas) trace o
+    settled all w gas log trace (Out.Gives r bytes g) reached it = so_served all w gas log trace (Out.Gives r bytes g) reached it
+    settled all w gas log trace Out.Trapped reached it = so_served all w gas log trace Out.Trapped reached it
+    settled all w gas log trace Out.Spent reached it = so_served all w gas log trace Out.Spent reached it
+    settled all w gas log trace Out.Deep reached it = so_served all w gas log trace Out.Deep reached it
+    settled all w gas log trace Out.Outside reached it = so_served all w gas log trace Out.Outside reached it
+    settled all w gas log trace Out.Broken reached it = so_served all w gas log trace Out.Broken reached it

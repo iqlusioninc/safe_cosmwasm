@@ -1,11 +1,12 @@
-"""host_bugs.py TOOLCHAIN WORK [PATTERN]: puts one bug at a time into the host, and shows what its proof says.
+"""den1-heavy host_bugs.py TOOLCHAIN WORK [PATTERN] [K/N] [WORKERS]: puts one bug at a time into the host, and shows what its proof says.
 WORK is where host/try proved it. Every bug has to be refused, and the control proved.
-PATTERN is a regular expression for the names."""
-import os, re, shutil, subprocess, sys, time
-toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern = sys.argv[3] if len(sys.argv) > 3 else ''
+PATTERN is a regular expression for the names. K/N takes only every Nth bug from number K on, and the control.
+It proves WORKERS (4) of them at once, with 8 threads in all."""
+import concurrent.futures as cf, os, queue, re, shutil, subprocess, sys, time
+toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern, batch, workers = (sys.argv[3:] + [''] * 3)[:3]; workers = int(workers or 4)
 here = os.path.dirname(os.path.abspath(__file__))
 crate = f'{here}/../host'
-W, K, C, T, I, M = 'wire.rt', 'known.rt', 'calls.rt', 'talk.rt', 'io.rt', 'main.rt'
+W, K, C, T, I, M, S = 'wire.rt', 'known.rt', 'calls.rt', 'talk.rt', 'io.rt', 'main.rt', 'start.rt'
 BUGS = [('control', W, '', ''),
  ('take has the number of put', W, 'push_words(&mut out, 1, p', 'push_words(&mut out, 2, p'),
  ('put says a byte less', W, 'bytes.len() as u64, 0', 'bytes.len() as u64 / 2, 0'),
@@ -73,24 +74,37 @@ BUGS = [('control', W, '', ''),
             return DONE"""),
  ('a step is sent twice', M, 'if !io::send(&step.out) {', 'if !io::send(&step.out) || !io::send(&step.out) {'),
  ('only half of a step is sent', I, 'let mut waiting = bytes;', 'let mut waiting = &bytes[..bytes.len() / 2];'),
- ('it waits for whole messages only', M, 'wants = step.wants;', 'wants = if step.wants > 0 { WORDS } else { 0 };')]
+ ('it waits for whole messages only', M, 'wants = step.wants;', 'wants = if step.wants > 0 { WORDS } else { 0 };'),
+ ('a run begins with a region', S, 'ptrs: Vec::new(),', 'ptrs: { let mut p = Vec::new(); p.push(8); p },'),
+ ('a run begins after its end', S, 'plan.session.now = Now::Begin;', 'plan.session.now = Now::Runs;'),
+ ('more of the input than fits an address', C, 'if most > len as usize { len as usize } else { most }', 'most'),
+ ('a run that gave its reply forgets its gas', T, '            return over(s, End::Reply { data }, out);', '            s.gas = 0;\n            return over(s, End::Reply { data }, out);'),
+ ('a value goes to a region at 0', T, 'Task::Give { ptr, value }, Vec::new()', 'Task::Give { ptr: 0, value }, Vec::new()'),
+ ('an argument goes to a region at 0', T, 'Task::Argument { ptr }, Vec::new()', 'Task::Argument { ptr: 0 }, Vec::new()'),
+ ('the beginning takes any entry point', T, '        s.gas = gas;\n    }\n    enter(s)', '        s.gas = gas;\n    }\n    s.fits = true;\n    enter(s)'),
+ ('the beginning forgets the regions', T, '        s.gas = gas;\n    }\n    enter(s)', '        s.gas = gas;\n    }\n    s.ptrs = Vec::new();\n    enter(s)')]
 for name, file, old, new in BUGS:
     count = open(f'{crate}/src/{file}').read().count(old)
     if old and count != 1: sys.exit(f'{name}: found {count} times')
-bad = 0
-for name, file, old, new in BUGS:
-    if not re.search(pattern, name): continue
-    shutil.rmtree(f'{work}/bug', ignore_errors=True); shutil.copytree(crate, f'{work}/bug')
-    shutil.copy(f'{here}/../compiler/wasmc/specs/Messages.antt', f'{work}/bug/specs/')
-    path = f'{work}/bug/src/{file}'; text = open(path).read()
-    if old: open(path, 'w').write(text.replace(old, new))
-    began = time.time()
-    p = subprocess.run(['den1-heavy', f'{here}/jail', toolchain, work, 'env', 'OUT=/w/bugout', 'CRATE=bug', 'bash', 'scripts/goals.sh'],
-        capture_output=True, text=True)
+todo = [b for b in BUGS if re.search(pattern, b[0])]
+if batch: k, n = map(int, batch.split('/')); todo = BUGS[:1] + [b for b in todo if b[0] != 'control'][k::n]
+free = queue.Queue(); [free.put(i) for i in range(workers)]
+def tried(bug):
+    name, file, old, new = bug; i = free.get(); began = time.time()
+    try:
+        shutil.rmtree(f'{work}/bug{i}', ignore_errors=True); shutil.copytree(crate, f'{work}/bug{i}')
+        shutil.copy(f'{here}/../compiler/wasmc/specs/Messages.antt', f'{work}/bug{i}/specs/')
+        path = f'{work}/bug{i}/src/{file}'; text = open(path).read()
+        if old: open(path, 'w').write(text.replace(old, new))
+        p = subprocess.run([f'{here}/jail', toolchain, work, 'env', f'OUT=/w/bugout{i}', f'CRATE=bug{i}', f'THREADS={max(1, 8 // workers)}', 'bash', 'scripts/goals.sh'],
+            capture_output=True, text=True)
+    finally: free.put(i)
     said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     # A proof that only names what isn't there any more says nothing of the bug: it has to be put another way.
     errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
     weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
-    fine = (p.returncode == 0) == (name == 'control' or name.startswith('not refused')) and (p.returncode == 0 or said) and not weak; bad += not fine
+    fine = (p.returncode == 0) == (name == 'control' or name.startswith('not refused')) and (p.returncode == 0 or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
-print('wrong:', bad); sys.exit(bool(bad))
+    return not fine
+with cf.ThreadPoolExecutor(workers) as pool: bad = sum(pool.map(tried, todo))
+print('tried:', len(todo), 'wrong:', bad); sys.exit(bool(bad))

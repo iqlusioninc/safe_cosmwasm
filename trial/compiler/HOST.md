@@ -90,8 +90,8 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 The theorem doesn't assume that the host is right. The world may give any reply to `recvfrom`: any bytes, fewer than were asked for, or an
 error. The rules in `specs/Module.antt` get the host's messages as an argument, and the theorem says that whatever messages came in a run, the
 program did what the rules say for those messages, and sent what the rules say. That the messages are those that a contract's host should send is
-a second theorem, about the host program by itself. No theorem will be about the two processes together: Rattle's model runs
-one process, with the rest of the world as an assumption. What is still assumed of the world is that it replies at all, without a signal.
+a second theorem, about the host program by itself. Rattle's model runs one process, with the rest of the world as an assumption, so neither
+theorem is about both processes. [`../joined`](../joined/README.md) puts the two together, by what a socket pair does. What is still assumed of the world is that it replies at all, without a signal.
 
 In the rules, the host's messages are a list with the bytes of each time that the program receives, and `run` takes them from it. When the list is at its end, the host is gone.
 The rules say what was said until then. If the program couldn't send all of that, what went is a beginning of it.

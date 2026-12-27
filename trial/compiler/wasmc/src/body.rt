@@ -20,6 +20,7 @@ ghost { from Rattle.wasmc.specs.Assembled use Spells };
 ghost { use Rattle.wasmc.specs.Pieces as Pieces };
 ghost { from Rattle.wasmc.specs.Pieces use CodesAll };
 ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+ghost { from Rattle.wasmc.specs.Module use Named };
 ghost { from Rattle.wasmc.specs.Served use Serves };
 ghost { from Rattle.wasmc.specs.Shows use Compiled };
 ghost { from Rattle.wasmc.specs.Suits use Sound };
@@ -88,11 +89,28 @@ pub fn compile(m: &Module, main: usize, begin: Begin<'_>, left: bool) -> Option<
     Some(link(&code))
 }
 
+/// Whether every import has a number of the interpreter's host functions, which are 1 to 19. A message with 0 would say something else.
+#[total]
+fn named(m: &Module) -> bool
+    ensures { result ≡ true → Named m.now }
+{
+    let mut k = 0;
+    while k < m.imports.len() {
+        let id = m.imports[k].host;
+        if id < 1 || id > 19 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 /// A program that has the module's imports, and does with the module what its host asks. The host may have it call the functions in `offers`, by
 /// their places there. `begin.args` isn't used.
 pub fn hosted(m: &Module, offers: &[usize], begin: Begin<'_>) -> Option<Vec<u8>>
     requires { Sound m.now }
-    ensures {
+    ensures named { (exe : _) → result ≡ Option.some exe → Named m.now }
+    ensures serves {
         (exe : _) → result ≡ Option.some exe
         → Serves m.now begin.table.now offers.now (record { memory = begin.memory.now; globals = begin.globals.now; most = begin.most }) begin.gas exe
     }
@@ -100,7 +118,7 @@ pub fn hosted(m: &Module, offers: &[usize], begin: Begin<'_>) -> Option<Vec<u8>>
     let memory = begin.memory;
     let globals = begin.globals;
     let most_pages = begin.most;
-    if !has_room(memory, globals.len(), most_pages) {
+    if !named(m) || !has_room(memory, globals.len(), most_pages) {
         return None;
     }
     let (all_bodies, _, calls) = functions(m, begin.table, globals.len(), most_pages, true, offers)?;

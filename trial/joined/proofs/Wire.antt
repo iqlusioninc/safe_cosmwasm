@@ -1,0 +1,138 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the program's system calls to the bytes on the socket.
+
+use X86.Base.Bits
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.joined.crate.proofs.Bytes use Pre, saids, tolds
+from Rattle.joined.specs.Together use bytes_heard
+from Rattle.wasmc.specs.Conversation use Only_said, Receiving, Sending, Speaks_line, Spoken, Unfinished, numbers
+from Rattle.wasmc.specs.Messages use Line, Log
+from Rattle.wasmc.specs.Process use HOST, Trace, bytes_written, output
+from WasmThread.Instructions use IsReceived, IsSent, receiving, writing
+from X86.Base.Bits use Byte
+from X86.Init use Bool, List, [], eqBits, false, true, if◌then◌else◌, ◌==◌, ◌&&◌, !◌, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86User.Linux.Interface use SyscallReply, interface
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event, U64
+from native.List use length, lengths, take
+from std.List use append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+numbers_app : (a b : List Byte) → numbers (a ++ b) ≡ numbers a ++ numbers b
+numbers_app [] b = refl
+numbers_app (x ∷ a) b = ap (λ l. Bits.toNat x ∷ l) (numbers_app a b)
+
+flat_app : (f : Event interface → List Byte) (a b : Trace) → List.flatMap f (a ++ b) ≡ List.flatMap f a ++ List.flatMap f b
+flat_app f [] b = refl
+flat_app f (x ∷ a) b = ap (λ l. f x ++ l) (flat_app f a b) ∙ sym (append_assoc (f x) (List.flatMap f a) (List.flatMap f b))
+
+-- The bytes that went to the host, and those that came from it
+abbrev pub went : Trace → List ℕ
+went trace = numbers (output HOST trace)
+
+abbrev pub came : Trace → List ℕ
+came trace = numbers (List.flatMap bytes_heard trace)
+
+pub went_app : (a b : Trace) → went (a ++ b) ≡ went a ++ went b
+unfolding output
+went_app a b = ap numbers (flat_app (bytes_written HOST) a b) ∙ numbers_app (output HOST a) (output HOST b)
+
+pub came_app : (a b : Trace) → came (a ++ b) ≡ came a ++ came b
+came_app a b = ap numbers (flat_app bytes_heard a b) ∙ numbers_app (List.flatMap bytes_heard a) (List.flatMap bytes_heard b)
+
+pick : Bool → List Byte → List Byte
+pick b text = if b then text else []
+
+no_error : (r : U64) (n : ℕ) → Bits.toNat r ≡ n → n < 4294967296 → isErrno r ≡ false
+unfolding isErrno
+no_error r n is small = grind_qf only (is, small)
+
+take_all : (l : List Byte) → List.take (length l) l ≡ l
+take_all [] = refl
+take_all (x ∷ l) = ap (λ l. x ∷ l) (take_all l)
+
+pre_take : (n : ℕ) (l : List Byte) → Pre (numbers (List.take n l)) (numbers l)
+pre_take zero l = (numbers l, refl)
+pre_take (suc n) [] = ([], refl)
+pre_take (suc n) (x ∷ l) = let (rest, is) = pre_take n l in (rest, ap (λ l. Bits.toNat x ∷ l) is)
+
+-- One `write` of the program
+sent_is : (text : List Byte) (count : U64) (reply : SyscallReply)
+    → output HOST [ Event.request 0 (writing HOST text count), Event.reply 0 (writing HOST text count) reply ]
+      ≡ (if ! isErrno reply.result then List.take (Bits.toNat reply.result) text else [])
+unfolding output bytes_written X86.Std.BitVec.toNat isErrno X86.Std.BitVec.ofNat
+sent_is text count reply = append-nil _
+
+sent_none : (text : List Byte) (count : U64) (reply : SyscallReply)
+    → List.flatMap bytes_heard [ Event.request 0 (writing HOST text count), Event.reply 0 (writing HOST text count) reply ] ≡ []
+unfolding bytes_heard
+sent_none text count reply = refl
+
+-- One `recvfrom`
+got_is : (size : ℕ) (count : U64) (reply : SyscallReply)
+    → List.flatMap bytes_heard [ Event.request 0 (receiving HOST size count), Event.reply 0 (receiving HOST size count) reply ]
+      ≡ (if ! isErrno reply.result then List.take (Bits.toNat reply.result) (List.flatten reply.outputs) else [])
+unfolding bytes_heard X86.Std.BitVec.toNat isErrno X86.Std.BitVec.ofNat
+got_is size count reply = append-nil _
+
+got_none : (size : ℕ) (count : U64) (reply : SyscallReply)
+    → output HOST [ Event.request 0 (receiving HOST size count), Event.reply 0 (receiving HOST size count) reply ] ≡ []
+unfolding output bytes_written
+got_none size count reply = refl
+
+line_went : (line : Line) (trace : Trace) → Speaks_line line trace → (went trace ≡ saids [ line ]) × (came trace ≡ tolds [ line ])
+line_went (Line.Said bytes) trace (text, reply, (count, _, _, is), all_, short, bytes_is) =
+    let fine : isErrno reply.result ≡ false = no_error reply.result (length text) all_ short in
+    (ap went is ∙ ap numbers (sent_is text count reply ∙ ap (λ b. if ! b then List.take (Bits.toNat reply.result) text else []) fine ∙ ap (λ n. List.take n text) all_ ∙ take_all text)
+      ∙ sym bytes_is ∙ sym (append-nil bytes),
+     ap came is ∙ ap numbers (sent_none text count reply))
+line_went (Line.Told bytes) trace (text, reply, (count, _, received, is), all_, short, bytes_is) =
+    let fine : isErrno reply.result ≡ false = no_error reply.result (length text) all_ short in
+    (ap went is ∙ ap numbers (got_none (length text) count reply),
+     ap came is ∙ ap numbers (got_is (length text) count reply ∙ ap (λ b. if ! b then List.take (Bits.toNat reply.result) (List.flatten reply.outputs) else []) fine
+        ∙ ap (λ o. List.take (Bits.toNat reply.result) (List.flatten o)) received.has_bytes ∙ ap (λ l. List.take (Bits.toNat reply.result) l) (append-nil text) ∙ ap (λ n. List.take n text) all_ ∙ take_all text)
+      ∙ sym bytes_is ∙ sym (append-nil bytes))
+
+saids_one : (line : Line) (rest : Log) → saids [ line ] ++ saids rest ≡ saids (line ∷ rest)
+saids_one (Line.Said bytes) rest = ap (λ l. l ++ saids rest) (append-nil bytes)
+saids_one (Line.Told bytes) rest = refl
+
+tolds_one : (line : Line) (rest : Log) → tolds [ line ] ++ tolds rest ≡ tolds (line ∷ rest)
+tolds_one (Line.Said bytes) rest = refl
+tolds_one (Line.Told bytes) rest = ap (λ l. l ++ tolds rest) (append-nil bytes)
+
+nothing : (went [] ≡ []) × (came [] ≡ [])
+unfolding output
+nothing = (refl, refl)
+
+-- What was said went, and what was told came.
+pub spoken_went : (log : Log) (trace : Trace) → Spoken log trace → (went trace ≡ saids log) × (came trace ≡ tolds log)
+spoken_went [] trace is = (ap went is ∙ nothing.0, ap came is ∙ nothing.1)
+spoken_went (line ∷ rest) trace (first, more, is, speaks, spoken) =
+    let (one, two) = line_went line first speaks in
+    let (went_rest, came_rest) = spoken_went rest more spoken in
+    (ap went is ∙ went_app first more ∙ ap (λ l. l ++ went more) one ∙ ap (λ l. saids [ line ] ++ l) went_rest ∙ saids_one line rest,
+     ap came is ∙ came_app first more ∙ ap (λ l. l ++ came more) two ∙ ap (λ l. tolds [ line ] ++ l) came_rest ∙ tolds_one line rest)
+
+pub only_said : (log : Log) → Only_said log → tolds log ≡ []
+only_said [] is = refl
+only_said (Line.Said bytes ∷ rest) is = only_said rest is
+only_said (Line.Told bytes ∷ rest) is = absurd is
+
+-- What went of the rest is how the rest begins.
+pub unfinished_went : (unsent : Log) (trace : Trace) → Unfinished unsent trace → Pre (went trace) (saids unsent)
+unfinished_went unsent trace (inl is) = (saids unsent, ap (λ l. l ++ saids unsent) (ap went is ∙ nothing.0))
+unfinished_went unsent trace (inr (inl (text, reply, rest, (count, _, _, is), unsent_is))) =
+    subst (λ l. Pre l (saids unsent)) (sym (ap went is ∙ ap numbers (sent_is text count reply)))
+      (subst (λ u. Pre (numbers (if ! isErrno reply.result then List.take (Bits.toNat reply.result) text else [])) (saids u)) (sym unsent_is) (cut (isErrno reply.result)))
+  where
+    cut : (b : Bool) → Pre (numbers (if ! b then List.take (Bits.toNat reply.result) text else [])) (numbers text ++ saids rest)
+    cut true = (numbers text ++ saids rest, refl)
+    cut false = let (more, so) = pre_take (Bits.toNat reply.result) text in
+        (more ++ saids rest, sym (append_assoc _ more (saids rest)) ∙ ap (λ l. l ++ saids rest) so)
+unfinished_went unsent trace (inr (inr (size, text, reply, (count, _, _, is)))) =
+    (saids unsent, ap (λ l. l ++ saids unsent) (ap went is ∙ ap numbers (got_none size count reply)))

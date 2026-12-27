@@ -134,22 +134,29 @@ gone all go (suc left) words room w gas log = refl
 mod _ (base : Shape) (gives : Bool) (log : Log) (Goal : Log → Out → Type 0) where
   -- After something is said, the rest is for what comes then.
   after_saying : (C : Talk → Result) (it : Says) → Answers base gives (λ t. C (says it t)) log Goal → Answers base gives C (log ++ [ Message.Said (said it) ]) Goal
-  after_saying C it answers_ = (λ used fin log' o comes is. answers_.0 used fin log' o comes is, λ used log' more breaks. answers_.1 used log' more breaks)
+  after_saying C it answers_ = (λ used fin log' o comes is. answers_.0 used fin log' o comes is, λ used log' more only_ breaks. answers_.1 used log' more only_ breaks)
 
   after_hearing : (n : ℕ) (then : List ℕ → Talk → Result) (text : List ℕ) → length text ≡ n → Answers base gives (λ t. hears n t then) log Goal
       → Answers base gives (then text) (log ++ [ Message.Told text ]) Goal
   after_hearing n then text long answers_ =
       let whole : eqb (length text) n ≡ true = grind_qf only long in
       (λ used fin log' o comes is. answers_.0 (text ∷ used) fin log' o (λ rest. rw whole (comes rest)) is,
-       λ used log' more breaks. answers_.1 (text ∷ used) log' more (rw whole breaks))
+       λ used log' more only_ breaks. answers_.1 (text ∷ used) log' more only_ (rw whole breaks))
 
   -- The host may be gone before the program could say this, or before it says something.
   not_said : (all : Parts) (go : Func → ℕ → At → Talk → Result) (left words room : ℕ) (w : World) (gas : ℕ) (it : Says)
       → Answers base gives (λ t. serves all go left words room w gas (says it t)) log Goal → Goal log Out.Broken
-  not_said all go left words room w gas it answers_ = answers_.1 [] log [ Message.Said (said it) ] (gone all go left words room w gas _)
+  not_said all go left words room w gas it answers_ = answers_.1 [] log [ Message.Said (said it) ] tt (gone all go left words room w gas _)
+
+  -- It may also be gone after the program began to say it.
+  cut_short : (all : Parts) (go : Func → ℕ → At → Talk → Result) (left words room : ℕ) (w : World) (gas : ℕ) (it : Says)
+      → Answers base gives (λ t. serves all go left words room w gas (says it t)) log Goal → Goal (log ++ [ Message.Said (said it) ]) Out.Broken
+  cut_short all go left words room w gas it answers_ =
+      answers_.1 [] (log ++ [ Message.Said (said it) ]) [] tt
+        (gone all go left words room w gas _ ∙ ap (λ l. some (Finish.Broken, record { coming = []; log = l })) (sym (append-nil _)))
 
   not_heard : (n : ℕ) (then : List ℕ → Talk → Result) → Answers base gives (λ t. hears n t then) log Goal → Goal log Out.Broken
-  not_heard n then answers_ = answers_.1 [] log [] (ap (λ l. some (Finish.Broken, record { coming = []; log = l })) (sym (append-nil log)))
+  not_heard n then answers_ = answers_.1 [] log [] tt (ap (λ l. some (Finish.Broken, record { coming = []; log = l })) (sym (append-nil log)))
 
 -- ---- Slots that the lines set
 
@@ -340,6 +347,7 @@ mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known 
             let on : Answers base h.gives (λ t. Rest left w gas (says (Says.Sends (slice w.memory p m)) t)) log Goal =
               same_run base h.gives (Turn left w gas text) log Goal answers_ (λ t. Rest left w gas (says (Says.Sends (slice w.memory p m)) t)) λ t. rw (kind, is, some_) refl in
             (not_said base h.gives log Goal all (run all n) left h.words room w gas (Says.Sends (slice w.memory p m)) on,
+             rw bytes (cut_short base h.gives log Goal all (run all n) left h.words room w gas (Says.Sends (slice w.memory p m)) on),
              rw bytes (again 13 (line 13 _ refl) w (hushed e) _ Goal (hush left w e held) (after_saying base h.gives log Goal (Rest left w gas) (Says.Sends (slice w.memory p m)) on)))
 
     -- 2
@@ -525,6 +533,7 @@ mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known 
                                     step (2 + F) (3 + F) 30 (Step.Say 10) _ g' log' Goal omega (line 30 _ refl)
                                       (rw ((over_words out_ R g').0, (over_words out_ R g').1, (over_words out_ R g').2, (over_words out_ R g').3, (over_words out_ R g').4)
                                         (not_said base h.gives log' Goal all (run all n) left h.words room w' g' (Says.Returns R g') says',
+                                         cut_short base h.gives log' Goal all (run all n) left h.words room w' g' (Says.Returns R g') says',
                                     step (1 + F) (2 + F) 31 (Step.Goto NEXT Carry.Nothing) (Over out_ R g') g' _ Goal omega (line 31 _ refl)
                                       (more bodies 1 F b room _ _ Goal (loops w' g' (Over out_ R g') _ Goal (omega (low, poorer, rich)) held'
                                         (after_saying base h.gives log' Goal (Rest left w' g') (Says.Returns R g') says'))))))))))))
@@ -601,6 +610,7 @@ mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known 
         (rw ((asking_words inner h.id gas₀).0, (asking_words inner h.id gas₀).1, (asking_words inner h.id gas₀).2, (asking_words inner h.id gas₀).3,
              (asking_words inner h.id gas₀).4, arg 0 omega, arg 1 omega, arg 2 omega, arg 3 omega)
           (not_said base h.gives log Goal all (run all n) MOST h.words room w gas₀ (asked h s gas₀) answers_,
+           cut_short base h.gives log Goal all (run all n) MOST h.words room w gas₀ (asked h s gas₀) answers_,
       step (3 + F) (4 + F) 6 (Step.Plain (Op.Const 16 MOST)) (Asking inner h.id gas₀) gas₀ _ Goal omega (line 6 _ refl)
         (more bodies 3 F b room _ _ Goal (loops MOST omega w gas₀ _ _ Goal omega
           (counting _ MOST, shows_as base base w inner _ refl refl (far_kept _ 16 _ omega ∙ far_asking inner h.id gas₀) shows)

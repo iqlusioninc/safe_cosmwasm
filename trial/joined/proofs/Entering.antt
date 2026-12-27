@@ -1,0 +1,261 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The contract's arguments, its entry point and its reply, over the socket.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.host.specs.Calls use Host
+use Rattle.host.specs.Messages as HostSays
+use Rattle.host.specs.Talk as HostTalk
+from Rattle.host.specs.Talk use Ends, Enters, Fits, Halts, Resumes, filling
+from Rattle.host.types use talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step, talk-Task as Task, talk-Waiting as Waiting
+from Rattle.joined.crate.proofs.Bytes use saids
+from Rattle.joined.crate.proofs.Flows use All_on
+from Rattle.joined.crate.proofs.Hosted use Back, Called, Lost, Ready, Sim_runs, Stopped, filled, lets, none_known, quit, stops_as
+from Rattle.joined.crate.proofs.Meet use Fin, No_reply, Sync, is_over
+from Rattle.joined.crate.proofs.Steps use Quit, Serving, halts, like_self, quits, silent, tasked
+from Rattle.joined.specs.Contract use Outcomes, Result, Results, Stops, address, and_then, asks_for, ended, enters, fails, replies
+use Rattle.joined.specs.Contract as Rules
+from Rattle.joined.specs.Together use Fits_in
+from Rattle.wasm.specs.Gas use region_price
+from Rattle.wasm.specs.Region use Bytes, Fills, Holds, Valid, offset, word_bytes
+from Rattle.wasmc.specs.Messages use Tells, told
+from Rattle.wasmc.specs.Module use Finish, Parts, Runs, Talk, serves
+from Rattle.wasmc.specs.World use World, with_memory
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, eqb, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use drop, get_or, length, lengths
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+drop_here : (l : List Bytes) (k : ℕ) (a : Bytes) (m : List Bytes) → a ∷ m ≡ drop k l → (k < length l) × (get_or l k [] ≡ a) × (m ≡ drop (suc k) l)
+drop_here [] zero a m is = absurd (grind_qf (is))
+drop_here (x ∷ l) zero a m is = (omega, cc, cc)
+drop_here [] (suc k) a m is = absurd (grind_qf (is))
+drop_here (x ∷ l) (suc k) a m is = let (inside, here, more) = drop_here l k a m is in (omega (inside), here, more)
+
+none_left : (l : List Bytes) (k : ℕ) → [] ≡ drop k l → length l ≤ k
+none_left l k is = omega (ap length is, lengths)
+
+mod _ (all : Parts) (go : Runs) (on : All_on go) (rule : Rules.Runs) (last : Session) (S : List ℕ) (sim : Sim_runs last S go rule)
+      (e : Finish) (t' : Talk) (fin : Fin S e t') (frame room : ℕ) where
+
+  abbrev Serve : (left : ℕ) (w : World) (gas : ℕ) → Talk → Type 0
+  Serve left w gas t = serves all go left frame room w gas t ≡ Some (e, t')
+
+  -- What the whole run comes to, if O has what the rules allow
+  abbrev pub Final : Results → Type 0
+  Final O = Lost last e
+      ⊎ ((Stops e × No_reply last × (h : Host) × (h.store ≡ last.host.store) × O (Result.Fails e) h)
+        ⊎ ((reply : Bytes) × (last.now ≡ Now.Over (End.Reply reply)) × O (Result.Replies reply last.gas) last.host))
+
+  final_map : (O P : Results) → ((c : Result) (h : Host) → O c h → P c h) → Final O → Final P
+  final_map O P to (inl lost) = inl lost
+  final_map O P to (inr (inl (stops, silence, h, store, out))) = inr (inl (stops, silence, h, store, to _ h out))
+  final_map O P to (inr (inr (reply, now, out))) = inr (inr (reply, now, to _ _ out))
+
+  -- The host ended it.
+  pub over : (s : Session) (O : Results) → ((c : Result) (h : Host) → fails (ended s.host) c h → O c h) → Quit all go on last S e t' fin frame room s → Final O
+  over s O to ends = elim (quit all go on rule last S sim e t' fin frame room s (ended s.host) (λ e h it. it) ends) [
+      | inl lost ↦ inl lost
+      | inr (stops, silence, h, store, out) ↦ inr (inl (stops, silence, h, store, to _ h (e, refl, out))) ]
+
+  abbrev Calling : (s : Session) (for : Waiting) → Outcomes → Type 0
+  Calling s for P = Called all go on rule last S sim e t' fin frame room s [] for P
+
+  abbrev Comes_back : (s : Session) (for : Waiting) (r : ℕ) (w : World) (gas : ℕ) (h : Host) → Type 0
+  Comes_back s for r w gas h = Back all go on rule last S sim e t' fin frame room s [] for r w gas h
+
+  -- A function that the host called fails, or it goes on.
+  after_call : (s : Session) (for : Waiting) (P : Outcomes) (O : Results)
+      → ((c : Result) (h : Host) → (it : Finish) × Stops it × (c ≡ Result.Fails it) × P it h → O c h)
+      → ((r : ℕ) (w : World) (gas : ℕ) (h : Host) → P (Finish.Gives r w gas) h → Comes_back s for r w gas h → Final O) → Calling s for P → Final O
+  after_call s for P O failed next (inl lost) = inl lost
+  after_call s for P O failed next (inr (inl (stops, silence, h, store, out))) = inr (inl (stops, silence, h, store, failed _ h (e, stops, refl, out)))
+  after_call s for P O failed next (inr (inr (r, w, gas, h, out, back))) = next r w gas h out back
+
+  -- ---- The reply
+
+  replies_in : (r left : ℕ) (w : World) (gas : ℕ) (v : Talk) (s s₂ : Session) (step : Step) → Fits_in w → gas < 18446744073709551616 → s.gas ≡ gas → s.waiting ≡ []
+      → Resumes Waiting.Entry (address r) s s₂ step → Sync last S s₂ step.wants step.out v → Serve left w gas v → Final (replies all rule frame room (address r) w gas s.host)
+  replies_in r left w gas v s s₂ step fits small gas_is waits does sync is =
+      elim (tasked all go on last S e t' fin frame room left (Task.Reply (address r)) [] s s s₂ step w gas v (like_self s) (none_known all go on rule last S sim e t' fin frame room w.memory) does sync is) [
+        | inl ends ↦ over s O (λ c h it. inl it) ends
+        | inr (left₁, v₁, s₁, s₃, step₁, like, _, (t₂, reply, holds, price, host, waits₁, _, what), sync₁, is₁) ↦
+            let paid : t₂.gas + region_price (length reply) ≡ gas = price ∙ like.gas ∙ gas_is in
+            let to : (c : Result) (h : Host)
+                  → fails (ended s.host) c h ⊎ and_then (asks_for all rule 2 (address r) 0 0 frame room w t₂.gas s.host)
+                      (λ _ w gas h c h'. fails (ended h) c h' ⊎ ((c ≡ Result.Replies reply gas) × (h' ≡ h))) c h → O c h
+                = λ c h it. inr (reply, t₂.gas, holds, paid, it) in
+            elim what [
+              | inr ends ↦ over s₁ O (λ c h it. to c h (inl (subst (λ g. fails (ended g) c h) like.host it))) (halts all go on last S e t' fin frame room left₁ w gas v₁ s₁ s₃ step₁ ends sync₁ is₁)
+              | inl (runs, waits₂) ↦
+                  let P : Outcomes = asks_for all rule 2 (address r) 0 0 frame room w s₃.gas s₃.host in
+                  let as_ : (e : Finish) (h : Host) → P e h → asks_for all rule 2 (address r) 0 0 frame room w t₂.gas s.host e h
+                      = λ e h it. subst (λ g. asks_for all rule 2 (address r) 0 0 frame room w g s.host e h) runs.gas
+                          (subst (λ g. asks_for all rule 2 (address r) 0 0 frame room w s₃.gas g e h) (runs.host ∙ host ∙ like.host) it) in
+                  after_call s₃ (Waiting.Free reply) P O (λ c h it. to c h (inr (inl (it.0, it.1, it.2, as_ it.0 h it.3))))
+                    (λ r₂ w₂ gas₂ h₂ out back. freed reply r₂ w₂ gas₂ h₂ s₃ O (λ c h it. to c h (inr (inr (r₂, w₂, gas₂, h₂, as_ _ h₂ out, it)))) back)
+                    (lets all go on rule last S sim e t' fin frame room 2 (address r) 0 0 left₁ w gas v₁ s₃ [] (Waiting.Free reply) omega
+                      (record { now = runs.now; ordered = omega; small = omega (runs.gas, paid, small); fits = fits }) (omega (runs.gas, paid))
+                      (waits₂ ∙ ap (λ l. l ++ [ Waiting.Free reply ]) (waits₁ ∙ like.waiting ∙ waits))
+                      (subst (λ g. Sync last S s₃ 48 (told (Tells.Calls 2 (address r) 0 0 g) ++ []) v₁) (sym runs.gas)
+                        (subst (λ n. Sync last S s₃ n (told (Tells.Calls 2 (address r) 0 0 t₂.gas) ++ []) v₁) runs.wants (subst (λ o. Sync last S s₃ step₁.wants o v₁) runs.out sync₁))) is₁) ] ]
+    where
+      O : Results
+      O = replies all rule frame room (address r) w gas s.host
+      freed : (reply : Bytes) (r₂ : ℕ) (w₂ : World) (gas₂ : ℕ) (h₂ : Host) (s₃ : Session) (O : Results)
+          → ((c : Result) (h : Host) → fails (ended h₂) c h ⊎ ((c ≡ Result.Replies reply gas₂) × (h ≡ h₂)) → O c h)
+          → Comes_back s₃ (Waiting.Free reply) r₂ w₂ gas₂ h₂ → Final O
+      freed reply r₂ w₂ gas₂ h₂ s₃ O to (_, _, t₂, host, gas_is, _, _, _, s₄, step, left, v, sync, is, inl (now, _, wants, host₂, gas₂_is)) =
+          let same : last ≡ s₄ = is_over sync wants in
+          inr (inr (reply, ap (λ (s : Session). s.now) same ∙ now,
+            to _ _ (inr (ap (λ g. Result.Replies reply g) (ap (λ (s : Session). s.gas) same ∙ gas₂_is ∙ gas_is), ap (λ (s : Session). s.host) same ∙ host₂ ∙ host))))
+      freed reply r₂ w₂ gas₂ h₂ s₃ O to (_, _, t₂, host, gas_is, _, _, _, s₄, step, left, v, sync, is, inr ends) =
+          over t₂ O (λ c h it. to c h (inl (subst (λ g. fails (ended g) c h) host it))) (halts all go on last S e t' fin frame room left w₂ gas₂ v t₂ s₄ step ends sync is)
+
+  -- ---- The arguments
+
+  -- In state s₂ the host has called the function that is next after so many regions. n is what it waits for, and `pend` what the program gets first.
+  pub record Asked (s s₂ : Session) (n : ℕ) (pend : List ℕ) (which a b c : ℕ) (for : Waiting) : Type 0 where
+    pub now : s₂.now ≡ Now.Runs
+    pub waits_for : n ≡ 48
+    pub host : s₂.host ≡ s.host
+    pub gas : s₂.gas ≡ s.gas
+    pub waiting : s₂.waiting ≡ s.waiting ++ [ for ]
+    pub says : pend ≡ told (Tells.Calls which a b c s.gas) ++ []
+
+  abbrev pub In_next : (s s₂ : Session) (n : ℕ) (pend : List ℕ) (ptrs : List ℕ) → Type 0
+  In_next s s₂ n pend ptrs =
+      ((length ptrs < length s.args) × Asked s s₂ n pend 0 (length (get_or s.args (length ptrs) [])) 0 0 Waiting.Room)
+      ⊎ ((length s.args ≤ length ptrs) × Asked s s₂ n pend 1 (get_or ptrs 0 0) (get_or ptrs 1 0) (get_or ptrs 2 0) Waiting.Entry)
+
+  pub first_in : (s s₂ : Session) (step : Step) (ptrs : List ℕ) → Enters s s₂ step [] ptrs → In_next s s₂ step.wants step.out ptrs
+  first_in s s₂ step ptrs (inl (more, (runs, waits))) =
+      inl (more, record { now = runs.now; waits_for = runs.wants; host = runs.host; gas = runs.gas; waiting = waits; says = runs.out })
+  first_in s s₂ step ptrs (inr (none_, (runs, waits))) =
+      inr (none_, record { now = runs.now; waits_for = runs.wants; host = runs.host; gas = runs.gas; waiting = waits; says = runs.out })
+
+  pub enters_ended : (args : List Bytes) (ptrs : List ℕ) (w : World) (gas : ℕ) (h : Host) (c : Result) (h' : Host) → fails (ended h) c h' → enters all rule args ptrs frame room w gas h c h'
+  enters_ended [] ptrs w gas h c h' it = inl it
+  enters_ended (arg ∷ args) ptrs w gas h c h' it = inl it
+
+  -- The call itself
+  call_it : (s s₂ : Session) (n : ℕ) (pend : List ℕ) (which a b c : ℕ) (for : Waiting) (left : ℕ) (w : World) (gas : ℕ) (v : Talk) → which < 4294967296 → s.waiting ≡ []
+      → s.gas ≤ gas → s.gas < 18446744073709551616 → Fits_in w → Asked s s₂ n pend which a b c for → Sync last S s₂ n pend v → Serve left w gas v
+      → Calling s₂ for (asks_for all rule which a b c frame room w s₂.gas s₂.host)
+  call_it s s₂ n pend which a b c for left w gas v low waits less small fits asked sync is =
+      lets all go on rule last S sim e t' fin frame room which a b c left w gas v s₂ [] for low
+        (record { now = asked.now; ordered = omega; small = omega (asked.gas, small); fits = fits }) (omega (asked.gas, less)) (asked.waiting ∙ ap (λ l. l ++ [ for ]) waits)
+        (subst (λ g. Sync last S s₂ 48 (told (Tells.Calls which a b c g) ++ []) v) (sym asked.gas)
+          (subst (λ n. Sync last S s₂ n (told (Tells.Calls which a b c s.gas) ++ []) v) asked.waits_for (subst (λ o. Sync last S s₂ n o v) asked.says sync))) is
+
+  -- An argument is stored, and then `more` comes from the host.
+  stored : (p : ℕ) (value : Bytes) (more : List ℕ) (left : ℕ) (w : World) (gas : ℕ) (v : Talk) (h : Host) (s₂ : Session) (n : ℕ) (Next : World → Results) → Fits_in w
+      → Fits w.memory p value → Sync last S s₂ n (told (Tells.Put (offset w.memory p) value) ++ (told (Tells.Put (p + 8) (word_bytes (length value))) ++ more)) v
+      → Serve left w gas v
+      → ((it : Finish) → Stops it → e ≡ it → saids t'.log ≡ saids v.log → No_reply last × (last.host ≡ h))
+      → ((after : Bytes) → Fits_in (with_memory w after) → (left' : ℕ) (v' : Talk) → Sync last S s₂ n more v' → Serve left' (with_memory w after) gas v' → Final (Next (with_memory w after)))
+      → Final (λ c h'. ((after : Bytes) × Fills p value w.memory after × Next (with_memory w after) c h')
+          ⊎ (Valid w.memory p × (length w.memory < offset w.memory p + length value) × fails (Rules.just Finish.Trapped h) c h'))
+  stored p value more left w gas v h s₂ n Next fits fit sync is silence next =
+      elim (filled all go on rule last S sim e t' fin frame room p value more left w gas v fits fit sync is) [
+        | inl (gone, same) ↦ inl (gone, (silence Finish.Broken tt gone same).0)
+        | inr (inl (out, ends, same)) ↦
+            let (none_, still) = silence Finish.Trapped tt ends same in
+            inr (inl (stops_as Finish.Trapped ends tt, none_, h, ap (λ h. h.store) (sym still), inr (fit.0, out, (e, refl, (ends, refl)))))
+        | inr (inr (after, fills_, fits₂, left₂, v₂, sync₂, _, is₂)) ↦
+            final_map (Next (with_memory w after))
+              (λ c h'. ((after : Bytes) × Fills p value w.memory after × Next (with_memory w after) c h')
+                ⊎ (Valid w.memory p × (length w.memory < offset w.memory p + length value) × fails (Rules.just Finish.Trapped h) c h'))
+              (λ c h it. inl (after, fills_, it)) (next after fits₂ left₂ v₂ sync₂ is₂) ]
+
+  pub args_in : (args : List Bytes) (ptrs : List ℕ) (s s₂ : Session) (n : ℕ) (pend : List ℕ) (left : ℕ) (w : World) (gas : ℕ) (v : Talk) → args ≡ drop (length ptrs) s.args
+      → s.waiting ≡ [] → s₂.args ≡ s.args → s₂.ptrs ≡ ptrs → s.gas ≤ gas → s.gas < 18446744073709551616 → Fits_in w → In_next s s₂ n pend ptrs → Sync last S s₂ n pend v → Serve left w gas v
+      → Final (enters all rule args ptrs frame room w s.gas s.host)
+  args_in [] ptrs s s₂ n pend left w gas v rest waits same_args same_ptrs less small fits (inl (more, _)) sync is = absurd (omega (none_left s.args (length ptrs) rest, more))
+  args_in [] ptrs s s₂ n pend left w gas v rest waits same_args same_ptrs less small fits (inr (_, asked)) sync is =
+      let P : ℕ → Host → Outcomes = λ g h. asks_for all rule 1 (get_or ptrs 0 0) (get_or ptrs 1 0) (get_or ptrs 2 0) frame room w g h in
+      let as_ : (e : Finish) (h : Host) → P s₂.gas s₂.host e h → P s.gas s.host e h
+          = λ e h it. subst (λ g. P g s.host e h) asked.gas (subst (λ g. P s₂.gas g e h) asked.host it) in
+      let O : Results = enters all rule [] ptrs frame room w s.gas s.host in
+      after_call s₂ Waiting.Entry (P s₂.gas s₂.host) O (λ c h it. inr (inl (it.0, it.1, it.2, as_ it.0 h it.3)))
+        (λ r w₁ gas₁ h₁ out back.
+          let (fits₁, small₁, t₂, host, gas_is, _, _, waits₁, s₃, step, left₁, v₁, sync₁, is₁, what) = back in
+          let to : (c : Result) (h : Host) → replies all rule frame room (address r) w₁ gas₁ t₂.host c h → O c h
+              = λ c h it. inr (inr (r, w₁, gas₁, h₁, as_ _ h₁ out, subst (λ g. replies all rule frame room (address r) w₁ gas₁ g c h) host it)) in
+          elim what [
+            | inl resumes ↦ final_map _ O to (replies_in r left₁ w₁ gas₁ v₁ t₂ s₃ step fits₁ small₁ gas_is waits₁ resumes sync₁ is₁)
+            | inr ends ↦ over t₂ O (λ c h it. to c h (inl it)) (halts all go on last S e t' fin frame room left₁ w₁ gas₁ v₁ t₂ s₃ step ends sync₁ is₁) ])
+        (call_it s s₂ n pend 1 (get_or ptrs 0 0) (get_or ptrs 1 0) (get_or ptrs 2 0) Waiting.Entry left w gas v omega waits less small fits asked sync is)
+  args_in (arg ∷ args) ptrs s s₂ n pend left w gas v rest waits same_args same_ptrs less small fits (inr (all_there, _)) sync is =
+      absurd (omega ((drop_here s.args (length ptrs) arg args rest).0, all_there))
+  args_in (arg ∷ args) ptrs s s₂ n pend left w gas v rest waits same_args same_ptrs less small fits (inl (_, asked)) sync is =
+      let (_, arg_is, rest') = drop_here s.args (length ptrs) arg args rest in
+      let P : ℕ → Host → Outcomes = λ g h. asks_for all rule 0 (length arg) 0 0 frame room w g h in
+      let as_ : (e : Finish) (h : Host) → P s₂.gas s₂.host e h → P s.gas s.host e h
+          = λ e h it. subst (λ g. P g s.host e h) asked.gas (subst (λ g. P s₂.gas g e h) asked.host it) in
+      let O : Results = enters all rule (arg ∷ args) ptrs frame room w s.gas s.host in
+      after_call s₂ Waiting.Room (P s₂.gas s₂.host) O (λ c h it. inr (inl (it.0, it.1, it.2, as_ it.0 h it.3)))
+        (λ r w₁ gas₁ h₁ out back.
+          let (fits₁, small₁, t₂, host, gas_is, args₂, ptrs₂, waits₁, s₃, step, left₁, v₁, sync₁, is₁, what) = back in
+          let p = address r in
+          let Next : World → Results = λ w. enters all rule args (ptrs ++ [ p ]) frame room w gas₁ t₂.host in
+          let Store : Results = λ c h'. ((after : Bytes) × Fills p arg w₁.memory after × Next (with_memory w₁ after) c h')
+                ⊎ (Valid w₁.memory p × (length w₁.memory < offset w₁.memory p + length arg) × fails (Rules.just Finish.Trapped t₂.host) c h') in
+          let to : (c : Result) (h : Host) → fails (ended t₂.host) c h ⊎ ((p ≢ 0) × Store c h) → O c h
+              = λ c h it. inr (inr (r, w₁, gas₁, h₁, as_ _ h₁ out,
+                  subst (λ g. fails (ended g) c h ⊎ ((p ≢ 0) × (((after : Bytes) × Fills p arg w₁.memory after × enters all rule args (ptrs ++ [ p ]) frame room (with_memory w₁ after) gas₁ g c h)
+                      ⊎ (Valid w₁.memory p × (length w₁.memory < offset w₁.memory p + length arg) × fails (Rules.just Finish.Trapped g) c h)))) host it)) in
+          elim what [
+            | inr ends ↦ over t₂ O (λ c h it. to c h (inl it)) (halts all go on last S e t' fin frame room left₁ w₁ gas₁ v₁ t₂ s₃ step ends sync₁ is₁)
+            | inl (some_, does) ↦
+                elim (tasked all go on last S e t' fin frame room left₁ (Task.Argument p) [] t₂ t₂ s₃ step w₁ gas₁ v₁ (like_self t₂) (none_known all go on rule last S sim e t' fin frame room w₁.memory) does sync₁ is₁) [
+                  | inl ends ↦ over t₂ O (λ c h it. to c h (inl it)) ends
+                  | inr (left₂, v₂, s₄, s₅, step₂, like, args₄, (fit, ptrs₅, goes), sync₂, is₂) ↦
+                      let ptrs_is : s₄.ptrs ≡ ptrs = like.ptrs ∙ ptrs₂ ∙ same_ptrs in
+                      let args_is : s₄.args ≡ s.args = like.args ∙ args₂ ∙ same_args in
+                      let value_is : get_or s₄.args (length s₄.ptrs) [] ≡ arg = ap (λ l. get_or l (length s₄.ptrs) []) args_is ∙ ap (λ (l : List ℕ). get_or s.args (length l) []) ptrs_is ∙ arg_is in
+                      let fit' = subst (λ d. Fits w₁.memory p d) value_is fit in
+                      let after_store : Final Store → Final O = final_map Store O (λ c h it. to c h (inr (some_, it))) in
+                      let Pend : List ℕ → List ℕ = λ more. told (Tells.Put (offset w₁.memory p) arg) ++ (told (Tells.Put (p + 8) (word_bytes (length arg))) ++ more) in
+                      let gas₄ : s₄.gas ≡ gas₁ = like.gas ∙ gas_is in
+                      let onward : (more : List ℕ) → step₂.out ≡ told (Tells.Put (offset w₁.memory p) (get_or s₄.args (length s₄.ptrs) []))
+                                ++ (told (Tells.Put (p + 8) (word_bytes (length (get_or s₄.args (length s₄.ptrs) [])))) ++ more)
+                            → step₂.wants ≡ 48 → s₅.host ≡ s₄.host → In_next s₄ s₅ step₂.wants more (s₄.ptrs ++ [ p ]) → Final O
+                          = λ more out_is wants host₅ next.
+                            after_store (stored p arg more left₂ w₁ gas₁ v₂ t₂.host s₅ step₂.wants Next fits₁ fit'
+                              (subst (λ o. Sync last S s₅ step₂.wants o v₂) (out_is ∙ ap (λ d. told (Tells.Put (offset w₁.memory p) d) ++ (told (Tells.Put (p + 8) (word_bytes (length d))) ++ more)) value_is) sync₂) is₂
+                              (λ it stops ends same. let (none_, still) = silent all go on last S e t' fin frame room {t = v₂} it stops ends same sync₂ (λ zero_. absurd (omega (wants, zero_))) in
+                                (none_, still ∙ host₅ ∙ like.host))
+                              λ after fits₂ left₃ v₃ sync₃ is₃.
+                                subst (λ h. Final (enters all rule args (ptrs ++ [ p ]) frame room (with_memory w₁ after) gas₁ h)) like.host
+                                  (subst (λ g. Final (enters all rule args (ptrs ++ [ p ]) frame room (with_memory w₁ after) g s₄.host)) gas₄
+                                    (args_in args (ptrs ++ [ p ]) s₄ s₅ step₂.wants more left₃ (with_memory w₁ after) gas₁ v₃
+                                      (rest' ∙ ap (λ k. drop k s.args) (let one : suc (length ptrs) ≡ length (ptrs ++ [ p ]) = omega (lengths) in one) ∙ ap (λ l. drop (length (ptrs ++ [ p ])) l) (sym args_is))
+                                      (like.waiting ∙ waits₁) (args₄ ∙ sym like.args) (ptrs₅ ∙ ap (λ l. l ++ [ p ]) ptrs_is) (omega (gas₄)) (omega (gas₄, small₁)) fits₂
+                                      (subst (λ l. In_next s₄ s₅ step₂.wants more (l ++ [ p ])) ptrs_is next) sync₃ is₃))) in
+                      elim goes [
+                        | inl (inl (more, (runs, waits₅))) ↦ onward _ runs.out runs.wants runs.host
+                            (inl (more, record { now = runs.now; waits_for = runs.wants; host = runs.host; gas = runs.gas; waiting = waits₅; says = refl }))
+                        | inl (inr (none_, (runs, waits₅))) ↦ onward _ runs.out runs.wants runs.host
+                            (inr (none_, record { now = runs.now; waits_for = runs.wants; host = runs.host; gas = runs.gas; waiting = waits₅; says = refl }))
+                        | inr (code, now, out_is, wants, host₅) ↦
+                            let same_ : last ≡ s₅ = is_over sync₂ wants in
+                            let none_ : No_reply last = λ reply so. grind_qf only (same_, now, so) in
+                            let still : last.host ≡ t₂.host = ap (λ (s : Session). s.host) same_ ∙ host₅ ∙ like.host in
+                            let one = told (cond (eqb code 17) Tells.Spends Tells.Traps) in
+                            after_store (stored p arg one left₂ w₁ gas₁ v₂ t₂.host s₅ step₂.wants Next fits₁ fit'
+                              (subst (λ o. Sync last S s₅ step₂.wants o v₂) (halt_out (eqb code 17) w₁ p _ step₂.out out_is
+                                ∙ ap (λ d. told (Tells.Put (offset w₁.memory p) d) ++ (told (Tells.Put (p + 8) (word_bytes (length d))) ++ one)) value_is) sync₂) is₂
+                              (λ it stops ends same. (none_, still))
+                              λ after fits₂ left₃ v₃ sync₃ is₃.
+                                over t₂ (Next (with_memory w₁ after)) (λ c h it. enters_ended args (ptrs ++ [ p ]) (with_memory w₁ after) gas₁ t₂.host c h it)
+                                  (none_, ap (λ h. h.store) still, quits all go on last S e t' fin frame room code left₃ (with_memory w₁ after) gas₁ v₃ sync₃ is₃)) ] ] ])
+        (subst (λ d. Calling s₂ Waiting.Room (asks_for all rule 0 (length d) 0 0 frame room w s₂.gas s₂.host)) arg_is
+          (call_it s s₂ n pend 0 _ 0 0 Waiting.Room left w gas v omega waits less small fits asked sync is))
+    where
+      halt_out : (b : Bool) (w₁ : World) (p : ℕ) (d out : List ℕ)
+          → out ≡ HostTalk.all_told (filling w₁.memory p d ++ [ cond b HostSays.Tells.Spends HostSays.Tells.Traps ])
+          → out ≡ told (Tells.Put (offset w₁.memory p) d) ++ (told (Tells.Put (p + 8) (word_bytes (length d))) ++ told (cond b Tells.Spends Tells.Traps))
+      halt_out true w₁ p d out is = is
+      halt_out false w₁ p d out is = is

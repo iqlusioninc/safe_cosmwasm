@@ -1,0 +1,170 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a contract runs. A call of the host does what the interpreter's contracts say of that host function (`Does`), to the contract's own
+-- memory. There are no messages here, and no second process. All else is as in the compiler's rules: `Flow` has the instructions, and `runs` is
+-- its `run` with this host.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.host.specs.Calls use Does, Host
+from Rattle.host.types use calls-Given as Given
+from Rattle.wasm.specs.Access use with_mem
+from Rattle.wasm.specs.Gas use region_price
+from Rattle.wasm.specs.Region use Bytes, Fills, Holds, Valid, offset
+from Rattle.wasmc.specs.Flow use At, Next, acts
+from Rattle.wasmc.specs.Module use Finish, Func, Import, Part, Parts, below, entering, finish, params_of, returned, words_of
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World, with_memory
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use drop, get_elem?, get_or, length, take
+
+-- What may come of something: how it ends, and the host's state then.
+abbrev pub Outcomes : Type 1
+Outcomes = Finish → Host → Type 0
+
+abbrev pub just : Finish → Host → Outcomes
+just e h = λ e' h'. (e' ≡ e) × (h' ≡ h)
+
+-- It doesn't give a number, and so nothing comes after it.
+abbrev pub Stops : Finish → Type 0
+Stops (Finish.Gives _ _ _) = ⊥
+Stops _ = ⊤
+
+-- One thing and then the next, which gets what the first gave.
+abbrev pub then : Outcomes → (ℕ → World → ℕ → Host → Outcomes) → Outcomes
+then first next = λ e h'.
+    (Stops e × first e h') ⊎ ((r : ℕ) × (w : World) × (gas : ℕ) × (h : Host) × first (Finish.Gives r w gas) h × next r w gas h e h')
+
+-- What is at a place of a list, unless nothing is there
+abbrev pub picked : {A : Type 0} → Option (Option A) → (missing : Outcomes) → (A → Outcomes) → Outcomes
+picked it missing next = elim it [ | None ↦ missing | Some None ↦ missing | Some (Some a) ↦ next a ]
+
+-- The host ends the run: the call isn't allowed, or the gas isn't enough. No theorem says that the interpreter ends there too. The storage stays.
+abbrev pub ended : Host → Outcomes
+ended h = λ e h'. ((e ≡ Finish.Trapped) ⊎ (e ≡ Finish.Spent)) × (h'.store ≡ h.store)
+
+-- WebAssembly's numbers have 64 bits at most, and its addresses 32.
+abbrev pub word64 : ℕ → ℕ
+word64 x = x % 18446744073709551616
+
+abbrev pub address : ℕ → ℕ
+address x = x % 4294967296
+
+-- The host puts bytes at `at`, or it is a trap if they don't fit into the memory.
+abbrev pub puts : (at : ℕ) (bytes : Bytes) (w : World) (h : Host) → (World → Outcomes) → Outcomes
+puts at bytes w h next = cond (ltb (length w.memory) (at + length bytes)) (just Finish.Trapped h) (next (with_memory w (with_mem w.memory at bytes)))
+
+-- The host fills the region at p.
+abbrev pub fills : (p : ℕ) (value : Bytes) (w : World) (h : Host) → (World → Outcomes) → Outcomes
+fills p value w h next = λ e h'.
+    ((after : Bytes) × Fills p value w.memory after × next (with_memory w after) e h')
+    ⊎ (Valid w.memory p × (length w.memory < offset w.memory p + length value) × just Finish.Trapped h e h')
+
+-- How a function of the contract runs in so much of the stack
+abbrev pub Runs : Type 1
+Runs = Func → (room : ℕ) → At → Host → Outcomes
+
+-- The host has the contract run a function: 0 is `allocate`, 1 the entry point and 2 `deallocate`. It gets as many of the three
+-- numbers as it takes. The compiled function that lets it run has `words` words of the stack.
+abbrev pub asks_for : Parts → Runs → (which a b c : ℕ) (words room : ℕ) (w : World) (gas : ℕ) → Host → Outcomes
+asks_for all go which a b c words room w gas h = elim (get_elem? all.offers which) [
+  | None ↦ λ e h'. ⊥
+  | Some k ↦ picked (get_elem? all.funcs k) (just Finish.Outside h) λ it. elim it [
+      | Part.Host _ ↦ just Finish.Outside h
+      | Part.Code g ↦ cond (ltb room (words + 1 + g.words)) (just Finish.Deep h)
+          (then (go g (room - (words + 1)) (entering g (take g.params [ word64 a, word64 b, word64 c ]) w gas) h) λ r w gas h. just (Finish.Gives (cond g.gives r 0) w gas) h)
+    ]
+]
+
+-- The host gives the contract what a host function came to. Bytes go into a region that the contract makes for them.
+abbrev pub hands : Parts → Runs → Given → (words room : ℕ) (w : World) (gas : ℕ) → Host → Outcomes
+hands all go (Given.Number r) words room w gas h = just (Finish.Gives (word64 r) w gas) h
+hands all go (Given.Put at bytes r) words room w gas h = puts at bytes w h λ w. just (Finish.Gives (word64 r) w gas) h
+hands all go (Given.Fill ptr at bytes size) words room w gas h = fills ptr bytes w h λ w. just (Finish.Gives 0 w gas) h
+hands all go (Given.Bytes value) words room w gas h =
+    then (asks_for all go 0 (length value) 0 0 words room w gas h) λ r w gas h e h'.
+      ended h e h' ⊎ ((address r ≢ 0) × fills (address r) value w h (λ w. just (Finish.Gives (address r) w gas) h) e h')
+
+-- A call of a host function, with its arguments on top of s.
+abbrev pub host_call : Parts → Runs → Import → (room : ℕ) (s : List ℕ) (w : World) (gas : ℕ) → Host → Outcomes
+host_call all go it room s w gas h e h' =
+    let args = drop (length s - it.params) s in
+    ended h e h'
+    ⊎ ((h₁ : Host) × (gas₁ : ℕ) × (given : Given)
+        × Does it.id (word64 (get_or args 0 0)) (word64 (get_or args 1 0)) (word64 (get_or args 2 0)) w.memory h h₁ gas gas₁ given
+        × (ended h₁ e h' ⊎ hands all go given it.words room w gas₁ h₁ e h'))
+
+abbrev pub calls : Parts → Runs → Part → (room : ℕ) (s : List ℕ) (w : World) (gas : ℕ) → Host → Outcomes
+calls all go (Part.Code g) room s w gas h = go g room (entering g s w gas) h
+calls all go (Part.Host it) room s w gas h = host_call all go it room s w gas h
+
+-- What may come of n steps of f, and of all that it calls. Nothing comes of too few steps.
+abbrev pub runs : (all : Parts) (n : ℕ) → Runs
+runs all zero f room m h = λ e h'. ⊥
+runs all (suc n) f room m h = elim (get_elem? f.code m.pc) [
+  | None ↦ just Finish.Trapped h
+  | Some i ↦
+      let gas = m.gas - i.cost in
+      cond (ltb m.gas i.cost) (just Finish.Spent h) (
+      cond (eqb i.op 16)
+        (picked (get_elem? all.funcs i.a) (just Finish.Outside h) λ g.
+          cond (ltb room (f.words + 1 + words_of g)) (just Finish.Deep h)
+            (then (calls all (runs all n) g (room - (f.words + 1)) m.s m.w gas h) (λ r w gas h. runs all n f room (returned g r w gas m) h))) (
+      cond (eqb i.op 17)
+        (picked (get_elem? all.hands i.a) (just Finish.Outside h) λ t.
+          cond (ltb room (f.words + 1 + t.words)) (just Finish.Deep h)
+            (picked (get_elem? t.aims (top 0 m.s % 4294967296)) (just Finish.Trapped h) λ k.
+              picked (get_elem? all.funcs k) (just Finish.Outside h) λ g.
+                cond (ltb (room - (f.words + 1)) (t.words + 1 + words_of g)) (just Finish.Deep h)
+                  (then (calls all (runs all n) g (room - (f.words + 1) - (t.words + 1)) (under 1 m.s) m.w gas h)
+                    (λ r w gas h. runs all n f room (returned g r w gas (below m)) h))))
+        (elim (acts f.targets i m.pc m.s m.w m.labels gas) [
+          | Next.Goes after ↦ runs all n f room after h
+          | Next.Ends e ↦ just (finish m.w e) h
+        ])))
+]
+
+-- ---- A contract's entry point
+
+pub data Result : Type 0 where
+  -- It gives this reply, and so much gas is left.
+  Replies : (reply : Bytes) (gas : ℕ) → Result
+  Fails : Finish → Result
+
+abbrev pub Results : Type 1
+Results = Result → Host → Type 0
+
+-- What fails there fails the run.
+abbrev pub and_then : Outcomes → (ℕ → World → ℕ → Host → Results) → Results
+and_then first next = λ c h'.
+    ((e : Finish) × Stops e × (c ≡ Result.Fails e) × first e h')
+    ⊎ ((r : ℕ) × (w : World) × (gas : ℕ) × (h : Host) × first (Finish.Gives r w gas) h × next r w gas h c h')
+
+abbrev pub fails : Outcomes → Results
+fails it = λ c h'. (e : Finish) × (c ≡ Result.Fails e) × it e h'
+
+-- The entry point gave the region of its reply. The host reads that, which costs gas, and has the contract free it.
+abbrev pub replies : Parts → Runs → (words room p : ℕ) (w : World) (gas : ℕ) → Host → Results
+replies all go words room p w gas h = λ c h'.
+    fails (ended h) c h'
+    ⊎ ((reply : Bytes) × (left : ℕ) × Holds w.memory p reply × (left + region_price (length reply) ≡ gas)
+        × (fails (ended h) c h' ⊎ and_then (asks_for all go 2 p 0 0 words room w left h) (λ _ w gas h c h'. fails (ended h) c h' ⊎ ((c ≡ Result.Replies reply gas) × (h' ≡ h))) c h'))
+
+-- Each argument goes into a region that the contract makes for it, and `ptrs` are those so far. Then the entry point runs, with up to three of them.
+abbrev pub enters : Parts → Runs → (args : List Bytes) (ptrs : List ℕ) (words room : ℕ) (w : World) (gas : ℕ) → Host → Results
+enters all go [] ptrs words room w gas h = λ c h'.
+    fails (ended h) c h'
+    ⊎ and_then (asks_for all go 1 (get_or ptrs 0 0) (get_or ptrs 1 0) (get_or ptrs 2 0) words room w gas h)
+        (λ r w gas h. replies all go words room (address r) w gas h) c h'
+enters all go (arg ∷ args) ptrs words room w gas h = λ c h'.
+    fails (ended h) c h'
+    ⊎ and_then (asks_for all go 0 (length arg) 0 0 words room w gas h) (λ r w gas h c h'.
+        fails (ended h) c h'
+        ⊎ ((address r ≢ 0)
+          × (((after : Bytes) × Fills (address r) arg w.memory after
+                × enters all go args (ptrs ++ [ address r ]) words room (with_memory w after) gas h c h')
+            ⊎ (Valid w.memory (address r) × (length w.memory < offset w.memory (address r) + length arg) × fails (just Finish.Trapped h) c h')))) c h'
+
+-- The contract gets these arguments, with so much gas and the host in state h. It may come to this result, and the host to h'.
+abbrev pub Contract_run : Parts → (words room : ℕ) (args : List Bytes) (w : World) (gas : ℕ) → (h : Host) (c : Result) (h' : Host) → Type 0
+Contract_run all words room args w gas h c h' = (n : ℕ) × enters all (runs all n) args [] words room w gas h c h'

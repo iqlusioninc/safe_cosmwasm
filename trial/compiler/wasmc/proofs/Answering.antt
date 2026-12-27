@@ -13,6 +13,7 @@ from Rattle.wasmc.crate.proofs.Frames use dropped, pushed, shorter, topmost
 from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
 from Rattle.wasmc.specs.Lines use Deep, Lined, Live, Now, Then, chosen, follow, free, leaving, steps
 from Rattle.wasmc.specs.Module use Finish, Func, Hand, Part, Parts, Result, Talk, below, calls, entering, finish, found, passed, returned, run, words_of
+from Rattle.wasmc.specs.Conversation use Only_said
 from Rattle.wasmc.specs.Messages use Line as Message, Log, MOST
 from Rattle.wasmc.specs.Ran use Bytes, Enters, Out, Ran, Returns, out
 from Rattle.wasmc.specs.Slots use Follows, Slots, far
@@ -104,7 +105,7 @@ Comes R used log fin log' = (rest : List (List ℕ)) → R (record { coming = us
 abbrev pub Answers : (base : Shape) (gives : Bool) → (Talk → Result) → Log → (Log → Out → Type 0) → Type 0
 Answers base gives R log Goal =
     ((used : List (List ℕ)) (fin : Finish) (log' : Log) (o : Out) → Comes R used log fin log' → Matches base gives fin o → Goal log' o)
-    × ((used : List (List ℕ)) (log' more : Log)
+    × ((used : List (List ℕ)) (log' more : Log) → Only_said more
         → R (record { coming = used; log = log }) ≡ some (Finish.Broken, record { coming = []; log = log' ++ more }) → Goal log' Out.Broken)
 
 abbrev pub Stops : Out → Type 0
@@ -117,7 +118,7 @@ mod _ (base : Shape) (gives : Bool) (R : Talk → Result) (log : Log) (Goal : Lo
   pub same_run : (R' : Talk → Result) → ((t : Talk) → R t ≡ R' t) → Answers base gives R' log Goal
   same_run R' alike =
       (λ used fin log' o comes is. says.0 used fin log' o (λ rest. alike _ ∙ comes rest) is,
-       λ used log' more breaks. says.1 used log' more (alike _ ∙ breaks))
+       λ used log' more only_ breaks. says.1 used log' more only_ (alike _ ∙ breaks))
 
   pub stops : (fin : Finish) (o : Out) → ((t : Talk) → R t ≡ some (fin, t)) → Matches base gives fin o → Goal log o
   stops fin o ends is = says.0 [] fin log o (λ rest. ends _) is
@@ -129,7 +130,7 @@ mod _ (base : Shape) (gives : Bool) (R : Talk → Result) (log : Log) (Goal : Lo
       → ((r : ℕ) (w : World) (g : ℕ) (used : List (List ℕ)) (log' : Log) (o : Out) → Comes C used log (Finish.Gives r w g) log'
           → Matches base its (Finish.Gives r w g) o → Answers base gives (back r w g) log' Goal → Goal' log' o)
       → Answers base its C log Goal'
-  through its C back Goal' is over then = (ends, λ used log' more breaks. over log' Out.Broken tt (says.1 used log' more (is _ ∙ rw breaks refl)))
+  through its C back Goal' is over then = (ends, λ used log' more only_ breaks. over log' Out.Broken tt (says.1 used log' more only_ (is _ ∙ rw breaks refl)))
     where
       ends : (used : List (List ℕ)) (fin : Finish) (log' : Log) (o : Out) → Comes C used log fin log' → Matches base its fin o → Goal' log' o
       ends used Finish.Trapped log' o comes it =
@@ -145,7 +146,7 @@ mod _ (base : Shape) (gives : Bool) (R : Talk → Result) (log : Log) (Goal : Lo
       ends used (Finish.Gives r w g) log' o comes it = then r w g used log' o comes it
           (λ used' fin log'' o comes' it. says.0 (used ++ used') fin log'' o
               (λ rest. ap (λ l. R (record { coming = l; log = log })) (append_assoc used used' rest) ∙ is _ ∙ rw (comes (used' ++ rest)) (comes' rest)) it,
-           λ used' log'' more breaks. says.1 (used ++ used') log'' more (is _ ∙ rw (comes used') breaks))
+           λ used' log'' more only_ breaks. says.1 (used ++ used') log'' more only_ (is _ ∙ rw (comes used') breaks))
 
 -- The lines of an import take up to 20 for each message.
 unfoldable pub fuel : (inner left : ℕ) → ℕ
@@ -187,7 +188,7 @@ mod _ (bodies : List (Option Body)) where
     | Then.Goes after ↦ Ran bodies n b room after log Goal
     | Then.Ends end ↦ Goal log (out e end)
     | Then.Leaves ↦ Goal log Out.Outside
-    | Then.Says bytes after ↦ Goal log Out.Broken × Ran bodies n b room after (log ++ [ Message.Said bytes ]) Goal
+    | Then.Says bytes after ↦ Goal log Out.Broken × Goal (log ++ [ Message.Said bytes ]) Out.Broken × Ran bodies n b room after (log ++ [ Message.Said bytes ]) Goal
     | Then.Hears size after ↦
         Goal log Out.Broken
         × ((text : List ℕ) → length text ≡ size → Bytes text → Ran bodies n b room (after text) (log ++ [ Message.Told text ]) Goal)
@@ -226,7 +227,7 @@ mod _ (bodies : List (Option Body)) where
       onto (Then.Goes m') it = on b room m' log Goal Goal' weaker it
       onto (Then.Ends e) it = weaker log (out m.e e) it
       onto Then.Leaves it = weaker log Out.Outside it
-      onto (Then.Says bytes m') (broken, it) = (weaker log Out.Broken broken, on b room m' (log ++ [ Message.Said bytes ]) Goal Goal' weaker it)
+      onto (Then.Says bytes m') (broken, cut, it) = (weaker log Out.Broken broken, weaker (log ++ [ Message.Said bytes ]) Out.Broken cut, on b room m' (log ++ [ Message.Said bytes ]) Goal Goal' weaker it)
       onto (Then.Hears size m') (broken, it) =
           (weaker log Out.Broken broken, λ text long small. on b room (m' text) (log ++ [ Message.Told text ]) Goal Goal' weaker (it text long small))
       onto Then.Breaks it = weaker log Out.Broken it

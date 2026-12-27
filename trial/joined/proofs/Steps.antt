@@ -1,0 +1,234 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What becomes of the program when the host has sent one thing or another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+use Rattle.host.specs.Messages as HostSays
+from Rattle.host.specs.Memory use Known
+from Rattle.host.specs.Talk use Achieves, Does_step, Ends, Like, Next, Same, Takes_up, Waits
+from Rattle.host.types use known-Piece as Piece, talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step, talk-Task as Task
+from Rattle.joined.crate.proofs.Bytes use Pre, flat, saids, saids_app
+from Rattle.joined.crate.proofs.Flows use All_on, Flows, on_serves
+from Rattle.joined.crate.proofs.Hears use gives, puts, spends, takes, traps
+from Rattle.joined.crate.proofs.Meet use Fin, No_reply, Sync, hears_it, is_over, quiet, says_to, serves_dead
+from Rattle.joined.crate.proofs.Stays use inside_of
+from Rattle.joined.specs.Contract use Stops
+from Rattle.joined.specs.Together use Fits_in
+from Rattle.wasm.specs.Access use slice, with_mem
+from Rattle.wasm.specs.Region use Bytes, Fills, Valid, capacity, offset, splice, word_bytes
+from Rattle.wasmc.specs.Messages use Says, Tells, told, words
+from Rattle.wasmc.specs.Module use Finish, Parts, Result, Runs, Talk, answers, hears, says, serves
+from Rattle.wasmc.specs.World use World, with_memory
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, ltb, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use drop, get_elem?, length, lengths, take, take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub fin_at : {S : List ℕ} {e : Finish} {u t' : Talk} → Flows u t' → Fin S e t' → Pre (saids u.log) S
+fin_at {u} flows ((rest, is), _) =
+    (saids flows.more ++ rest, sym (append_assoc (saids u.log) (saids flows.more) rest)
+      ∙ ap (λ l. l ++ rest) (sym (saids_app u.log flows.more) ∙ ap saids (sym flows.log_is)) ∙ is)
+
+pub fin_gives : {S : List ℕ} {r : ℕ} {w : World} {gas : ℕ} {u : Talk} → Pre (saids u.log) S → Fin S (Finish.Gives r w gas) u
+fin_gives pre = (pre, λ stops. absurd stops)
+
+pub zero_or : (n : ℕ) → (n ≡ 0) ⊎ (n ≢ 0)
+zero_or zero = inl refl
+zero_or (suc n) = inr (λ is. absurd (omega is))
+
+pub like_self : (s : Session) → Like s s
+like_self s = record { args = refl; allocates = refl; frees = refl; fits = refl; host = refl; gas = refl; ptrs = refl; waiting = refl }
+
+whole_at : (m : List ℕ) (p : ℕ) → take p m ++ [] ++ drop p m ≡ m
+whole_at [] zero = refl
+whole_at (x ∷ m) zero = refl
+whole_at [] (suc p) = refl
+whole_at (x ∷ m) (suc p) = ap (λ l. x ∷ l) (whole_at m p)
+
+whole_mem : (m : List ℕ) (p : ℕ) → with_mem m p [] ≡ m
+whole_mem m p = subst (λ k. take p m ++ [] ++ drop k m ≡ m) (let same : p ≡ p + length {A = ℕ} [] = omega in same) (whole_at m p)
+
+nothing_put : (w : World) (p : ℕ) → with_memory w (with_mem w.memory p []) ≡ w
+nothing_put w p = ap (λ m. with_memory w m) (whole_mem w.memory p)
+
+ending : (b : Bool) → HostSays.told (cond b HostSays.Tells.Spends HostSays.Tells.Traps) ≡ told (cond b Tells.Spends Tells.Traps)
+ending true = refl
+ending false = refl
+
+last_of : (l : List Piece) (x y : Piece) (i : ℕ) → get_elem? (l ++ [ x ]) i ≡ Some y → (get_elem? l i ≡ Some y) ⊎ (x ≡ y)
+last_of [] x y zero is = inr cc
+last_of [] x y (suc i) is = absurd (grind_qf (is))
+last_of (a ∷ l) x y zero is = inl is
+last_of (a ∷ l) x y (suc i) is = last_of l x y i is
+
+known_more : (m : Bytes) (pieces : List Piece) (at n : ℕ) → at + n ≤ length m → Known m pieces → Known m (pieces ++ [ record { at = at; bytes = slice m at n } ])
+known_more m pieces at n inside known i x is = elim (last_of pieces _ x i is) [
+    | inl old ↦ known i x old
+    | inr new ↦
+        let long : length (slice m at n) ≡ n = omega (inside, lengths) in
+        subst (λ (x : Piece). (x.at + length x.bytes ≤ length m) × (x.bytes ≡ slice m x.at (length x.bytes))) new
+          (omega (inside, long), ap (λ k. slice m at k) (sym long)) ]
+
+mod _ (all : Parts) (go : Runs) (on : All_on go) (last : Session) (S : List ℕ) (e : Finish) (t' : Talk) (fin : Fin S e t') (frame room : ℕ) where
+  abbrev pub Serving : (left : ℕ) (w : World) (gas : ℕ) → Talk → Type 0
+  Serving left w gas t = serves all go left frame room w gas t ≡ Some (e, t')
+
+  -- The host is gone, and the program ended before it said more.
+  abbrev pub Cut : Talk → Type 0
+  Cut t = (e ≡ Finish.Broken) × (saids t'.log ≡ saids t.log)
+
+  pub ended_at : {t : Talk} (it : Finish) → Stops it → e ≡ it → saids t'.log ≡ saids t.log → saids t.log ≡ S
+  ended_at it stops is same = sym same ∙ fin.1 (subst Stops (sym is) stops)
+
+  pub silent : {s : Session} {pend : List ℕ} {w : ℕ} {t : Talk} (it : Finish) → Stops it → e ≡ it → saids t'.log ≡ saids t.log → Sync last S s w pend t → w ≢ 0
+      → No_reply last × (last.host ≡ s.host)
+  silent {t = t} it stops is same sync some_ = quiet sync some_ (ended_at {t = t} it stops is same)
+
+  -- It takes the next six words.
+  pub next_six : (left : ℕ) (w : World) (gas : ℕ) (t : Talk) {s : Session} {n : ℕ} (part more : List ℕ) → length part ≡ 48 → Sync last S s n (part ++ more) t
+      → Serving left w gas t
+      → Cut t ⊎ ((left' : ℕ) × (v : Talk) × Sync last S s n more v × (saids v.log ≡ saids t.log)
+          × (answers all go (serves all go left' frame room) frame room w gas part v ≡ Some (e, t')))
+  next_six zero w gas t part more long sync is = inl (cc, ap (λ (t : Talk). saids t.log) (let same : t' ≡ t = cc in same))
+  next_six (suc left) w gas t part more long sync is =
+      elim (hears_it 48 part more t.coming t.log (answers all go (serves all go left frame room) frame room w gas) e t' long sync is) [
+        | inl cut ↦ inl cut
+        | inr (v, sync', same, then) ↦ inr (left, v, sync', same, then) ]
+
+  -- The host ends the run.
+  pub quits : (code left : ℕ) (w : World) (gas : ℕ) (t : Talk) {s : Session} {n : ℕ} → Sync last S s n (told (cond (eqb code 17) Tells.Spends Tells.Traps)) t → Serving left w gas t
+      → (e ≡ Finish.Broken) ⊎ ((e ≡ Finish.Trapped) ⊎ (e ≡ Finish.Spent))
+  quits code left w gas t {s} {n} sync is = by (eqb code 17) sync
+    where
+      by : (b : Bool) → Sync last S s n (told (cond b Tells.Spends Tells.Traps)) t → (e ≡ Finish.Broken) ⊎ ((e ≡ Finish.Trapped) ⊎ (e ≡ Finish.Spent))
+      by true sync = elim (next_six left w gas t (told Tells.Spends) [] refl sync is) [
+          | inl (gone, _) ↦ inl gone
+          | inr (left', v, _, _, then) ↦ let done = sym (spends all go (serves all go left' frame room) frame room w gas v) ∙ then in inr (inr cc) ]
+      by false sync = elim (next_six left w gas t (told Tells.Traps) [] refl sync is) [
+          | inl (gone, _) ↦ inl gone
+          | inr (left', v, _, _, then) ↦ let done = sym (traps all go (serves all go left' frame room) frame room w gas v) ∙ then in inr (inl cc) ]
+
+  abbrev pub Quit : Session → Type 0
+  Quit s = No_reply last × (last.host.store ≡ s.host.store) × ((e ≡ Finish.Broken) ⊎ ((e ≡ Finish.Trapped) ⊎ (e ≡ Finish.Spent)))
+
+  pub halts : (left : ℕ) (w : World) (gas : ℕ) (t : Talk) (s s₁ : Session) (step : Step) → Ends s s₁ step → Sync last S s₁ step.wants step.out t → Serving left w gas t → Quit s
+  halts left w gas t s s₁ step (code, now, out, wants, store) sync is =
+      let same = is_over sync wants in
+      (λ reply so. grind_qf only (same, now, so), ap (λ (s : Session). s.host.store) same ∙ store,
+       quits code left w gas t (subst (λ o. Sync last S s₁ step.wants o t) (out ∙ ending (eqb code 17)) sync) is)
+
+  -- It gets the number that the host gives.
+  pub given : (r g left : ℕ) (w : World) (gas : ℕ) (t : Talk) {s : Session} {n : ℕ} → g < 18446744073709551616 → g ≤ gas → Sync last S s n (told (Tells.Gives r g) ++ []) t
+      → Serving left w gas t
+      → Cut t ⊎ ((e ≡ Finish.Gives (r % 18446744073709551616) w g) × Sync last S s n [] t')
+  given r g left w gas t {s} {n} small ordered sync is = elim (next_six left w gas t (told (Tells.Gives r g)) [] refl sync is) [
+      | inl cut ↦ inl cut
+      | inr (left', v, sync', _, then) ↦
+          let done = sym (gives all go (serves all go left' frame room) frame room w gas v r g small ordered) ∙ then in
+          let same : v ≡ t' = cc in
+          inr (cc, subst (λ v. Sync last S s n [] v) same sync') ]
+
+  -- It stores what the host puts.
+  pub put : (p : ℕ) (bytes more : List ℕ) (left : ℕ) (w : World) (gas : ℕ) (t : Talk) {s : Session} {n : ℕ} → p < 4294967296 → length bytes < 4294967296
+      → Sync last S s n (told (Tells.Put p bytes) ++ more) t → Serving left w gas t
+      → Cut t ⊎ (((ltb (length w.memory) (p + length bytes) ≡ true) × (e ≡ Finish.Trapped) × (saids t'.log ≡ saids t.log))
+          ⊎ ((ltb (length w.memory) (p + length bytes) ≡ false) × (left' : ℕ) × (v : Talk) × Sync last S s n more v × (saids v.log ≡ saids t.log)
+              × Serving left' (with_memory w (with_mem w.memory p bytes)) gas v))
+  put p bytes more left w gas t {s} {n} low short sync is =
+      elim (next_six left w gas t head (bytes ++ more) refl (subst (λ l. Sync last S s n l t) (append_assoc head bytes more) sync) is) [
+        | inl cut ↦ inl cut
+        | inr (left', v, sync', same, then) ↦
+            by left' v sync' same (ltb (length w.memory) (p + length bytes)) refl
+              (sym (puts all go (serves all go left' frame room) frame room w gas v p (length bytes) low short) ∙ then) ]
+    where
+      head : List ℕ
+      head = words [ 2, p, length bytes, 0, 0, 0 ]
+      Goal : Type 0
+      Goal = Cut t ⊎ (((ltb (length w.memory) (p + length bytes) ≡ true) × (e ≡ Finish.Trapped) × (saids t'.log ≡ saids t.log))
+          ⊎ ((ltb (length w.memory) (p + length bytes) ≡ false) × (left' : ℕ) × (v : Talk) × Sync last S s n more v × (saids v.log ≡ saids t.log)
+              × Serving left' (with_memory w (with_mem w.memory p bytes)) gas v))
+      by : (left' : ℕ) (v : Talk) → Sync last S s n (bytes ++ more) v → saids v.log ≡ saids t.log → (b : Bool) → ltb (length w.memory) (p + length bytes) ≡ b
+          → cond b (Some (Finish.Trapped, v)) (cond (eqb (length bytes) 0) (serves all go left' frame room w gas v)
+              (hears (length bytes) v λ bytes t. serves all go left' frame room (with_memory w (with_mem w.memory p bytes)) gas t)) ≡ Some (e, t')
+          → Goal
+      by left' v sync' same true out is = inr (inl (out, cc, ap (λ (t : Talk). saids t.log) (let it : t' ≡ v = cc in it) ∙ same))
+      by left' v sync' same false in_ is = some_bytes bytes refl is
+        where
+          some_bytes : (l : List ℕ) → bytes ≡ l → cond (eqb (length bytes) 0) (serves all go left' frame room w gas v)
+              (hears (length bytes) v λ bytes t. serves all go left' frame room (with_memory w (with_mem w.memory p bytes)) gas t) ≡ Some (e, t') → Goal
+          some_bytes [] empty is =
+              let is' : serves all go left' frame room w gas v ≡ Some (e, t') = rw empty at is in
+              inr (inr (in_, left', v, subst (λ l. Sync last S s n (l ++ more) v) empty sync', same,
+                subst (λ w. Serving left' w gas v) (sym (ap (λ l. with_memory w (with_mem w.memory p l)) empty ∙ nothing_put w p)) is'))
+          some_bytes (x ∷ l) filled is =
+              let not_zero : eqb (length bytes) 0 ≡ false = grind (ap length filled, lengths) in
+              let is' : hears (length bytes) v (λ bytes t. serves all go left' frame room (with_memory w (with_mem w.memory p bytes)) gas t) ≡ Some (e, t') = rw not_zero at is in
+              elim (hears_it (length bytes) bytes more v.coming v.log (λ bytes t. serves all go left' frame room (with_memory w (with_mem w.memory p bytes)) gas t) e t' refl sync' is') [
+                | inl (gone, so) ↦ inl (gone, so ∙ same)
+                | inr (u, sync'', so, then) ↦ inr (inr (in_, left', u, sync'', so ∙ same, then)) ]
+
+  -- What a task comes to, if it began in state s
+  abbrev pub Tasked : Task → (s : Session) (w : World) (gas : ℕ) → Type 0
+  Tasked task s w gas =
+      Quit s
+      ⊎ ((left : ℕ) × (u : Talk) × (s₁ s₂ : Session) × (step : Step) × Like s s₁ × (s₂.args ≡ s.args) × Achieves task w.memory s₁ s₂ step
+          × Sync last S s₂ step.wants step.out u × Serving left w gas u)
+
+  pub tasked : (left : ℕ) (task : Task) (pieces : List Piece) (s₀ s s₁ : Session) (first : Step) (w : World) (gas : ℕ) (t : Talk) → Like s₀ s → Known w.memory pieces
+      → Does_step task pieces s s₁ first → Sync last S s₁ first.wants first.out t → Serving left w gas t → Tasked task s₀ w gas
+  tasked left task pieces s₀ s s₁ first w gas t like known (same, inr (inl ends)) sync is =
+      let (none_, store, way) = halts left w gas t s s₁ first ends sync is in inl (none_, store ∙ ap (λ h. h.store) like.host, way)
+  tasked left task pieces s₀ s s₁ first w gas t like known (same, inr (inr done)) sync is = inr (left, t, s, s₁, first, like, same.args ∙ like.args, done w.memory known, sync, is)
+  tasked zero task pieces s₀ s s₁ first w gas t like known (same, inl (at, n, waits)) sync is =
+      let (none_, host) = silent Finish.Broken tt cc (ap (λ (t : Talk). saids t.log) (let so : t' ≡ t = cc in so)) sync (λ zero_. waits.not_empty (sym waits.wants ∙ zero_)) in
+      inl (none_, ap (λ h. h.store) (host ∙ waits.host ∙ like.host), inl cc)
+  tasked (suc left) task pieces s₀ s s₁ first w gas t like known (same, inl (at, n, waits)) sync is =
+      elim round [
+        | inl quit ↦ inl quit
+        | inr (pieces', t₂, u, step, v, like', known', does, sync', is') ↦ tasked left task pieces' s₀ t₂ u step w gas v like' known' does sync' is' ]
+    where
+      asks_some : first.wants ≢ 0
+      asks_some zero_ = waits.not_empty (sym waits.wants ∙ zero_)
+      all_host : s₁.host ≡ s₀.host
+      all_host = waits.host ∙ like.host
+      part : List ℕ
+      part = slice w.memory at n
+      Goal : Type 0
+      Goal = Quit s₀ ⊎ ((pieces' : List Piece) × (t₂ u : Session) × (step : Step) × (v : Talk) × Like s₀ t₂ × Known w.memory pieces' × Does_step task pieces' t₂ u step
+          × Sync last S u step.wants step.out v × Serving left w gas v)
+      sent : (v : Talk) → Sync last S s₁ first.wants [] v → at + n ≤ length w.memory → serves all go left frame room w gas (says (Says.Sends part) v) ≡ Some (e, t') → Goal
+      sent v sync inside is =
+          let long : length part ≡ n = omega (inside, lengths) in
+          elim (says_to (Says.Sends part) sync asks_some (long ∙ sym waits.wants) (fin_at (on_serves all go on left frame room w gas _ e t' is) fin)) [
+            | inl (none_, host, silence) ↦ inl (none_, ap (λ h. h.store) (host ∙ all_host), inl (serves_dead all go left frame room w gas v.coming _ e t' silence is).0)
+            | inr (u, step, next, sync') ↦ elim (zero_or s₁.left) [
+                | inl none_ ↦ let (silence, store, way) = halts left w gas _ s₁ u step (next.spent none_) sync' is in inl (silence, store ∙ ap (λ h. h.store) all_host, way)
+                | inr some_ ↦
+                    let (t₂, taken, waiting, does) = next.sends task pieces at n part waits.now some_ long refl in
+                    inr (pieces ++ [ record { at = at; bytes = part } ], t₂, u, step, says (Says.Sends part) v, record {
+                      args = taken.args ∙ same.args ∙ like.args;
+                      allocates = taken.allocates ∙ same.allocates ∙ like.allocates;
+                      frees = taken.frees ∙ same.frees ∙ like.frees;
+                      fits = taken.fits ∙ same.fits ∙ like.fits;
+                      host = taken.host ∙ all_host;
+                      gas = taken.gas_is ∙ waits.gas ∙ like.gas;
+                      ptrs = taken.ptrs ∙ waits.ptrs ∙ like.ptrs;
+                      waiting = waiting ∙ waits.waiting ∙ like.waiting;
+                    }, known_more w.memory pieces at n inside known, does, sync', is) ] ]
+      answered : (v : Talk) → Sync last S s₁ first.wants [] v → (b : Bool) → ltb (length w.memory) (at + n) ≡ b
+          → cond b (Some (Finish.Trapped, v)) (serves all go left frame room w gas (cond (eqb n 0) v (says (Says.Sends part) v))) ≡ Some (e, t') → Goal
+      answered v sync true out is =
+          let (none_, host) = silent {t = v} Finish.Trapped tt cc (ap (λ (t : Talk). saids t.log) (let so : t' ≡ v = cc in so)) sync asks_some in
+          inl (none_, ap (λ h. h.store) (host ∙ all_host), inr (inl cc))
+      answered v sync false in_ is =
+          let some_ : eqb n 0 ≡ false = grind (waits.not_empty) in
+          sent v sync (inside_of _ _ in_)
+            (subst (λ b. serves all go left frame room w gas (cond b v (says (Says.Sends part) v)) ≡ Some (e, t')) some_ is)
+      round : Goal
+      round =
+        elim (hears_it 48 (told (Tells.Take at n)) [] t.coming t.log (answers all go (serves all go left frame room) frame room w gas) e t' refl
+            (subst (λ o. Sync last S s₁ first.wants o t) waits.out sync) is) [
+          | inl (gone, same_log) ↦ let (none_, host) = silent {t = t} Finish.Broken tt gone same_log sync asks_some in inl (none_, ap (λ h. h.store) (host ∙ all_host), inl gone)
+          | inr (v, sync', same_log, then) ↦ answered v sync' (ltb (length w.memory) (at + n)) refl
+              (sym (takes all go (serves all go left frame room) frame room w gas v at n waits.small.0 waits.small.1) ∙ then) ]

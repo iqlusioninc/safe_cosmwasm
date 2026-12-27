@@ -168,6 +168,7 @@ fn address(h: &Host<'_>, known: &[Piece], id: u8, a: u32, b: u32, gas: &mut Mete
         (given : _) (m : List ℕ) (ptr at : ℕ) (bytes size : _) → result ≡ Ok given → Known m known.now → given ≡ types.calls-Given.Fill ptr at bytes size
         → (ptr ≡ b) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
     }
+    ensures no_put { (given : _) (at r : ℕ) (bytes : _) → result ≡ Ok given → given ≢ types.calls-Given.Put at bytes r }
     ensures gas { gas.new.left ≤ gas.old.left }
 {
     or_ends(host::has_addresses(h, &mut u64::MAX))?;
@@ -211,8 +212,11 @@ fn print(h: &mut Host<'_>, known: &[Piece], ptr: u32, len: u32) -> Result<(), St
 #[total]
 fn input_read(h: &Host<'_>, dst: u32, from: u32, len: u32) -> Given
     ensures { (ptr at : ℕ) (bytes size : _) → result ≢ types.calls-Given.Fill ptr at bytes size }
+    ensures put { (at r : ℕ) (bytes : _) → result ≡ types.calls-Given.Put at bytes r → (at < 4294967296) × (length bytes < 4294967296) }
 {
-    let (start, n) = host::part(h.input.len(), from as usize, len as usize);
+    let (start, most) = host::part(h.input.len(), from as usize, len as usize);
+    // `part` gives no more than `len`, but its contract doesn't say so.
+    let n = if most > len as usize { len as usize } else { most };
     Given::Put { at: dst, bytes: host::copied(&h.input[start..start + n]), r: n as u64 }
 }
 

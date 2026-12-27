@@ -1,0 +1,143 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two sides of the socket, step by step: what one says is the next that the other takes up.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.host.specs.Talk use Next, Talked, Whole_run, nothing_yet, one_turn, opening
+from Rattle.host.types use talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step
+from Rattle.joined.crate.proofs.Bytes use Pre, flat, pre_drop, pre_nil, pre_trans, saids, saids_app, same_front
+from Rattle.joined.specs.Contract use Stops
+from Rattle.wasmc.specs.Messages use Line, Log, Says, said
+from Rattle.wasmc.specs.Module use Finish, Parts, Result, Runs, Talk, hears, says, serves
+from Rattle.wasmc.specs.World use World
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use length, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The host is in state s and waits for w bytes. What will still come is X, and it will answer Y in all. In the end it is in state `last`.
+pub data Left (last : Session) : (s : Session) (w : ℕ) (X Y : List ℕ) → Type 0 where
+  at_end : (s : Session) (w : ℕ) → w ≡ 0 → last ≡ s → Left last s w [] []
+  lost : (s : Session) (w : ℕ) (X : List ℕ) (asked : _) → w ≢ 0 → last ≡ record s { now = Now.Over (End.Gone asked) } → Left last s w X []
+  turn : (s u : Session) (w : ℕ) (X Y X' Y' message : List ℕ) (step : Step) → w ≢ 0 → length message ≡ w → Next s u message step
+      → X ≡ message ++ X' → Y ≡ step.out ++ Y' → Left last u step.wants X' Y' → Left last s w X Y
+
+left_from : (last s : Session) (n : ℕ) (t : Session) (w : ℕ) (heard sent X Y : List ℕ) → Talked s n heard sent t w → Left last t w X Y → Left last s n (heard ++ X) (sent ++ Y)
+left_from last s n _ _ _ _ X Y nothing_yet left = left
+left_from last s n _ _ _ _ X Y (one_turn heard sent message t u w step before some_ long next) left =
+    subst (λ x. Left last s n x ((sent ++ step.out) ++ Y)) (sym (append_assoc heard message X))
+      (subst (λ y. Left last s n (heard ++ (message ++ X)) y) (sym (append_assoc sent step.out Y))
+        (left_from last s n t w heard sent (message ++ X) (step.out ++ Y) before (turn t u w (message ++ X) (step.out ++ Y) X Y message step some_ long next refl refl left)))
+
+-- All of a run of the host
+pub whole_left : (s last : Session) (heard sent : List ℕ) → Whole_run s last heard sent → (Y : List ℕ) × Left last s (opening s.now) heard Y × Pre sent Y
+whole_left s last heard sent (t, w, all, told_, more, unsent, talked, h, o, inl (is, none_, empty)) =
+    (told_ ++ [], subst (λ x. Left last s (opening s.now) x (told_ ++ [])) (ap (λ l. all ++ l) (sym empty) ∙ sym h)
+        (left_from last s (opening s.now) t w all told_ [] [] talked (at_end t w none_ is)),
+     (unsent, o ∙ sym (append-nil told_)))
+whole_left s last heard sent (t, w, all, told_, more, unsent, talked, h, o, inr (asked, some_, is)) =
+    (told_ ++ [], subst (λ x. Left last s (opening s.now) x (told_ ++ [])) (sym h) (left_from last s (opening s.now) t w all told_ more [] talked (lost t w more asked some_ is)),
+     (unsent, o ∙ sym (append-nil told_)))
+
+-- The program is where its rules have come to t, and S is all that it says in the run. The host is in state s, waits for w bytes, and the
+-- program hasn't yet taken `pend` of what it was sent.
+pub record Sync (last : Session) (S : List ℕ) (s : Session) (w : ℕ) (pend : List ℕ) (t : Talk) : Type 0 where
+  pub X : List ℕ
+  pub Y : List ℕ
+  pub left : Left last s w X Y
+  pub said_ : Pre (saids t.log ++ X) S
+  pub told_ : Pre (flat t.coming) (pend ++ Y)
+
+-- The rules came to e with t', and so all is said if nothing goes on after e.
+abbrev pub Fin : (S : List ℕ) → Finish → Talk → Type 0
+Fin S e t' = Pre (saids t'.log) S × (Stops e → saids t'.log ≡ S)
+
+abbrev pub No_reply : Session → Type 0
+No_reply last = (reply : List ℕ) → last.now ≢ Now.Over (End.Reply reply)
+
+nil_of : (l : List ℕ) → length l ≡ 0 → l ≡ []
+nil_of [] _ = refl
+nil_of (x ∷ l) is = absurd (omega (is))
+
+-- If the program says no more, a host that waits sees that it is gone.
+pub quiet : {last s : Session} {S pend : List ℕ} {w : ℕ} {t : Talk} → Sync last S s w pend t → w ≢ 0 → saids t.log ≡ S → No_reply last × (last.host ≡ s.host)
+quiet {last} {s} {S} {pend} {w} {t} sync some_ all = go sync.X sync.Y sync.left (nil_of sync.X none_)
+  where
+    none_ : length sync.X ≡ 0
+    none_ = let (rest, is) = sync.said_ in
+        let long : length ((saids t.log ++ sync.X) ++ rest) ≡ length (saids t.log) = ap length (is ∙ sym all) in
+        omega (long, lengths)
+    go : (X Y : List ℕ) → Left last s w X Y → X ≡ [] → No_reply last × (last.host ≡ s.host)
+    go _ _ (at_end _ _ zero_ _) _ = absurd (some_ zero_)
+    go _ _ (lost _ _ _ asked _ is) _ = (λ reply so. grind_qf only (is, so), ap (λ (s : Session). s.host) is)
+    go X _ (turn _ u _ _ _ X' _ message step _ long _ is _ _) none_ =
+        let zero_ : length message + length X' ≡ 0 = omega (ap length (sym is ∙ none_), lengths) in
+        absurd (some_ (sym long ∙ omega (zero_)))
+
+pub is_over : {last s : Session} {S pend : List ℕ} {w : ℕ} {t : Talk} → Sync last S s w pend t → w ≡ 0 → last ≡ s
+is_over {last} {s} {S} {pend} {w} {t} sync none_ = go sync.X sync.Y sync.left
+  where
+    go : (X Y : List ℕ) → Left last s w X Y → last ≡ s
+    go _ _ (at_end _ _ _ is) = is
+    go _ _ (lost _ _ _ _ some_ _) = absurd (some_ none_)
+    go _ _ (turn _ _ _ _ _ _ _ _ _ some_ _ _ _ _ _) = absurd (some_ none_)
+
+-- The program says m, for which the host waits: the host is gone, or takes just that.
+pub says_to : {last s : Session} {S : List ℕ} {w : ℕ} {t : Talk} (m : Says) → Sync last S s w [] t → w ≢ 0 → length (said m) ≡ w
+    → Pre (saids (says m t).log) S
+    → (No_reply last × (last.host ≡ s.host) × (flat t.coming ≡ [])) ⊎ ((u : Session) × (step : Step) × Next s u (said m) step × Sync last S u step.wants step.out (says m t))
+says_to {last} {s} {S} {w} {t} m sync some_ long (r₂, ends) = go sync.X sync.Y sync.left sync.said_ sync.told_
+  where
+    log_is : saids (says m t).log ≡ saids t.log ++ said m
+    log_is = saids_app t.log [ Line.Said (said m) ] ∙ ap (λ l. saids t.log ++ l) (append-nil (said m))
+    go : (X Y : List ℕ) → Left last s w X Y → Pre (saids t.log ++ X) S → Pre (flat t.coming) ([] ++ Y)
+        → (No_reply last × (last.host ≡ s.host) × (flat t.coming ≡ [])) ⊎ ((u : Session) × (step : Step) × Next s u (said m) step × Sync last S u step.wants step.out (says m t))
+    go _ _ (at_end _ _ zero_ _) _ _ = absurd (some_ zero_)
+    go _ _ (lost _ _ _ asked _ is) _ told_ = inl (λ reply so. grind_qf only (is, so), ap (λ (s : Session). s.host) is, pre_nil _ told_)
+    go X Y (turn _ u _ _ _ X' Y' message step _ size next x_is y_is rest) (r₁, begins) told_ =
+        let mine : saids t.log ++ (message ++ (X' ++ r₁)) ≡ saids t.log ++ (said m ++ r₂) =
+              ap (λ l. saids t.log ++ l) (sym (append_assoc message X' r₁) ∙ ap (λ l. l ++ r₁) (sym x_is)) ∙ sym (append_assoc (saids t.log) X r₁) ∙ begins
+              ∙ sym ends ∙ ap (λ l. l ++ r₂) log_is ∙ append_assoc (saids t.log) (said m) r₂ in
+        let (_, cut) = same_front (saids t.log) (saids t.log) _ _ refl mine in
+        let (same, more) = same_front message (said m) (X' ++ r₁) r₂ (size ∙ sym long) cut in
+        inr (u, step, subst (λ message. Next s u message step) same next, record {
+          X = X'; Y = Y'; left = rest;
+          said_ = (r₁, append_assoc (saids (says m t).log) X' r₁ ∙ ap (λ l. saids (says m t).log ++ l) more ∙ ends);
+          told_ = subst (λ y. Pre (flat t.coming) y) y_is told_;
+        })
+
+-- The program waits for `part`, which the host has sent: it gets that, or the host is gone and it ends.
+pub hears_it : {last s : Session} {S : List ℕ} {w : ℕ} (n : ℕ) (part more : List ℕ) (coming : List (List ℕ)) (log : Log) (then : List ℕ → Talk → Result) (e : Finish) (t' : Talk)
+    → length part ≡ n → Sync last S s w (part ++ more) (record { coming = coming; log = log }) → hears n (record { coming = coming; log = log }) then ≡ Some (e, t')
+    → ((e ≡ Finish.Broken) × (saids t'.log ≡ saids log))
+      ⊎ ((v : Talk) × Sync last S s w more v × (saids v.log ≡ saids log) × (then part v ≡ Some (e, t')))
+hears_it n part more [] log then e t' long sync is = inl (cc, ap (λ (t : Talk). saids t.log) (let same : t' ≡ record { coming = []; log = log } = cc in same))
+hears_it {last} {s} {S} {w} n part more (text ∷ rest) log then e t' long sync is = go (eqb (length text) n) refl is
+  where
+    v : Talk
+    v = record { coming = rest; log = log ++ [ Line.Told text ] }
+    same_said : saids v.log ≡ saids log
+    same_said = saids_app log [ Line.Told text ] ∙ append-nil (saids log)
+    go : (b : Bool) → eqb (length text) n ≡ b → cond b (then text v) (Some (Finish.Broken, v)) ≡ Some (e, t')
+        → ((e ≡ Finish.Broken) × (saids t'.log ≡ saids log)) ⊎ ((v : Talk) × Sync last S s w more v × (saids v.log ≡ saids log) × (then part v ≡ Some (e, t')))
+    go false _ is = inl (cc, ap (λ (t : Talk). saids t.log) (let same : t' ≡ v = cc in same) ∙ same_said)
+    go true size is =
+        let long_ : length text ≡ length part = grind (size, long) in
+        let whole : Pre (text ++ flat rest) (part ++ (more ++ sync.Y)) = subst (λ y. Pre (text ++ flat rest) y) (append_assoc part more sync.Y) sync.told_ in
+        let (same, left_) = pre_drop text part (flat rest) (more ++ sync.Y) long_ whole in
+        inr (v, record {
+          X = sync.X; Y = sync.Y; left = sync.left;
+          said_ = subst (λ l. Pre (l ++ sync.X) S) (sym same_said) sync.said_;
+          told_ = left_;
+        }, same_said, subst (λ text'. then text' v ≡ Some (e, t')) same is)
+
+-- When nothing more comes, a call of the host is broken.
+pub serves_dead : (all : Parts) (go : Runs) (left words room : ℕ) (w : World) (gas : ℕ) (coming : List (List ℕ)) (log : Log) (e : Finish) (t' : Talk)
+    → flat coming ≡ [] → serves all go left words room w gas (record { coming = coming; log = log }) ≡ Some (e, t')
+    → (e ≡ Finish.Broken) × (saids t'.log ≡ saids log)
+serves_dead all go zero words room w gas coming log e t' none_ is = (cc, ap (λ (t : Talk). saids t.log) (let same : t' ≡ record { coming = coming; log = log } = cc in same))
+serves_dead all go (suc left) words room w gas [] log e t' none_ is = (cc, ap (λ (t : Talk). saids t.log) (let same : t' ≡ record { coming = []; log = log } = cc in same))
+serves_dead all go (suc left) words room w gas ([] ∷ rest) log e t' none_ is =
+    (cc, ap (λ (t : Talk). saids t.log) (let same : t' ≡ record { coming = rest; log = log ++ [ Line.Told [] ] } = cc in same) ∙ saids_app log [ Line.Told [] ] ∙ append-nil (saids log))
+serves_dead all go (suc left) words room w gas ((x ∷ text) ∷ rest) log e t' none_ is = absurd (grind_qf (none_))

@@ -16,6 +16,9 @@ against 208 ms in wasmi and 39 ms in Wasmer's singlepass.
 it takes instructions on integers and floats, blocks, loops, branches, calls, also by the table and of the host, a memory, globals and gas.
 An argon2 call of a real contract that needs no host takes 43 to 50 ms in it. See its README.
 
+`host/` is the process that holds the storage and answers a compiled contract's host calls. `joined/` has the theorem on the two together:
+a reply that the host has is one that the contract gave, with that storage and that gas.
+
 ## Storage
 
 The runtime has CosmWasm's `db_read`, `db_write` and `db_remove`. `db_read` calls the contract's `allocate` by

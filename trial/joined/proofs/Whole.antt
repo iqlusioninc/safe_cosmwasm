@@ -1,0 +1,137 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two theorems together: a compiled contract and its host come to what the rules without messages say.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.host.specs.Calls use Host
+use Rattle.host.specs.Messages as HostSays
+from Rattle.host.specs.Talk use Conversation, Ends, Enters, Fresh, Whole_run, opening
+from Rattle.host.types use talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step
+from Rattle.joined.crate.proofs.Bytes use Pre, flat, pre_nil, pre_trans, saids, saids_app, tolds, tolds_app
+from Rattle.joined.crate.proofs.Entering use Final, args_in, enters_ended, first_in, over
+from Rattle.joined.crate.proofs.Flows use flows_says, flows_then, on_run, on_serves
+from Rattle.joined.crate.proofs.Meet use Fin, Left, No_reply, Sync, at_end, is_over, lost, says_to, serves_dead, turn, whole_left
+from Rattle.joined.crate.proofs.Running use sim_run
+from Rattle.joined.crate.proofs.Steps use fin_at, halts, zero_or
+from Rattle.joined.crate.proofs.Wire use came, came_app, only_said, spoken_went, unfinished_went, went, went_app
+from Rattle.joined.specs.Contract use Result, Results, ended, enters, fails, runs
+from Rattle.joined.specs.Together use Fits_in, Imports_named, Socket_pair, Together
+from Rattle.wasmc.specs.Messages use MOST, Says, said
+from Rattle.wasmc.specs.Module use Finish, Part, Parts, Talk, asked, calls, run, says
+from Rattle.wasmc.specs.Process use ExitStatus, Trace
+from Rattle.wasmc.specs.Served use Served_by, starter
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-STACK_WORDS
+from RattleGenerated.Prelude use List, Some, [], inl, inr, refl, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+mod _ (all : Parts) (named : Imports_named all) (last : Session) (n : ℕ) (w : World) (gas : ℕ) (fits : Fits_in w) (small : gas < 18446744073709551616)
+      (coming : List (List ℕ)) (e : Finish) (t' : Talk)
+      (rules : calls all (run all n) (Part.Host starter) elf-STACK_WORDS [] w gas (record { coming = coming; log = [] }) ≡ Some (e, t')) where
+  abbrev pub S : List ℕ
+  S = saids t'.log
+
+  pub fin : Fin S e t'
+  fin = (([], append-nil S), λ _. refl)
+
+  abbrev pub End_is : (s : Session) → Type 0
+  End_is s = Final all (run all n) (on_run all n) (runs all n) last S (sim_run all named last S n) e t' fin starter.words elf-STACK_WORDS
+      (enters all (runs all n) s.args [] starter.words elf-STACK_WORDS w (min gas s.gas) s.host)
+
+  pub both : (s : Session) (heard sent : List ℕ) → Fresh s → Whole_run s last heard sent → Pre heard S → Pre (flat coming) sent → End_is s
+  both s heard sent fresh whole heard_ sent_ =
+      let (Y, left, told_) = whole_left s last heard sent whole in
+      let sync : Sync last S s (opening s.now) [] t₀ = record { X = heard; Y = Y; left = left; said_ = heard_; told_ = pre_trans sent_ told_ } in
+      elim fresh.now [
+        | inr idle ↦
+            let zero_ : opening s.now ≡ 0 = ap opening idle in
+            let same : last ≡ s = is_over sync zero_ in
+            let empty : flat coming ≡ [] = nothing_comes sync zero_ in
+            inl ((serves_dead all (run all n) MOST starter.words elf-STACK_WORDS w gas coming _ e t' empty rules).0, λ reply so. grind_qf only (same, idle, so))
+        | inl begin_ ↦
+            let waits : opening s.now ≡ 48 = ap opening begin_ in
+            elim (says_to first sync (λ zero_. absurd (omega (waits, zero_))) (sym waits) (fin_at {u = says first t₀} (on_serves all (run all n) (on_run all n) MOST starter.words elf-STACK_WORDS w gas _ e t' rules) fin)) [
+              | inl (silence, _, none_) ↦ inl ((serves_dead all (run all n) MOST starter.words elf-STACK_WORDS w gas coming _ e t' none_ rules).0, silence)
+              | inr (u, step, next, sync₁) ↦ elim (zero_or s.left) [
+                  | inl zero_ ↦ ends_ s u step (next.spent zero_) sync₁ (min gas s.gas) s.args refl
+                  | inr some_ ↦
+                      let (t, least, below, limit, which, taken, waiting, same, ptrs, what) = next.begins gas begin_ some_ small refl in
+                      let least_is : t.gas ≡ min gas s.gas = taken.gas_is ∙ omega (below, limit, which) in
+                      let empty : t.ptrs ≡ [] = taken.ptrs ∙ fresh.ptrs in
+                      elim what [
+                        | inr ends ↦ ends_ t u step ends sync₁ (min gas s.gas) s.args taken.host
+                        | inl enters_ ↦
+                            subst (λ h. Fin_ (enters all (runs all n) s.args [] starter.words elf-STACK_WORDS w (min gas s.gas) h)) taken.host
+                              (subst (λ g. Fin_ (enters all (runs all n) s.args [] starter.words elf-STACK_WORDS w g t.host)) least_is
+                                (subst (λ l. Fin_ (enters all (runs all n) l [] starter.words elf-STACK_WORDS w t.gas t.host)) taken.args
+                                  (args_in all (run all n) (on_run all n) (runs all n) last S (sim_run all named last S n) e t' fin starter.words elf-STACK_WORDS
+                                    t.args [] t u step.wants step.out MOST w gas _ refl (waiting ∙ fresh.waiting) same.args (ptrs ∙ empty) (omega (taken.gas_is, below)) (omega (taken.gas_is, below, small)) fits
+                                    (first_in all (run all n) (on_run all n) (runs all n) last S (sim_run all named last S n) e t' fin starter.words elf-STACK_WORDS t u step []
+                                      (subst (λ l. Enters t u step [] l) empty enters_)) sync₁ rules))) ] ] ] ]
+    where
+      t₀ : Talk
+      t₀ = record { coming = coming; log = [] }
+      first : Says
+      first = asked starter [] gas
+      Fin_ : Results → Type 0
+      Fin_ = Final all (run all n) (on_run all n) (runs all n) last S (sim_run all named last S n) e t' fin starter.words elf-STACK_WORDS
+      ends_ : (t u : Session) (step : Step) → Ends t u step → Sync last S u step.wants step.out (says first t₀) → (g : ℕ) (args : List (List ℕ)) → t.host ≡ s.host
+          → Fin_ (enters all (runs all n) args [] starter.words elf-STACK_WORDS w g s.host)
+      ends_ t u step ends sync₁ g args same =
+          over all (run all n) (on_run all n) (runs all n) last S (sim_run all named last S n) e t' fin starter.words elf-STACK_WORDS t _
+            (λ c h it. enters_ended all (run all n) (on_run all n) (runs all n) last S (sim_run all named last S n) e t' fin starter.words elf-STACK_WORDS args [] w g s.host c h
+              (subst (λ g. fails (ended g) c h) same it))
+            (halts all (run all n) (on_run all n) last S e t' fin starter.words elf-STACK_WORDS MOST w gas _ t u step ends sync₁ rules)
+      nothing_comes : Sync last S s (opening s.now) [] t₀ → opening s.now ≡ 0 → flat coming ≡ []
+      nothing_comes sync zero_ = go sync.X sync.Y sync.left sync.told_
+        where
+          go : (X Y : List ℕ) → Left last s (opening s.now) X Y → Pre (flat coming) ([] ++ Y) → flat coming ≡ []
+          go _ _ (at_end _ _ _ _) told_ = pre_nil _ told_
+          go _ _ (lost _ _ _ _ some_ _) _ = absurd (some_ zero_)
+          go _ _ (turn _ _ _ _ _ _ _ _ _ some_ _ _ _ _ _) _ = absurd (some_ zero_)
+
+broken_or : (e : Finish) → (e ≡ Finish.Broken) ⊎ (e ≢ Finish.Broken)
+broken_or (Finish.Gives r w gas) = inr λ is. absurd (grind_qf (is))
+broken_or Finish.Trapped = inr λ is. absurd (grind_qf (is))
+broken_or Finish.Spent = inr λ is. absurd (grind_qf (is))
+broken_or Finish.Deep = inr λ is. absurd (grind_qf (is))
+broken_or Finish.Outside = inr λ is. absurd (grind_qf (is))
+broken_or Finish.Broken = inl refl
+
+-- The compiler's theorem gives `Served_by` for every run of the program, and the host's gives `Conversation` for every run of the host.
+pub together : (all : Parts) (w : World) (gas : ℕ) (trace : Trace) (status : ExitStatus) (heard sent : List ℕ) → Fits_in w → gas < 18446744073709551616 → Imports_named all
+    → Served_by all w gas trace status → Conversation heard sent → Socket_pair trace heard sent → Together all w gas status heard sent
+together all w gas trace status heard sent fits small named served (inl nothing) pair = (served.end, served.ends_so, inl nothing)
+together all w gas trace status heard sent fits small named served (inr (s, s', fresh, whole)) pair =
+    (served.end, served.ends_so, inr (s, s', fresh, whole,
+      elim (both all named s' served.steps w gas fits small served.heard served.end t' served.rules s heard sent fresh whole to_host to_program) [
+        | inl (gone, silence) ↦ inr (inr (silence, gone))
+        | inr (inl (stops, silence, h, store, out)) ↦ elim (broken_or served.end) [
+            | inl gone ↦ inr (inr (silence, gone))
+            | inr other ↦ inr (inl (silence, stops, other, h, store, (served.steps, out))) ]
+        | inr (inr (reply, now, out)) ↦ inl (reply, now, (served.steps, out)) ]))
+  where
+    t' : Talk
+    t' = record { coming = []; log = served.log ++ served.unsent }
+    to_host : Pre heard (saids (served.log ++ served.unsent))
+    to_host =
+        let (rest, is) = pair.to_host in
+        let (went_, _) = spoken_went served.log served.spoken served.says_so in
+        let (more, so) = unfinished_went served.unsent served.more served.cut_off in
+        pre_trans (rest, is) (more,
+          ap (λ l. l ++ more) (ap went served.is_trace ∙ went_app served.spoken served.more ∙ ap (λ l. l ++ went served.more) went_)
+          ∙ append_assoc (saids served.log) (went served.more) more ∙ ap (λ l. saids served.log ++ l) so ∙ sym (saids_app served.log served.unsent))
+    to_program : Pre (flat served.heard) sent
+    to_program =
+        let (rest, is) = pair.to_program in
+        let (_, came_) = spoken_went served.log served.spoken served.says_so in
+        let flows = flows_then (flows_says (asked starter [] gas) (record { coming = served.heard; log = [] }))
+              (on_serves all (run all served.steps) (on_run all served.steps) MOST starter.words elf-STACK_WORDS w gas _ served.end t' served.rules) in
+        let all_came : flat served.heard ≡ tolds served.log =
+              flows.came ∙ append-nil (tolds flows.more) ∙ ap tolds (sym flows.log_is) ∙ tolds_app served.log served.unsent
+              ∙ ap (λ l. tolds served.log ++ l) (only_said served.unsent served.unsent_said) ∙ append-nil (tolds served.log) in
+        (came served.more ++ rest,
+          ap (λ l. l ++ (came served.more ++ rest)) (all_came ∙ sym came_) ∙ sym (append_assoc (came served.spoken) (came served.more) rest)
+          ∙ ap (λ l. l ++ rest) (sym (came_app served.spoken served.more) ∙ ap came (sym served.is_trace)) ∙ is)

@@ -4,7 +4,7 @@
 -- Which system calls a program makes that speaks to its host.
 
 use X86.Base.Bits
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.wasmc.specs.Messages use Line, Log
 from Rattle.wasmc.specs.Process use HOST, Trace
 from WasmThread.Instructions use IsReceived, IsSent, receiving, writing
@@ -33,22 +33,30 @@ Receiving size text reply trace =
     (count : U64) × (Bits.toNat count ≡ size) × IsReceived size reply text
     × (trace ≡ [ Event.request 0 (receiving HOST size count), Event.reply 0 (receiving HOST size count) reply ])
 
--- What was said in one call. All of it went.
+-- What was said in one call. All of it went. It is shorter than 4 GiB, and so its length isn't one of Linux's error numbers.
 abbrev pub Speaks_line : Line → Trace → Type 0
 Speaks_line (Line.Said bytes) trace =
-    (text : List Byte) × (reply : SyscallReply) × Sending text reply trace × (Bits.toNat reply.result ≡ length text) × (bytes ≡ numbers text)
+    (text : List Byte) × (reply : SyscallReply) × Sending text reply trace × (Bits.toNat reply.result ≡ length text) × (length text < 4294967296)
+    × (bytes ≡ numbers text)
 Speaks_line (Line.Told bytes) trace =
     (text : List Byte) × (reply : SyscallReply) × Receiving (length text) text reply trace × (Bits.toNat reply.result ≡ length text)
-    × (bytes ≡ numbers text)
+    × (length text < 4294967296) × (bytes ≡ numbers text)
 
 -- These system calls, and no others, say this.
 abbrev pub Spoken : Log → Trace → Type 0
 Spoken [] trace = trace ≡ []
 Spoken (line ∷ rest) trace = (first more : Trace) × (trace ≡ first ++ more) × Speaks_line line first × Spoken rest more
 
--- What there may be after that if the host is gone, or asks for what it may not: one more call, of which not all bytes went.
-abbrev pub Unfinished : Trace → Type 0
-Unfinished trace =
+-- Lines that the program says, and nothing that it hears
+abbrev pub Only_said : Log → Type 0
+Only_said [] = Unit {0}
+Only_said (Line.Said _ ∷ rest) = Only_said rest
+Only_said (Line.Told _ ∷ _) = ⊥
+
+-- What there may be after that if the host is gone, or asks for what it may not: one more call, of which not all bytes went. If it sends, then what
+-- comes next in `unsent`, which is what the program still had to say.
+abbrev pub Unfinished : (unsent : Log) → Trace → Type 0
+Unfinished unsent trace =
     (trace ≡ [])
-    ⊎ (((text : List Byte) × (reply : SyscallReply) × Sending text reply trace)
+    ⊎ (((text : List Byte) × (reply : SyscallReply) × (rest : Log) × Sending text reply trace × (unsent ≡ Line.Said (numbers text) ∷ rest))
       ⊎ ((size : ℕ) × (text : List Byte) × (reply : SyscallReply) × Receiving size text reply trace))

@@ -1,0 +1,31 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which system calls a run made when it is over.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasmc.specs.Conversation use Receiving, Sending, Spoken, numbers
+from Rattle.wasmc.specs.Messages use Line, Log
+from Rattle.wasmc.specs.Process use Trace
+from Rattle.wasmc.specs.Ran use Out
+from X86.Base.Bits use Byte
+from X86User.Linux.Interface use SyscallReply
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- All but the last call say what `log` says, or all but the end of it. The last one didn't do what it had to: too little came, or
+-- it sent the last line of `log`, and not all of that went.
+abbrev pub Broke : Log → Trace → Type 0
+Broke log trace =
+    (before : Log) × (first last : Trace) × (trace ≡ first ++ last) × Spoken before first
+    × (((size : ℕ) × (text : List Byte) × (reply : SyscallReply) × (log ≡ before) × Receiving size text reply last)
+      ⊎ ((text : List Byte) × (reply : SyscallReply) × (log ≡ before ++ [ Line.Said (numbers text) ]) × Sending text reply last))
+
+-- The calls of a run that came to `o` when the log was this
+abbrev pub Reached : Out → Log → Trace → Type 0
+Reached o log trace = Spoken log trace ⊎ ((o ≡ Out.Broken) × Broke log trace)
+
+pub sure : (o : Out) (log : Log) (trace : Trace) → (o ≡ Out.Broken → ⊥) → Reached o log trace → Spoken log trace
+sure o log trace not_ (inl spoken) = spoken
+sure o log trace not_ (inr (is, _)) = absurd (not_ is)

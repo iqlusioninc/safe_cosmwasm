@@ -1,0 +1,146 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction keeps the memory within its limit, and gives no gas back.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.joined.specs.Together use Fits_in
+from Rattle.wasm.specs.Access use size, with_mem
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Flow use At, End, Label, Next, acts, branch, label
+from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.specs.World use World, copies, fills, grows, is_load, is_store, loads, puts, step_in, stores, with_memory
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, ltb, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop, get_elem?, get_or, length, lengths, replicate, take
+from std.Path use ap, subst, sym, ◌∙◌
+
+long_digits : (n v : ℕ) → length (little_endian n v) ≡ n
+long_digits zero v = refl
+long_digits (suc n) v = omega (long_digits n (v / 256))
+
+pub long_with : (m : List ℕ) (at : ℕ) (bytes : List ℕ) → at + length bytes ≤ length m → length (with_mem m at bytes) ≡ length m
+long_with m at bytes inside = omega (inside, lengths)
+
+pub fits_as : (w : World) (memory : List ℕ) → length memory ≡ length w.memory → Fits_in w → Fits_in (with_memory w memory)
+fits_as w memory same (inside, most, whole) = (omega (same, inside), most, ap (λ n. n % 65536) same ∙ whole)
+
+abbrev Sound : Option (List ℕ × World) → Type 0
+Sound None = ⊤
+Sound (Some (s, w)) = Fits_in w
+
+checked : (b : Bool) {it : Option (List ℕ × World)} → (b ≡ false → Sound it) → Sound (cond b None it)
+checked true so = tt
+checked false so = so refl
+
+kept : (b : Bool) (l : List ℕ) (w : World) → Fits_in w → Sound (cond b None (Some (l, w)))
+kept true l w fits = tt
+kept false l w fits = fits
+
+either : (b : Bool) {x y : Option (List ℕ × World)} → Sound x → Sound y → Sound (cond b x y)
+either true one other = one
+either false one other = other
+
+pub inside_of : (a b : ℕ) → ltb a b ≡ false → b ≤ a
+inside_of a b is = grind (is)
+
+grown : (w : World) (s : List ℕ) → Fits_in w → Fits_in (grows w s).1
+grown w s (inside, most, whole) = go (ltb w.most (length w.memory / 65536 + n)) refl
+  where
+    n : ℕ
+    n = top 0 s % 4294967296
+    go : (b : Bool) → ltb w.most (length w.memory / 65536 + n) ≡ b
+        → Fits_in (cond {A = List ℕ × World} b (under 1 s ++ [ 4294967295 ], w) (under 1 s ++ [ length w.memory / 65536 ], with_memory w (w.memory ++ replicate (n * 65536) 0))).1
+    go true _ = (inside, most, whole)
+    go false is =
+        let room = inside_of _ _ is in
+        let long : length (w.memory ++ replicate (n * 65536) 0) ≡ length w.memory + n * 65536 = simp (lengths) in
+        (omega (long, room, whole), most, omega (long, whole))
+
+sound_step : (i : module-Ins) (w : World) (s : List ℕ) → Fits_in w → Sound (step_in i w s)
+sound_step i w s fits =
+    either (is_load i.op) (kept _ _ w fits) (
+    either (is_store i.op) (checked _ λ is. stored is) (
+    either (eqb i.op 63) fits (
+    either (eqb i.op 64) (grown w s fits) (
+    either (eqb i.op 35) fits (
+    either (eqb i.op 36) fits (
+    either (eqb i.op 240) (checked _ λ d. checked _ λ p. copied d p) (
+    either (eqb i.op 241) (checked _ λ d. filled d)
+      (plain (step i s)))))))))
+  where
+    D : ℕ
+    D = top 2 s % 4294967296
+    P : ℕ
+    P = top 1 s % 4294967296
+    N : ℕ
+    N = top 0 s % 4294967296
+    copied : ltb (length w.memory) (D + N) ≡ false → ltb (length w.memory) (P + N) ≡ false
+        → Fits_in (with_memory w (take D w.memory ++ (take N (drop P w.memory) ++ drop (D + N) w.memory)))
+    copied d p =
+        let a = inside_of _ _ d in
+        let b = inside_of _ _ p in
+        let long : length (take D w.memory ++ (take N (drop P w.memory) ++ drop (D + N) w.memory)) ≡ length w.memory = omega (a, b, lengths) in
+        fits_as w _ long fits
+    filled : ltb (length w.memory) (D + N) ≡ false → Fits_in (with_memory w (take D w.memory ++ replicate N (top 1 s % 256) ++ drop (D + N) w.memory))
+    filled d =
+        let a = inside_of _ _ d in
+        let long : length (take D w.memory ++ replicate N (top 1 s % 256) ++ drop (D + N) w.memory) ≡ length w.memory = omega (a, lengths) in
+        fits_as w _ long fits
+    stored : ltb (length w.memory) (top 1 s % 4294967296 + i.a + size i.op) ≡ false
+        → Fits_in (with_memory w (with_mem w.memory (top 1 s % 4294967296 + i.a) (little_endian (size i.op) (top 0 s))))
+    stored is =
+        let long = long_digits (size i.op) (top 0 s) in
+        let inside : top 1 s % 4294967296 + i.a + length (little_endian (size i.op) (top 0 s)) ≤ length w.memory = omega only (long, inside_of _ _ is) in
+        fits_as w _ (long_with w.memory (top 1 s % 4294967296 + i.a) (little_endian (size i.op) (top 0 s)) inside) fits
+    plain : (it : Option (List ℕ)) → Sound (elim it [ | Some after ↦ Some (after, w) | None ↦ None ])
+    plain None = tt
+    plain (Some after) = fits
+
+-- What an instruction leads to is as good as what was before.
+abbrev pub Steady : (gas : ℕ) → Next → Type 0
+Steady gas (Next.Goes after) = Fits_in after.w × (after.gas ≡ gas)
+Steady gas (Next.Ends (End.Gives r left)) = left ≡ gas
+Steady gas (Next.Ends _) = ⊤
+
+steady_cond : (b : Bool) {gas : ℕ} {x y : Next} → Steady gas x → Steady gas y → Steady gas (cond b x y)
+steady_cond true one other = one
+steady_cond false one other = other
+
+steady_branch : (depth : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) → Fits_in w → Steady gas (branch depth s w labels gas)
+steady_branch depth s w labels gas fits = go (drop depth labels)
+  where
+    go : (it : List Label) → Steady gas (elim it [
+      | [] ↦ Next.Ends (End.Gives (top 0 s) gas)
+      | l ∷ outer ↦ Next.Goes (record {
+          pc = l.cont; s = take l.height s ++ drop (length s - l.arity) s; w = w; labels = cond l.again (l ∷ outer) outer; gas = gas;
+        })
+      ])
+    go [] = refl
+    go (l ∷ outer) = (fits, refl)
+
+pub steady : (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) → Fits_in w → Steady gas (acts targets i pc s w labels gas)
+steady targets i pc s w labels gas fits =
+    let zeroed = eqb (top 0 s % 4294967296) 0 in
+    steady_cond (eqb i.op 0) tt (
+    steady_cond (eqb i.op 2) (fits, refl) (
+    steady_cond (eqb i.op 3) (fits, refl) (
+    steady_cond (eqb i.op 4) (steady_cond zeroed (steady_cond (ltb i.x i.v) (fits, refl) (fits, refl)) (fits, refl)) (
+    steady_cond (eqb i.op 5) (fits, refl) (
+    steady_cond (eqb i.op 11) (closes labels) (
+    steady_cond (eqb i.op 12) (steady_branch i.a s w labels gas fits) (
+    steady_cond (eqb i.op 13) (steady_cond zeroed (fits, refl) (steady_branch i.a (under 1 s) w labels gas fits)) (
+    steady_cond (eqb i.op 14) (table (get_elem? targets (i.x + min (top 0 s % 4294967296) i.a))) (
+    steady_cond (eqb i.op 15) refl (stepped (step_in i w s) (sound_step i w s fits)))))))))))
+  where
+    closes : (it : List Label) → Steady gas (elim it [
+      | [] ↦ Next.Ends (End.Gives (top 0 s) gas) | _ ∷ outer ↦ Next.Goes (record { pc = pc + 1; s = s; w = w; labels = outer; gas = gas }) ])
+    closes [] = refl
+    closes (_ ∷ outer) = (fits, refl)
+    table : (it : Option ℕ) → Steady gas (elim it [ | Some depth ↦ branch depth (under 1 s) w labels gas | None ↦ Next.Ends End.Trapped ])
+    table None = tt
+    table (Some depth) = steady_branch depth (under 1 s) w labels gas fits
+    stepped : (it : Option (List ℕ × World)) → Sound it
+        → Steady gas (elim it [ | Some (s, w) ↦ Next.Goes (record { pc = pc + 1; s = s; w = w; labels = labels; gas = gas }) | None ↦ Next.Ends End.Trapped ])
+    stepped None _ = tt
+    stepped (Some (s, w)) sound = (sound, refl)

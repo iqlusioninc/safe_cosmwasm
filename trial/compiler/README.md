@@ -51,7 +51,7 @@ exits as the table says. It prints the number that the function gives, or if ask
 
 The same is proved of a contract's program and its host's messages: whatever messages come in a run, the program makes the system calls that say what the rules say for these messages, no others, and exits as the
 rules say. If the host is gone, it may have said only a beginning of that. This is `hosted`'s contract, and `specs/Served.antt` has its words. That the host's messages are right is the host's own theorem.
-No theorem joins the two processes.
+[`../joined`](../joined/README.md) has the theorem on the two processes together.
 
 The first is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that there are sizes for the
 functions' frames, and which functions and types of indirect calls are compiled, for which all this holds. It doesn't say which sizes, or that a given function is
@@ -189,7 +189,7 @@ before a branch tests it.
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own results and with singlepass, and
   runs WebAssembly's own tests for floats: 12,513 assertions pass, and 46 aren't tried since they depend on earlier calls.
-- `../tools/compiler_bugs.py` puts 363 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 367 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names. For some of them the compiler's own description of its code has the same error, so that the proofs about the processor have to refuse it.
 - `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

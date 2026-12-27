@@ -24,6 +24,19 @@ pub enum Piece {
     NonZero { s: Size },
     /// It runs the instruction, and the program ends with the trap's status unless the condition holds then.
     Guard { inst: Inst, cond: Cond },
+    /// It does something to one byte after another.
+    Loop { round: Round },
+}
+
+/// What a loop does each time. The slots have addresses, and `rcx` has a byte's number, counted from there.
+#[derive(Clone, Copy)]
+pub enum Round {
+    /// Copies the byte below it. It ends at 0.
+    Back { to: usize, from: usize },
+    /// Copies this byte. It ends at the count.
+    On { to: usize, from: usize, count: usize },
+    /// Sets the byte below it. It ends at 0.
+    Fill { to: usize, value: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -308,6 +321,20 @@ pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
             out.extend_from_slice(&putting(global, from));
             true
         }
+        Op::Copy { to, from, count } => {
+            if to >= limit || from >= limit || count >= limit {
+                return false;
+            }
+            push_copying(out, to, from, count);
+            true
+        }
+        Op::Fill { to, value, count } => {
+            if to >= limit || value >= limit || count >= limit {
+                return false;
+            }
+            push_filling(out, to, value, count);
+            true
+        }
         Op::Word { at, value } => {
             if !has_room(at, value) {
                 return false;
@@ -459,6 +486,126 @@ fn growing(to: usize, from: usize, most: u32) -> Vec<Piece>
         act(Does::Mov { s: Size::S64, dst: RAX, src: rdx }),
         keep(to),
     ]
+}
+
+fn taken(reg: Reg, slot: usize) -> Does
+    requires { slot < 1000000 }
+    ensures { result ≡ model.taken reg slot }
+{
+    Does::Mov { s: Size::S64, dst: reg, src: place(slot) }
+}
+
+fn low(reg: Reg) -> Does
+    ensures { result ≡ model.low reg }
+{
+    Does::Mov { s: Size::S32, dst: reg, src: Rm::Reg { reg } }
+}
+
+/// `rax` and `rcx` are added up.
+fn summed(reg: Reg) -> Does
+    ensures { result ≡ model.summed reg }
+{
+    Does::Lea { s: Size::S64, dst: reg, src: Mem::Indexed { base: RAX, index: RCX, scale: Scale::X1, disp: 0 } }
+}
+
+/// It traps unless so many bytes from the address on are inside the memory.
+fn bounding(at: usize, count: usize) -> Vec<Piece>
+    requires { (at < 1000000) × (count < 1000000) }
+    ensures { result ≡ model.bounding at count }
+{
+    vec![act(taken(RAX, at)), act(low(RAX)), act(taken(RCX, count)), act(low(RCX)), act(summed(RCX)), guard()]
+}
+
+/// `rcx` gets the count if the bytes have to be copied from the last one down, and otherwise 0.
+fn starting(to: usize, from: usize, count: usize) -> Vec<Piece>
+    requires { (to < 1000000) × (from < 1000000) × (count < 1000000) }
+    ensures { result ≡ model.starting to from count }
+{
+    let rdx = Rm::Reg { reg: RDX };
+    vec![
+        act(taken(RCX, count)),
+        act(low(RCX)),
+        act(taken(RAX, to)),
+        act(low(RAX)),
+        act(taken(RDX, from)),
+        act(low(RDX)),
+        act(Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RAX, src: rdx }),
+        act(Does::Const { dst: RDX, value: 0 }),
+        act(Does::Cmov { cond: Cond::Be, s: Size::S64, dst: RCX, src: rdx }),
+    ]
+}
+
+/// Copies down from the count to 0, or up from 0 to the count, so that no byte is written before it is read. One of the
+/// two loops has nothing to do.
+fn push_copying(out: &mut Vec<Piece>, to: usize, from: usize, count: usize)
+    requires { (to < 1000000) × (from < 1000000) × (count < 1000000) }
+    ensures { out.new ≡ out.old ++ model.copying to from count }
+{
+    out.extend_from_slice(&bounding(to, count));
+    out.extend_from_slice(&bounding(from, count));
+    out.extend_from_slice(&starting(to, from, count));
+    out.push(Piece::Loop { round: Round::Back { to, from } });
+    out.extend_from_slice(&starting(to, from, count));
+    out.push(Piece::Loop { round: Round::On { to, from, count } });
+}
+
+fn push_filling(out: &mut Vec<Piece>, to: usize, value: usize, count: usize)
+    requires { (to < 1000000) × (value < 1000000) × (count < 1000000) }
+    ensures { out.new ≡ out.old ++ model.filling to value count }
+{
+    out.extend_from_slice(&bounding(to, count));
+    out.push(act(taken(RCX, count)));
+    out.push(act(low(RCX)));
+    out.push(Piece::Loop { round: Round::Fill { to, value } });
+}
+
+/// A loop ends if `E` holds after these.
+pub fn asking(round: Round) -> Option<Vec<Does>>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ model.asking round }
+{
+    let test = Does::Test { w: Width::W64, a: Rm::Reg { reg: RCX }, b: RCX };
+    Some(match round {
+        Round::Back { to, from } => vec![test],
+        Round::On { to, from, count } => {
+            if count >= MOST_SLOTS {
+                return None;
+            }
+            let compare = Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RCX, src: Rm::Reg { reg: RAX } };
+            vec![taken(RAX, count), low(RAX), compare]
+        }
+        Round::Fill { to, value } => vec![test],
+    })
+}
+
+/// Otherwise it does these and asks again.
+pub fn turning(round: Round) -> Option<Vec<Does>>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ model.turning round }
+{
+    let less = Does::Lea { s: Size::S64, dst: RCX, src: Mem::Base { base: RCX, disp: -1 } };
+    let more = Does::Lea { s: Size::S64, dst: RCX, src: Mem::Base { base: RCX, disp: 1 } };
+    let byte = Mem::Indexed { base: BASE, index: RAX, scale: Scale::X1, disp: 0 };
+    let read = Does::Movzx { from: Narrow::N8, dst: RDX, src: Rm::Mem { mem: byte } };
+    let write = Does::Store { w: Width::W8, dst: byte, src: RDX };
+    Some(match round {
+        Round::Back { to, from } => {
+            if to >= MOST_SLOTS || from >= MOST_SLOTS {
+                return None;
+            }
+            vec![less, taken(RAX, from), low(RAX), summed(RAX), read, taken(RAX, to), low(RAX), summed(RAX), write]
+        }
+        Round::On { to, from, count } => {
+            if to >= MOST_SLOTS || from >= MOST_SLOTS {
+                return None;
+            }
+            vec![taken(RAX, from), low(RAX), summed(RAX), read, taken(RAX, to), low(RAX), summed(RAX), write, more]
+        }
+        Round::Fill { to, value } => {
+            if to >= MOST_SLOTS || value >= MOST_SLOTS {
+                return None;
+            }
+            vec![less, taken(RDX, value), taken(RAX, to), low(RAX), summed(RAX), write]
+        }
+    })
 }
 
 fn global_at(global: usize) -> u64

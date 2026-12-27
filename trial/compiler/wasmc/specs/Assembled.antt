@@ -3,16 +3,16 @@
 
 -- Bytes that spell machine code.
 
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.parts.specs.Spells use Encodable, bytes_of
 from Rattle.parts.specs.Table use Fit
 from Rattle.machine.types use Size
 from Rattle.wasmc.specs.Machine use Exits
-from Rattle.wasmc.specs.Pieces use act, rcx, reg, wide
-from Rattle.wasmc.types use pieces-Piece as Piece
+from Rattle.wasmc.specs.Pieces use act, asking, rcx, reg, turning, wide
+from Rattle.wasmc.types use pieces-Piece as Piece, pieces-Round as Round
 from Rattle.x64.types use Coding, Cond, Inst, Op-Type as Does, Rel
 from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌, ◌≡◌
-from RattleIntegers.Integer use pos
+from RattleIntegers.Integer use neg_ℤ, pos
 from native.List use length
 
 abbrev pub TrapStatus : ℕ
@@ -32,6 +32,29 @@ skip_if k size = Inst.Jcc k (Rel.Short (pos size))
 abbrev pub Adds : (old : List ℕ) → List Inst → (last new : List ℕ) → Type 0
 Adds old [] last new = new ≡ old ++ last
 Adds old (i ∷ rest) last new = Fit i × Encodable i × Adds (old ++ bytes_of i) rest last new
+
+-- These bytes are the instructions, one after another.
+abbrev pub Spelled : (code : List ℕ) → List Does → Type 0
+Spelled code [] = code ≡ []
+Spelled code (op ∷ rest) =
+    (after : List ℕ) × (code ≡ bytes_of (Inst.Op Coding.Plain op) ++ after)
+    × Fit (Inst.Op Coding.Plain op) × Encodable (Inst.Op Coding.Plain op) × Spelled after rest
+
+-- A loop: a test, a jump out of it, what it does each time, and the jump back. The two jumps have two bytes each.
+abbrev pub leave : (turn : ℕ) → Inst
+leave turn = skip_if Cond.E (turn + 2)
+
+abbrev pub again : (first turn : ℕ) → Inst
+again first turn = Inst.Jmp (Rel.Short (neg_ℤ (pos (first + turn + 4))))
+
+abbrev pub Loops : (code : List ℕ) → Round → Type 0
+Loops code r =
+    (first : List ℕ) × (turn : List ℕ)
+    × (code ≡ first ++ (bytes_of (leave (length turn)) ++ (turn ++ bytes_of (again (length first) (length turn)))))
+    × Spelled first (asking r) × Spelled turn (turning r)
+    × (length (bytes_of (leave (length turn))) ≡ 2) × (length (bytes_of (again (length first) (length turn))) ≡ 2)
+    × (Fit (leave (length turn)) × Encodable (leave (length turn)))
+    × (Fit (again (length first) (length turn)) × Encodable (again (length first) (length turn)))
 
 abbrev pub Spells : (code : List ℕ) → List Piece → Type 0
 Spells code [] = code ≡ []
@@ -53,3 +76,5 @@ Spells code (Piece.Guard i k ∷ rest) =
     × (Fit i × Encodable i)
     × (Fit (skip_if k (length out)) × Encodable (skip_if k (length out)))
     × Spells after rest
+Spells code (Piece.Loop r ∷ rest) =
+    (bytes : List ℕ) × (after : List ℕ) × (code ≡ bytes ++ after) × Loops bytes r × Spells after rest

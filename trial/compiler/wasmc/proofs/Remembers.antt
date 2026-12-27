@@ -9,12 +9,12 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.wasm.specs.Access use Globals, Loads, Or_stops, Stores, Wholes, size
 from Rattle.wasm.types use module-Ins
-from Rattle.wasmc.crate.proofs.Agrees use ends, ends_two, found
+from Rattle.wasmc.crate.proofs.Agrees use ends, ends_three, ends_two, found, three
 from Rattle.wasmc.specs.Straight use top, under
-from Rattle.wasmc.specs.World use World, is_load, is_store, step_in
+from Rattle.wasmc.specs.World use World, is_load, is_store, step_in, with_memory
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
 from native.Bool use eqb, ltb
-from native.List use get_or, length, set
+from native.List use drop, get_or, length, set, take
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
@@ -84,6 +84,53 @@ grows i w memory' s after result it is some_there =
       (ltb w.most (length w.memory / 65536 + top 0 s % 4294967296)) _ _
       (λ past. so result (λ _. inr (inr (grind_qf only past))) grown)
       (λ past. so result (λ way. elim way [ inl done ↦ inl done | inr failed ↦ inr (inl failed) ]) grown))
+
+-- Either range that doesn't fit is a trap, and then the memory is as before.
+pub copies : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Wholes i w.memory memory' s after result → i.op ≡ 240 → 3 ≤ length s
+    → elim (step_in i w s) [
+        | some (s', w') ↦ Or_stops result ((after ≡ s') × (memory' ≡ w'.memory)) × (w'.globals ≡ w.globals)
+        | none ↦ (result ≡ Err 4) × (memory' ≡ w.memory)
+      ]
+copies i w memory' s after result it is enough =
+    rw is (both (ltb (length w.memory) (d + n)) (ltb (length w.memory) (p + n)) refl refl)
+  where
+    d : ℕ
+    d = top 2 s % 4294967296
+    p : ℕ
+    p = top 1 s % 4294967296
+    n : ℕ
+    n = top 0 s % 4294967296
+    whole : s ≡ under 3 s ++ [ top 2 s ] ++ [ top 1 s ] ++ [ top 0 s ]
+    whole = ends_three s enough ∙ three (under 3 s) (top 2 s) (top 1 s) (top 0 s)
+    done : World
+    done = with_memory w (take d w.memory ++ (take n (drop p w.memory) ++ drop (d + n) w.memory))
+
+    both : (a b : Bool) → ltb (length w.memory) (d + n) ≡ a → ltb (length w.memory) (p + n) ≡ b
+        → elim (cond {A = Option (List ℕ × World)} a none (cond b none (some (under 3 s, done)))) [
+            | some (s', w') ↦ Or_stops result ((after ≡ s') × (memory' ≡ w'.memory)) × (w'.globals ≡ w.globals)
+            | none ↦ (result ≡ Err 4) × (memory' ≡ w.memory)
+          ]
+    both true b first second = it.copy_outside (under 3 s) (top 2 s) (top 1 s) (top 0 s) is whole (inl (grind_qf only first))
+    both false true first second = it.copy_outside (under 3 s) (top 2 s) (top 1 s) (top 0 s) is whole (inr (grind_qf only second))
+    both false false first second =
+        (it.copy (under 3 s) (top 2 s) (top 1 s) (top 0 s) is whole (grind_qf only first) (grind_qf only second), refl)
+
+pub fills : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Wholes i w.memory memory' s after result → i.op ≡ 241 → 3 ≤ length s
+    → elim (step_in i w s) [
+        | some (s', w') ↦ Or_stops result ((after ≡ s') × (memory' ≡ w'.memory)) × (w'.globals ≡ w.globals)
+        | none ↦ (result ≡ Err 4) × (memory' ≡ w.memory)
+      ]
+fills i w memory' s after result it is enough =
+    rw is (chosen
+      (λ (x : List ℕ × World). Or_stops result ((after ≡ x.0) × (memory' ≡ x.1.memory)) × (x.1.globals ≡ w.globals))
+      (ltb (length w.memory) (top 2 s % 4294967296 + top 0 s % 4294967296)) _
+      (λ past. it.fill_outside (under 3 s) (top 2 s) (top 1 s) (top 0 s) is whole (grind_qf only past))
+      (λ past. (it.fill (under 3 s) (top 2 s) (top 1 s) (top 0 s) is whole (grind_qf only past), refl)))
+  where
+    whole : s ≡ under 3 s ++ [ top 2 s ] ++ [ top 1 s ] ++ [ top 0 s ]
+    whole = ends_three s enough ∙ three (under 3 s) (top 2 s) (top 1 s) (top 0 s)
 
 pub gets : (i : module-Ins) (w : World) (globals' s after : List ℕ) (result : Result ⊤ ℕ)
     → Globals i w.globals globals' s after result → i.op ≡ 35 → i.a < length w.globals

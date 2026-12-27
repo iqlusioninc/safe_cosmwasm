@@ -32,6 +32,10 @@ pub enum Op {
     /// The global with this number
     Get { to: usize, global: usize },
     Put { global: usize, from: usize },
+    /// So many bytes from the address in `from` go to the one in `to`, as if all were read first.
+    Copy { to: usize, from: usize, count: usize },
+    /// So many bytes from the address in `to` on become the low byte of `value`.
+    Fill { to: usize, value: usize, count: usize },
     /// Eight bytes from `at` on, counted from where the memory begins
     Word { at: usize, value: u64 },
 }
@@ -68,6 +72,9 @@ const GLOBAL_GET: u8 = 35;
 const GLOBAL_SET: u8 = 36;
 const MEMORY_SIZE: u8 = 63;
 const MEMORY_GROW: u8 = 64;
+// The decoder's numbers for the two that have a longer opcode
+const MEMORY_COPY: u8 = 240;
+const MEMORY_FILL: u8 = 241;
 
 /// One instruction, where the frame has so many numbers, and how many it has afterwards.
 pub fn one(i: Ins, count: usize, depth: usize, shape: Shape<'_>) -> Option<(Op, usize)>
@@ -93,6 +100,12 @@ pub fn one(i: Ins, count: usize, depth: usize, shape: Shape<'_>) -> Option<(Op, 
         54..=62 if have >= 2 => Some((Op::Store { op: i.op, at: depth - 2, from: depth - 1, offset: capped(i.a) }, depth - 2)),
         MEMORY_SIZE if depth < usize::MAX => Some((Op::Size { to: depth }, depth + 1)),
         MEMORY_GROW if have >= 1 => Some((Op::Grow { to: depth - 1, from: depth - 1, most: shape.most }, depth)),
+        MEMORY_COPY if have >= 3 => {
+            Some((Op::Copy { to: depth - 3, from: depth - 2, count: depth - 1 }, depth - 3))
+        }
+        MEMORY_FILL if have >= 3 => {
+            Some((Op::Fill { to: depth - 3, value: depth - 2, count: depth - 1 }, depth - 3))
+        }
         65..=68 if depth < usize::MAX => Some((Op::Const { to: depth, value: i.v }, depth + 1)),
         op => {
             if is_unary(op) {

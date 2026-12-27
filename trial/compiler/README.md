@@ -40,7 +40,7 @@ These are the interpreter's rules:
   interpreter has its own limit of open calls, which is another one.
 - It also says which function an indirect call finds in the table, or that it traps. `proofs/Indirects.antt` proves that this is what the
   interpreter's theorems say. The table is the one that `instantiate` gives.
-- `specs/World.antt` says what loads, stores, `memory.size`, `memory.grow` and globals do. `proofs/Remembers.antt` proves that it is
+- `specs/World.antt` says what loads, stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill` and globals do. `proofs/Remembers.antt` proves that it is
   what the interpreter's theorems say, from its `specs/Access.antt`. WebAssembly lets any `memory.grow` fail. The compiled code grows
   the memory whenever it stays within its most pages.
 - The prices are those that the decoder gives, which are proved to follow the runtime's `specs/Gas.antt`. The price of each
@@ -50,13 +50,14 @@ ends.
 These are proved for one instruction at a time, and those of plain instructions for a frame at the bottom of the interpreter's stack. There is no theorem that joins them to one about a whole run of the interpreter.
 
 The interpreter also limits its own work with a second counter, its fuel, which `memory.grow` and accesses to many pages use up.
-Compiled code has no fuel: only gas ends it.
+Compiled code has no fuel: only gas ends it. The gas of `memory.copy` and `memory.fill` doesn't depend on their length, so one of them can
+write up to 32 MiB for the price of an addition, and the program has nothing else that limits this. cosmwasm-vm 2.3.7 refuses modules that have them.
 
 **Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** imported functions, which are what a contract needs its host for ([HOST.md](HOST.md) has the design, and what is proved for it), tables that change, functions with more results than one, branches that carry more than one number, floats, `memory.copy`
-and `memory.fill`. A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
+**Not done:** imported functions, which are what a contract needs its host for ([HOST.md](HOST.md) has the design, and what is proved for it), tables that change, functions with more results than one, branches that carry more than one number, and floats.
+A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
 400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
 `specs/Flow.antt` says.
@@ -84,6 +85,11 @@ The memory lies above the stack, with room for 512 pages, then its size and the 
 store the code compares the end of the access with the size. The program first writes the module's data and globals there,
 a word at a time (`specs/Starts.antt`), and `proofs/Started.antt` proves that this leaves the module's memory and globals. An offset past every
 memory always traps, so any such offset is made the same one.
+
+`memory.copy` and `memory.fill` check their ranges like that before they write anything, and then go byte by byte, which is slow for long ranges.
+`memory.copy` has two loops, one from the last byte down and one from the first byte up, and `rcx` begins so that only one of them has
+work: down if the target is above the source, so that no byte is written before it is read. A loop is one piece (`Piece::Loop`) with a short
+jump out and a short jump back.
 
 `br_table` compares its index with each number in turn. The theorem assumes a processor without `lzcnt`, `tzcnt` and `popcnt`, so
 `clz` and `ctz` halve the number in steps, and `popcnt` adds up the bits one at a time, which is slow.
@@ -126,8 +132,9 @@ its slot, and in the mixing most slots are in memory.
 
 - `../tools/compiled.py` compares random compiled programs, some of which have several functions, with the interpreter: the result, the gas left, and where they
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
-- `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes.
-- `../tools/compiler_bugs.py` puts 155 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes. Where a test first calls
+  other functions, the program makes these calls too.
+- `../tools/compiler_bugs.py` puts 177 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
 - `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. The compiler doesn't use these rules yet either.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

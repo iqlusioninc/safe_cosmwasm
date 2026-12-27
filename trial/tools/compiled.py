@@ -106,12 +106,31 @@ class Body:
             if t in self.names and rnd.random() < .7: self.out += b'\x20' + u(rnd.choice([i for i, n in enumerate(self.names) if n == t]))
             else: self.out += const(t, value(t))
             self.out += bytes([op, 0]) + u(off); self.uses['store'] += 1
+        elif k > .9: self.whole()
         elif k < .8: self.out += b'\x3f\0'; stack.append(I32); self.uses['size'] += 1
         elif k < .84: self.out += const(I32, rnd.choice((0, 1, 1, 2, 3, 65535, 65536, 2 ** 31, 2 ** 32 - 1))) + b'\x40\0'; stack.append(I32); self.uses['grow'] += 1
         elif G:
             n = rnd.randrange(len(G)); self.uses['global'] += 1
             if stack and stack[-1] == G[n][0] and rnd.random() < .6: stack.pop(); self.out += b'\x24' + u(n)
             else: self.out += b'\x23' + u(n); stack.append(G[n][0])
+    def whole(self):
+        """memory.copy or memory.fill. The ranges often overlap by a part, end at the memory's end, or are empty, and some do not fit."""
+        end = self.store.pages * 65536; n = rnd.choice((0, 1, 2, 7, 8, 9, 16, 33, 64, 200, 65536)); copy = rnd.random() < .65
+        def at(): return max(0, min(end - n, rnd.choice((rnd.randrange(72), rnd.randrange(72), end - n - rnd.randrange(20), 65536 - rnd.randrange(80)))))
+        d = at(); p = max(0, min(end - n, d + rnd.choice((-1, 1, -7, 8, -n, n, 0, rnd.randrange(-40, 41))))) if rnd.random() < .7 else at()
+        if rnd.random() < .08:
+            far = rnd.choice((end - n + 1, end + 1, 2 ** 31, 2 ** 32 - 1, 2 ** 32 - n)) % 2 ** 32
+            if rnd.random() < .5: d = far
+            else: p = far
+        elif rnd.random() < .03: n = rnd.choice((end - min(d, p) + 1, 2 ** 31, 2 ** 32 - 1))
+        same = [i for i, t in enumerate(self.names) if t == I32]
+        def low(v):
+            """The same number, at times from one of 64 bits whose high half is not zero."""
+            return const(I64, v + (rnd.getrandbits(32) << 32)) + b'\xa7' if rnd.random() < .2 else const(I32, v)
+        if same and rnd.random() < .1: length = b'\x20' + u(rnd.choice(same)) + const(I32, 63) + b'\x71'
+        else: length = low(n)
+        byte = b'\x20' + u(rnd.choice(same)) if same and rnd.random() < .5 else const(I32, value(I32))
+        self.out += low(d) + (low(p) if copy else byte) + length + (b'\xfc\x0a\0\0' if copy else b'\xfc\x0b\0'); self.uses['copy' if copy else 'fill'] += 1
     def call(self, stack):
         """`sigs` has the functions that this one may call: (number, params, result or None)."""
         n, params, result = rnd.choice(self.sigs); own = len(params); places = [k for k, f in enumerate(self.table) if f == n]

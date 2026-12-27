@@ -1,8 +1,9 @@
-"""compiler_bugs.py TOOLCHAIN WORK [PATTERN]: puts one bug at a time into the compiler, and shows what its proof says.
+"""den1-heavy compiler_bugs.py TOOLCHAIN WORK [PATTERN] [K/N] [WORKERS]: puts one bug at a time into the compiler, and shows what its proof says.
 WORK is where compiler/try proved it. Every bug has to be refused, and the control proved.
-PATTERN is a regular expression for the names."""
-import os, re, shutil, subprocess, sys, time
-toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern = sys.argv[3] if len(sys.argv) > 3 else ''
+PATTERN is a regular expression for the names. K/N takes only every Nth bug from number K on, and the control, so that a batch keeps
+the queue for a short time. It proves WORKERS (2) of them at once, with 8 threads in all."""
+import concurrent.futures as cf, os, queue, re, shutil, subprocess, sys, time
+toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern, batch, workers = (sys.argv[3:] + [''] * 3)[:3]; workers = int(workers or 2)
 here = os.path.dirname(os.path.abspath(__file__))
 crate = f'{here}/../compiler/wasmc'
 P, S, A, L, B, F, E, N, X = 'pieces.rt', 'slots.rt', 'assemble.rt', 'link.rt', 'body.rt', 'flow.rt', 'emit.rt', 'functions.rt', 'elf.rt'
@@ -15,7 +16,7 @@ BUGS = [('control', P, '', ''),
  ('div_s is div_u', P, '13 => Calc::DivSigned', '13 => Calc::Div'),
  ('rem gives the quotient', P, '            push_divide(out, s);\n            out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));', '            push_divide(out, s);\n            out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RAX } }));'),
  ('division without a zero check', P, '    out.push(Piece::NonZero { s });\n    out.push(act(Does::Const { dst: RDX, value: 0 }));', '    out.push(act(Does::Const { dst: RDX, value: 1 }));\n    out.push(act(Does::Const { dst: RDX, value: 0 }));'),
- ('division keeps an old rdx', P, 'Does::Const { dst: RDX, value: 0 }', 'Does::Const { dst: RCX, value: 0 }'),
+ ('division keeps an old rdx', P, 'out.push(act(Does::Const { dst: RDX, value: 0 }));', 'out.push(act(Does::Const { dst: RCX, value: 0 }));'),
  ('rotr rotates by one less', P, 'op: UnaryOp::Neg', 'op: UnaryOp::Not'),
  ('i64 arithmetic in 32 bits', P, '124..=138 => (Size::S64', '124..=138 => (Size::S32'),
  ('extend_i32_s has no sign', P, '167 | 173 => Change::Low,\n        172 | 196', '167 | 172 | 173 => Change::Low,\n        196'),
@@ -161,23 +162,51 @@ BUGS = [('control', P, '', ''),
  ('the size is half', B, 'value: memory.len() as u64 }', 'value: memory.len() as u64 / 2 }'),
  ('a memory a page over its most is taken', B, ' || memory.len() > most_pages as usize * PAGE {', ' || memory.len() > most_pages as usize * PAGE + PAGE {'),
  ('a part of a page is taken', B, 'memory.len() % PAGE != 0 || ', 'memory.len() % 8 != 0 || '),
- ('more pages than there is room for', B, 'most_pages > MOST_PAGES || ', 'most_pages / 2 > MOST_PAGES || ')]
+ ('more pages than there is room for', B, 'most_pages > MOST_PAGES || ', 'most_pages / 2 > MOST_PAGES || '),
+ ('a copy goes the wrong way', P, 'cond: Cond::Be, s: Size::S64, dst: RCX, src: rdx', 'cond: Cond::A, s: Size::S64, dst: RCX, src: rdx'),
+ ('a copy always goes up', P, 'out.push(Piece::Loop { round: Round::Back { to, from } });', 'out.push(Piece::Loop { round: Round::On { to, from, count } });'),
+ ('a copy up steps over bytes', P, 'Mem::Base { base: RCX, disp: 1 }', 'Mem::Base { base: RCX, disp: 2 }'),
+ ('a loop down steps over bytes', P, 'Mem::Base { base: RCX, disp: -1 }', 'Mem::Base { base: RCX, disp: -2 }'),
+ ('the source of a copy is not checked', P, 'out.extend_from_slice(&bounding(from, count));', 'out.extend_from_slice(&bounding(to, count));'),
+ ('the target of a copy is not checked', P, 'out.extend_from_slice(&bounding(to, count));\n    out.extend_from_slice(&bounding(from, count));', 'out.extend_from_slice(&bounding(from, count));\n    out.extend_from_slice(&bounding(from, count));'),
+ ('a copy writes before it checks its source', P, 'out.extend_from_slice(&bounding(from, count));\n    out.extend_from_slice(&starting(to, from, count));\n    out.push(Piece::Loop { round: Round::Back { to, from } });', 'out.extend_from_slice(&starting(to, from, count));\n    out.push(Piece::Loop { round: Round::Back { to, from } });\n    out.extend_from_slice(&bounding(from, count));'),
+ ('the range of a fill is not checked', P, 'out.extend_from_slice(&bounding(to, count));\n    out.push(act(taken(RCX, count)));', 'out.extend_from_slice(&bounding(value, count));\n    out.push(act(taken(RCX, count)));'),
+ ('a range may not end where the memory does', P, 'op }, cond: Cond::Be }', 'op }, cond: Cond::B }'),
+ ('a range may start past the memory', P, 'act(low(RCX)), act(summed(RCX)), guard()', 'act(low(RCX)), guard()'),
+ ('the length that is checked has 64 bits', P, 'act(taken(RCX, count)), act(low(RCX)), act(summed(RCX))', 'act(taken(RCX, count)), act(summed(RCX))'),
+ ('the length that is copied has 64 bits', P, '        act(taken(RCX, count)),\n        act(low(RCX)),\n', '        act(taken(RCX, count)),\n'),
+ ('the length that is filled has 64 bits', P, '    out.push(act(low(RCX)));\n', '    out.push(act(low(RAX)));\n'),
+ ('a copy down reads what it writes', P, 'vec![less, taken(RAX, from)', 'vec![less, taken(RAX, to)'),
+ ('a fill takes the address as its byte', P, 'taken(RDX, value)', 'taken(RDX, to)'),
+ ('a byte is written as eight', P, 'Does::Store { w: Width::W8, dst: byte', 'Does::Store { w: Width::W64, dst: byte'),
+ ('a loop ends when it has work', A, 'cond: Cond::E, to: Rel::Short { by: (turn.len() + 2)', 'cond: Cond::Ne, to: Rel::Short { by: (turn.len() + 2)'),
+ ('a loop leaves to its jump back', A, 'by: (turn.len() + 2) as i8', 'by: turn.len() as i8'),
+ ('a loop goes back a byte too little', A, '(first.len() + turn.len() + 4) as i8', '(first.len() + turn.len() + 3) as i8'),
+ ('memory.copy the other way round', S, 'Op::Copy { to: depth - 3, from: depth - 2,', 'Op::Copy { to: depth - 2, from: depth - 3,'),
+ ('memory.fill leaves a number', S, 'value: depth - 2, count: depth - 1 }, depth - 3))', 'value: depth - 2, count: depth - 1 }, depth - 2))'),
+ ('memory.copy with two operands', S, 'MEMORY_COPY if have >= 3', 'MEMORY_COPY if have >= 2')]
 for name, file, old, new in BUGS:
     count = open(f'{crate}/src/{file}').read().count(old)
     if old and count != 1: sys.exit(f'{name}: found {count} times')
-bad = 0
-for name, file, old, new in BUGS:
-    if not re.search(pattern, name): continue
-    shutil.rmtree(f'{work}/bug', ignore_errors=True); shutil.copytree(crate, f'{work}/bug')
-    path = f'{work}/bug/src/{file}'; text = open(path).read()
-    if old: open(path, 'w').write(text.replace(old, new))
-    began = time.time()
-    p = subprocess.run(['den1-heavy', f'{here}/jail', toolchain, work, 'env', 'OUT=/w/bugout', 'bash', 'scripts/theorem.sh', 'bug'],
-        capture_output=True, text=True)
+todo = [b for b in BUGS if re.search(pattern, b[0])]
+if batch: k, n = map(int, batch.split('/')); todo = BUGS[:1] + [b for b in todo if b[0] != 'control'][k::n]
+free = queue.Queue(); [free.put(i) for i in range(workers)]
+def tried(bug):
+    name, file, old, new = bug; i = free.get()
+    try:
+        shutil.rmtree(f'{work}/bug{i}', ignore_errors=True); shutil.copytree(crate, f'{work}/bug{i}')
+        path = f'{work}/bug{i}/src/{file}'; text = open(path).read()
+        if old: open(path, 'w').write(text.replace(old, new))
+        began = time.time()
+        p = subprocess.run([f'{here}/jail', toolchain, work, 'env', f'OUT=/w/bugout{i}', f'THREADS={8 // workers}', 'bash', 'scripts/theorem.sh', f'bug{i}'],
+            capture_output=True, text=True)
+    finally: free.put(i)
     said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     # A proof that only names what isn't there any more says nothing of the bug: it has to be put another way.
     errors = [x for x in said if x.startswith('error')]
     weak = bool(errors) and all(re.search('has no field|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
-    fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or said) and not weak; bad += not fine
+    fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
-print('wrong:', bad); sys.exit(bool(bad))
+    return not fine
+with cf.ThreadPoolExecutor(workers) as pool: bad = sum(pool.map(tried, todo))
+print('tried:', len(todo), 'wrong:', bad); sys.exit(bool(bad))

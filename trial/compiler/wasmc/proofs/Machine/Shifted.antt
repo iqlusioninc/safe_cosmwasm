@@ -16,7 +16,7 @@ from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, flagged, held, i
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
 from Rattle.wasmc.specs.Emitted use comparing, giving, pay, testing, up
 from Rattle.wasmc.specs.Pieces use Codes, act, cut, load, rcx, reg
-from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, global_at, reached, with, with_far, word_at
+from Rattle.wasmc.specs.Slots use FAR, Slots, copied, does, far, filled, global_at, reached, with, with_far, word_at
 from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Flags use Flags, holds
@@ -77,6 +77,11 @@ over_unless : (b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e �
 over_unless true f gas e over = tt
 over_unless false f gas e over = over
 
+over_twice : (a b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e
+    → OverAll (cond a none (cond b none (some f))) gas (cond a none (cond b none (some e)))
+over_twice true b f gas e over = tt
+over_twice false b f gas e over = over_unless b f gas e over
+
 over_either : (b : Bool) (f f' : Slots) (gas : ℕ) (e e' : Slots) → Over f gas e → Over f' gas e' → Over (cond b f f') gas (cond b e e')
 over_either true f f' gas e e' first second = first
 over_either false f f' gas e e' first second = second
@@ -119,6 +124,18 @@ over_does limit few (Op.Get to global) ps f gas e (near, _, _) over =
 over_does limit few (Op.Put global from) ps f gas e (near, _, _) over =
     rw (over.others from omega, over.beyond)
       (over_far f gas e (store_bytes (far e) 8 (global_at global) (e from)) over)
+over_does limit few (Op.Copy to from count) ps f gas e (near, near_from, near_count, _) over =
+    let d = e to % 4294967296 in
+    let p = e from % 4294967296 in
+    let n = e count % 4294967296 in
+    rw (over.others to omega, over.others from omega, over.others count omega, over.beyond)
+      (over_twice (ltb (word_at e elf-ROOM) (d + n)) (ltb (word_at e elf-ROOM) (p + n)) _ gas _
+        (over_far f gas e (copied (far e) d p n) over))
+over_does limit few (Op.Fill to value count) ps f gas e (near, near_value, near_count, _) over =
+    let d = e to % 4294967296 in
+    let n = e count % 4294967296 in
+    rw (over.others to omega, over.others value omega, over.others count omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (d + n)) _ gas _ (over_far f gas e (filled (far e) d (e value) n) over))
 over_does limit few (Op.Word at v) ps f gas e codes over =
     rw over.beyond (over_far f gas e (store_bytes (far e) 8 at v) over)
 

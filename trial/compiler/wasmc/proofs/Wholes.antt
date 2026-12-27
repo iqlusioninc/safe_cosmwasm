@@ -1,0 +1,158 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `memory.copy` and `memory.fill` do to the slots what they do to the world.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Copies use copied_in, copied_out, filled_in, filled_out
+from Rattle.wasmc.crate.proofs.Frames use dropped, shorter, topmost
+from Rattle.wasmc.crate.proofs.Worlds use far_with_far, follows_far, get_drop, long_drop, word_same
+from Rattle.wasmc.specs.Slots use FAR, Follows, Slots, copied, far, filled, global_at, with_far, word_at
+from Rattle.wasmc.specs.Straight use under
+from Rattle.wasmc.specs.World use Alike_in, Shows, Simulates_in, World, with_memory
+from Rattle.wasmc.types use elf-ROOM, slots-Op as Op, slots-Shape as Shape
+from RattleLemmas.Proofs.Tests use by_order
+from native.Bool use ltb
+from native.List use drop, get_or, get_or-append, get_or-append_right, get_or-take, length, length-append, length-take_of_le, replicate, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all_same : (n v k : ℕ) → k < n → get_or {A = ℕ} (replicate n v) k 0 ≡ v
+unfolding replicate
+all_same zero v k below = absurd omega
+all_same (suc n) v zero below = refl
+all_same (suc n) v (suc k) below = all_same n v k omega
+
+many : (n v : ℕ) → length {A = ℕ} (replicate n v) ≡ n
+unfolding replicate
+many zero v = refl
+many (suc n) v = omega (many n v)
+
+-- A list with others in place of n of its numbers
+mod _ (memory middle : List ℕ) (d n : ℕ) (size : length middle ≡ n) (inside : d + n ≤ length memory) where
+  abbrev pub pasted : List ℕ
+  pasted = take d memory ++ (middle ++ drop (d + n) memory)
+
+  front : length (take d memory) ≡ d
+  front = length-take_of_le d memory omega
+
+  pub long_pasted : length pasted ≡ length memory
+  long_pasted = omega (length-append (take d memory) (middle ++ drop (d + n) memory), length-append middle (drop (d + n) memory),
+      front, size, long_drop memory (d + n))
+
+  pub pasted_in : (k : ℕ) → d ≤ k → k < d + n → get_or pasted k 0 ≡ get_or middle (k - d) 0
+  pasted_in k low high =
+      get_or-append_right (take d memory) (middle ++ drop (d + n) memory) 0 k (omega front)
+      ∙ rw front (get_or-append middle (drop (d + n) memory) 0 (k - d) (omega size))
+
+  pub pasted_out : (k : ℕ) → (k < d) ⊎ (d + n ≤ k) → get_or pasted k 0 ≡ get_or memory k 0
+  pasted_out k (inl low) =
+      get_or-append (take d memory) (middle ++ drop (d + n) memory) 0 k (omega front) ∙ get_or-take d memory k 0 low
+  pasted_out k (inr high) =
+      let place : d + n + (k - d - n) ≡ k = omega in
+      get_or-append_right (take d memory) (middle ++ drop (d + n) memory) 0 k (omega front)
+      ∙ rw front (get_or-append_right middle (drop (d + n) memory) 0 (k - d) (omega size)
+        ∙ rw size (get_drop memory (d + n) (k - d - n) ∙ ap (λ j. get_or memory j 0) place))
+
+-- Other bytes in a memory that stays as large
+shows_bytes : (shape : Shape) (w : World) (e : Slots) (memory : List ℕ) (bytes : ℕ → ℕ) → Shows shape w e
+    → length memory ≡ length w.memory
+    → ((k : ℕ) → k < length w.memory → get_or memory k 0 ≡ bytes k)
+    → ((k : ℕ) → length w.memory ≤ k → bytes k ≡ far e k)
+    → Shows shape (with_memory w memory) (with_far e bytes)
+shows_bytes shape w e memory bytes shows same_size there beyond =
+    let whole_room : length w.memory ≤ elf-ROOM = omega (shows.inside, shows.room) in
+    let still = λ (a : ℕ) (out : length w.memory ≤ a). far_with_far e bytes a ∙ beyond a out in
+    record {
+      count = shows.count; limit = shows.limit; few = shows.few; room = shows.room;
+      whole = rw same_size shows.whole;
+      inside = rw same_size shows.inside;
+      size_is = word_same e (with_far e bytes) elf-ROOM (λ a past _. still a (omega (past, whole_room))) ∙ shows.size_is ∙ sym same_size;
+      bytes = λ k below. there k (omega (same_size, below)) ∙ sym (far_with_far e bytes k);
+      blank = λ k past below. still k (omega (same_size, past)) ∙ shows.blank k (omega (same_size, past)) below;
+      values = λ k below. shows.values k below
+        ∙ sym (word_same e (with_far e bytes) (global_at k) λ a past _. still a (omega (past, whole_room)));
+    }
+
+pub copying : (shape : Shape) (i : module-Ins) (depth : ℕ) → i.op ≡ 240 → 3 ≤ depth
+    → Simulates_in shape i depth (Op.Copy (depth - 3) (depth - 2) (depth - 1)) (depth - 3)
+copying shape i depth is enough w s e long low follows shows =
+    rw (is, topmost s e follows 0 (depth - 1) omega, topmost s e follows 1 (depth - 2) omega, topmost s e follows 2 (depth - 3) omega, shows.size_is)
+      (either (ltb (length w.memory) (d + n)) (ltb (length w.memory) (p + n)) refl refl)
+  where
+    d : ℕ
+    d = e (depth - 3) % 4294967296
+    p : ℕ
+    p = e (depth - 2) % 4294967296
+    n : ℕ
+    n = e (depth - 1) % 4294967296
+    after : List ℕ
+    after = take d w.memory ++ (take n (drop p w.memory) ++ drop (d + n) w.memory)
+
+    either : (a b : Bool) → ltb (length w.memory) (d + n) ≡ a → ltb (length w.memory) (p + n) ≡ b
+        → Alike_in shape (depth - 3) (cond a none (cond b none (some (under 3 s, with_memory w after))))
+            (cond a none (cond b none (some (with_far e (copied (far e) d p n)))))
+    either true b out _ = refl
+    either false true _ out = refl
+    either false false first second =
+        let inside : d + n ≤ length w.memory = grind_qf only first in
+        let inside_from : p + n ≤ length w.memory = grind_qf only second in
+        let short : length (under 3 s) ≡ depth - 3 = omega (shorter s e follows 3 omega) in
+        let size : length (take n (drop p w.memory)) ≡ n = length-take_of_le n (drop p w.memory) (omega (long_drop w.memory p, inside_from)) in
+        (short, follows_far (under 3 s) e _ (omega (short, low)) (dropped s e follows 3 omega),
+          shows_bytes shape w e after (copied (far e) d p n) shows (long_pasted w.memory (take n (drop p w.memory)) d n size inside)
+            (λ k below. by_order k d
+              (λ before. outside size inside k (inl before) below)
+              λ from. by_order k (d + n)
+                (λ in_it.
+                  pasted_in w.memory (take n (drop p w.memory)) d n size inside k from in_it
+                  ∙ get_or-take n (drop p w.memory) (k - d) 0 (omega (from, in_it)) ∙ get_drop w.memory p (k - d)
+                  ∙ shows.bytes (p + (k - d)) (omega (from, in_it, inside_from)) ∙ sym (copied_in (far e) d p n k from in_it))
+                λ past. outside size inside k (inr past) below)
+            (λ k past. copied_out (far e) d p n k (inr (omega (past, inside)))))
+      where
+        outside : length (take n (drop p w.memory)) ≡ n → d + n ≤ length w.memory
+            → (k : ℕ) → (k < d) ⊎ (d + n ≤ k) → k < length w.memory → get_or after k 0 ≡ copied (far e) d p n k
+        outside size inside k apart below =
+            pasted_out w.memory (take n (drop p w.memory)) d n size inside k apart ∙ shows.bytes k below ∙ sym (copied_out (far e) d p n k apart)
+
+pub filling : (shape : Shape) (i : module-Ins) (depth : ℕ) → i.op ≡ 241 → 3 ≤ depth
+    → Simulates_in shape i depth (Op.Fill (depth - 3) (depth - 2) (depth - 1)) (depth - 3)
+filling shape i depth is enough w s e long low follows shows =
+    rw (is, topmost s e follows 0 (depth - 1) omega, topmost s e follows 1 (depth - 2) omega, topmost s e follows 2 (depth - 3) omega, shows.size_is,
+        append_assoc (take d w.memory) (replicate n (v % 256)) (drop (d + n) w.memory))
+      (either (ltb (length w.memory) (d + n)) refl)
+  where
+    d : ℕ
+    d = e (depth - 3) % 4294967296
+    v : ℕ
+    v = e (depth - 2)
+    n : ℕ
+    n = e (depth - 1) % 4294967296
+    middle : List ℕ
+    middle = replicate n (v % 256)
+    after : List ℕ
+    after = take d w.memory ++ (middle ++ drop (d + n) w.memory)
+
+    either : (a : Bool) → ltb (length w.memory) (d + n) ≡ a
+        → Alike_in shape (depth - 3) (cond a none (some (under 3 s, with_memory w after))) (cond a none (some (with_far e (filled (far e) d v n))))
+    either true out = refl
+    either false first =
+        let inside : d + n ≤ length w.memory = grind_qf only first in
+        let short : length (under 3 s) ≡ depth - 3 = omega (shorter s e follows 3 omega) in
+        let size : length middle ≡ n = many n (v % 256) in
+        let outside = λ (k : ℕ) (apart : (k < d) ⊎ (d + n ≤ k)) (below : k < length w.memory).
+          pasted_out w.memory middle d n size inside k apart ∙ shows.bytes k below ∙ sym (filled_out (far e) d v n k apart) in
+        (short, follows_far (under 3 s) e _ (omega (short, low)) (dropped s e follows 3 omega),
+          shows_bytes shape w e after (filled (far e) d v n) shows (long_pasted w.memory middle d n size inside)
+            (λ k below. by_order k d
+              (λ before. outside k (inl before) below)
+              λ from. by_order k (d + n)
+                (λ in_it. pasted_in w.memory middle d n size inside k from in_it ∙ all_same n (v % 256) (k - d) (omega (from, in_it))
+                  ∙ sym (filled_in (far e) d v n k from in_it))
+                λ past. outside k (inr past) below)
+            (λ k past. filled_out (far e) d v n k (inr (omega (past, inside)))))

@@ -7,7 +7,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.machine.types use Reg, Scale, Size, Width
 use Rattle.wasm.specs.Numerics as N
 from Rattle.wasmc.types use
-    elf-ROOM, elf-SPACE, elf-STACK_TOP, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Fetch as Fetch, pieces-Piece as Piece, pieces-Side as Side, pieces-Test as Test, slots-Op as Op
+    elf-ROOM, elf-SPACE, elf-STACK_TOP, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Fetch as Fetch, pieces-Piece as Piece, pieces-Round as Round, pieces-Side as Side, pieces-Test as Test, slots-Op as Op
 from Rattle.x64.types use
     AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌, ⊤
@@ -302,6 +302,75 @@ Has_room at v =
 abbrev pub setting_word : (at v : ℕ) → List Piece
 setting_word at v = [ act (Does.Const (reg 0) v), keep_above at ]
 
+-- ---- Copying and filling, one byte after another. `rcx` has the number of the byte.
+
+abbrev pub acts : List Does → List Piece
+acts [] = []
+acts (op ∷ rest) = act op ∷ acts rest
+
+abbrev pub taken : Reg → (slot : ℕ) → Does
+taken r slot = Does.Mov Size.S64 r (place slot)
+
+abbrev pub low : Reg → Does
+low r = Does.Mov Size.S32 r (Rm.Reg r)
+
+-- `rax` and `rcx` are added up.
+abbrev pub summed : Reg → Does
+summed r = Does.Lea Size.S64 r (Mem.Indexed (reg 0) (reg 1) Scale.X1 (pos 0))
+
+-- The low half of a slot goes to a register.
+abbrev pub halved : (r slot : ℕ) → List Does
+halved r slot = [ taken (reg r) slot, low (reg r) ]
+
+-- The place in `rcx`, counted from the address in this slot, goes to `rax`.
+abbrev pub reaches : (slot : ℕ) → List Does
+reaches slot = halved 0 slot ++ [ summed (reg 0) ]
+
+abbrev pub taking_byte : (from : ℕ) → List Does
+taking_byte from = reaches from ++ [ Does.Movzx Narrow.N8 (reg 2) (Rm.Mem (reached_mem 0)) ]
+
+abbrev pub putting_byte : (to : ℕ) → List Does
+putting_byte to = reaches to ++ [ Does.Store Width.W8 (reached_mem 0) (reg 2) ]
+
+abbrev pub one_less : Does
+one_less = Does.Lea Size.S64 (reg 1) (Mem.Base (reg 1) (neg_ℤ (pos 1)))
+
+abbrev pub one_more : Does
+one_more = Does.Lea Size.S64 (reg 1) (Mem.Base (reg 1) (pos 1))
+
+-- A loop ends if `E` holds after these,
+abbrev pub asking : Round → List Does
+asking (Round.Back to from) = [ Does.Test Width.W64 rcx (reg 1) ]
+asking (Round.On to from count) = halved 0 count ++ [ Does.Alu AluOp.Cmp Width.W64 (reg 1) rax ]
+asking (Round.Fill to value) = [ Does.Test Width.W64 rcx (reg 1) ]
+
+-- and otherwise it does these and asks again.
+abbrev pub turning : Round → List Does
+turning (Round.Back to from) = one_less ∷ (taking_byte from ++ putting_byte to)
+turning (Round.On to from count) = taking_byte from ++ (putting_byte to ++ [ one_more ])
+turning (Round.Fill to value) = one_less ∷ (taken (reg 2) value ∷ putting_byte to)
+
+-- It traps unless so many bytes from the address on are inside the memory.
+abbrev pub bounding : (at count : ℕ) → List Piece
+bounding at count =
+    acts (halved 0 at ++ (halved 1 count ++ [ summed (reg 1) ])) ++ [ guard ]
+
+-- `rcx` gets the count if the target is above the source, and otherwise 0. So of the two loops only one has something to do: the first
+-- goes from the count down to 0, and the second from there up to the count.
+abbrev pub starting : (to from count : ℕ) → List Piece
+starting to from count =
+    acts (halved 1 count ++ (halved 0 to ++ (halved 2 from
+      ++ [ Does.Alu AluOp.Cmp Width.W64 (reg 0) rdx, Does.Const (reg 2) 0, Does.Cmov Cond.Be Size.S64 (reg 1) rdx ])))
+
+abbrev pub copying : (to from count : ℕ) → List Piece
+copying to from count =
+    bounding to count ++ (bounding from count
+      ++ (starting to from count ++ ([ Piece.Loop (Round.Back to from) ]
+      ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ]))))
+
+abbrev pub filling : (to value count : ℕ) → List Piece
+filling to value count = bounding to count ++ (acts (halved 1 count) ++ [ Piece.Loop (Round.Fill to value) ])
+
 -- This is code for the operation, on the first `limit` slots.
 abbrev pub Codes : (limit : ℕ) → Op → List Piece → Type 0
 Codes limit Op.Keep ps = ps ≡ []
@@ -330,6 +399,10 @@ Codes limit (Op.Size to) ps = (to < limit) × (ps ≡ sizing to)
 Codes limit (Op.Grow to from most) ps = (to < limit) × (from < limit) × (most ≤ 512) × (ps ≡ growing to from most)
 Codes limit (Op.Get to global) ps = (to < limit) × (global < 8191) × (ps ≡ getting to global)
 Codes limit (Op.Put global from) ps = (from < limit) × (global < 8191) × (ps ≡ putting global from)
+Codes limit (Op.Copy to from count) ps =
+    (to < limit) × (from < limit) × (count < limit) × (ps ≡ copying to from count)
+Codes limit (Op.Fill to value count) ps =
+    (to < limit) × (value < limit) × (count < limit) × (ps ≡ filling to value count)
 Codes limit (Op.Word at v) ps = (v < 2 ^ 64) × Has_room at v × (ps ≡ setting_word at v)
 
 -- Code for one operation after another.

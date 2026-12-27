@@ -12,7 +12,7 @@ from Rattle.wasmc.specs.Slots use FAR, Follows, Slots, does, far, global_at, wor
 from Rattle.wasmc.specs.Straight use step, top, under
 from Rattle.wasmc.types use elf-ROOM, slots-Op as Op, slots-Shape as Shape
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, ltb, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
-from native.List use get_or, length, replicate, set
+from native.List use drop, get_or, length, replicate, set, take
 
 pub record World : Type 0 where
   pub memory : List ℕ
@@ -49,6 +49,23 @@ grows w s =
     cond (ltb w.most (pages + n)) (under 1 s ++ [ 4294967295 ], w)
       (under 1 s ++ [ pages ], with_memory w (w.memory ++ replicate (n * 65536) 0))
 
+-- `memory.copy` and `memory.fill`. Both are checked before anything is written. The bytes to copy are those from before.
+abbrev pub copies : World → List ℕ → Option (List ℕ × World)
+copies w s =
+    let d = top 2 s % 4294967296 in
+    let p = top 1 s % 4294967296 in
+    let n = top 0 s % 4294967296 in
+    cond (ltb (length w.memory) (d + n)) None (
+    cond (ltb (length w.memory) (p + n)) None
+      (Some (under 3 s, with_memory w (take d w.memory ++ (take n (drop p w.memory) ++ drop (d + n) w.memory)))))
+
+abbrev pub fills : World → List ℕ → Option (List ℕ × World)
+fills w s =
+    let d = top 2 s % 4294967296 in
+    let n = top 0 s % 4294967296 in
+    cond (ltb (length w.memory) (d + n)) None
+      (Some (under 3 s, with_memory w (take d w.memory ++ replicate n (top 1 s % 256) ++ drop (d + n) w.memory)))
+
 -- A global holds 64 bits, like every number of the runtime.
 abbrev pub puts : module-Ins → World → List ℕ → List ℕ × World
 puts i w s =
@@ -62,8 +79,10 @@ step_in i w s =
     cond (eqb i.op 63) (Some (s ++ [ length w.memory / 65536 ], w)) (
     cond (eqb i.op 64) (Some (grows w s)) (
     cond (eqb i.op 35) (Some (s ++ [ get_or w.globals i.a 0 ], w)) (
-    cond (eqb i.op 36) (Some (puts i w s))
-      (elim (step i s) [ Some after ↦ Some (after, w) | None ↦ None ]))))))
+    cond (eqb i.op 36) (Some (puts i w s)) (
+    cond (eqb i.op 240) (copies w s) (
+    cond (eqb i.op 241) (fills w s)
+      (elim (step i s) [ Some after ↦ Some (after, w) | None ↦ None ]))))))))
 
 -- ---- How the slots show them
 

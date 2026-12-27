@@ -9,8 +9,9 @@ from Rattle.wasm.specs.Numerics use binop, unop
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.specs.Straight use step
 from Rattle.wasmc.types use elf-ROOM, slots-Op as Op
-from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌&&◌, ◌∷◌, ◌≡◌
 from RattleLemmas.Memory use load_bytes, store_bytes
+from native.Bool use leb
 from native.List use get_or, length
 
 -- What each slot holds.
@@ -55,6 +56,13 @@ grown e to pages most =
     cond (ltb most (size / 65536 + pages)) (with e to 4294967295)
       (with (with_word e elf-ROOM (size + pages * 65536)) to (size / 65536))
 
+-- The bytes after `n` of them were copied from `p` on to `d` on, as if all had been read first, or were set to v.
+abbrev pub copied : (ℕ → ℕ) → (d p n : ℕ) → ℕ → ℕ
+copied bytes d p n a = cond (leb d a && ltb a (d + n)) (bytes (p + (a - d))) (bytes a)
+
+abbrev pub filled : (ℕ → ℕ) → (d v n : ℕ) → ℕ → ℕ
+filled bytes d v n a = cond (leb d a && ltb a (d + n)) (v % 256) (bytes a)
+
 abbrev pub does : Op → Slots → Option Slots
 does Op.Keep e = Some e
 does (Op.Const to v) e = Some (with e to v)
@@ -72,6 +80,16 @@ does (Op.Size to) e = Some (with e to (word_at e elf-ROOM / 65536))
 does (Op.Grow to from most) e = Some (grown e to (e from % 4294967296) most)
 does (Op.Get to global) e = Some (with e to (word_at e (global_at global)))
 does (Op.Put global from) e = Some (with_word e (global_at global) (e from))
+does (Op.Copy to from count) e =
+    let d = e to % 4294967296 in
+    let p = e from % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (d + n)) None (
+    cond (ltb (word_at e elf-ROOM) (p + n)) None (Some (with_far e (copied (far e) d p n))))
+does (Op.Fill to value count) e =
+    let d = e to % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (d + n)) None (Some (with_far e (filled (far e) d (e value) n)))
 does (Op.Word at v) e = Some (with_word e at v)
 
 abbrev pub Follows : List ℕ → Slots → Type 0

@@ -1,0 +1,128 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When lines do the same as others, with some of their numbers in other slots.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.specs.Lines use Now, Then, carried, steps
+from Rattle.wasmc.specs.Slots use Slots, far
+from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, slots-Op as Op, tidy-Where as Where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, true, false, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
+
+-- The number that slot k of e has is in the slot of f that `now` says, unless it is gone. The memory and the globals are the same.
+abbrev pub Held : (now : List Where) (e f : Slots) → Type 0
+Held now e f =
+    (length now ≤ 1000000)
+    × ((k at : ℕ) → get_elem? now k ≡ Some (Where.At at) → (at < length now) × (e k ≡ f at))
+    × (far e ≡ far f)
+
+-- The first `many` slots have the same.
+abbrev pub Level : (many : ℕ) (e f : Slots) → Type 0
+Level many e f = ((k : ℕ) → k < many → e k ≡ f k) × (far e ≡ far f)
+
+abbrev pub depth_at : (depths : List ℕ) (pc : ℕ) → ℕ
+depth_at depths pc = elim (get_elem? depths pc) [ Some d ↦ d - 1 | None ↦ 0 ]
+
+-- What an operation comes to, and its other form
+abbrev pub Alike : (now : List Where) → Option Slots → Option Slots → Type 0
+Alike now one other = elim one [
+  | Some e ↦ elim other [ Some f ↦ Held now e f | None ↦ ⊥ ]
+  | None ↦ other ≡ None
+]
+
+-- What is known before a line, or nothing where the code can't get.
+abbrev pub On : Option (List Where) → (e f : Slots) → Type 0
+On known e f = elim known [ Some now ↦ Held now e f | None ↦ ⊥ ]
+
+-- A line that is jumped to, or none at all
+abbrev pub Marked : (marks : List Bool) (pc : ℕ) → Type 0
+Marked marks pc = get_elem? marks pc ≢ Some false
+
+-- A jump and its other form
+abbrev pub Same_way : (depths : List ℕ) (marks : List Bool) (now : List Where) → Exit → Exit → Type 0
+Same_way depths marks now Exit.Home other = other ≡ Exit.Home
+Same_way depths marks now (Exit.To to carry) other =
+    (it : Carry) × (other ≡ Exit.To to it) × Marked marks to
+    × ((e f : Slots) → Held now e f → Level (depth_at depths to) (carried carry e) (carried it f))
+
+-- Both go on at the same place: at `next`, where this is known, or at a line that is jumped to.
+abbrev pub Meets : (marks : List Bool) (depths : List ℕ) (next : ℕ) (known : Option (List Where)) → Now → Now → Type 0
+Meets marks depths next known m t =
+    (m.pc ≡ t.pc) × (m.gas ≡ t.gas)
+    × (((m.pc ≡ next) × On known m.e t.e) ⊎ (Marked marks m.pc × Level (depth_at depths m.pc) m.e t.e))
+
+-- After a call, the slots from `first` on have whatever it left there, and the ones below are as they were.
+abbrev pub Comes_back : (bodies : List (Option Body)) (known : Option (List Where)) (e f : Slots) (g first : ℕ) → Type 0
+Comes_back bodies known e f g first =
+    (first < 1000000) × (far e ≡ far f)
+    × ((b : Body) → get_elem? bodies g ≡ Some (Some b) → (k : ℕ) → k < b.params → e (first + k) ≡ f (first + k))
+    × ((e' f' : Slots) → ((k : ℕ) → k < first → e' k ≡ e k) → ((k : ℕ) → k < first → f' k ≡ f k) → e' first ≡ f' first → far e' ≡ far f'
+        → On known e' f')
+
+abbrev pub Agree : (bodies : List (Option Body)) (marks : List Bool) (depths : List ℕ) (next : ℕ) (known : Option (List Where)) (e f : Slots) → Then → Then → Type 0
+Agree bodies marks depths next known e f one other = elim one [
+  | Then.Goes m ↦ elim other [
+      | Then.Goes t ↦ Meets marks depths next known m t
+      | Then.Ends x ↦ ⊥ | Then.Calls g first gas ↦ ⊥ | Then.Leaves ↦ ⊥ | Then.Says bytes after ↦ ⊥ | Then.Hears size after ↦ ⊥ | Then.Breaks ↦ ⊥
+    ]
+  | Then.Ends x ↦ other ≡ Then.Ends x
+  | Then.Calls g first gas ↦ (other ≡ Then.Calls g first gas) × Comes_back bodies known e f g first
+  | Then.Leaves ↦ other ≡ Then.Leaves
+  | Then.Says bytes after ↦ ⊥
+  | Then.Hears size after ↦ ⊥
+  | Then.Breaks ↦ other ≡ Then.Breaks
+]
+
+-- What is known after a line, if the code goes on at the next one
+abbrev pub known_if : (goes : Bool) → List Where → Option (List Where)
+known_if goes now = cond goes (Some now) None
+
+-- What is known before a line and after it
+pub record Known : Type 0 where
+  pub before : Option (List Where)
+  pub after : Option (List Where)
+
+-- Line pc and its other form
+abbrev pub Fits_line : (bodies : List (Option Body)) (marks : List Bool) (depths : List ℕ) (pc : ℕ) → Known → Line → Line → Type 0
+Fits_line bodies marks depths pc known l t =
+    (l.cost ≡ t.cost)
+    × ((e f : Slots) (gas : ℕ) → On known.before e f → Agree bodies marks depths (pc + 1) known.after e f (steps l.step pc e gas) (steps t.step pc f gas))
+
+-- The first n lines and their other forms, and what is known around each
+pub record Tidied_to (bodies : List (Option Body)) (marks : List Bool) (depths : List ℕ) (lines out : List Line) (n : ℕ) (known : List Known) : Type 0 where
+  pub size : length out ≡ n
+  pub many : length known ≡ n
+  pub starts : (it : Known) → get_elem? known 0 ≡ Some it → (e : Slots) → On it.before e e
+  pub each : (pc : ℕ) (it : Known) (l : Line) → get_elem? known pc ≡ Some it → get_elem? lines pc ≡ Some l
+      → (t : Line) × (get_elem? out pc ≡ Some t) × Fits_line bodies marks depths pc it l t
+  pub linked : (pc : ℕ) (it next : Known) → get_elem? known pc ≡ Some it → get_elem? known (pc + 1) ≡ Some next
+      → (e f : Slots) → On it.after e f → On next.before e f
+  pub jumped : (pc : ℕ) (it : Known) → get_elem? known pc ≡ Some it → get_elem? marks pc ≡ Some true
+      → (e f : Slots) → Level (depth_at depths pc) e f → On it.before e f
+  pub marked : n ≤ length marks
+
+abbrev pub Tidied : (bodies : List (Option Body)) (lines out : List Line) → Type 0
+Tidied bodies lines out =
+    (marks : List Bool) × (depths : List ℕ) × (known : List Known) × Tidied_to bodies marks depths lines out (length lines) known
+
+-- The same function, with its lines or their other forms
+pub record Remade (bodies : List (Option Body)) (b c : Body) : Type 0 where
+  pub params : c.params ≡ b.params
+  pub locals : c.locals ≡ b.locals
+  pub gives : c.gives ≡ b.gives
+  pub limit : c.limit ≡ b.limit
+  pub words : c.words ≡ b.words
+  pub lines : (c.lines ≡ b.lines) ⊎ Tidied bodies b.lines c.lines
+
+abbrev pub Remade_as : (bodies : List (Option Body)) → Option Body → Option Body → Type 0
+Remade_as bodies one other = elim one [
+  | None ↦ other ≡ None
+  | Some b ↦ elim other [ Some c ↦ Remade bodies b c | None ↦ ⊥ ]
+]
+
+abbrev pub All_remade : (n : ℕ) (bodies others : List (Option Body)) → Type 0
+All_remade n bodies others =
+    (length others ≡ n)
+    × ((k : ℕ) (it : Option Body) → k < n → get_elem? bodies k ≡ Some it → (other : Option Body) × (get_elem? others k ≡ Some other) × Remade_as bodies it other)

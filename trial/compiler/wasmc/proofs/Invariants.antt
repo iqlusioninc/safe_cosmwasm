@@ -4,7 +4,7 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.wasmc.crate.given {𝓁} as given
 from Rattle.core.specs.Numbers.Decimal use of_natural
 from Rattle.wasm.specs.Blocks use open_at, outward
@@ -21,9 +21,10 @@ from Rattle.wasmc.specs.Starts use filling, listing
 from Rattle.wasmc.specs.Serving use callable, doors, landings, serving
 from Rattle.wasmc.specs.Suits use Filled, Tried, Tried_hands, Ways
 from Rattle.core.specs.Numbers.Bits use of_little_endian
-from Rattle.wasmc.types use flow-Body as Body, flow-Line as Line, slots-Shape as Shape, slots-Sig as Sig
-from native.List use drop, get_elem?, length, replicate
-from std.Bool use cond, false
+from Rattle.wasmc.types use flow-Body as Body, flow-Exit as Exit, flow-Line as Line, slots-Shape as Shape, slots-Sig as Sig, tidy-Where as Where
+from Rattle.wasmc.specs.Tidy use All_remade, Held, Known, Same_way, Tidied_to, known_if
+from native.List use drop, get_elem?, length, replicate, take
+from std.Bool use cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from std.Option use none, some
@@ -373,3 +374,83 @@ emit-program = record {
   loop-f-2-measure = λ now. now.many - now.f;
 }
 
+-- ---- Tidying
+
+abbrev pub tidy-marks : given.tidy-marks-given
+tidy-marks = record {
+  loop-out = λ now. Unit {0};
+  loop-out-measure = λ now. length now.lines - length now.out;
+  loop-pc = λ now. Unit {0};
+  loop-pc-measure = λ now. length now.lines - now.pc;
+  loop-k = λ now. Unit {0};
+  loop-k-measure = λ now. length now.ways - now.k;
+}
+
+abbrev pub tidy-lasts : given.tidy-lasts-given
+tidy-lasts = record { loop-pc = λ now. Unit {0}; loop-pc-measure = λ now. now.left; }
+
+abbrev pub tidy-is_plain : given.tidy-is_plain-given
+tidy-is_plain = record {
+  loop-k = λ now. (k : ℕ) → k < now.k → k ≢ now.but → get_elem? now.now.now k ≡ some (Where.At k);
+  loop-k-measure = λ now. now.many - now.k;
+}
+
+abbrev pub tidy-plain : given.tidy-plain-given
+tidy-plain = record {
+  loop-now = λ now. (length now.now ≤ now.size)
+      × ((k s : ℕ) → get_elem? now.now k ≡ some (Where.At s) → (s ≡ k) × (k < now.many) × (k < length now.now));
+  loop-now-measure = λ now. now.size - length now.now;
+}
+
+abbrev pub tidy-put : given.tidy-put-given
+tidy-put = record {
+  loop-k = λ now. (length now.now.old ≡ length now.args.now.old)
+      × ((k s : ℕ) → get_elem? now.now.old k ≡ some (Where.At s) → (k < now.k → s ≢ now.at) × (get_elem? now.args.now.old k ≡ some (Where.At s)));
+  loop-k-measure = λ now. length now.now - now.k;
+}
+
+abbrev pub tidy-called : given.tidy-called-given
+tidy-called = record {
+  loop-j = λ now. (j : ℕ) → j < now.j → get_elem? now.args.now.old (now.first + j) ≡ some (Where.At (now.first + j));
+  loop-j-measure = λ now. now.params - now.j;
+  loop-k = λ now. (length now.now.old ≡ length now.args.now.old)
+      × ((k s : ℕ) → get_elem? now.now.old k ≡ some (Where.At s)
+        → (k < now.k → (k < now.first) × (s < now.first)) × (get_elem? now.args.now.old k ≡ some (Where.At s)));
+  loop-k-measure = λ now. length now.now - now.k;
+}
+
+abbrev pub tidy-ways_out : given.tidy-ways_out-given
+tidy-ways_out = record {
+  loop-k = λ now. (now.k ≤ length now.ways.now) × (length now.out ≡ now.k)
+      × ((k : ℕ) (way : Exit) → k < now.k → get_elem? now.ways.now k ≡ some way
+        → (other : Exit) × (get_elem? now.out k ≡ some other) × Same_way now.depths.now now.marks.now now.now.now way other);
+  loop-k-measure = λ now. length now.ways - now.k;
+}
+
+abbrev pub tidy-copy_exits : given.tidy-copy_exits-given
+tidy-copy_exits = record {
+  loop-k = λ now. (now.k ≤ length now.ways.now) × (now.out ≡ take now.k now.ways.now);
+  loop-k-measure = λ now. length now.ways - now.k;
+}
+
+abbrev pub tidy-copy_lines : given.tidy-copy_lines-given
+tidy-copy_lines = record {
+  loop-k = λ now. (now.k ≤ length now.lines.now) × (now.out ≡ take now.k now.lines.now);
+  loop-k-measure = λ now. length now.lines - now.k;
+}
+
+abbrev pub tidy-all_remade : given.tidy-all_remade-given
+tidy-all_remade = record {
+  loop-k = λ now. (now.k ≤ length now.bodies.now) × All_remade now.k now.bodies.now now.out;
+  loop-k-measure = λ now. length now.bodies - now.k;
+}
+
+-- What is known before the next line is in `live` and `now`.
+abbrev pub tidy-tidy : given.tidy-tidy-given
+tidy-tidy = record {
+  loop-pc = λ now. (now.pc ≤ length now.b.now.lines) × (length now.now ≡ now.b.now.limit)
+      × (known : List Known) × Tidied_to now.bodies.now now.marks now.b.now.depths now.b.now.lines now.out now.pc known
+      × (now.pc ≡ 0 → (now.live ≡ true) × ((e : ℕ → ℕ) → Held now.now e e))
+      × ((k : ℕ) (it : Known) → now.pc ≡ suc k → get_elem? known k ≡ some it → it.after ≡ known_if now.live now.now);
+  loop-pc-measure = λ now. length now.b.lines - now.pc;
+}

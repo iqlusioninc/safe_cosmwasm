@@ -1,0 +1,574 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The same lines with fewer moves. A number that `local.get` puts on the stack is read from the local's slot for as long as it
+//! stays there, and a result that goes to a local is put there at once.
+//!
+//! `lasts` and `aim` choose what to leave out, and nothing is claimed of that. `tidy` keeps for each slot where its number is now,
+//! and stops if a line needs one that is nowhere. The lines stay as they were then.
+
+use crate::flow::{Body, Carry, Exit, Line, Step};
+use crate::slots::Op;
+
+ghost { from native.List use get_elem?, length };
+ghost { from Rattle.wasmc.types use tidy-Where as Where };
+ghost { from Rattle.wasmc.specs.Slots use does, far };
+ghost { from Rattle.wasmc.specs.Lines use carried, steps };
+ghost { from Rattle.wasmc.specs.Tidy use Agree, Alike, All_remade, Comes_back, Held, Level, Marked, Remade, Same_way, Tidied, depth_at, known_if };
+
+/// Where the number is that the slot had without this
+#[derive(Clone, Copy)]
+pub enum Where {
+    /// It isn't kept.
+    Gone,
+    At { slot: usize },
+}
+
+/// How many lines ahead are looked at
+const AHEAD: usize = 100;
+
+const NONE: usize = usize::MAX;
+
+const MOST_SLOTS: usize = 1_000_000;
+
+/// How many numbers the frame has at this line
+fn depth(depths: &[usize], pc: usize) -> usize
+    ensures { result ≡ depth_at depths.now pc }
+{
+    if pc < depths.len() { depths[pc].saturating_sub(1) } else { 0 }
+}
+
+fn mark(marks: &mut Vec<bool>, to: usize) {
+    if to < marks.len() {
+        marks[to] = true;
+    }
+}
+
+fn mark_exit(marks: &mut Vec<bool>, way: Exit) {
+    if let Exit::To { to, .. } = way {
+        mark(marks, to);
+    }
+}
+
+/// Which lines are jumped to
+fn marks(lines: &[Line]) -> Vec<bool> {
+    let mut out = Vec::new();
+    while out.len() < lines.len() {
+        out.push(false);
+    }
+    let mut pc = 0;
+    while pc < lines.len() {
+        match &lines[pc].step {
+            Step::Goto { to, .. } => mark(&mut out, *to),
+            Step::Unless { to, .. } => mark(&mut out, *to),
+            Step::When { to, .. } => mark(&mut out, *to),
+            Step::Table { ways, other, .. } => {
+                let mut k = 0;
+                while k < ways.len() {
+                    mark_exit(&mut out, ways[k]);
+                    k += 1;
+                }
+                mark_exit(&mut out, *other);
+            }
+            _ => {}
+        }
+        pc += 1;
+    }
+    out
+}
+
+/// Whether the number that slot `d` has before line `pc` can be left in slot `x` until it is used.
+fn lasts(lines: &[Line], depths: &[usize], marks: &[bool], from: usize, d: usize, x: usize) -> bool {
+    let mut pc = from;
+    let mut left = AHEAD;
+    while pc < lines.len() && left > 0 {
+        left -= 1;
+        if depth(depths, pc) <= d {
+            return true;
+        }
+        if pc >= marks.len() || marks[pc] {
+            return false;
+        }
+        let after = depth(depths, pc + 1);
+        match &lines[pc].step {
+            Step::Plain { op } => {
+                if let Op::Move { to, .. } = *op {
+                    if to == x {
+                        return after <= d;
+                    }
+                }
+            }
+            Step::Unless { c, .. } => return *c == d,
+            Step::When { c, .. } => return *c == d,
+            Step::Goto { carry, .. } => return match *carry { Carry::One { from, .. } => from == d, Carry::Nothing => false },
+            Step::Return { .. } => return true,
+            Step::ReturnWhen { c, .. } => return *c == d,
+            Step::Call { first, .. } => {
+                if d >= *first {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        pc += 1;
+    }
+    false
+}
+
+/// The slot for a result that is for slot `to`, at line `pc`
+fn aim(lines: &[Line], depths: &[usize], marks: &[bool], pc: usize, to: usize) -> usize {
+    if pc >= lines.len() {
+        return to;
+    }
+    let next = pc + 1;
+    if next < lines.len() && next < marks.len() && !marks[next] {
+        if let Step::Plain { op: Op::Move { to: x, from } } = &lines[next].step {
+            if *from == to && *x < to && lasts(lines, depths, marks, next + 1, to, *x) {
+                return *x;
+            }
+        }
+    }
+    to
+}
+
+/// The slot where the number is
+fn seen(now: &[Where], k: usize) -> Option<usize>
+    ensures { (s : _) → result ≡ Option.some s → get_elem? now.now k ≡ Option.some (Where.At s) }
+{
+    if k >= now.len() {
+        return None;
+    }
+    match now[k] {
+        Where::At { slot } => Some(slot),
+        Where::Gone => None,
+    }
+}
+
+/// A number for slot `to` goes to slot `at`.
+fn put(now: &mut Vec<Where>, to: usize, at: usize) -> bool
+    ensures {
+        result ≡ true
+        → (length now.new ≡ length now.old) × (to < length now.old) × (at < length now.old)
+          × ((k s : ℕ) → get_elem? now.new k ≡ Option.some (Where.At s)
+              → ((k ≡ to) × (s ≡ at)) ⊎ ((k ≢ to) × (s ≢ at) × (get_elem? now.old k ≡ Option.some (Where.At s))))
+    }
+{
+    if to >= now.len() || at >= now.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < now.len() {
+        if let Where::At { slot } = now[k] {
+            if slot == at {
+                now[k] = Where::Gone;
+            }
+        }
+        k += 1;
+    }
+    now[to] = Where::At { slot: at };
+    true
+}
+
+/// Whether the first `many` numbers are in their own slots, but for one.
+fn is_plain(now: &[Where], many: usize, but: usize) -> bool
+    ensures { result ≡ true → (k : ℕ) → k < many → k ≢ but → get_elem? now.now k ≡ Option.some (Where.At k) }
+{
+    if many > now.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < many {
+        if k != but && !is_own(now, k) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Whether the number of slot `k` is there.
+fn is_own(now: &[Where], k: usize) -> bool
+    ensures { result ≡ true → get_elem? now.now k ≡ Option.some (Where.At k) }
+{
+    match seen(now, k) {
+        Some(slot) => slot == k,
+        None => false,
+    }
+}
+
+/// The numbers of a frame of `many` are in their own slots, out of `size`.
+fn plain(size: usize, many: usize) -> Vec<Where>
+    ensures { (length result ≡ size) × ((k s : ℕ) → get_elem? result k ≡ Option.some (Where.At s) → (s ≡ k) × (k < many) × (k < size)) }
+{
+    let mut now = Vec::new();
+    while now.len() < size {
+        let slot = now.len();
+        now.push(if slot < many { Where::At { slot } } else { Where::Gone });
+    }
+    now
+}
+
+/// The same operation, and where the numbers are after it.
+fn operation(now: &mut Vec<Where>, op: Op, at: usize, stays: bool) -> Option<Op>
+    ensures {
+        (it : _) → result ≡ Option.some it
+        → (length now.new ≡ length now.old) × ((e f : ℕ → ℕ) → Held now.old e f → Alike now.new (does op e) (does it f))
+    }
+{
+    match op {
+        Op::Keep => Some(op),
+        Op::Const { to, value } => if put(now, to, at) { Some(Op::Const { to: at, value }) } else { None },
+        Op::Move { to, from } => {
+            let from = seen(now, from)?;
+            if stays || from == to {
+                if to >= now.len() {
+                    return None;
+                }
+                now[to] = Where::At { slot: from };
+                Some(Op::Keep)
+            } else if put(now, to, at) {
+                Some(Op::Move { to: at, from })
+            } else {
+                None
+            }
+        }
+        Op::Un { op, to, from } => {
+            let from = seen(now, from)?;
+            if put(now, to, at) { Some(Op::Un { op, to: at, from }) } else { None }
+        }
+        Op::Bin { op, to, a, b } => {
+            let a = seen(now, a)?;
+            let b = seen(now, b)?;
+            if put(now, to, at) { Some(Op::Bin { op, to: at, a, b }) } else { None }
+        }
+        Op::Select { to, a, b, c } => {
+            let a = seen(now, a)?;
+            let b = seen(now, b)?;
+            let c = seen(now, c)?;
+            if put(now, to, at) { Some(Op::Select { to: at, a, b, c }) } else { None }
+        }
+        Op::Load { op, to, from, offset } => {
+            let from = seen(now, from)?;
+            if put(now, to, at) { Some(Op::Load { op, to: at, from, offset }) } else { None }
+        }
+        Op::Store { op, at, from, offset } => {
+            let at = seen(now, at)?;
+            let from = seen(now, from)?;
+            Some(Op::Store { op, at, from, offset })
+        }
+        Op::Size { to } => if put(now, to, at) { Some(Op::Size { to: at }) } else { None },
+        Op::Grow { to, from, most } => {
+            let from = seen(now, from)?;
+            if put(now, to, at) { Some(Op::Grow { to: at, from, most }) } else { None }
+        }
+        Op::Get { to, global } => if put(now, to, at) { Some(Op::Get { to: at, global }) } else { None },
+        Op::Put { global, from } => {
+            let from = seen(now, from)?;
+            Some(Op::Put { global, from })
+        }
+        Op::Copy { to, from, count } => {
+            let to = seen(now, to)?;
+            let from = seen(now, from)?;
+            let count = seen(now, count)?;
+            Some(Op::Copy { to, from, count })
+        }
+        Op::Fill { to, value, count } => {
+            let to = seen(now, to)?;
+            let value = seen(now, value)?;
+            let count = seen(now, count)?;
+            Some(Op::Fill { to, value, count })
+        }
+        Op::Word { .. } => None,
+    }
+}
+
+fn target(op: Op) -> usize {
+    match op {
+        Op::Const { to, .. } => to,
+        Op::Move { to, .. } => to,
+        Op::Un { to, .. } => to,
+        Op::Bin { to, .. } => to,
+        Op::Select { to, .. } => to,
+        Op::Load { to, .. } => to,
+        Op::Size { to } => to,
+        Op::Grow { to, .. } => to,
+        Op::Get { to, .. } => to,
+        _ => NONE,
+    }
+}
+
+/// Whether the numbers are where line `to` has them.
+fn can_jump(now: &[Where], depths: &[usize], marks: &[bool], to: usize) -> bool
+    ensures { result ≡ true → Marked marks.now to × ((e f : ℕ → ℕ) → Held now.now e f → Level (depth_at depths.now to) e f) }
+{
+    if to < marks.len() && !marks[to] {
+        return false;
+    }
+    let many = depth(depths, to);
+    many < NONE && is_plain(now, many, NONE)
+}
+
+/// What a jump to line `to` takes along
+fn taken(now: &[Where], depths: &[usize], marks: &[bool], to: usize, carry: Carry) -> Option<Carry>
+    ensures {
+        (it : _) → result ≡ Option.some it
+        → Marked marks.now to × ((e f : ℕ → ℕ) → Held now.now e f → Level (depth_at depths.now to) (carried carry e) (carried it f))
+    }
+{
+    if to < marks.len() && !marks[to] {
+        return None;
+    }
+    let many = depth(depths, to);
+    match carry {
+        Carry::Nothing => if can_jump(now, depths, marks, to) { Some(Carry::Nothing) } else { None },
+        Carry::One { to: place, from } => {
+            let from = seen(now, from)?;
+            if place < now.len() && is_plain(now, many, place) { Some(Carry::One { to: place, from }) } else { None }
+        }
+    }
+}
+
+fn way_out(now: &[Where], depths: &[usize], marks: &[bool], way: Exit) -> Option<Exit>
+    ensures { (it : _) → result ≡ Option.some it → Same_way depths.now marks.now now.now way it }
+{
+    match way {
+        Exit::Home => Some(Exit::Home),
+        Exit::To { to, carry } => Some(Exit::To { to, carry: taken(now, depths, marks, to, carry)? }),
+    }
+}
+
+fn ways_out(now: &[Where], depths: &[usize], marks: &[bool], ways: &[Exit]) -> Option<Vec<Exit>>
+    ensures {
+        (it : _) → result ≡ Option.some it
+        → (length it ≡ length ways.now) × ((k : ℕ) (way : _) → get_elem? ways.now k ≡ Option.some way
+            → (other : _) × (get_elem? it k ≡ Option.some other) × Same_way depths.now marks.now now.now way other)
+    }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < ways.len() {
+        out.push(way_out(now, depths, marks, ways[k])?);
+        k += 1;
+    }
+    Some(out)
+}
+
+/// A call: the arguments are in their slots, and none of the other numbers is where the call may put something.
+fn called(now: &mut Vec<Where>, first: usize, params: usize) -> bool
+    ensures {
+        result ≡ true
+        → (length now.new ≡ length now.old) × (first < length now.old)
+          × ((k : ℕ) → k < params → get_elem? now.old (first + k) ≡ Option.some (Where.At (first + k)))
+          × ((k s : ℕ) → get_elem? now.new k ≡ Option.some (Where.At s)
+              → ((k ≡ first) × (s ≡ first)) ⊎ ((k < first) × (s < first) × (get_elem? now.old k ≡ Option.some (Where.At s))))
+    }
+{
+    if first >= now.len() || params > now.len() - first {
+        return false;
+    }
+    let mut j = 0;
+    while j < params {
+        if !is_own(now, first + j) {
+            return false;
+        }
+        j += 1;
+    }
+    let mut k = 0;
+    while k < now.len() {
+        let stays = match now[k] {
+            Where::At { slot } => k < first && slot < first,
+            Where::Gone => true,
+        };
+        if !stays {
+            now[k] = Where::Gone;
+        }
+        k += 1;
+    }
+    now[first] = Where::At { slot: first };
+    true
+}
+
+/// The slot for the result of an operation, and whether a number can stay where it is.
+fn choose(now: &[Where], lines: &[Line], depths: &[usize], marks: &[bool], pc: usize, op: Op) -> (usize, bool)
+    requires { pc < length lines.now }
+{
+    match op {
+        Op::Move { to, from } => (to, match seen(now, from) {
+            Some(x) => to > from && x < to && lasts(lines, depths, marks, pc + 1, to, x),
+            None => false,
+        }),
+        _ => {
+            let to = target(op);
+            (if to == NONE { 0 } else { aim(lines, depths, marks, pc, to) }, false)
+        }
+    }
+}
+
+/// The step at line `pc`, and whether the code goes on at the next line
+fn step(now: &mut Vec<Where>, lines: &[Line], depths: &[usize], marks: &[bool], pc: usize, bodies: &[Option<Body>]) -> Option<(Step, bool)>
+    ensures {
+        (it : _) (goes : _) → result ≡ Option.some (it, goes)
+        → (length now.new ≡ length now.old)
+          × ((l : _) → get_elem? lines.now pc ≡ Option.some l → (e f : ℕ → ℕ) (gas : ℕ) → Held now.old e f
+              → Agree bodies.now marks.now depths.now (pc + 1) (known_if goes now.new) e f (steps l.step pc e gas) (steps it pc f gas))
+    }
+{
+    if pc >= lines.len() {
+        return None;
+    }
+    match &lines[pc].step {
+        Step::Plain { op } => {
+            let (at, stays) = choose(now, lines, depths, marks, pc, *op);
+            Some((Step::Plain { op: operation(now, *op, at, stays)? }, true))
+        }
+        Step::Goto { to, carry } => Some((Step::Goto { to: *to, carry: taken(now, depths, marks, *to, *carry)? }, false)),
+        Step::Unless { c, to } => {
+            let c = seen(now, *c)?;
+            if !can_jump(now, depths, marks, *to) {
+                return None;
+            }
+            Some((Step::Unless { c, to: *to }, true))
+        }
+        Step::When { c, to, carry } => {
+            let c = seen(now, *c)?;
+            Some((Step::When { c, to: *to, carry: taken(now, depths, marks, *to, *carry)? }, true))
+        }
+        Step::Return { from } => Some((Step::Return { from: seen(now, *from)? }, false)),
+        Step::ReturnWhen { c, from } => Some((Step::ReturnWhen { c: seen(now, *c)?, from: seen(now, *from)? }, true)),
+        Step::Table { c, from, ways, other } => {
+            let c = seen(now, *c)?;
+            let from = seen(now, *from)?;
+            let ways = ways_out(now, depths, marks, ways)?;
+            Some((Step::Table { c, from, ways, other: way_out(now, depths, marks, *other)? }, false))
+        }
+        Step::Trap => Some((Step::Trap, false)),
+        Step::Dead => Some((Step::Dead, false)),
+        Step::Outside => Some((Step::Outside, false)),
+        Step::Call { f, first } => {
+            if *f >= bodies.len() {
+                return None;
+            }
+            let Some(g) = &bodies[*f] else {
+                return None
+            };
+            if !called(now, *first, g.params) {
+                return None;
+            }
+            Some((Step::Call { f: *f, first: *first }, true))
+        }
+        _ => None,
+    }
+}
+
+/// The lines of a body with fewer moves
+fn tidy(b: &Body, bodies: &[Option<Body>]) -> Option<Vec<Line>>
+    ensures { (it : _) → result ≡ Option.some it → Tidied bodies.now b.now.lines it }
+{
+    if b.limit > MOST_SLOTS {
+        return None;
+    }
+    let marks = marks(&b.lines);
+    if marks.len() < b.lines.len() {
+        return None;
+    }
+    let mut now = plain(b.limit, b.limit);
+    let mut out = Vec::new();
+    let mut live = true;
+    let mut pc = 0;
+    while pc < b.lines.len() {
+        if marks[pc] {
+            let many = depth(&b.depths, pc);
+            if live && (many >= NONE || !is_plain(&now, many, NONE)) {
+                return None;
+            }
+            now = plain(b.limit, many);
+            live = true;
+        }
+        let cost = b.lines[pc].cost;
+        if live {
+            let (it, goes) = step(&mut now, &b.lines, &b.depths, &marks, pc, bodies)?;
+            out.push(Line { cost, step: it });
+            live = goes;
+        } else {
+            out.push(Line { cost, step: Step::Dead });
+        }
+        pc += 1;
+    }
+    Some(out)
+}
+
+fn copy_exits(ways: &[Exit]) -> Vec<Exit>
+    ensures { result ≡ ways.now }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < ways.len() {
+        out.push(ways[k]);
+        k += 1;
+    }
+    out
+}
+
+fn copy_step(it: &Step) -> Step
+    ensures { result ≡ it.now }
+{
+    match it {
+        Step::Dead => Step::Dead,
+        Step::Plain { op } => Step::Plain { op: *op },
+        Step::Goto { to, carry } => Step::Goto { to: *to, carry: *carry },
+        Step::Unless { c, to } => Step::Unless { c: *c, to: *to },
+        Step::When { c, to, carry } => Step::When { c: *c, to: *to, carry: *carry },
+        Step::Return { from } => Step::Return { from: *from },
+        Step::ReturnWhen { c, from } => Step::ReturnWhen { c: *c, from: *from },
+        Step::Table { c, from, ways, other } => Step::Table { c: *c, from: *from, ways: copy_exits(ways), other: *other },
+        Step::Trap => Step::Trap,
+        Step::Call { f, first } => Step::Call { f: *f, first: *first },
+        Step::Outside => Step::Outside,
+        Step::Say { from } => Step::Say { from: *from },
+        Step::Hear { to } => Step::Hear { to: *to },
+        Step::Send { at, count } => Step::Send { at: *at, count: *count },
+        Step::Fetch { at, count } => Step::Fetch { at: *at, count: *count },
+        Step::Settle { from } => Step::Settle { from: *from },
+        Step::Spent => Step::Spent,
+        Step::Lost => Step::Lost,
+    }
+}
+
+fn copy_lines(lines: &[Line]) -> Vec<Line>
+    ensures { result ≡ lines.now }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < lines.len() {
+        let l = &lines[k];
+        out.push(Line { cost: l.cost, step: copy_step(&l.step) });
+        k += 1;
+    }
+    out
+}
+
+fn remade(b: &Body, bodies: &[Option<Body>]) -> Body
+    ensures { Remade bodies.now b.now result }
+{
+    let lines = match tidy(b, bodies) {
+        Some(lines) => lines,
+        None => copy_lines(&b.lines),
+    };
+    Body { lines, params: b.params, locals: b.locals, gives: b.gives, limit: b.limit, words: b.words, depths: Vec::new() }
+}
+
+/// All bodies with fewer moves, where that can be
+pub fn all_remade(bodies: &[Option<Body>]) -> Vec<Option<Body>>
+    ensures { All_remade (length bodies.now) bodies.now result }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < bodies.len() {
+        out.push(match &bodies[k] {
+            Some(b) => Some(remade(b, bodies)),
+            None => None,
+        });
+        k += 1;
+    }
+    out
+}

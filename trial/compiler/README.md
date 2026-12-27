@@ -39,7 +39,7 @@ that is left, and what it asks the chain. All are the same:
 
 The interpreter's results for the first three are those of cosmwasm-vm. `../tools/rogue_host.py` tries a compiled contract with a host that breaks the rules in 35 ways.
 
-A message that computes much is about 11 times as fast as in the interpreter: argon2 with a `mem_cost` of 256 and a `time_cost` of 20 takes 95 to 100 ms, and 1,069 to 1,082 ms
+A message that computes much is much faster than in the interpreter: before `tidy.rt`, argon2 with a `mem_cost` of 256 and a `time_cost` of 20 took 95 to 100 ms with the host, and 1,069 to 1,082 ms
 there, with starting the processes. A small message takes longer than there, 1.17 times in the median of the 113 calls, since nearly all
 of its time, about 15 ms, is for starting two processes and for the host to decode the contract. Compiling isn't in these times.
 
@@ -98,7 +98,15 @@ instruction: its price, what it does to the slots, and which line comes next. A 
 gets there, so labels need no code. `pieces.rt` makes instructions for one operation at a time: load the slots into
 scratch registers, compute, store. The first 11 slots are registers, and the others are words of the function's frame. The
 first slot of all has the gas. `emit.rt` puts the lines one after another with the jumps, `assemble.rt` encodes them with Rattle's own encoder, and
-`link.rt` adds the code that prints and makes the ELF file. There is no other optimization.
+`link.rt` adds the code that prints and makes the ELF file.
+
+`tidy.rt` leaves out moves before that. WebAssembly pushes a local before it computes with it and pops the result into another one, and with fixed slots each of these is
+a move. So for each line `tidy.rt` keeps where the number of every slot is at that point, which may be another slot. Then a push only notes
+that the number is still in the local, the operation reads it there, and it writes its result straight into the local that the next line would pop it into. Where code
+is jumped to, and at a call for the arguments, all numbers have to be back in their own slots. If they aren't, or a function sends messages to the
+host, its lines stay as they were. That is about 18 to 28 functions in a contract, most of them the ones that `wasmc` makes for the imports.
+What a line may read is checked by code with proofs. Which slot is best for a result is a guess that nothing is claimed of. `proofs/Remade.antt` proves that whatever holds
+at each end of a run of the first lines, with its messages and its gas, holds at each end of a run of the new ones, so the theorem about the program is the same as before.
 
 `functions.rt` compiles every function that it can. Leaving one out changes those that call it, so it starts again until none is left out.
 
@@ -142,7 +150,8 @@ with a branch in it, 1,000 times around; and a loop of 1,000 times five float op
 | one call, and against singlepass | straight line | mixing in a loop | mixing in memory | small loop | floats |
 |---|---|---|---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.79 us | 1.03 us | 1.78 us | 15.5 to 15.9 us |
-| `wasmc`, with gas | 12.1 to 12.4 us, 4.1 times | 12.1 to 12.4 us, 4.4 times | 2.7 us, 2.6 times | 3.2 us, 1.8 times | 22.0 us, 1.4 times |
+| `wasmc`, with gas | 6.5 us, 2.2 times | 6.6 us, 2.4 times | 1.35 us, 1.3 times | 2.9 us, 1.7 times | 21.9 us, 1.4 times |
+| `wasmc` before `tidy.rt` | 12.1 to 12.4 us, 4.1 times | 12.1 to 12.4 us, 4.4 times | 2.7 us, 2.6 times | 3.2 us, 1.8 times | 22.0 us, 1.4 times |
 | the interpreter | 98 to 148 us | 139 to 142 us | 27 to 38 us | 108 to 121 us | 87 to 129 us |
 
 `../tools/argon2.py` calls `execute` of CosmWasm's cyberpunk contract, for argon2 with a `mem_cost` of 256 and a `time_cost` of 20. The contract has
@@ -152,13 +161,14 @@ All three give the same reply. `wasmc` and the interpreter take the same gas, 39
 | one message | time | against singlepass |
 |---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 34 to 35 ms | |
-| `wasmc`, with gas and starting the process | 75 to 82 ms | 2.2 to 2.3 times |
+| `wasmc`, with gas and starting the process | 50 to 59 ms | 1.4 to 1.7 times |
+| `wasmc` before `tidy.rt` | 75 to 82 ms | 2.2 to 2.3 times |
 | the interpreter, with starting the process | 1,050 to 1,060 ms | 30 to 31 times |
 
-`wasmc` takes about 65 ms to compile it, to a program of 2.4 MB.
+`wasmc` takes about 70 ms to compile it, to a program of 2.1 MB.
 
-Singlepass keeps operands in registers and puts constants into the instructions. `wasmc` moves every operand through
-its slot, and in the mixing most slots are in memory.
+Singlepass puts constants into the instructions and computes in the registers where the operands are. `wasmc` has a slot for each constant, and
+loads every operand into a scratch register and stores the result from one. In the mixing most slots are in memory.
 
 ## Building and checking
 
@@ -172,7 +182,7 @@ its slot, and in the mixing most slots are in memory.
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own results and with singlepass, and
   runs WebAssembly's own tests for floats: 12,513 assertions pass, and 46 aren't tried since they depend on earlier calls.
-- `../tools/compiler_bugs.py` puts 294 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 340 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names. For some of them the compiler's own description of its code has the same error, so that the proofs about the processor have to refuse it.
 - `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

@@ -14,7 +14,10 @@
 use crate::assemble::{TRAPPED, add, assemble};
 use crate::flow::{Body, Carry, Exit, Line, Step};
 use crate::link::exit;
-use crate::pieces::{Piece, check_room, compare, generate, keep, load, low_test, lower, pay, raise, show_gas};
+use crate::pieces::{
+    Piece, all_went, check_range, check_room, compare, generate, hear_words, hush, keep, load, low_test, lower, pay, raise, say_words,
+    share_bytes, show_gas, too_much,
+};
 use crate::slots::Op;
 use x64::{Cond, Inst, RAX, RCX, Rel};
 
@@ -22,6 +25,7 @@ ghost { from Rattle.wasmc.specs.Assembled use Spells };
 ghost { use Rattle.wasmc.specs.Emitted as model };
 ghost { from Rattle.wasmc.specs.Pieces use Codes, CodesAll, reg };
 ghost { use Rattle.wasmc.specs.Pieces as model_pieces };
+ghost { use Rattle.wasmc.specs.Speech as speech };
 ghost { from native.List use get_elem? };
 
 /// What a program exits with when its gas runs out. It prints nothing then.
@@ -33,8 +37,11 @@ pub const DEEP: u64 = 4;
 /// And when it calls a function that isn't compiled
 pub const OUTSIDE: u64 = 5;
 
+/// And when its host is gone, or asks for what it may not
+pub const BROKEN: u64 = 6;
+
 /// The lines past a body's own
-const EXTRA: usize = 5;
+const EXTRA: usize = 6;
 
 /// The least words of a frame: at a call the slots in registers go there.
 pub const SAVED: usize = 10;
@@ -439,6 +446,115 @@ fn pass(
     straight(code, &after)
 }
 
+/// A message to the host or from it, after pieces that say which. The program ends if not all of it goes.
+fn speak(code: &mut Vec<u8>, pieces: &[Piece], count: usize, offsets: &[usize]) -> bool
+    requires { count + 5 < 2 ^ 64 }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × ((starts : _) → model.Written offsets.now starts (length code.old) bytes (model.speaking count pieces.now))
+    }
+{
+    if !straight(code, pieces) {
+        return false;
+    }
+    code.extend_from_slice(&[15, 5]);
+    if !straight(code, &[all_went()]) || !jump(code, Some(Cond::Ne), count + 5, offsets) {
+        return false;
+    }
+    straight(code, &hush())
+}
+
+fn say(code: &mut Vec<u8>, from: usize, count: usize, offsets: &[usize], limit: usize, host: bool) -> bool
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × ((starts : _) → model.Written offsets.now starts (length code.old) bytes parts)
+          × model.Saying host limit count from parts
+    }
+{
+    if !host || from < 10 || from >= limit || from + 6 >= limit {
+        return false;
+    }
+    let mut pieces = Vec::new();
+    if !generate(&mut pieces, Op::Move { to: from + 1, from: 0 }, limit) {
+        return false;
+    }
+    pieces.extend_from_slice(&say_words(from));
+    speak(code, &pieces, count, offsets)
+}
+
+fn hear(code: &mut Vec<u8>, to: usize, count: usize, offsets: &[usize], limit: usize, host: bool) -> bool
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × ((starts : _) → model.Written offsets.now starts (length code.old) bytes parts)
+          × model.Hearing host limit count to parts
+    }
+{
+    if !host || to < 10 || to >= limit || to + 6 >= limit {
+        return false;
+    }
+    speak(code, &hear_words(to), count, offsets)
+}
+
+/// Sends bytes of the memory, or asks for them.
+fn share(
+    code: &mut Vec<u8>,
+    at: usize,
+    size: usize,
+    ask: bool,
+    pc: usize,
+    count: usize,
+    offsets: &[usize],
+    limit: usize,
+    host: bool,
+) -> bool
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) × (pc < count) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × ((starts : _) → model.Written offsets.now starts (length code.old) bytes
+              (model.sharing count pc at size (cond ask speech.from_host speech.to_host)))
+          × (host ≡ true) × (10 ≤ at) × (at + 1 < limit) × (10 ≤ size) × (size + 1 < limit)
+    }
+{
+    if !host || at < 10 || at >= limit || at + 1 >= limit || size < 10 || size >= limit || size + 1 >= limit {
+        return false;
+    }
+    let mut pieces = check_range(at + 1, size + 1);
+    pieces.push(load(RCX, size + 1));
+    pieces.push(low_test());
+    if !straight(code, &pieces) || !jump(code, Some(Cond::E), pc + 1, offsets) {
+        return false;
+    }
+    speak(code, &share_bytes(at, size, ask), count, offsets)
+}
+
+fn settle(code: &mut Vec<u8>, from: usize, count: usize, offsets: &[usize], limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (count + 5 < 2 ^ 64) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × ((starts : _) → model.Written offsets.now starts (length code.old) bytes parts)
+          × model.Settling limit count from parts
+    }
+{
+    if from >= limit || from + 1 >= limit {
+        return false;
+    }
+    let mut pieces = Vec::new();
+    if !generate(&mut pieces, Op::Move { to: 0, from: from + 1 }, limit) {
+        return false;
+    }
+    if !straight(code, &[load(RCX, from + 1), too_much()]) || !jump(code, Some(Cond::B), count + 5, offsets) {
+        return false;
+    }
+    straight(code, &pieces)
+}
+
 /// The code of one step of the line at `pc`, in a body of `count` lines
 fn step(
     code: &mut Vec<u8>,
@@ -450,13 +566,14 @@ fn step(
     words: usize,
     bodies: &[Option<Body>],
     starts: &[usize],
+    host: bool,
 ) -> bool
     requires { (limit ≤ 1000000) × (words ≤ 400000) × (count + 5 < 2 ^ 64) × (pc < count) }
     ensures {
         result ≡ true
         → (bytes : _) × (code.new ≡ code.old ++ bytes)
           × (parts : _) × model.Written offsets.now starts.now (length code.old) bytes parts
-          × model.Steps bodies.now words limit count pc it.now parts
+          × model.Steps host bodies.now words limit count pc it.now parts
     }
 {
     match *it {
@@ -514,11 +631,18 @@ fn step(
             }
             jump(code, None, count + 2, offsets)
         }
+        Step::Say { from } => say(code, from, count, offsets, limit, host),
+        Step::Hear { to } => hear(code, to, count, offsets, limit, host),
+        Step::Send { at, count: size } => share(code, at, size, false, pc, count, offsets, limit, host),
+        Step::Fetch { at, count: size } => share(code, at, size, true, pc, count, offsets, limit, host),
+        Step::Settle { from } => settle(code, from, count, offsets, limit),
+        Step::Spent => jump(code, None, count + 1, offsets),
+        Step::Lost => jump(code, None, count + 5, offsets),
     }
 }
 
 /// Where each line begins, if the jumps have the sizes that are expected, and adds the code. Nothing is claimed of it.
-fn measure(code: &mut Vec<u8>, b: &Body, bodies: &[Option<Body>], starts: &[usize]) -> Option<Vec<usize>>
+fn measure(code: &mut Vec<u8>, b: &Body, bodies: &[Option<Body>], starts: &[usize], host: bool) -> Option<Vec<usize>>
 {
     let count = b.lines.len();
     if count > MOST_BYTES || b.words > MOST_WORDS || b.limit > b.words + 1 {
@@ -534,7 +658,7 @@ fn measure(code: &mut Vec<u8>, b: &Body, bodies: &[Option<Body>], starts: &[usiz
         offsets.push(code.len());
         let l = &b.lines[pc];
         if !charge(code, l.cost, count, &guess)
-            || !step(code, &l.step, pc, count, &guess, b.limit, b.words, bodies, starts)
+            || !step(code, &l.step, pc, count, &guess, b.limit, b.words, bodies, starts, host)
         {
             return None;
         }
@@ -552,15 +676,17 @@ fn measure(code: &mut Vec<u8>, b: &Body, bodies: &[Option<Body>], starts: &[usiz
     code.extend_from_slice(&exit(DEEP));
     offsets.push(code.len());
     code.extend_from_slice(&exit(OUTSIDE));
+    offsets.push(code.len());
+    code.extend_from_slice(&exit(BROKEN));
     Some(offsets)
 }
 
 /// Adds the code of a function: its lines, its return and the ways out.
-fn emit(code: &mut Vec<u8>, b: &Body, offsets: &[usize], bodies: &[Option<Body>], starts: &[usize]) -> bool
+fn emit(code: &mut Vec<u8>, b: &Body, offsets: &[usize], bodies: &[Option<Body>], starts: &[usize], host: bool) -> bool
     ensures {
         result ≡ true
         → (bytes : _) × (code.new ≡ code.old ++ bytes) × model.Fair b.now
-          × model.Emitted bodies.now b.now.words b.now.limit b.now.lines offsets.now starts.now code.new
+          × model.Emitted host bodies.now b.now.words b.now.limit b.now.lines offsets.now starts.now code.new
           × (get_elem? offsets.now 0 ≡ Option.some (length code.old))
     }
 {
@@ -576,7 +702,7 @@ fn emit(code: &mut Vec<u8>, b: &Body, offsets: &[usize], bodies: &[Option<Body>]
         let l = &b.lines[pc];
         if offsets[pc] != code.len()
             || !charge(code, l.cost, count, offsets)
-            || !step(code, &l.step, pc, count, offsets, b.limit, b.words, bodies, starts)
+            || !step(code, &l.step, pc, count, offsets, b.limit, b.words, bodies, starts, host)
         {
             return false;
         }
@@ -604,6 +730,10 @@ fn emit(code: &mut Vec<u8>, b: &Body, offsets: &[usize], bodies: &[Option<Body>]
         return false;
     }
     code.extend_from_slice(&exit(OUTSIDE));
+    if offsets[count + 5] != code.len() {
+        return false;
+    }
+    code.extend_from_slice(&exit(BROKEN));
     true
 }
 
@@ -630,9 +760,10 @@ fn head(code: &mut Vec<u8>, main: usize, left: bool, end: usize, starts: &[usize
 }
 
 /// The code of all functions that are compiled, by their numbers. It begins with a call of `main`, after which it goes on
-/// at its end with what the program prints in `rax`: the gas that is left if `left`, and otherwise the result.
-pub fn program(bodies: &[Option<Body>], main: usize, left: bool) -> Option<Vec<u8>>
-    ensures { (text : _) → result ≡ Option.some text → model.Program bodies.now main left text }
+/// at its end with what the program prints in `rax`: the gas that is left if `left`, and otherwise the result. `host` says whether the
+/// functions may speak to a host.
+pub fn program(bodies: &[Option<Body>], main: usize, left: bool, host: bool) -> Option<Vec<u8>>
+    ensures { (text : _) → result ≡ Option.some text → model.Program host bodies.now main left text }
 {
     let many = bodies.len();
     if many > MOST_BYTES {
@@ -652,7 +783,7 @@ pub fn program(bodies: &[Option<Body>], main: usize, left: bool) -> Option<Vec<u
     while f < many {
         starts.push(draft.len());
         places.push(match &bodies[f] {
-            Some(b) => measure(&mut draft, b, bodies, &guess)?,
+            Some(b) => measure(&mut draft, b, bodies, &guess, host)?,
             None => Vec::new(),
         });
         f += 1;
@@ -668,7 +799,7 @@ pub fn program(bodies: &[Option<Body>], main: usize, left: bool) -> Option<Vec<u
             return None;
         }
         if let Some(b) = &bodies[f] {
-            if !emit(&mut text, b, &places[f], bodies, &starts) {
+            if !emit(&mut text, b, &places[f], bodies, &starts, host) {
                 return None;
             }
         }

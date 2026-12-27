@@ -18,7 +18,8 @@ from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, goes
 from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
 from Rattle.wasmc.crate.proofs.Machine.Shifted use Has, Over
 from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
-from Rattle.wasmc.specs.Emitted use DeepStatus, OutsideStatus, Part, Program, SpentStatus, entering
+from Rattle.wasmc.specs.Conversation use Spoken
+from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, Part, Program, SpentStatus, entering
 from Rattle.wasmc.specs.Lines use Now, Then, follow
 from Rattle.wasmc.specs.Machine use
     Begins, Code, Computes, Fails, IsAt, Process, Registers, Setting, State, U64, layout, rax, slot, unsigned
@@ -61,6 +62,7 @@ says left Out.Trapped = Says.Stops TrapStatus
 says left Out.Spent = Says.Stops SpentStatus
 says left Out.Deep = Says.Stops DeepStatus
 says left Out.Outside = Says.Stops OutsideStatus
+says left Out.Broken = Says.Stops BrokenStatus
 
 abbrev pub Behaves : Code → Says → Type 0
 Behaves code (Says.Prints v) = Computes code (slot v)
@@ -91,15 +93,13 @@ unfolding exec meaning perform
 shows_gas true c = (_, record { baseline = refl; legacy = refl; ran = λ next. refl }, refl)
 shows_gas false c = refl
 
--- No code speaks to the host yet, so there are no system calls until the end.
-abbrev Quiet : Log → Trace → Type 0
-Quiet log trace = trace ≡ []
-
 mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_elem? bodies main ≡ some (some b)) (some_slots : 1 ≤ b.limit)
     (left : Bool) (gas : ℕ) (ops : List Op_on) (ps : List Piece) (codes : CodesAll b.limit ops ps)
     (first setup : Code) (begins_with : Spells first start_pieces) (spells : Spells setup ps)
-    (text : List ℕ) (program : Program bodies main left text)
-    (Want : Log → Out → Type 0) (starts : Starts bodies b ops gas Want) where
+    (text : List ℕ) (program : Program false bodies main left text)
+    (Want : Log → Out → Type 0) (starts : Starts bodies b ops gas Want)
+    -- These programs have no host, so nothing is said, and none ends because of one.
+    (quiet : (log : Log) (o : Out) → Want log o → log ≡ []) (alone : (log : Log) → Want log Out.Broken → ⊥) where
   same_word : (v : U64) (r : ℕ) → unsigned v ≡ r → v ≡ slot r
   same_word v r is =
       let small : r < 2 ^ 64 = subst (λ n. n < 2 ^ 64) is (BitVec.toNat_lt v) in
@@ -133,6 +133,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
   Owes x Goal rest Out.Spent = Stopped x Goal SpentStatus
   Owes x Goal rest Out.Deep = Stopped x Goal DeepStatus
   Owes x Goal rest Out.Outside = Stopped x Goal OutsideStatus
+  Owes x Goal rest Out.Broken = Stopped x Goal BrokenStatus
 
   -- From the start, a process gets to whatever the outcome calls for.
   runs : (x : Setting) (rest : Code) (g : Registers) (process : Process) (Goal : Process → Type 0)
@@ -186,7 +187,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
           let F' = under F.file 0 c₂ in
           let has : Has b.limit F' few fit x.fits gas e c₂ =
             record { slots = f; holds = again b.limit F f d v refl few small x.fits holds_d; over = over } in
-          let settled_by : (log : Log) (o : Out) → Want log o → Settles bodies starts_at text rest placed x ends Goal Quiet trace F' back o = λ log o. elim o as (λ o. Want log o → Settles bodies starts_at text rest placed x ends Goal Quiet trace F' back o) [
+          let settled_by : (log : Log) (o : Out) → Want log o → Settles false bodies starts_at text rest placed x ends Goal (λ is. absurd cc) trace F' back o = λ log o. elim o as (λ o. Want log o → Settles false bodies starts_at text rest placed x ends Goal (λ is. absurd cc) trace F' back o) [
             | Out.Gives r bytes gas' ↦ λ want d₃ from.
                 let d₄ = cond left (set_gpr d₃ 0 (d₃.gpr 3)) d₃ in
                 let (top, value) = shown left d₃ r gas' from.gas_is from.value (from.top ∙ omega) in
@@ -196,10 +197,11 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
             | Out.Spent ↦ owes log Out.Spent
             | Out.Deep ↦ owes log Out.Deep
             | Out.Outside ↦ owes log Out.Outside
+            | Out.Broken ↦ λ want. absurd (alone log want)
           ] in
-          let (aim, aim_is, aim_low, go) = any bodies starts_at text rest placed x ends Goal Quiet n trace b offsets fair some_slots emitted
+          let (aim, aim_is, aim_low, go) = any false bodies starts_at text rest placed x ends Goal (λ is. absurd cc) n trace b offsets fair some_slots emitted
             F' few fit x.fits back (the_word F.file 0 raised v raised_sound raised_top omega small x.fits) omega
-            elf-STACK_WORDS omega [] refl Want (λ log trace quiet o want. subst (λ t. Settles bodies starts_at text rest placed x ends Goal Quiet t F' back o) (sym quiet) (settled_by log o want)) (record { pc = 0; e = e; gas = gas }) c₂ ran omega has in
+            elf-STACK_WORDS omega [] refl Want (λ log trace spoken o want. subst (λ t. Settles false bodies starts_at text rest placed x ends Goal (λ is. absurd cc) t F' back o) (sym (subst (λ l. Spoken l trace) (quiet log o want) spoken)) (settled_by log o want)) (record { pc = 0; e = e; gas = gas }) c₂ ran omega has in
           let there : At_line x W ends Goal starts_at starts_at trace main c₂ = (aim, sym at_start ∙ aim_is, aim_low, go) in
           there in
       let W_is : W ≡ [] ++ (head ++ (tail ++ rest)) = ap (λ l. l ++ rest) text_is ∙ append_assoc head tail rest in
@@ -239,6 +241,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
       owed x rest Out.Spent is = rw (stops_so is) λ _ it. it
       owed x rest Out.Deep is = rw (stops_so is) λ _ it. it
       owed x rest Out.Outside is = rw (stops_so is) λ _ it. it
+      owed x rest Out.Broken is = rw (stops_so is) λ _ it. it
   behaves (Says.Prints v) all_say = λ x rest registers process begins room.
       let Goal : Process → Type 0 = λ end. (after : State)
           × IsAt x end rest after.registers after.stack after.trace
@@ -251,6 +254,7 @@ mod _ (bodies : List (Option Body)) (main : ℕ) (b : Body) (found_main : get_el
         | Out.Spent ↦ λ is. absurd cc
         | Out.Deep ↦ λ is. absurd cc
         | Out.Outside ↦ λ is. absurd cc
+        | Out.Broken ↦ λ is. absurd cc
       ] in
       runs x rest registers process Goal begins λ log o want. owed o (all_say log o want)
     where

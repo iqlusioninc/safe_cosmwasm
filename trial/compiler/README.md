@@ -139,7 +139,7 @@ its slot, and in the mixing most slots are in memory.
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own floats and with singlepass, and
   runs WebAssembly's own tests for floats.
-- `../tools/compiler_bugs.py` puts 194 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 215 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
 - `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. The compiler doesn't use these rules yet either.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

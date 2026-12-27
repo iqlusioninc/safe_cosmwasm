@@ -12,30 +12,55 @@ from Rattle.wasmc.crate.proofs.Machine.Jumps use Cut, Line as At_line, Walks, cu
 from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_is_low
 from Rattle.wasmc.crate.proofs.Machine.Places use Frame, foot
 from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
-from Rattle.wasmc.crate.proofs.Machine.Running use Acts
-from Rattle.wasmc.crate.proofs.Machine.Shifted use Has, compared, gives, operates, pays, reads, tests
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, acts_then, acts_trap
+from Rattle.wasmc.crate.proofs.Far use far_kept, near_with
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Bytes use bounds, compares_two, size_low
+from Rattle.wasmc.crate.proofs.Machine.Operations use fetch, one
+from Rattle.wasmc.crate.proofs.Machine.Places use Holds, flagged, spot
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Has, Over, compared, gas_is_there, gives, operates, over_far, over_with, pays, reads, tests
+from Rattle.wasmc.crate.proofs.Machine.Speaking use
+    Asked, Beside, TEN, alike, bytes_came, can_read_there, can_write_there, far_quiet, heard_out, hears_bytes, hears_words, hushed_high, hushes, inside_texts, length_numbers,
+    length_texts, less, numbers_texts, over_heard, over_quiet, quiet, quiet_low, same_still, says_more, sends_bytes, sends_words, settled, stills,
+    texts, unequal, wiped, words_are, words_came
+from Rattle.wasmc.crate.proofs.Machine.Talking use Hosted
 from Rattle.wasmc.specs.Assembled use TrapStatus
+from Rattle.wasmc.specs.Conversation use Receiving, Speaks_line, Spoken, Unfinished, numbers
 from Rattle.wasmc.specs.Emitted use
-    DeepStatus, Emitted, Fair, LineIn, Next, OutsideStatus, Part, Pays, Placed, SpentStatus, Steps, Tabled, Way, Way_out, Within, Written, carrying,
-    lowering, pay, raising, taking
+    BrokenStatus, DeepStatus, Emitted, Fair, LineIn, Next, OutsideStatus, Part, Pays, Placed, SpentStatus, Steps, Tabled, Way, Way_out, Within, Written, carrying,
+    lowering, pay, raising, sharing, taking, testing
 from Rattle.wasmc.specs.Flow use End
-from Rattle.wasmc.specs.Messages use Log
-from Rattle.wasmc.specs.Ran use Enters, Out, Ran, Returns, out
+from Rattle.wasmc.specs.Messages use Line as Message, Log, words
+from Rattle.wasmc.specs.Pieces use Codes, act, acts, bounding, load, reg
+from Rattle.wasmc.specs.Ran use Bytes, Enters, Out, Ran, Returns, out
 from Rattle.wasmc.specs.Lines use Now, Then, carried, chosen, leaving, steps
 from Rattle.wasmc.specs.Machine use Code, Process, Setting, unsigned
 from Rattle.wasmc.specs.Process use Trace, exited
-from Rattle.wasmc.specs.Slots use Slots, does, far
-from Rattle.wasmc.types use elf-BASE, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece
+from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, with, with_far, word_at
+from Rattle.wasmc.specs.Speech use all_went, at_bytes, at_words, bytes_from, from_host, heard, hushed, hushing, placed_at, to_host, too_much
+from Rattle.wasmc.types use elf-BASE, elf-STACK, elf-ROOM, elf-STACK_TOP, elf-STACK_WORDS, elf-TOP, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.specs.Flags use Flags, holds
 from Rattle.x64.specs.State use Core
-from Rattle.x64.types use Cond, Inst
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, Inst, Op-Type as Does_op
 from RattleLemmas.Proofs.Tests use by_equality
 from RattleGenerated.Prelude use ⊤
-from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Memory use can_read, can_write, load_bytes
+from RattleLemmas.Processor use IsWellFormed, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use w64
+from WasmThread.Instructions use IsFilled, IsReceived
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+from X86User.Abi.Limits use taskSize
+from X86User.Linux.Interface use SyscallReply
+from X86User.Linux.Monad use isErrno
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, length, length-append
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Logic use inl, inr
+from std.Logic use inl, inr, ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -52,10 +77,34 @@ none_there [] k is = omega
 none_there (v ∷ list) zero is = absurd cc
 none_there (v ∷ list) (suc k) is = omega (none_there list k is)
 
+nothing_more : (t : Trace) → t ++ [] ≡ t
+nothing_more [] = refl
+nothing_more (e ∷ t) = ap (λ t. e ∷ t) (nothing_more t)
+
+six : {a b c d e f a' b' c' d' e' f' : ℕ} → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → e ≡ e' → f ≡ f' → words [ a, b, c, d, e, f ] ≡ words [ a', b', c', d', e', f' ]
+six a b c d e f = rw (a, b, c, d, e, f) refl
+
+below_task : (a : ℕ) → a < elf-TOP → a ≤ taskSize
+unfolding taskSize
+below_task a low = omega
+
+are_bytes : (text : List Byte) → Bytes (numbers text)
+are_bytes [] = tt
+are_bytes (b ∷ text) = (BitVec.toNat_lt b, are_bytes text)
+
+-- A reply that says all came has all.
+whole_text : (size : ℕ) (reply : SyscallReply) (text : List Byte) → IsReceived size reply text → Bits.toNat reply.result ≡ size → size < 2 ^ 32
+    → length text ≡ size
+unfolding isErrno
+whole_text size reply text received is small = elim received.counted [
+  | inl error ↦ absurd (grind_qf only (error, is, small))
+  | inr (some_, most) ↦ omega (some_, received.fits, is)
+]
+
 -- What a body comes to is settled by what follows it: the place after the call, or the end of the process.
-mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
-    (placed_all : (f : ℕ) (b : Body) → get_elem? bodies f ≡ some (some b) → Placed bodies starts text f b)
-    (x : Setting) (whole : EndsWith x (text ++ rest)) (Goal : Process → Type 0) (Spoken : Log → Trace → Type 0) where
+mod _ (host : Bool) (bodies : List (Option Body)) (starts text rest : List ℕ)
+    (placed_all : (f : ℕ) (b : Body) → get_elem? bodies f ≡ some (some b) → Placed host bodies starts text f b)
+    (x : Setting) (whole : EndsWith x (text ++ rest)) (Goal : Process → Type 0) (hosted_if : host ≡ true → Hosted x) where
   abbrev W : Code
   W = text ++ rest
 
@@ -72,6 +121,8 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
   Settles trace F back Out.Spent = Failing trace SpentStatus
   Settles trace F back Out.Deep = Failing trace DeepStatus
   Settles trace F back Out.Outside = Failing trace OutsideStatus
+  -- The last message may have gone in part.
+  Settles trace F back Out.Broken = (more : Trace) → Unfinished more → Failing (trace ++ more) BrokenStatus
 
   -- A line, or a way out, is where `offsets` says.
   placed : {offsets : List ℕ} {k : ℕ} {bytes : List ℕ} {Stop : ℕ → Type 0} (it : Within offsets text k bytes Stop) → Cut W (length it.0) bytes
@@ -81,7 +132,7 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
   -- What n steps of a body need to do what they do: its frame, with the way back above it, and as much of the stack below
   -- that as `room` says.
   abbrev pub Good : ℕ → Type 1
-  Good n = (trace : Trace) (b : Body) (offsets : List ℕ) → Fair b → 1 ≤ b.limit → Emitted bodies b.words b.limit b.lines offsets starts text
+  Good n = (trace : Trace) (b : Body) (offsets : List ℕ) → Fair b → 1 ≤ b.limit → Emitted host bodies b.words b.limit b.lines offsets starts text
       → (F : Frame) (few : b.limit ≤ 1000000) (fit : F.depth + (b.limit - 11) ≤ elf-STACK_WORDS + 1)
         (fits : elf-BASE + F.file + elf-STACK < elf-STACK_TOP)
       → (back : ℕ) → load_bytes F.kept 8 (foot F) ≡ unsigned (address x (drop back W)) → 1 ≤ F.depth
@@ -91,7 +142,7 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
       → To trace offsets m.pc c
 
   mod _ (n : ℕ) (good : Good n) (trace : Trace) (b : Body) (offsets : List ℕ) (fair : Fair b) (some_slots : 1 ≤ b.limit)
-      (emitted : Emitted bodies b.words b.limit b.lines offsets starts text)
+      (emitted : Emitted host bodies b.words b.limit b.lines offsets starts text)
       (F : Frame) (few : b.limit ≤ 1000000) (fit : F.depth + (b.limit - 11) ≤ elf-STACK_WORDS + 1)
       (fits : elf-BASE + F.file + elf-STACK < elf-STACK_TOP)
       (back : ℕ) (way : load_bytes F.kept 8 (foot F) ≡ unsigned (address x (drop back W))) (called_from : 1 ≤ F.depth)
@@ -112,10 +163,16 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
     abbrev To' : ℕ → Core → Type 0
     To' = To trace offsets
 
-    out_by : (k status : ℕ) (c : Core) → Way_out offsets text k status → AtTop c → Failing trace status → To' k c
-    out_by k status c (code, inside, exits) top fails =
+    out_at : (trace : Trace) (k status : ℕ) (c : Core) → Way_out offsets text k status → AtTop c → Failing trace status → To trace offsets k c
+    out_at trace k status c (code, inside, exits) top fails =
         let cut = placed {offsets = offsets} {k = k} {bytes = code} {Stop = λ _. ⊤} inside in
         (length inside.0, inside.3, omega (cut.low), stops x W whole Goal starts trace status (length inside.0) code c exits cut top fails)
+
+    out_by : (k status : ℕ) (c : Core) → Way_out offsets text k status → AtTop c → Failing trace status → To' k c
+    out_by = out_at trace
+
+    broken : (more : Trace) (c : Core) → Unfinished more → AtTop c → Want log Out.Broken → To (trace ++ more) offsets (count + 5) c
+    broken more c unfinished top want = out_at (trace ++ more) (count + 5) BrokenStatus c emitted.6 top (settles Out.Broken want more unfinished)
 
     trapped : (c : Core) → AtTop c → Want log Out.Trapped → To' count c
     trapped c top want = out_by count TrapStatus c emitted.1 top (settles Out.Trapped want)
@@ -145,6 +202,7 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
       | Out.Spent ↦ Want log Out.Spent
       | Out.Deep ↦ Want log Out.Deep
       | Out.Outside ↦ Want log Out.Outside
+      | Out.Broken ↦ Want log Out.Broken
     ]
 
     -- What is left to run after a line
@@ -153,6 +211,11 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
       | Then.Goes after ↦ Ran bodies n b room after log Want
       | Then.Ends end ↦ Want log (out e end)
       | Then.Leaves ↦ Want log Out.Outside
+      | Then.Says bytes after ↦ Want log Out.Broken × Ran bodies n b room after (log ++ [ Message.Said bytes ]) Want
+      | Then.Hears size after ↦
+          Want log Out.Broken
+          × ((text : List ℕ) → length text ≡ size → Bytes text → Ran bodies n b room (after text) (log ++ [ Message.Told text ]) Want)
+      | Then.Breaks ↦ Want log Out.Broken
       | Then.Calls f first gas ↦ elim (get_elem? bodies f) [
           | none ↦ ⊥
           | some none ↦ ⊥
@@ -209,7 +272,113 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
                 let no_ : eqb (v % 4294967296) k ≡ false = grind_qf only differs in
                 rw no_ (tabled ways other (k + 1) v from more d' next (omega (differs, low)) (rw further at is) has₂ there₂))))
 
-      pub does_step : (it : Step) (parts : List Part) → Steps bodies b.words limit count pc it parts → on pc e (steps it pc e gas) → Walks' parts c
+      -- ---- A system call
+
+      abbrev Rest : List Part
+      Rest = [ Part.Straight [ all_went ], Part.Jump (some Cond.Ne) (count + 5), Part.Straight hushing ]
+
+      -- After it: the program ends unless all bytes went.
+      after_call : (more : Trace) (d : Core) (result size : ℕ) → d.gpr 0 ≡ result → d.gpr 2 ≡ size → IsWellFormed d → AtTop d
+          → Unfinished more → Want log Out.Broken
+          → (result ≡ size → (f : Flags) → Falls (trace ++ more) (wiped TEN (set_flags d f)))
+          → Walks x W whole Goal starts (trace ++ more) Rest Falls (λ trace. To trace offsets) d
+      after_call more d result size rax rdx formed top unfinished lost go =
+          let flags = alu_flags AluOp.Cmp 0 w64 (d.gpr 0) (d.gpr 2) in
+          let d₂ = set_flags d flags in
+          inl (d₂, (d₂, compares_two d 0 2, refl), (not (eqb (d.gpr 0) (d.gpr 2)), unequal (d.gpr 0) (d.gpr 2) (formed.0 0) (formed.0 2),
+            by_equality (d.gpr 0) (d.gpr 2)
+              (λ same_.
+                let yes_ : eqb (d.gpr 0) (d.gpr 2) ≡ true = grind_qf only same_ in
+                rw yes_ (inl (wiped TEN d₂, hushes d₂, go (sym rax ∙ same_ ∙ rdx) flags)))
+              λ differs.
+                let no_ : eqb (d.gpr 0) (d.gpr 2) ≡ false = grind_qf only differs in
+                rw no_ (broken more d₂ unfinished top lost)))
+
+      sends : (d₀ d : Core) (first m : ℕ) → host ≡ true → Asked limit F few fit fits d₀ d first (suc m) 1 → ((a : ℕ) → d₀.mem a < 256)
+          → ((i : ℕ) → i < suc m → can_read (d₀.perm (first + i)) ≡ true) → first ≤ taskSize → AtTop d₀ → Want log Out.Broken
+          → ((more : Trace) → Speaks_line (Message.Said (bytes_from d₀.mem first (suc m))) more
+              → (d' : Core) → Beside limit F few fit fits d₀ d' → IsWellFormed d' → ((a : ℕ) → d'.mem a ≡ d₀.mem a) → Falls (trace ++ more) (wiped TEN d'))
+          → Walks' (Part.Syscall ∷ Rest) d
+      sends d₀ d first m host_is asked small may low top lost go =
+          let text = texts d₀.mem first (suc m) in
+          let long : length text ≡ suc m = length_texts d₀.mem first (suc m) in
+          let b = asked.beside in
+          (hosted_if host_is, asked.rdi, inl (Bits.ofNat 8 (d₀.mem first), texts d₀.mem (first + 1) m, asked.rax, asked.rdx ∙ sym long, rw asked.rsi low,
+            (λ index byte found.
+              let (inside, is) = inside_texts d₀.mem small first (suc m) index byte found in
+              (rw (asked.rsi, b.perm) (may index inside), rw (asked.rsi, asked.memory) is)),
+            λ reply d' said sending (rax, kept) formed perm same_.
+              let r = λ (n : ℕ) (low : n < 16) (a : n ≢ 0) (b : n ≢ 1) (c : n ≢ 11). kept n low a b c in
+              let four = kept 4 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ b.low in
+              after_call said d' (Bits.toNat reply.result) (suc m) rax (kept 2 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ asked.rdx) formed
+                (top.0, top.1, four ∙ top.2) (inr (inl (text, reply, sending))) lost
+                λ all_went flags. go said (text, reply, sending, all_went ∙ sym long, sym (numbers_texts d₀.mem small first (suc m))) (set_flags d' flags)
+                  (record {
+                    gas = kept 3 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ b.gas; low = four;
+                    base = kept 15 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ b.base; perm = perm ∙ b.perm;
+                  }) formed (λ a. same_ a ∙ ap (λ g. g a) asked.memory)))
+
+      hears : (d₀ d : Core) (first size : ℕ) → host ≡ true → Asked limit F few fit fits d₀ d first size 45 → d.gpr 10 ≡ 256 → d.gpr 8 ≡ 0
+          → size < 2 ^ 32 → ((i : ℕ) → i < size → can_write (d₀.perm (first + i)) ≡ true) → first ≤ taskSize → AtTop d₀ → Want log Out.Broken
+          → ((more : Trace) (text : List Byte) → length text ≡ size → Bytes (numbers text) → Speaks_line (Message.Told (numbers text)) more
+              → (d' : Core) → Beside limit F few fit fits d₀ d' → IsWellFormed d' → IsFilled d₀.mem first text d'.mem → Falls (trace ++ more) (wiped TEN d'))
+          → Walks' (Part.Syscall ∷ Rest) d
+      hears d₀ d first size host_is asked r10 r8 few_bytes may low top lost go =
+          let b = asked.beside in
+          (hosted_if host_is, asked.rdi, inr (size, asked.rax, asked.rdx, r10, r8, rw asked.rsi low,
+            (λ index inside. rw (asked.rsi, b.perm) (may index inside)),
+            λ reply text d' told receiving (rax, kept) formed perm filled.
+              let four = kept 4 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ b.low in
+              after_call told d' (Bits.toNat reply.result) size rax (kept 2 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ asked.rdx) formed
+                (top.0, top.1, four ∙ top.2) (inr (inr (size, text, reply, receiving))) lost
+                λ all_went flags.
+                  let long : length text ≡ size = whole_text size reply text receiving.2 all_went few_bytes in
+                  go told text long (are_bytes text)
+                    (text, reply, subst (λ n. Receiving n text reply told) (sym long) receiving, all_went ∙ sym long, refl) (set_flags d' flags)
+                    (record {
+                      gas = kept 3 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ b.gas; low = four;
+                      base = kept 15 omega (λ e. omega) (λ e. omega) (λ e. omega) ∙ b.base; perm = perm ∙ b.perm;
+                    }) formed (rw (asked.rsi, asked.memory) at filled)))
+
+      -- What comes before bytes of the memory go or come
+      shares : (at size : ℕ) (call : List Does_op) (it : Then) → 10 ≤ at → at + 1 < limit → 10 ≤ size → size + 1 < limit
+          → on pc e (cond (ltb (word_at e elf-ROOM) (e at % 4294967296 + e size % 4294967296)) (Then.Ends End.Trapped)
+              (cond (eqb (e size % 4294967296) 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) it))
+          → ((d : Core) → Has' gas e d → (m : ℕ) → e size % 4294967296 ≡ suc m → e at % 4294967296 + e size % 4294967296 ≤ elf-ROOM → on pc e it
+              → Walks' (Rattle.wasmc.specs.Emitted.speaking count (acts (at_bytes at size ++ call))) d)
+          → Walks' (sharing count pc at size call) c
+      shares at size call it high near high' near' is go =
+          let f = has.slots in
+          let S = word_at e elf-ROOM in
+          let p = e at % 4294967296 in
+          let n = e size % 4294967296 in
+          let p_is : f (at + 1) % 4294967296 ≡ p = ap (λ v. v % 4294967296) (has.over.others at omega) in
+          let n_is : f (size + 1) % 4294967296 ≡ n = ap (λ v. v % 4294967296) (has.over.others size omega) in
+          let S_is : word_at f elf-ROOM ≡ S = ap (λ g. load_bytes g 8 elf-ROOM) has.over.beyond in
+          let S_low = size_low limit F few fit fits f c has.holds in
+          elim (bounds limit F few fit fits f c (at + 1) (size + 1) has.holds near near') [
+            | inr (out_, stops_) ↦
+                let out_ : ltb S (p + n) ≡ true = rw (p_is, n_is, S_is) at out_ in
+                inr (acts_trap (bounding (at + 1) (size + 1)) (testing size) c stops_, settles Out.Trapped (rw out_ at is))
+            | inl (inside, in_, d, acts₁, held₁) ↦
+                let in_ : ltb S (p + n) ≡ false = rw (p_is, n_is, S_is) at in_ in
+                let small : p + n ≤ elf-ROOM = omega (inside, S_low, p_is, n_is) in
+                let (d₂, acts₂, has₂, flag) = tests limit F few fit fits size gas e d near' (record { slots = f; holds = held₁; over = has.over }) in
+                inl (d₂, acts_then (bounding (at + 1) (size + 1)) (testing size) c d (some d₂) acts₁ acts₂, (eqb n 0, flag, which n refl d₂ has₂ small (rw in_ at is)))
+          ]
+        where
+          which : (n : ℕ) → e size % 4294967296 ≡ n → (d : Core) → Has' gas e d → e at % 4294967296 + n ≤ elf-ROOM
+              → on pc e (cond (eqb n 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) it)
+              → cond (eqb n 0) (To' (pc + 1) d) (Walks' (Rattle.wasmc.specs.Emitted.speaking count (acts (at_bytes at size ++ call))) d)
+          which zero n_is d has' small is = next d is has'
+          which (suc m) n_is d has' small is =
+              let some_there : eqb (suc m) 0 ≡ false = grind_qf in
+              rw some_there (go d has' m n_is (rw n_is small) (rw some_there at is))
+
+      gone : (c : Core) → AtTop c → Want log Out.Broken → To' (count + 5) c
+      gone c top want = subst (λ t. To t offsets (count + 5) c) (nothing_more trace) (broken [] c (inl refl) top want)
+
+      pub does_step : (it : Step) (parts : List Part) → Steps host bodies b.words limit count pc it parts → on pc e (steps it pc e gas) → Walks' parts c
       does_step Step.Dead parts parts_are is = rw parts_are (trapped c has.holds.top is)
       does_step Step.Trap parts parts_are is = rw parts_are (trapped c has.holds.top is)
       does_step (Step.Plain op) parts (ps, codes, parts_are) is =
@@ -276,7 +445,7 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
             go d has' fair_g offsets' emitted' at_start (ltb room (b.words + 1 + g.words)) refl (rw found at is))))
         where
           go : (d : Core) → Has' gas e d → Fair g → (offsets' : List ℕ)
-              → Emitted bodies g.words g.limit g.lines offsets' starts text → get_elem? offsets' 0 ≡ get_elem? starts f
+              → Emitted host bodies g.words g.limit g.lines offsets' starts text → get_elem? offsets' 0 ≡ get_elem? starts f
               → (deep : Bool) → ltb room (b.words + 1 + g.words) ≡ deep
               → cond deep (Want log Out.Deep) ((inner : Slots) → Enters g first e inner
                 → Ran bodies n g (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) log (Wants pc first e g))
@@ -306,6 +475,7 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
                     | Out.Spent ↦ settles_all log trace spoken Out.Spent
                     | Out.Deep ↦ settles_all log trace spoken Out.Deep
                     | Out.Outside ↦ settles_all log trace spoken Out.Outside
+                    | Out.Broken ↦ settles_all log trace spoken Out.Broken
                   ] in
                   let start = inner limit F few fit fits b.words first g fair.0 fair.1 fair_g.1 fair.2 args result slots fair_g.2 below before after codes restored gas e d has' v small in
                   let (aim, aim_is, aim_low, go_on) = good trace g offsets' fair_g omega emitted' frame few' fit' fits back'
@@ -316,6 +486,144 @@ mod _ (bodies : List (Option Body)) (starts text rest : List ℕ)
                     omega
                     (has_inner limit F few fit fits b.words first g fair.0 fair.1 fair_g.1 fair.2 args result slots fair_g.2 below before after codes restored gas e d has' v small few' fit') in
                   (aim, sym at_start ∙ aim_is, aim_low, go_on)))
+
+      does_step Step.Spent parts parts_are is =
+          rw parts_are (out_by (count + 1) SpentStatus c emitted.2 has.holds.top (settles Out.Spent is))
+      does_step Step.Lost parts parts_are is = rw parts_are (gone c has.holds.top is)
+      does_step (Step.Settle from) parts (near, ps, codes, parts_are) is =
+          let f = has.slots in
+          let from_is : f (from + 1) ≡ e from = has.over.others from omega in
+          let gas_is : c.gpr 3 ≡ gas = gas_is_there limit F few fit fits gas e c some_slots has in
+          let (first, held₁, small) = fetch limit F few fit fits 1 (from + 1) f c has.holds omega near in
+          let d₁ = set_gpr c 1 (f (from + 1)) in
+          let flags = alu_flags AluOp.Cmp 0 w64 (d₁.gpr 3) (d₁.gpr 1) in
+          let d₂ = set_flags d₁ flags in
+          let one_is : d₁.gpr 1 ≡ e from = update_same c.gpr 1 (f (from + 1)) ∙ from_is in
+          let three_is : d₁.gpr 3 ≡ gas = update_other c.gpr 1 (f (from + 1)) 3 (λ same. omega) ∙ gas_is in
+          let flag : holds Cond.B flags ≡ some (ltb gas (e from)) =
+            less (d₁.gpr 3) (d₁.gpr 1) (held₁.formed.0 3) (held₁.formed.0 1) ∙ rw (one_is, three_is) refl in
+          let acts = acts_then [ load (reg 1) (from + 1) ] [ too_much ] c d₁ (some d₂) first (d₂, compares_two d₁ 3 1, refl) in
+          let held₂ = flagged limit F few fit fits f d₁ flags held₁ in
+          rw parts_are (inl (d₂, acts, (ltb gas (e from), flag, go ps d₂ held₂ from_is codes (ltb gas (e from)) is)))
+        where
+          go : (ps : List Piece) (d : Core) → Holds limit F has.slots d → has.slots (from + 1) ≡ e from → Codes limit (Op.Move 0 (from + 1)) ps
+              → (b : Bool) → on pc e (cond b Then.Breaks (Then.Goes (record { pc = pc + 1; e = e; gas = e from })))
+              → cond b (To' (count + 5) d) (Walks' [ Part.Straight ps ] d)
+          go ps d held from_is codes true is = gone d held.top is
+          go ps d held from_is codes false is =
+              let (d', acts, held') = one limit F few fit fits (Op.Move 0 (from + 1)) ps has.slots d codes held in
+              inl (d', acts, falls trace d' (here (record { pc = pc + 1; e = e; gas = e from }) d' is omega (record {
+                slots = with has.slots 0 (has.slots (from + 1));
+                holds = held';
+                over = record {
+                  first = with_same has.slots 0 (has.slots (from + 1)) ∙ from_is;
+                  others = λ k below. with_other has.slots 0 (has.slots (from + 1)) (k + 1) (λ same. omega) ∙ has.over.others k below;
+                  beyond = far_kept has.slots 0 (has.slots (from + 1)) omega ∙ has.over.beyond;
+                };
+              })))
+      does_step (Step.Say from) parts (host_is, high, near, ps, codes, parts_are) (lost, is) =
+          let f = has.slots in
+          let f' = with f (from + 1) (f 0) in
+          let (d₀, acts₀, held₀) = one limit F few fit fits (Op.Move (from + 1) 0) ps f c codes has.holds in
+          let (d, acts₁, asked) = sends_words limit F few fit fits d₀ from held₀.low omega near in
+          let e₁ = with e from gas in
+          let e' = hushed e₁ in
+          let over₁ : Over f' gas e₁ = rw has.over.first (over_with f gas e from gas omega has.over) in
+          let over₂ : Over (quiet f') gas e' = over_quiet f' gas e₁ over₁ in
+          let still₀ = stills limit F few fit fits f' d₀ some_slots held₀ in
+          let first = spot F (from + 6) in
+          let word : (a k : ℕ) → a ≡ spot F (k + 1) → from ≤ k → k ≤ from + 5 → load_bytes d₀.mem 8 a ≡ e' k = λ a k a_is above_ below_.
+            rw a_is (still₀.values (k + 1) omega omega) ∙ over₂.others k omega in
+          let gas_there : e' from ≡ gas = hushed_high e₁ from high ∙ with_same e from gas in
+          let said_is : bytes_from d₀.mem first 48 ≡ words [ e' (from + 5), e' (from + 4), e' (from + 3), e' (from + 2), e' (from + 1), gas ] =
+            words_are d₀.mem held₀.formed.2 6 first
+            ∙ six (word first (from + 5) omega omega omega) (word (first + 8) (from + 4) omega omega omega)
+                (word (first + 8 + 8) (from + 3) omega omega omega) (word (first + 8 + 8 + 8) (from + 2) omega omega omega)
+                (word (first + 8 + 8 + 8 + 8) (from + 1) omega omega omega) (word (first + 8 + 8 + 8 + 8 + 8) from omega omega omega ∙ gas_there) in
+          rw parts_are (inl (d, acts_then ps (acts (at_words from ++ to_host)) c d₀ (some d) acts₀ acts₁,
+            sends d₀ d first 47 host_is asked held₀.formed.2 (λ i inside. rw held₀.perm (can_read_there limit F few fit fits (first + i) omega omega))
+              (below_task first omega) held₀.top lost
+              λ more spoke d' beside formed same.
+                falls (trace ++ more) (wiped TEN d') (here_with (log ++ [ Message.Said _ ]) (trace ++ more)
+                  (says_more log trace (Message.Said _) more spoken (subst (λ l. Speaks_line (Message.Said l) more) said_is spoke))
+                  (record { pc = pc + 1; e = e'; gas = gas }) (wiped TEN d') is omega
+                  (record {
+                    slots = quiet f';
+                    holds = settled limit F few fit fits (quiet f') d' formed (quiet_low f') (same_still limit F few fit fits (quiet f') d₀ d' beside same still₀) omega;
+                    over = over₂;
+                  }))))
+      does_step (Step.Hear to) parts (host_is, high, near, parts_are) (lost, is) =
+          let f = has.slots in
+          let (d, acts, asked, r10, r8) = hears_words limit F few fit fits c to has.holds.low omega near in
+          let first = spot F (to + 6) in
+          let still₀ = stills limit F few fit fits f c some_slots has.holds in
+          rw parts_are (inl (d, acts,
+            hears c d first 48 host_is asked r10 r8 omega (λ i inside. rw has.holds.perm (can_write_there limit F few fit fits (first + i) omega omega))
+              (below_task first omega) has.holds.top lost
+              λ more text long small spoke d' beside formed filled.
+                let got = numbers text in
+                let g = heard (quiet f) (to + 1) got in
+                let last : to + 6 ≡ to + 1 + 5 = omega in
+                falls (trace ++ more) (wiped TEN d') (here_with (log ++ [ Message.Told got ]) (trace ++ more)
+                  (says_more log trace (Message.Told got) more spoken spoke)
+                  (record { pc = pc + 1; e = heard (hushed e) to got; gas = gas }) (wiped TEN d') (is got (length_numbers text ∙ long) small) omega
+                  (record {
+                    slots = g;
+                    holds = settled limit F few fit fits g d' formed (λ k some_there below. heard_out (quiet f) (to + 1) got k (inl omega) ∙ quiet_low f k some_there below)
+                      (words_came limit F few fit fits (quiet f) c d' (to + 1) text omega omega long beside (rw last at filled) still₀) omega;
+                    over = over_heard (quiet f) gas (hushed e) to got omega (over_quiet f gas e has.over);
+                  }))))
+      does_step (Step.Send at size) parts (host_is, high, near, high', near', parts_are) is =
+          rw parts_are (shares at size to_host _ high near high' near' is λ d has' m n_is within_it (lost, is).
+            let f = has'.slots in
+            let p = e at % 4294967296 in
+            let n = e size % 4294967296 in
+            let (d₁, acts, asked) = sends_bytes limit F few fit fits f d at size p (suc m) has'.holds high near near'
+              (ap (λ v. v % 4294967296) (has'.over.others at omega)) (ap (λ v. v % 4294967296) (has'.over.others size omega) ∙ n_is) in
+            let first = elf-STACK_TOP + p in
+            let still₀ = stills limit F few fit fits f d some_slots has'.holds in
+            let said_is : bytes_from d.mem first (suc m) ≡ bytes_from (far e) p n =
+              rw n_is (alike d.mem (far e) first p (suc m) λ i _.
+                let place : first + i ≡ elf-STACK_TOP + (p + i) = omega in
+                ap d.mem place ∙ has'.holds.above (p + i) ∙ ap (λ g. g (p + i)) has'.over.beyond) in
+            inl (d₁, acts,
+              sends d d₁ first m host_is asked has'.holds.formed.2 (λ i within. rw has'.holds.perm (can_read_there limit F few fit fits (first + i) omega (omega (within, within_it, n_is))))
+                (below_task first omega) has'.holds.top lost
+                λ more spoke d' beside formed same.
+                  falls (trace ++ more) (wiped TEN d') (here_with (log ++ [ Message.Said _ ]) (trace ++ more)
+                    (says_more log trace (Message.Said _) more spoken (subst (λ l. Speaks_line (Message.Said l) more) said_is spoke))
+                    (record { pc = pc + 1; e = hushed e; gas = gas }) (wiped TEN d') is omega
+                    (record {
+                      slots = quiet f;
+                      holds = settled limit F few fit fits (quiet f) d' formed (quiet_low f) (same_still limit F few fit fits (quiet f) d d' beside same still₀) omega;
+                      over = over_quiet f gas e has'.over;
+                    }))))
+      does_step (Step.Fetch at size) parts (host_is, high, near, high', near', parts_are) is =
+          rw parts_are (shares at size from_host _ high near high' near' is λ d has' m n_is within_it (lost, is).
+            let f = has'.slots in
+            let p = e at % 4294967296 in
+            let n = e size % 4294967296 in
+            let (d₁, acts, asked, r10, r8) = hears_bytes limit F few fit fits f d at size p n has'.holds high near near'
+              (ap (λ v. v % 4294967296) (has'.over.others at omega)) (ap (λ v. v % 4294967296) (has'.over.others size omega)) in
+            let first = elf-STACK_TOP + p in
+            let still₀ = stills limit F few fit fits f d some_slots has'.holds in
+            inl (d₁, acts,
+              hears d d₁ first n host_is asked r10 r8 omega (λ i within. rw has'.holds.perm (can_write_there limit F few fit fits (first + i) omega (omega (within, within_it))))
+                (below_task first omega) has'.holds.top lost
+                λ more text long small spoke d' beside formed filled.
+                  let got = numbers text in
+                  let bytes = placed_at (far e) p got in
+                  let g = with_far (quiet f) bytes in
+                  let far_is' : far (quiet f) ≡ far e = far_quiet f ∙ has'.over.beyond in
+                  falls (trace ++ more) (wiped TEN d') (here_with (log ++ [ Message.Told got ]) (trace ++ more)
+                    (says_more log trace (Message.Told got) more spoken spoke)
+                    (record { pc = pc + 1; e = with_far (hushed e) bytes; gas = gas }) (wiped TEN d') (is got (length_numbers text ∙ long) small) omega
+                    (record {
+                      slots = g;
+                      holds = settled limit F few fit fits g d' formed (λ k some_there below. near_with (quiet f) bytes k omega ∙ quiet_low f k some_there below)
+                        (rw far_is' at (bytes_came limit F few fit fits (quiet f) d d' p n text (omega (within_it)) long beside filled still₀)) omega;
+                      over = over_far (quiet f) gas (hushed e) bytes (over_quiet f gas e has'.over);
+                    }))))
 
     -- ---- Any number of lines
 

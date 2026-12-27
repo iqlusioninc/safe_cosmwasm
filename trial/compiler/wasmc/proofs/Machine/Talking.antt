@@ -9,11 +9,15 @@ from Rattle.wasmc.crate.proofs.Machine.Crossing use enter_with
 from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_after, file_is_fixed, is_code, later
 from Rattle.wasmc.crate.proofs.Machine.Output use is_still
 use Rattle.wasmc.specs.Assembler as x86
+use Rattle.wasmc.crate.proofs.Assembler.Decode as Decode
+from Rattle.wasmc.crate.proofs.Assembler.Decode use encodes
+from Rattle.wasmc.specs.Conversation use Receiving, Sending
 from Rattle.wasmc.specs.Assembler use Encodes
 from Rattle.wasmc.specs.Machine use Code, HasFile, IsAt, Process, Setting, U64, unsigned
 from Rattle.wasmc.specs.Process use HOST, Passes, Trace, raised_signal, receives as is_receive, writes as is_send, writes_succeed
 from Rattle.x64.specs.State use Core
 from RattleLemmas.Memory use can_read, can_write
+from RattleLemmas.Processor use IsWellFormed
 from WasmThread.Instructions use Accepts, AsksToReceive, AsksToWrite, IsCode, IsFilled, IsReceived, IsSent, Returns, Sends, receiving, writing
 from WasmThread.Proofs.Reaches use then
 from WasmThread.Proofs.Rules use Received, Wrote, receives, writes
@@ -43,6 +47,7 @@ from X86.State.Regs use UserRegs
 from native.List use length
 from native.Nat use mod-eq_of_lt
 from std.Bool use false≢true
+from std.List use append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- What a program with a host has besides: its socket, and the right to receive.
@@ -200,11 +205,12 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) (hosted : Hosted
   pub receive : (first size : ℕ)
       → c.gpr 0 ≡ 45 → c.gpr 7 ≡ 3 → c.gpr 6 ≡ first → c.gpr 2 ≡ size → c.gpr 10 ≡ 256 → c.gpr 8 ≡ 0
       → first ≤ taskSize
-      → ((index : ℕ) → index < size → can_write (x.setup.permissions (first + index)) ≡ true)
+      → ((index : ℕ) → index < size → can_write (c.perm (first + index)) ≡ true)
       → ((reply : SyscallReply) (text : List Byte) (d : Core) (count : U64)
           → Bits.toNat count ≡ size
           → IsReceived size reply text
           → Kept c d (Bits.toNat reply.result)
+          → IsWellFormed d → d.perm ≡ c.perm
           → IsFilled c.mem first text d.mem
           → let call = receiving HOST size count in
             Runs x Goal ((trace ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ]) rest d)
@@ -223,24 +229,25 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) (hosted : Hosted
             waits = register at 10 omega (256 # 64) r10;
             nameless = register at 8 omega (0 # 64) r8;
             is_low = rw place low;
-            is_writable = rw place writable;
+            is_writable = rw (place, ← at.perm) writable;
           }) (unfold Sysno.number Sysno.numbers in hosted.may_receive) hosted.has_host (any_reply size count) in
       then _ _ process (Received is_still it.is_ready (address x rest) (fetched at) HOST size) Goal went
         λ end (reply, text, after, new, ready, received, _, filled, seen, rip, returns).
           let (d, there, kept, stored) = back at end after new first text reply.result _ ready (rw place at filled)
-            (λ index inside. writable index (omega only (inside, received.fits))) (seen ∙ ap (λ t. (t ++ [ Event.request 0 (receiving HOST size count) ]) ++ [ Event.reply 0 (receiving HOST size count) reply ]) at.is.seen.2) rip returns in
-          k reply text d count many received kept stored end there
+            (λ index inside. rw at.perm at (writable index (omega only (inside, received.fits)))) (seen ∙ ap (λ t. (t ++ [ Event.request 0 (receiving HOST size count) ]) ++ [ Event.reply 0 (receiving HOST size count) reply ]) at.is.seen.2) rip returns in
+          k reply text d count many received kept there.fits (there.perm ∙ sym at.perm) stored end there
 
   -- `write` sends some of these bytes to the host, or gives an error.
   pub send : (first : ℕ) (byte : Byte) (more : List Byte)
       → c.gpr 0 ≡ 1 → c.gpr 7 ≡ 3 → c.gpr 6 ≡ first → c.gpr 2 ≡ length (byte ∷ more)
       → first ≤ taskSize
       → ((index : ℕ) (b : Byte) → List.get? (byte ∷ more) index ≡ some b
-          → (can_read (x.setup.permissions (first + index)) ≡ true) × (Bits.toNat b ≡ c.mem (first + index)))
+          → (can_read (c.perm (first + index)) ≡ true) × (Bits.toNat b ≡ c.mem (first + index)))
       → ((reply : SyscallReply) (d : Core) (count : U64)
           → Bits.toNat count ≡ length (byte ∷ more)
           → IsSent (length (byte ∷ more)) reply
           → Kept c d (Bits.toNat reply.result)
+          → IsWellFormed d → d.perm ≡ c.perm
           → ((a : ℕ) → d.mem a ≡ c.mem a)
           → let call = writing HOST (byte ∷ more) count in
             Runs x Goal ((trace ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ]) rest d)
@@ -258,11 +265,50 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) (hosted : Hosted
             file = rw (register at 7 omega (3 # 64) rdi) is_host;
             count = many;
             is_low = rw place low;
-            in_memory = rw place there_in;
+            in_memory = rw (place, ← at.perm) there_in;
           }) (unfold Sysno.number Sysno.numbers in x.may_write) hosted.has_host (takes_any byte more count) in
       then _ _ process (Wrote is_still it.is_ready (address x rest) (fetched at) HOST text) Goal went
         λ end (reply, after, ready, sent, _, seen, rip, returns).
           let (d, there, kept, stored) = back at end after c.mem first [] reply.result _ ready
             (record { inside = λ _ _ found. absurd (cc found); outside = λ _ _. refl })
             (λ index none. absurd (omega only none)) (seen ∙ ap (λ t. (t ++ [ Event.request 0 (writing HOST text count) ]) ++ [ Event.reply 0 (writing HOST text count) reply ]) at.is.seen.2) rip returns in
-          k reply d count many sent kept (λ a. stored.outside a (elim (side a first) [ | inl b ↦ inl b | inr b ↦ inr (omega only b) ])) end there
+          k reply d count many sent kept there.fits (there.perm ∙ sym at.perm) (λ a. stored.outside a (elim (side a first) [ | inl b ↦ inl b | inr b ↦ inr (omega only b) ])) end there
+
+-- ---- The machine code of a call
+
+syscall_encodes : Encodes [ 15, 5 ] x86.syscall
+syscall_encodes = encodes _ Decode.syscall omega
+
+-- What a core needs before a system call, if the rest does with whatever the host replies
+abbrev pub Speaks : (x : Setting) (trace : Trace) (Then : Trace → Core → Type 0) → Core → Type 0
+Speaks x trace Then c =
+    Hosted x × (c.gpr 7 ≡ 3)
+    × (((byte : Byte) × (more : List Byte)
+        × (c.gpr 0 ≡ 1) × (c.gpr 2 ≡ length (byte ∷ more)) × (c.gpr 6 ≤ taskSize)
+        × ((index : ℕ) (b : Byte) → List.get? (byte ∷ more) index ≡ some b
+            → (can_read (c.perm (c.gpr 6 + index)) ≡ true) × (Bits.toNat b ≡ c.mem (c.gpr 6 + index)))
+        × ((reply : SyscallReply) (d : Core) (said : Trace) → Sending (byte ∷ more) reply said
+            → Kept c d (Bits.toNat reply.result) → IsWellFormed d → d.perm ≡ c.perm → ((a : ℕ) → d.mem a ≡ c.mem a)
+            → Then (trace ++ said) d))
+      ⊎ ((size : ℕ)
+        × (c.gpr 0 ≡ 45) × (c.gpr 2 ≡ size) × (c.gpr 10 ≡ 256) × (c.gpr 8 ≡ 0) × (c.gpr 6 ≤ taskSize)
+        × ((index : ℕ) → index < size → can_write (c.perm (c.gpr 6 + index)) ≡ true)
+        × ((reply : SyscallReply) (text : List Byte) (d : Core) (told : Trace) → Receiving size text reply told
+            → Kept c d (Bits.toNat reply.result) → IsWellFormed d → d.perm ≡ c.perm → IsFilled c.mem (c.gpr 6) text d.mem
+            → Then (trace ++ told) d)))
+
+pub speaks : (x : Setting) (Goal : Process → Type 0) (trace : Trace) (rest : Code) (Then : Trace → Core → Type 0) (c : Core)
+    → ((trace : Trace) (d : Core) → Then trace d → Runs x Goal trace rest d)
+    → Speaks x trace Then c → Runs x Goal trace ([ 15, 5 ] ++ rest) c
+speaks x Goal trace rest Then c on (hosted, rdi, inl (byte, more, rax, rdx, low, there, k)) =
+    send x Goal trace hosted [ 15, 5 ] rest syscall_encodes c (c.gpr 6) byte more rax rdi refl rdx low there
+      λ reply d count many sent kept formed perm same.
+        let call = writing HOST (byte ∷ more) count in
+        subst (λ t. Runs x Goal t rest d) (sym (append_assoc trace [ Event.request 0 call ] [ Event.reply 0 call reply ]))
+          (on _ d (k reply d _ (count, many, sent, refl) kept formed perm same))
+speaks x Goal trace rest Then c on (hosted, rdi, inr (size, rax, rdx, r10, r8, low, writable, k)) =
+    receive x Goal trace hosted [ 15, 5 ] rest syscall_encodes c (c.gpr 6) size rax rdi refl rdx r10 r8 low writable
+      λ reply text d count many received kept formed perm filled.
+        let call = receiving HOST size count in
+        subst (λ t. Runs x Goal t rest d) (sym (append_assoc trace [ Event.request 0 call ] [ Event.reply 0 call reply ]))
+          (on _ d (k reply text d _ (count, many, received, refl) kept formed perm filled))

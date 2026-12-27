@@ -12,8 +12,8 @@ from Rattle.wasmc.crate.proofs.Frames use dropped, pushed, shorter, topmost
 from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
 from Rattle.wasmc.specs.Lines use Deep, Lined, Live, Now, Then, chosen, follow, leaving, steps
 from Rattle.wasmc.specs.Module use Finish, Func, Hand, Parts, below, entering, finish, returned, run
-from Rattle.wasmc.specs.Messages use Log
-from Rattle.wasmc.specs.Ran use Enters, Out, Ran, Returns, out
+from Rattle.wasmc.specs.Messages use Line as Message, Log
+from Rattle.wasmc.specs.Ran use Bytes, Enters, Out, Ran, Returns, out
 from Rattle.wasmc.specs.Slots use Follows, Slots, far
 from Rattle.wasmc.specs.Straight use top, under
 from Rattle.wasmc.specs.Suits use Handed_as, Known, Known_as, Lands, Passes, Suits, free, giving
@@ -85,7 +85,7 @@ shows_as a b w e e' globals most alike it = record {
 abbrev pub Matches : (base : Shape) (gives : Bool) → Finish → Out → Type 0
 Matches base gives (Finish.Gives r w gas) o = elim o [
   | Out.Gives r' bytes gas' ↦ (gas ≡ gas') × (gives ≡ true → r ≡ r') × (e : Slots) × (far e ≡ bytes) × Shows base w e
-  | Out.Trapped ↦ ⊥ | Out.Spent ↦ ⊥ | Out.Deep ↦ ⊥ | Out.Outside ↦ ⊥
+  | Out.Trapped ↦ ⊥ | Out.Spent ↦ ⊥ | Out.Deep ↦ ⊥ | Out.Outside ↦ ⊥ | Out.Broken ↦ ⊥
 ]
 Matches base gives Finish.Trapped o = o ≡ Out.Trapped
 Matches base gives Finish.Spent o = o ≡ Out.Spent
@@ -107,6 +107,7 @@ mod _ (bodies : List (Option Body)) where
     | Out.Spent ↦ Goal log Out.Spent
     | Out.Deep ↦ Goal log Out.Deep
     | Out.Outside ↦ Goal log Out.Outside
+    | Out.Broken ↦ Goal log Out.Broken
   ]
 
   abbrev Inner : (n : ℕ) (b : Body) (room pc : ℕ) (e : Slots) (log : Log) (Goal : Log → Out → Type 0) (first gas : ℕ) (g : Body) → Bool → Type 0
@@ -126,6 +127,11 @@ mod _ (bodies : List (Option Body)) where
     | Then.Goes after ↦ Ran bodies n b room after log Goal
     | Then.Ends end ↦ Goal log (out e end)
     | Then.Leaves ↦ Goal log Out.Outside
+    | Then.Says bytes after ↦ Goal log Out.Broken × Ran bodies n b room after (log ++ [ Message.Said bytes ]) Goal
+    | Then.Hears size after ↦
+        Goal log Out.Broken
+        × ((text : List ℕ) → length text ≡ size → Bytes text → Ran bodies n b room (after text) (log ++ [ Message.Told text ]) Goal)
+    | Then.Breaks ↦ Goal log Out.Broken
     | Then.Calls f first gas ↦ Into n b room pc e log Goal first gas (get_elem? bodies f)
   ]
 
@@ -143,6 +149,7 @@ mod _ (bodies : List (Option Body)) where
       after first g log Out.Spent it = weaker log Out.Spent it
       after first g log Out.Deep it = weaker log Out.Deep it
       after first g log Out.Outside it = weaker log Out.Outside it
+      after first g log Out.Broken it = weaker log Out.Broken it
 
       into_one : (first gas : ℕ) (g : Body) (full : Bool) → Inner n b room m.pc m.e log Goal first gas g full → Inner (suc n) b room m.pc m.e log Goal' first gas g full
       into_one first gas g true it = weaker log Out.Deep it
@@ -159,6 +166,10 @@ mod _ (bodies : List (Option Body)) where
       onto (Then.Goes m') it = on b room m' log Goal Goal' weaker it
       onto (Then.Ends e) it = weaker log (out m.e e) it
       onto Then.Leaves it = weaker log Out.Outside it
+      onto (Then.Says bytes m') (broken, it) = (weaker log Out.Broken broken, on b room m' (log ++ [ Message.Said bytes ]) Goal Goal' weaker it)
+      onto (Then.Hears size m') (broken, it) =
+          (weaker log Out.Broken broken, λ text long small. on b room (m' text) (log ++ [ Message.Told text ]) Goal Goal' weaker (it text long small))
+      onto Then.Breaks it = weaker log Out.Broken it
       onto (Then.Calls f first gas) it = into first gas (get_elem? bodies f) it
 
   lasts : (n : ℕ) → Lasts n
@@ -317,9 +328,15 @@ mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known 
               goes_on (Next.Goes m') (Then.Ends e) agree runs' = absurd agree
               goes_on (Next.Goes m') (Then.Calls _ _ _) agree runs' = absurd agree
               goes_on (Next.Goes m') Then.Leaves agree runs' = absurd agree
+              goes_on (Next.Goes m') (Then.Says _ _) agree runs' = absurd agree
+              goes_on (Next.Goes m') (Then.Hears _ _) agree runs' = absurd agree
+              goes_on (Next.Goes m') Then.Breaks agree runs' = absurd agree
               goes_on (Next.Ends a) (Then.Goes t') agree runs' = absurd agree
               goes_on (Next.Ends a) (Then.Calls _ _ _) agree runs' = absurd agree
               goes_on (Next.Ends a) Then.Leaves agree runs' = absurd agree
+              goes_on (Next.Ends a) (Then.Says _ _) agree runs' = absurd agree
+              goes_on (Next.Ends a) (Then.Hears _ _) agree runs' = absurd agree
+              goes_on (Next.Ends a) Then.Breaks agree runs' = absurd agree
               goes_on (Next.Ends a) (Then.Ends e) agree runs' =
                   says (out t.e e) (subst (λ x. Matches base f.gives x (out t.e e)) (same runs') (ended a e agree))
                 where
@@ -424,6 +441,7 @@ mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known 
                       after_it (Finish.Gives r w g') ends Out.Spent is = absurd is
                       after_it (Finish.Gives r w g') ends Out.Deep is = absurd is
                       after_it (Finish.Gives r w g') ends Out.Outside is = absurd is
+                      after_it (Finish.Gives r w g') ends Out.Broken is = absurd is
                       after_it (Finish.Gives r w g') ends (Out.Gives r' bytes g'') (gas_is, r_is, held, held_is, shown) = λ after back_.
                           comes_back m refl refl near.follows g enough next (next_open code m.pc i here ∙ rw call refl) r w g' ends r' g'' gas_is r_is held shown after
                             back_.kept (λ gives. back_.given (fits.gives ∙ gives)) (back_.beyond ∙ sym held_is)
@@ -625,6 +643,7 @@ mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known 
                                                   after_it (Finish.Gives r w g') ends Out.Spent is = absurd is
                                                   after_it (Finish.Gives r w g') ends Out.Deep is = absurd is
                                                   after_it (Finish.Gives r w g') ends Out.Outside is = absurd is
+                                                  after_it (Finish.Gives r w g') ends Out.Broken is = absurd is
                                                   after_it (Finish.Gives r w g') ends (Out.Gives r' bytes g'') (gas_is, r_is, held, held_is, shown) = λ after₁ back₁.
                                                       let next_line : 2 * v + 1 + 1 ≡ 2 * v + 2 = omega in
                                                       rw (at_once hb.lines (record { pc = 2 * v + 1 + 1; e = after₁; gas = g'' }) _

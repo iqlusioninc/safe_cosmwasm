@@ -7,9 +7,11 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.wasm.specs.Blocks use open_at, outward
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.specs.Flow use End, Label, label
-from Rattle.wasmc.specs.Slots use Slots, does, with
+from Rattle.wasmc.specs.Messages use words
+from Rattle.wasmc.specs.Slots use Slots, does, far, with, with_far, word_at
+from Rattle.wasmc.specs.Speech use bytes_from, heard, hushed, placed_at
 from Rattle.wasmc.specs.World use Simulates_in
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape, slots-Sig as Sig
+from Rattle.wasmc.types use elf-ROOM, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape, slots-Sig as Sig
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌∷◌, ◌≡◌, ◌≢◌
 from native.List use get_elem?, length
 from std.Logic use ◌⊎◌
@@ -28,6 +30,12 @@ pub data Then : Type 0 where
   Calls : (f first gas : ℕ) → Then
   -- It calls a function that isn't compiled.
   Leaves : Then
+  -- It sends these bytes to the host.
+  Says : (bytes : List ℕ) → Now → Then
+  -- It gets so many bytes from the host, and what they are says how it goes on.
+  Hears : (size : ℕ) → (List ℕ → Now) → Then
+  -- The host asked for what it may not.
+  Breaks : Then
 
 abbrev pub carried : Carry → Slots → Slots
 carried Carry.Nothing e = e
@@ -63,6 +71,26 @@ steps (Step.Table c from ways other) pc e gas = leaving (chosen ways other (e c 
 steps Step.Trap pc e gas = Then.Ends End.Trapped
 steps (Step.Call f first) pc e gas = Then.Calls f first gas
 steps Step.Outside pc e gas = Then.Leaves
+steps (Step.Say from) pc e gas =
+    let e = hushed (with e from gas) in
+    Then.Says (words [ e (from + 5), e (from + 4), e (from + 3), e (from + 2), e (from + 1), gas ]) (record { pc = pc + 1; e = e; gas = gas })
+steps (Step.Hear to) pc e gas = Then.Hears 48 λ text. record { pc = pc + 1; e = heard (hushed e) to text; gas = gas }
+steps (Step.Send at count) pc e gas =
+    let p = e at % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (p + n)) (Then.Ends End.Trapped) (
+    cond (eqb n 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Says (bytes_from (far e) p n) (record { pc = pc + 1; e = hushed e; gas = gas })))
+steps (Step.Fetch at count) pc e gas =
+    let p = e at % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (p + n)) (Then.Ends End.Trapped) (
+    cond (eqb n 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Hears n λ text. record { pc = pc + 1; e = with_far (hushed e) (placed_at (far e) p text); gas = gas }))
+steps (Step.Settle from) pc e gas =
+    cond (ltb gas (e from)) Then.Breaks (Then.Goes (record { pc = pc + 1; e = e; gas = e from }))
+steps Step.Spent pc e gas = Then.Ends End.Spent
+steps Step.Lost pc e gas = Then.Breaks
 
 abbrev pub follow : List Line → Now → Then
 follow lines m = elim (get_elem? lines m.pc) [

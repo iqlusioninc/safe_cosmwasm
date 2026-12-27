@@ -11,6 +11,7 @@ from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop, leave
 from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_is_low, later, toNat-address
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, goes
 from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
+from Rattle.wasmc.crate.proofs.Machine.Talking use Speaks, speaks
 from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
 from Rattle.wasmc.specs.Emitted use Aimed, Aims, Part, Written, jump, near_call
 from Rattle.wasmc.specs.Machine use Code, Exits, Process, Setting, unsigned
@@ -131,6 +132,7 @@ mod _ (x : Setting) (W : Code) (whole : EndsWith x W) where
     Walks trace (Part.Jump none to ∷ rest) Falls Leaps c = Leaps trace to c
     Walks trace (Part.Jump (some k) to ∷ rest) Falls Leaps c =
         (b : Bool) × (holds k c.flags ≡ some b) × cond b (Leaps trace to c) (Walks trace rest Falls Leaps c)
+    Walks trace (Part.Syscall ∷ rest) Falls Leaps c = Speaks x trace (λ trace d. Walks trace rest Falls Leaps d) c
     -- The function runs with the way back on the stack, if the rest does from there on.
     Walks trace (Part.Call f ∷ rest) Falls Leaps c =
         (allowed can_write c.perm 8 ((c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64) ≡ true)
@@ -301,6 +303,11 @@ mod _ (x : Setting) (W : Code) (whole : EndsWith x W) where
           let far : at + length first + length after ≡ at + length bytes = omega (ap length is, length-append first after) in
           calls trace at f first c aimed one may
             (runs (at + length first) one.low λ trace d on. walk trace rest (at + length first) after d written two (rw far on))
+
+      walk trace (Part.Syscall ∷ rest) at bytes c (after, is, written) cut runs =
+          let (one, two) = first_of [ 15, 5 ] after (rw is at cut) in
+          let far : at + 2 + length after ≡ at + length bytes = omega (ap length is) in
+          rw one.is (speaks x Goal trace (drop (at + 2) W) _ c (λ trace d on. walk trace rest (at + 2) after d written two (rw far on)) runs)
 
     -- A way out ends the process.
     pub stops : (trace : Trace) (status : ℕ) (at : ℕ) (out : List ℕ) (c : Core)

@@ -77,8 +77,8 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | Linux stores a reply's bytes where the program asked for them, and nowhere else: `receives` in `WasmThread/Proofs/Rules.antt` | proved |
 | Sending a part of memory: `writes`, the same file | proved |
 | A world in which the host may reply anything, or an error: `writes_succeed` in `wasmc/specs/Process.antt` | done, and the compiler proves with it |
-| What the two system calls do to the core that compiled code works on: `receive` and `send` in `wasmc/proofs/Machine/Talking.antt` | proved, not used yet |
-| The machine code for a request and a reply | not started |
+| What the two system calls do to the core that compiled code works on: `receive` and `send` in `wasmc/proofs/Machine/Talking.antt` | proved |
+| The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved, but no body has them yet, so it hasn't run |
 | Host calls in `specs/Module.antt`, with the host's messages | not started |
 | That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | not started |
 | Bodies for the imports, with `allocate` | not started |
@@ -96,5 +96,24 @@ Two things follow for the code:
   functions need only a few each.
 - If fewer bytes come or go than were asked for, the host is gone. The program then exits with a status of its own, and needs no loop to
   try again: on a socket that blocks, Linux sends all, and with `MSG_WAITALL` it waits for all.
+
+## The lines that do it
+
+The body of an import will be made of lines like any other, and these are the new ones. `wasmc/specs/Lines.antt` says what each does to the slots,
+`wasmc/specs/Emitted.antt` what code it has, and `wasmc/specs/Conversation.antt` which system calls a trace has for what was said.
+
+| step | what it does |
+|---|---|
+| `Say` | puts the gas in a slot and sends it and the five slots after it, the last first |
+| `Hear` | receives six words into such slots |
+| `Send`, `Fetch` | sends bytes of the memory, or receives some there. It traps if they aren't all inside, and does nothing for 0 bytes |
+| `Settle` | the gas is what a slot says; the program ends with 6 if that is more than there was |
+| `Spent`, `Lost` | the program ends with 3 or 6 |
+
+- Six words lie in the frame's memory, never in registers, so a call can take them from there and put them there.
+- The kernel destroys three registers, and the arguments of a call need more. All of these but the gas, the stack pointer and the place of the memory are only
+  for slots 0 to 9 of the body or for work inside a line. So after each call the code sets all ten of these slots to 0, and the rules say so. A body of an import keeps nothing there.
+- If fewer bytes went than were asked for, the program ends with 6, which no program does yet. Its trace then has one more call than what was said, and the rules allow just that.
+- The compiler makes this code only when it is told that the program has a host. The proof needs the socket and the right to receive only then.
 
 The interpreter also limits a host call by its fuel, which compiled code doesn't have. Contracts that check signatures need functions that the interpreter doesn't have either.

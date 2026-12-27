@@ -5,13 +5,13 @@
 -- a call gives back, may have anything, so what follows has to hold for all of it.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Messages use Line, Log
 from Rattle.wasmc.specs.Lines use Now, Then, follow
 from Rattle.wasmc.specs.Flow use End
 from Rattle.wasmc.specs.Slots use Slots, far
 from Rattle.wasmc.types use flow-Body as Body
-from RattleGenerated.Prelude use List, None, Option, Some, cond, ltb, true, ◌≡◌
-from native.List use get_elem?
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from native.List use get_elem?, length
 
 -- `bytes` is what the memory and the globals are then, as `far` has them.
 pub data Out : Type 0 where
@@ -20,6 +20,8 @@ pub data Out : Type 0 where
   Spent : Out
   Deep : Out
   Outside : Out
+  -- The host is gone, or asked for what it may not.
+  Broken : Out
 
 abbrev pub out : Slots → End → Out
 out e (End.Gives r gas) = Out.Gives r (far e) gas
@@ -38,14 +40,25 @@ pub record Returns (g : Body) (first r : ℕ) (bytes : ℕ → ℕ) (e after : S
   pub given : g.gives ≡ true → after first ≡ r
   pub beyond : far after ≡ bytes
 
+-- All of these are bytes.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
 -- `log` has what was said to the host and by it until here, and `Goal` gets what was said until the end.
--- From here, n steps and those of the functions that are called come to an end, and to one for which `Goal` holds.
+-- From here, n steps and those of the functions that are called come to an end, and to one for which `Goal` holds. This is so whatever
+-- the host sends, and also if it is gone at any message.
 abbrev pub Ran : (bodies : List (Option Body)) (n : ℕ) → Body → (room : ℕ) → Now → (log : Log) (Goal : Log → Out → Type 0) → Type 0
 Ran bodies zero b room m log Goal = ⊥
 Ran bodies (suc n) b room m log Goal = elim (follow b.lines m) [
   | Then.Goes after ↦ Ran bodies n b room after log Goal
   | Then.Ends e ↦ Goal log (out m.e e)
   | Then.Leaves ↦ Goal log Out.Outside
+  | Then.Says bytes after ↦ Goal log Out.Broken × Ran bodies n b room after (log ++ [ Line.Said bytes ]) Goal
+  | Then.Hears size after ↦
+      Goal log Out.Broken
+      × ((text : List ℕ) → length text ≡ size → Bytes text → Ran bodies n b room (after text) (log ++ [ Line.Told text ]) Goal)
+  | Then.Breaks ↦ Goal log Out.Broken
   | Then.Calls f first gas ↦ elim (get_elem? bodies f) [
       | None ↦ ⊥
       | Some None ↦ ⊥
@@ -58,6 +71,7 @@ Ran bodies (suc n) b room m log Goal = elim (follow b.lines m) [
               | Out.Spent ↦ Goal log Out.Spent
               | Out.Deep ↦ Goal log Out.Deep
               | Out.Outside ↦ Goal log Out.Outside
+              | Out.Broken ↦ Goal log Out.Broken
             ]))
     ]
 ]

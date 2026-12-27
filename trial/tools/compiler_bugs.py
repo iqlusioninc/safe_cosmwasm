@@ -160,8 +160,8 @@ BUGS = [('control', P, '', ''),
  ('a word begins a byte late', B, 'generate(pieces, Op::Word { at: 8 * k, value }', 'generate(pieces, Op::Word { at: 8 * k + 1, value }'),
  ('the bytes are read the wrong way round', B, 'wrapping_mul(256).wrapping_add(bytes[i] as u64)', 'wrapping_mul(256).wrapping_add(bytes[bytes.len() - 1 - i] as u64)'),
  ('the size is half', B, 'value: memory.len() as u64 }', 'value: memory.len() as u64 / 2 }'),
- ('a memory a page over its most is taken', B, ' || memory.len() > most_pages as usize * PAGE {', ' || memory.len() > most_pages as usize * PAGE + PAGE {'),
- ('a part of a page is taken', B, 'memory.len() % PAGE != 0 || ', 'memory.len() % 8 != 0 || '),
+ ('a memory a page over its most is taken', B, '&& memory.len() <= most_pages as usize * PAGE\n', '&& memory.len() <= most_pages as usize * PAGE + PAGE\n'),
+ ('a part of a page is taken', B, 'memory.len() % PAGE == 0 && ', 'memory.len() % 8 == 0 && '),
  ('more pages than there is room for', B, 'most_pages > MOST_PAGES || ', 'most_pages / 2 > MOST_PAGES || '),
  ('a copy goes the wrong way', P, 'cond: Cond::Be, s: Size::S64, dst: RCX, src: rdx', 'cond: Cond::A, s: Size::S64, dst: RCX, src: rdx'),
  ('a copy always goes up', P, 'out.push(Piece::Loop { round: Round::Back { to, from } });', 'out.push(Piece::Loop { round: Round::On { to, from, count } });'),
@@ -225,8 +225,8 @@ BUGS = [('control', P, '', ''),
  ('memory.copy with two operands', S, 'MEMORY_COPY if have >= 3', 'MEMORY_COPY if have >= 2'),
  ('an import is compiled as a function', N, 'if k < shape.imports { import(m, k, g, shape) }', 'if k < 0 { import(m, k, g, shape) }'),
  ('a function is compiled as an import', N, 'if k < shape.imports { import(m, k, g, shape) }', 'if k <= shape.imports { import(m, k, g, shape) }'),
- ('an import tells another function', V, 'fixed(i.host as u64,', 'fixed(i.host as u64 + 1,'),
- ('an import tells its place among the imports', V, 'fixed(i.host as u64,', 'fixed(k as u64,'),
+ ('an import tells another function', V, 'served(i.host as u64,', 'served(i.host as u64 + 1,'),
+ ('an import tells its place among the imports', V, 'served(i.host as u64,', 'served(k as u64,'),
  ('the first two arguments of an import are swapped', V, 'free(Step::Plain { op: Op::Move { to: 14, from: 0 } }),\n        free(Step::Plain { op: Op::Move { to: 13, from: 1 } })', 'free(Step::Plain { op: Op::Move { to: 14, from: 1 } }),\n        free(Step::Plain { op: Op::Move { to: 13, from: 0 } })'),
  ('an import leaves out its last argument', V, 'Op::Move { to: 11, from: 3 }', 'Op::Move { to: 11, from: 4 }'),
  ('an import says nothing before it listens', V, 'free(Step::Say { from: 10 }),\n        free(Step::Plain { op: Op::Const { to: 16', 'free(Step::Settle { from: 10 }),\n        free(Step::Plain { op: Op::Const { to: 16'),
@@ -258,10 +258,20 @@ BUGS = [('control', P, '', ''),
  ('the host calls functions with four arguments', V, 'g.params > 3', 'g.params > 4'),
  ('the frame of an import is a word short', V, 'limit: 21, words: 20', 'limit: 21, words: 19'),
  ('a program without a host has imports', B, 'most_pages, false, &[])', 'most_pages, true, &[])'),
- ('an import costs gas', V, 'Line { cost: 0, step }', 'Line { cost: 1, step }')]
-for name, file, old, new in BUGS:
-    count = open(f'{crate}/src/{file}').read().count(old)
-    if old and count != 1: sys.exit(f'{name}: found {count} times')
+ ('an import costs gas', V, 'Line { cost: 0, step }', 'Line { cost: 1, step }'),
+ ('a program with a host exits with 1', B, 'code.extend_from_slice(&exit(0));', 'code.extend_from_slice(&exit(1));'),
+ ('a program with a host begins with a local too few', B, 'add_zeros(&mut all, 20)', 'add_zeros(&mut all, 19)'),
+ ('a program with a host begins with another function', B, 'program(&bodies, main, false, true)', 'program(&bodies, 0, false, true)'),
+ ('a program with a host has half its gas', B, 'all.push(begin.gas);', 'all.push(begin.gas / 2);'),
+ ('a program begins with another number', V, 'const BEGUN: u64 = 255', 'const BEGUN: u64 = 254'),
+ ('a program begins with an argument', V, 'served(BEGUN, 0, true', 'served(BEGUN, 1, true'),
+ ('a program begins with a function without a result', V, 'served(BEGUN, 0, true', 'served(BEGUN, 0, false'),
+ ('more functions can be offered than are allowed', V, 'offers.len() > MOST_OFFERS', 'offers.len() > MOST_OFFERS + 1'),
+ ('a program with a host has no code', L, '{\n    elf(body)\n}', '{\n    elf(&body[..0])\n}'),
+ ('a program with a host leaves out its imports', B, 'most_pages, true, offers)', 'most_pages, false, offers)'),
+ ('the memory of the start is not all there', B, 'fill(all, memory, globals, limit)?', 'fill(all, &memory[..0], globals, limit)?')]
+lost = [name for name, file, old, new in BUGS if old and open(f'{crate}/src/{file}').read().count(old) != 1]
+if lost: sys.exit(f'not found once: {lost}')
 todo = [b for b in BUGS if re.search(pattern, b[0])]
 if batch: k, n = map(int, batch.split('/')); todo = BUGS[:1] + [b for b in todo if b[0] != 'control'][k::n]
 free = queue.Queue(); [free.put(i) for i in range(workers)]

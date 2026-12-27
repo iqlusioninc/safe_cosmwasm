@@ -79,15 +79,15 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | Sending a part of memory: `writes`, the same file | proved |
 | A world in which the host may reply anything, or an error: `writes_succeed` in `wasmc/specs/Process.antt` | done, and the compiler proves with it |
 | What the two system calls do to the core that compiled code works on: `receive` and `send` in `wasmc/proofs/Machine/Talking.antt` | proved |
-| The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved. No program that is written yet has them, so it hasn't run |
+| The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved |
 | Host calls in the WebAssembly rules, with the host's messages: `answers` and `serves` in `wasmc/specs/Module.antt` | done. `wasmc/proofs/Hosted.antt` works out an example of each message by these rules |
 | The compiler's proof for any messages that come while the program runs: `Answers` in `wasmc/proofs/Calling.antt` | proved, the bodies of the imports included |
 | That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | done for each host call and for what follows `allocate`: `../host/proofs/Whole.antt`. That an ending is the interpreter's is only tested |
 | Bodies for the imports, with `allocate`: `wasmc/src/serve.rt` makes the lines of `wasmc/specs/Serving.antt`, and `wasmc/proofs/Serving.antt` has that they do what the rules say, whatever the host sends | proved, for imports with up to 4 arguments, when the host's functions take up to 3 |
-| A program that begins with the host, so that a contract runs | not done: `compile` still leaves the imports out |
-| The host program | done: [`../host`](../host/README.md). It runs with a small interpreter in Python in place of a compiled program |
+| A program that begins with its host, so that a contract runs: `hosted` in `wasmc/src/body.rt`. One theorem from the module's bytes and the WebAssembly rules to the process's system calls and exit status: `wasmc/specs/Served.antt` | proved for whatever the host sends, and compared with the interpreter on real contracts ([README](README.md#contracts)) |
+| The host program | done: [`../host`](../host/README.md). |
 
-The theorem will not assume that the host is right. The world may give any reply to `recvfrom`: any bytes, fewer than were asked for, or an
+The theorem doesn't assume that the host is right. The world may give any reply to `recvfrom`: any bytes, fewer than were asked for, or an
 error. The rules in `specs/Module.antt` get the host's messages as an argument, and the theorem says that whatever messages came in a run, the
 program did what the rules say for those messages, and sent what the rules say. That the messages are those that a contract's host should send is
 a second theorem, about the host program by itself. No theorem will be about the two processes together: Rattle's model runs

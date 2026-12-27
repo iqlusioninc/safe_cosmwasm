@@ -1,0 +1,53 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a compiled program with a host does, whatever its host sends.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasm.types use module-Module
+from Rattle.wasmc.specs.Conversation use Spoken, Unfinished
+from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, SpentStatus
+from Rattle.wasmc.specs.Assembled use TrapStatus
+from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Module use Finish, Import, Part, Parts, calls, funcs_of, hands_of, run
+from Rattle.wasmc.specs.Process use Ends_so, ExitStatus, Trace, exited
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-STACK_WORDS
+from RattleGenerated.Prelude use List, Option, Some, [], true, ◌++◌, ◌≡◌, ◌≢◌
+
+-- The program begins as if a function of the host with this number was called without arguments, and it ends with what the host gives for that. So the
+-- host has it call the contract's functions in between.
+abbrev pub starter : Import
+starter = record { id = 255; params = 0; gives = true; words = 20 }
+
+abbrev pub status_of : Finish → ℕ
+status_of (Finish.Gives r w gas) = 0
+status_of Finish.Trapped = TrapStatus
+status_of Finish.Spent = SpentStatus
+status_of Finish.Deep = DeepStatus
+status_of Finish.Outside = OutsideStatus
+status_of Finish.Broken = BrokenStatus
+
+-- One run. The host sent `heard`, by the rules this comes to `end`, and the program made just the system calls that say what the rules say,
+-- and exited so. If the host is gone, or asked for what it may not, the last of what the program should have said may be `unsent`, or may have gone in part.
+pub record Served_by (all : Parts) (w : World) (gas : ℕ) (trace : Trace) (status : ExitStatus) : Type 0 where
+  pub heard : List (List ℕ)
+  pub end : Finish
+  pub log : Log
+  pub unsent : Log
+  pub steps : ℕ
+  pub rules : calls all (run all steps) (Part.Host starter) elf-STACK_WORDS [] w gas (record { coming = heard; log = [] })
+      ≡ Some (end, record { coming = []; log = log ++ unsent })
+  pub spoken : Trace
+  pub more : Trace
+  pub is_trace : trace ≡ spoken ++ more
+  pub says_so : Spoken log spoken
+  pub cut_off : Unfinished more
+  pub whole : end ≢ Finish.Broken → (unsent ≡ []) × (more ≡ [])
+  pub ends_so : status ≡ exited (status_of end)
+
+-- The program does this for the module, for some sizes of the functions' frames. The host may have it call the functions that `offers` has.
+abbrev pub Serves : module-Module → (table offers : List ℕ) (w : World) (gas : ℕ) (executable : List ℕ) → Type 0
+Serves m table offers w gas executable =
+    (sizes hand_sizes : List (Option ℕ))
+    × Ends_so executable (Served_by (record { funcs = funcs_of m 0 sizes; hands = hands_of m table 0 hand_sizes; offers = offers }) w gas)

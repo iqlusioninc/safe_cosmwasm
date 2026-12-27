@@ -6,10 +6,10 @@ A runner has
   run(call)       runs one `Call` from its storage in a new instance, and gives a `Result`. Several threads may call it at once;
   idle(wasm)      the seconds that it takes to start and get to the point where a message would begin, or None;
   close()         removes its files.
-`Interpreter` is ../runtime/wasm. `Faulty` alters what another runner gives, to try the comparison. `Compiled` is where compiled contracts
-plug in: its docstring says what it has to do, and nothing else in tools/ needs to change for it."""
-import collections, dataclasses, hashlib, os, shutil, struct, subprocess, sys, tempfile, time
+`Interpreter` is ../runtime/wasm. `Compiled` is ../compiler with ../host. `Faulty` alters what another runner gives, to try the comparison."""
+import collections, dataclasses, hashlib, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import program
 from sequences import call as call_bytes, jobs
 
 GAS = 2 ** 62    # The gas of a call that isn't meant to run out
@@ -92,43 +92,74 @@ class Interpreter:
         return out
 
 class Compiled:
-    """STUB: contracts compiled by wasmc, once the compiled program can call its host with the messages of ../compiler/HOST.md. Until then `prepare` raises NotImplementedError.
+    """Contracts compiled by `wasmc`, with the host program `../host`. Both are static binaries, and each gets an empty root and no network. The program
+    has the host's socket as descriptor 3, and all of a call comes from the host. A program is for one contract and one entry point, and does for all calls of it.
 
-    __init__(wasmc, host) gets the paths of the compiler and of the host program.
-
-    prepare(wasm) compiles the contract, once, and keeps the program by the contract's hash. It gives None, or a string if wasmc refuses the
-    whole module (exit status 1). contracts.py takes that as expected only if survey.py finds a reason too. Time spent here isn't in `seconds`.
-    A program that runs a contract says first that it has begun, and gets everything of the call from the host. So one program does for all calls.
-
-    run(call) starts the program and the host with a socket pair between them, the program's end as descriptor 3, and has the host do all that `enter` in ../runtime/wasm/src/job.rt does, all of it from the one amount `call.gas`:
-    call `allocate` for each argument in order, fill the region that it gives, call the entry point with the regions' addresses, read the region of the
-    reply (which has a price, `gas::region`; at most 2^26 bytes), and call `deallocate` on it. Writing an argument is free. A bad region, an address of 0 from
-    `allocate`, or a missing `deallocate` is REFUSED. The memory begins as the module says and may have at most PAGES pages. The prices of the storage and of addresses
-    are sequences.PRICES, in the order of `Prices` in gas.rt, the price of an answer is sequences.cost(answer), the chain's prefix is `cosmwasm`,
-    and the host also takes the flat gas::HOST_CALL for each host call: the program pays only for its own instructions.
-    `call.read_only` makes writes and removals REFUSED. It then gives a `Result` with
-      end      from the program's exit status and what the host knows:
-               0 REPLY; 2 TRAP, or REFUSED, MISSING or ASKED if the host ended the call for that reason, which only the host can tell;
-               3 SPENT, also when the host said `spent`; 4 DEEP; 5 OUTSIDE. 6, for a host that broke the rules or was lost, a signal, a timeout or any other
-               status: BROKEN with `why`;
-      reply    the bytes of the reply, with REPLY only;
-      storage  the host's whole storage after the call, a dict from bytes to bytes, also after a trap: what was written before it stays;
-      left     the gas that is left at the end. With REPLY it is what the program said last, when `deallocate` returned, and with SPENT 0. A program that exits
-               with 2 doesn't tell its gas, and the host only knows what was left at the last message. So give None then: contracts.py counts
-               such a call as `not told` and not as equal, if the rest is the same;
-      asked    each different request that came to `query_chain`. An answer comes from `call.chain`. If it has none, the end is ASKED and `storage` is None;
-      why      the interpreter's words for a trap (`trap_message` in job.rt), or None: exit status 2 doesn't tell which trap it was;
-      seconds  from starting the program (and the host, if each call starts one) to the end of both.
-    Both processes have to run in an empty root without network and with a timeout, as `Interpreter.start` does it.
-
-    idle(wasm) gives the seconds of a run that does nothing in the contract, or None.
-    Two runs of one call have to give the same result, and calls may not see each other's memory or storage."""
-    name = 'compiled'
-    def __init__(self, wasmc=None, host=None): self.wasmc, self.host = wasmc, host
-    def prepare(self, wasm): raise NotImplementedError('compiled contracts can\'t call their host yet: see Compiled in tools/runners.py')
-    def run(self, call): raise NotImplementedError
+    What the host can't tell is None in the result: which trap it was if the program's own code trapped, and in that case mostly also the gas that was left.
+    `seconds` is from starting both to the end of both. Compiling isn't in it."""
+    ENTRIES = ('instantiate', 'execute', 'query', 'migrate', 'sudo', 'reply')
+    # Gives the socket the number 3, and has a write to a host that is gone fail, in place of ending the program with a signal.
+    AS_3 = 'trap "" PIPE; n=$1; shift; if [ $n != 3 ]; then exec 3<&$n; eval "exec $n<&-"; fi; exec "$@"'
+    def __init__(self, wasmc, host, timeout=60, name='compiled'):
+        self.name, self.timeout, self.dir = name, timeout, tempfile.mkdtemp(); self.wasmc = self.jail(wasmc, 'wasmc'); self.host = self.jail(host, 'host')
+        self.programs, self.exports, self.lock = {}, {}, threading.Lock()
+    def jail(self, path, name):
+        d = f'{self.dir}/{name}'; os.mkdir(d); shutil.copy(path, d + '/run'); os.chmod(d + '/run', 0o755); return d
+    def close(self): shutil.rmtree(self.dir)
+    def compile(self, wasm, entry):
+        """The program's folder, or what wasmc says."""
+        key = hashlib.sha256(wasm).hexdigest()[:24], entry
+        with self.lock:
+            if key not in self.programs:
+                p = subprocess.run(['unshare', '-Urnpf', '--kill-child', '--root=' + self.wasmc, '/run'], input=entry.encode() + b'\n' + wasm, capture_output=True, timeout=300)
+                if p.returncode: self.programs[key] = None, f'wasmc: status {p.returncode}'
+                else:
+                    path = f'{self.dir}/program'; open(path, 'wb').write(p.stdout); self.programs[key] = self.jail(path, '-'.join(key)), None
+            return self.programs[key]
+    def prepare(self, wasm):
+        self.exports[wasm] = there = program.Module(wasm).exports
+        return next((self.compile(wasm, e)[1] for e in self.ENTRIES if e in there), 'no entry point')
+    def start(self, folder, data):
+        """The host's status and lines, the program's status, and the seconds."""
+        ours, theirs = socket.socketpair(); t = time.perf_counter(); limit = t + self.timeout; both = []
+        try:
+            for s, d, more in ((ours, self.host, dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE)), (theirs, folder, dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE))):
+                n = s.fileno(); both.append(subprocess.Popen(['bash', '-c', self.AS_3, 'as_3', str(n), 'unshare', '-Urnpf', '--kill-child', '--root=' + d, '/run'],
+                    stderr=subprocess.STDOUT, pass_fds=(n,), **more))
+            # Each has to see when the other is gone.
+            ours.close(); theirs.close()
+            out = both[0].communicate(data, self.timeout)[0]; said = both[1].communicate(timeout=max(0.1, limit - time.perf_counter()))[0]
+            t = time.perf_counter() - t
+            return both[0].returncode, out.decode(errors='replace').splitlines() + [f'the program said {l}' for l in said.decode(errors='replace').splitlines()], both[1].returncode, t
+        except subprocess.TimeoutExpired: return 'timeout', [], 'timeout', self.timeout
+        finally:
+            ours.close(); theirs.close()
+            for p in both:
+                if p.poll() is None: p.kill(); p.communicate()
+    def run(self, call):
+        if call.entry not in self.exports[call.wasm]: return Result(NO_ENTRY, storage=dict(call.storage), left=call.gas)
+        folder, wrong = self.compile(call.wasm, call.entry)
+        if wrong: return Result(BROKEN, why=wrong)
+        answers = {}
+        while True:
+            data = jobs(call.wasm, [call_bytes(call.entry, call.args, FUEL, call.gas), b'\3'], call.storage, call.read_only, answers, pages=PAGES, priced=True)
+            status, lines, left, seconds = self.start(folder, data); broken = lambda: Result(BROKEN, why=f'host {status}, program {left}, {lines[:3]}'[:300], asked=frozenset(answers))
+            if status != 0 or len(lines) < 2 or lines[0] != 'module: ok': return broken()
+            if not lines[-1].startswith('query '): break
+            request = bytes.fromhex(lines[-1][6:])
+            if left != 2: return broken()
+            if request not in call.chain or request in answers: return Result(ASKED, asked=frozenset(answers) | {request}, seconds=seconds)
+            answers[request] = call.chain[request]
+        if lines[-1] != 'ok': return broken()
+        gas = int(lines[2][4:]) if lines[2].startswith('gas ') else None
+        more = dict(storage=Interpreter.entries(self, lines[2 if gas is None else 3:]), asked=frozenset(answers), seconds=seconds)
+        end, _, rest = lines[1].partition(' ')
+        if end == 'ok' and left == 0 and gas is not None: return Result(REPLY, reply=bytes.fromhex(rest), left=gas, **more)
+        if end == 'trap:' and left == (3 if rest == 'out of gas' else 2) and gas is not None:
+            return Result({'refused by the host': REFUSED, 'out of gas': SPENT, 'host function not done yet': MISSING}.get(rest, TRAP), why=rest, left=gas, **more)
+        if lines[1] == 'ended' and left in (2, 3, 4, 5): return Result({2: TRAP, 3: SPENT, 4: DEEP, 5: OUTSIDE}[left], left=0 if left == 3 else gas, **more)
+        return broken()
     def idle(self, wasm): return None
-    def close(self): pass
 
 def flipped(b): return bytes([b[0] ^ 1]) + b[1:]
 def first(d): return min(d)

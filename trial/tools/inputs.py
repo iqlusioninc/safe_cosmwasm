@@ -29,6 +29,16 @@ def probes(work):
         out.append((Call('probe', str(i), wasm, entry, args, {}, chains[i // 500], entry == 'query'), Want(None if want == 'error' else bytes.fromhex(want[3:]), {}, int(gas), None)))
     return out
 
+def heavy(work):
+    """Messages of CosmWasm's cyberpunk contract that compute much: argon2 at two costs. cosmwasm-vm's results weren't recorded for these."""
+    import json
+    said = lambda x: json.dumps(x, separators=(',', ':')).encode(); names = sorted(n for n in os.listdir(work + '/contracts') if n.startswith('cyberpunk'))
+    env = said({'block': {'height': 12345, 'time': '1571797419879305533', 'chain_id': 'cosmos-testnet-14002'}, 'transaction': {'index': 3},
+        'contract': {'address': 'cosmwasm1jpev2csrppg792t22rn8z8uew8h3sjcpglcd0qv9g8gj8ky922tscp8avs'}})
+    info = said({'sender': 'cosmwasm1pgm8hyk0pvphmlvfjc8wsvk4daluz5tgrw6pu5mfpemk74uxnx9qlm3aqg', 'funds': []})
+    return [(Call(n[:-5], f'argon2 {m} {t}', open(f'{work}/contracts/{n}', 'rb').read(), 'execute', (env, info, said({'argon2': {'mem_cost': m, 'time_cost': t}})), {}, {}, False), None)
+        for n in names for m, t in ((64, 5), (256, 20))]
+
 def read_inputs(work, names):
-    read = {'seq': lambda: sequences_of(work, work + '/seq.txt'), 'drive': lambda: sequences_of(work + '/drive', work + '/drive/seq.txt'), 'probe': lambda: probes(work)}
+    read = {'seq': lambda: sequences_of(work, work + '/seq.txt'), 'drive': lambda: sequences_of(work + '/drive', work + '/drive/seq.txt'), 'probe': lambda: probes(work), 'heavy': lambda: heavy(work)}
     return {n: read[n]() for n in names}

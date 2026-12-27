@@ -4,7 +4,7 @@ It takes about a minute, and keeps its place in the queue for all of it."""
 import os, re, shutil, subprocess, sys
 toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern = sys.argv[3] if len(sys.argv) > 3 else ''
 here = os.path.dirname(os.path.realpath(__file__)); crate = f'{here}/../compiler/wasmc'
-T, W = 'proofs/Machine/Talking.antt', 'specs/Process.antt'
+T, W, S = 'proofs/Machine/Talking.antt', 'specs/Process.antt', 'specs/Served.antt'
 BUGS = [('control', T, '', ''),
         ('recvfrom may return early', T, 'c.gpr 10 ≡ 256 → c.gpr 8 ≡ 0\n', 'c.gpr 10 ≡ 0 → c.gpr 8 ≡ 0\n'),
         ('the last byte may be read-only', T, '      → ((index : ℕ) → index < size →', '      → ((index : ℕ) → index + 1 < size →'),
@@ -14,7 +14,12 @@ BUGS = [('control', T, '', ''),
         ('every byte always comes', T, 'text\n          → Kept c d (Bits.toNat reply.result)\n', 'text\n          → Kept c d size\n'),
         ('other bytes are sent', T, '(Bits.toNat b ≡ c.mem (first + index))', '(Bits.toNat b ≡ c.mem (first + index + 1))'),
         ('a reply may be a signal', W, '(raised_signal (Event.reply i q a) ≡ none);', '(raised_signal (Event.reply i q a) ≡ raised_signal (Event.reply i q a));'),
-        ('the host may never reply', W, 'willReply = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q)', 'willReply = λ _ _ q. writes (1 # 64) q || writes HOST q')]
+        ('the host may never reply', W, 'willReply = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q)', 'willReply = λ _ _ q. writes (1 # 64) q || writes HOST q'),
+        ('all is said even if the host is gone', S, 'log = log ++ unsent })', 'log = log })'),
+        ('no call is ever cut off', S, 'pub whole : end ≢ Finish.Broken →', 'pub whole : end ≢ Finish.Trapped →'),
+        ('a program that is refused exits with 0', S, 'status_of Finish.Broken = BrokenStatus', 'status_of Finish.Broken = 0'),
+        ('the program begins with another number', S, 'id = 255;', 'id = 254;'),
+        ('the host is told that the stack is smaller', S, '(Part.Host starter) elf-STACK_WORDS [] w gas', '(Part.Host starter) 1000 [] w gas')]
 lost = [name for name, file, old, new in BUGS if old and open(f'{crate}/{file}').read().count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')
 bad = ran = 0

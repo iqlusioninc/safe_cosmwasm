@@ -8,14 +8,18 @@
 use crate::assemble::assemble;
 use crate::emit::program;
 use crate::functions::functions;
-use crate::link::link;
+use crate::link::{conclude, exit, link};
 use crate::pieces::{MOST_SLOTS, Piece, generate, start};
 use crate::elf::ROOM;
+use crate::serve::starter;
 use crate::slots::Op;
 use wasm::module::Module;
 
+ghost { from Rattle.wasmc.specs.Assembled use Spells };
+ghost { use Rattle.wasmc.specs.Pieces as Pieces };
 ghost { from Rattle.wasmc.specs.Pieces use CodesAll };
 ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+ghost { from Rattle.wasmc.specs.Served use Serves };
 ghost { from Rattle.wasmc.specs.Shows use Compiled };
 ghost { from Rattle.wasmc.specs.Suits use Sound };
 ghost { from Rattle.wasmc.specs.Slots use setting };
@@ -56,13 +60,10 @@ pub fn compile(m: &Module, main: usize, begin: Begin<'_>, left: bool) -> Option<
     let globals = begin.globals;
     let most_pages = begin.most;
     let gas = begin.gas;
-    if most_pages > MOST_PAGES || globals.len() >= MOST_GLOBALS {
+    if !has_room(memory, globals.len(), most_pages) {
         return None;
     }
-    if memory.len() % PAGE != 0 || memory.len() > most_pages as usize * PAGE {
-        return None;
-    }
-    let (bodies, count) = functions(m, begin.table, globals.len(), most_pages, false, &[])?;
+    let (bodies, count, _) = functions(m, begin.table, globals.len(), most_pages, false, &[])?;
     if main >= count || main >= bodies.len() {
         return None;
     }
@@ -80,13 +81,73 @@ pub fn compile(m: &Module, main: usize, begin: Begin<'_>, left: bool) -> Option<
     if all.len() > limit {
         return None;
     }
-    let pieces = fill(&all, memory, globals, limit)?;
-    let mut code = assemble(&start())?;
-    let setup = assemble(&pieces)?;
-    code.extend_from_slice(&setup);
+    let mut code = set_up(&all, memory, globals, limit)?;
     let text = program(&bodies, main, left, false)?;
     code.extend_from_slice(&text);
     Some(link(&code))
+}
+
+/// A program that has the module's imports, and does with the module what its host asks. The host may have it call the functions in `offers`, by
+/// their places there. `begin.args` isn't used.
+pub fn hosted(m: &Module, offers: &[usize], begin: Begin<'_>) -> Option<Vec<u8>>
+    requires { Sound m.now }
+    ensures {
+        (exe : _) → result ≡ Option.some exe
+        → Serves m.now begin.table.now offers.now (record { memory = begin.memory.now; globals = begin.globals.now; most = begin.most }) begin.gas exe
+    }
+{
+    let memory = begin.memory;
+    let globals = begin.globals;
+    let most_pages = begin.most;
+    if !has_room(memory, globals.len(), most_pages) {
+        return None;
+    }
+    let (all_bodies, _, calls) = functions(m, begin.table, globals.len(), most_pages, true, offers)?;
+    let mut bodies = all_bodies;
+    let first = starter(&calls, m.imports.len(), offers)?;
+    let limit = first.limit;
+    if limit != 21 {
+        return None;
+    }
+    let main = bodies.len();
+    bodies.push(Some(first));
+    let mut all = Vec::new();
+    all.push(begin.gas);
+    add_zeros(&mut all, 20);
+    let mut code = set_up(&all, memory, globals, limit)?;
+    let text = program(&bodies, main, false, true)?;
+    code.extend_from_slice(&text);
+    code.extend_from_slice(&exit(0));
+    Some(conclude(&code))
+}
+
+/// Whether the compiled program has room for these
+fn has_room(memory: &[u8], globals: usize, most_pages: u32) -> bool
+    ensures {
+        result ≡ true
+        → (most_pages ≤ 512) × (globals < 8191) × (length memory.now % 65536 ≡ 0) × (length memory.now ≤ most_pages * 65536)
+    }
+{
+    if most_pages > MOST_PAGES || globals >= MOST_GLOBALS {
+        return false;
+    }
+    memory.len() % PAGE == 0 && memory.len() <= most_pages as usize * PAGE
+}
+
+/// What the program does before its first function begins: it finds its stack, and has these numbers in the first slots, and the memory and the globals.
+fn set_up(all: &[u64], memory: &[u8], globals: &[u64], limit: usize) -> Option<Vec<u8>>
+    requires { (limit ≤ 1000000) × (length globals.now < 8191) }
+    ensures {
+        (code : _) → result ≡ Option.some code
+        → (first : _) × (setup : _) × (ps : _) × (code ≡ first ++ setup) × Spells first Pieces.start × Spells setup ps
+          × CodesAll limit (starting all.now memory.now globals.now) ps
+    }
+{
+    let pieces = fill(all, memory, globals, limit)?;
+    let mut code = assemble(&start())?;
+    let setup = assemble(&pieces)?;
+    code.extend_from_slice(&setup);
+    Some(code)
 }
 
 fn add_zeros(all: &mut Vec<u64>, many: usize)

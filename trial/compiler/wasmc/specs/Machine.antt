@@ -5,7 +5,7 @@
 -- What a piece of code does to a process, on the model of x86 and Linux.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.wasmc.specs.Process use Passes, Trace, exited, writes_succeed
+from Rattle.wasmc.specs.Process use ExitStatus, Passes, Trace, exited, writes_succeed
 from Rattle.wasmc.types use elf-BASE, elf-SPACE, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, elf-TOP
 from RattleLemmas.Memory use Permission, load_bytes
 from WasmThread.Setup use IsInherited, Setup, linux
@@ -52,6 +52,11 @@ pub record Setting : Type 0 where
   pub may_exit : Passes (Linux.task setup.kernel 0).seccomp Sysno.exit_group
   pub has_output : IsInherited setup.kernel 1
   pub has_baseline : Supports setup.config [ Feature.cmov, Feature.sse, Feature.sse2 ]
+
+-- What a program with a host has besides: its socket, and the right to receive.
+pub record Hosted (x : Setting) : Type 0 where
+  pub may_receive : Passes (Linux.task x.setup.kernel 0).seccomp Sysno.recvfrom
+  pub has_host : IsInherited x.setup.kernel 3
 
 -- ---- What contracts see of a process
 
@@ -166,3 +171,12 @@ Fails code status =
     → length code ≤ length x.file
     → Total x86Isa x.setup.config linux writes_succeed start
         λ _ trace ended. (trace ≡ []) × (ended ≡ exited status)
+
+-- From the start of a program that has a host, the code ends the process, and so that this holds.
+abbrev pub Concludes : Code → (Post : Trace → ExitStatus → Type 0) → Type 0
+Concludes code Post =
+    (x : Setting) (rest : Code) (registers : Registers) (start : Process)
+    → Hosted x
+    → Begins x start (code ++ rest) registers
+    → length code ≤ length x.file
+    → Total x86Isa x.setup.config linux writes_succeed start λ _ trace ended. Post trace ended

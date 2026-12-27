@@ -10,6 +10,7 @@ use wasm::module::Module;
 
 ghost { from native.List use length };
 ghost { use Rattle.wasmc.specs.Lines as Lines };
+ghost { use Rattle.wasmc.specs.Served as Served };
 ghost { use Rattle.wasmc.specs.Serving as Serving };
 ghost { from Rattle.wasmc.specs.Messages use MOST };
 ghost { from Rattle.wasmc.specs.Module use Part, func_of };
@@ -21,6 +22,9 @@ const NEXT: usize = 7;
 const LOST: usize = 25;
 const RETURNED: usize = 26;
 const LANDINGS: usize = 32;
+
+/// What a program tells its host when it has begun
+const BEGUN: u64 = 255;
 
 /// The most messages that it takes
 const MESSAGES: u64 = 64;
@@ -130,6 +134,34 @@ fn land(lines: &mut Vec<Line>, k: usize, it: Option<Sig>)
     }
 }
 
+/// The body that asks the host for function `id`
+fn served(id: u64, params: usize, gives: bool, calls: &[Option<Sig>], imports: usize, offers: &[usize]) -> Option<Body>
+    requires { params ≤ 4 }
+    ensures {
+        (b : _) → result ≡ Option.some b
+        → (b.words ≡ 20) × ((base : _) → base.host ≡ true → base.calls.now ≡ calls.now → base.imports ≡ imports → base.offers.now ≡ offers.now
+            → Hosts base (record { id = id; params = params; gives = gives; words = 20 }) b)
+    }
+{
+    if offers.len() > MOST_OFFERS {
+        return None;
+    }
+    let mut lines = fixed(id, offers.len());
+    let mut j = 0;
+    while j < offers.len() {
+        let f = offers[j];
+        let it = called(calls, imports, f);
+        if let Some(g) = it {
+            if g.params > 3 {
+                return None;
+            }
+        }
+        land(&mut lines, f, it);
+        j += 1;
+    }
+    Some(Body { lines, params, locals: 20 - params, gives, limit: 21, words: 20 })
+}
+
 /// Import `k` as lines, if it is what `g` says.
 pub fn import(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
     ensures {
@@ -137,7 +169,7 @@ pub fn import(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
         → (h : _) × (func_of m.now k b.words ≡ Some (Part.Host h)) × Hosts shape h b × (g ≡ record { params = h.params; gives = h.gives })
     }
 {
-    if !shape.host || k >= m.imports.len() || shape.offers.len() > MOST_OFFERS {
+    if !shape.host || k >= m.imports.len() {
         return None;
     }
     let i = m.imports[k];
@@ -150,18 +182,15 @@ pub fn import(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
     if ty.results.len() > 1 || params > 4 || params != g.params || gives != g.gives {
         return None;
     }
-    let mut lines = fixed(i.host as u64, shape.offers.len());
-    let mut j = 0;
-    while j < shape.offers.len() {
-        let f = shape.offers[j];
-        let it = called(shape.calls, shape.imports, f);
-        if let Some(g) = it {
-            if g.params > 3 {
-                return None;
-            }
-        }
-        land(&mut lines, f, it);
-        j += 1;
+    served(i.host as u64, params, gives, shape.calls, shape.imports, shape.offers)
+}
+
+/// What a program with a host begins with. It has no arguments, and the program ends with what the host gives for it.
+pub fn starter(calls: &[Option<Sig>], imports: usize, offers: &[usize]) -> Option<Body>
+    ensures {
+        (b : _) → result ≡ Option.some b
+        → (base : _) → base.host ≡ true → base.calls.now ≡ calls.now → base.imports ≡ imports → base.offers.now ≡ offers.now → Hosts base Served.starter b
     }
-    Some(Body { lines, params, locals: 20 - params, gives, limit: 21, words: 20 })
+{
+    served(BEGUN, 0, true, calls, imports, offers)
 }

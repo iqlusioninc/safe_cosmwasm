@@ -14,13 +14,18 @@ from Rattle.wasmc.crate.proofs.Answering use Matches, zeros_size
 from Rattle.wasmc.crate.proofs.Ending use Fair, Silent, always_ends, bound, longest_of
 from Rattle.wasmc.crate.proofs.Functions {𝓁} use funcs_at
 from Rattle.wasmc.crate.proofs.Lists use appended
-from Rattle.wasmc.crate.proofs.Nesting use get_front
-from Rattle.wasmc.crate.proofs.Machine.Whole use Behaves, Says, says
+from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last
+from Rattle.wasmc.crate.proofs.Machine.Whole use Behaves, Says, Settled, says
+from Rattle.wasmc.crate.proofs.Starting use Ruled, from_start, one_more_body, so_served, status_out
 use Rattle.wasmc.crate.proofs.Machine.Whole
 from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
 from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, Program, SpentStatus
 from Rattle.wasmc.specs.Flow use begin
-from Rattle.wasmc.specs.Machine use slot
+from Rattle.wasmc.specs.Conversation use Spoken
+from Rattle.wasmc.specs.Machine use Concludes, slot
+from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Process use Ends_so, Trace, exited
+from Rattle.wasmc.specs.Served use Served_by, starter
 from Rattle.wasmc.specs.Module use Finish, Func, Import, Part, Parts, func_of, funcs_of, hands_of, run
 from Rattle.wasmc.specs.Pieces use CodesAll, start as start_pieces
 from Rattle.wasmc.specs.Ran use Out
@@ -207,6 +212,17 @@ agree base gives left shown (Finish.Gives r w gas) Out.Broken is = absurd is
 agree base gives true shown (Finish.Gives r w gas) (Out.Gives r' bytes gas') (gas_is, _, _, _, _) = ap Says.Prints (sym gas_is)
 agree base gives false shown (Finish.Gives r w gas) (Out.Gives r' bytes gas') (_, r_is, _, _, _) = ap Says.Prints (sym (r_is (shown refl)))
 
+pub body-set_up-returns : needs.body-set_up-returns-goal
+body-set_up-returns it code is =
+    let first = it.in_ok-code.field-0 in
+    let setup = it.in_ok-setup.field-0 in
+    let ps = it.in_ok-pieces.field-0 in
+    (first, setup, ps,
+      sym (same is) ∙ appended it.extend_from_slice.ensures.value ∙ rw it.deref-3.ensures.value refl,
+      rw (it.deref.ensures.value, it.start.ensures.value) at (it.assemble-code.ensures.value _ it.in_ok-code.is),
+      rw it.deref-2.ensures.value at (it.assemble-setup.ensures.value _ it.in_ok-setup.is),
+      it.fill-pieces.ensures.value _ it.in_ok-pieces.is)
+
 pub body-compile-returns : needs.body-compile-returns-goal
 body-compile-returns it exe is =
     let m = it.args.m.now in
@@ -220,7 +236,8 @@ body-compile-returns it exe is =
     let table = it.args.begin.table.now in
     let bodies = it.in_ok-bodies.field-0.0 in
     let b = it.in-Some.field-0 in
-    let (fs, hs, base, bodies_are, many, count, limit, alone, known, tried_all) = it.functions-bodies.ensures.value bodies it.in_ok-bodies.field-0.1 it.in_ok-bodies.is in
+    let (fs, hs, base, bodies_are, many, count, limit, alone, known, tried_all, _, _) =
+      it.functions-bodies.ensures.value bodies it.in_ok-bodies.field-0.1 it.in_ok-bodies.field-0.2 it.in_ok-bodies.is in
     let (_, tried) = tried_all in
     let funcs = funcs_of m 0 (sizes fs) in
     let all : Parts = record { funcs = funcs; hands = hands_of m table 0 (sizes hs); offers = [] } in
@@ -232,11 +249,11 @@ body-compile-returns it exe is =
     let main_there : get_elem? funcs it.args.main ≡ some (some (Part.Code f)) =
       funcs_at m fs 0 it.args.main it.args.main omega ∙ rw (main_in, f_is) refl in
     let frame = args ++ replicate f.locals 0 in
-    let params_are : length args ≡ f.params = omega (it.len-4.ensures.value, it.if-len-params.is, suits.params) in
+    let params_are : length args ≡ f.params = omega (it.len-3.ensures.value, it.if-len-params.is, suits.params) in
     let size : length frame ≡ f.params + f.locals = omega (length-append args (replicate f.locals 0), zeros_size f.locals, params_are) in
     let all_is : it.borrow-add_zeros.new ≡ gas ∷ frame =
       it.add_zeros.ensures.value ∙ rw (appended it.extend_from_slice.ensures.value, it.push.ensures.value, it.new-all.ensures.value, suits.locals) refl in
-    let inside : suc (length frame) ≤ b.limit = omega (it.if-len-limit.is, it.len-5.ensures.value, ap length all_is) in
+    let inside : suc (length frame) ≤ b.limit = omega (it.if-len-limit.is, it.len-4.ensures.value, ap length all_is) in
     let few : b.limit ≤ 1000000 = it.if-limit-gt1000000.is in
     let shown : left ≡ false → f.gives ≡ true = λ no_left. elim it.after-if-left.branch [
       | inl way ↦ absurd (not_both (sym way.if-left.is ∙ no_left))
@@ -254,32 +271,25 @@ body-compile-returns it exe is =
     let ended = always_ends all longest fair n f price short elf-STACK_WORDS (begin frame w gas) silence omega in
     let end = ended.end in
     let runs : run all n f elf-STACK_WORDS (begin frame w gas) silence ≡ some (end, silence) = ended.is ∙ ap (λ t. some (end, t)) (ended.quiet silent).0 in
-    let ps = it.in_ok-pieces.field-0 in
-    let codes : CodesAll b.limit (starting (gas ∷ frame) memory globals) ps =
-      rw (it.deref.ensures.value, all_is) at (it.fill-pieces.ensures.value _ it.in_ok-pieces.is) in
-    let first = it.in_ok-code.field-0 in
-    let begins : Spells first start_pieces = rw (it.deref-2.ensures.value, it.start.ensures.value) at (it.assemble-code.ensures.value _ it.in_ok-code.is) in
-    let setup = it.in_ok-setup.field-0 in
-    let spells : Spells setup ps = rw it.deref-3.ensures.value at (it.assemble-setup.ensures.value _ it.in_ok-setup.is) in
+    let (first, setup, ps, code_is, begins, spells, codes_) = it.set_up-code.ensures.value _ it.in_ok-code.is in
+    let codes : CodesAll b.limit (starting (gas ∷ frame) memory globals) ps = rw (it.deref.ensures.value, all_is) at codes_ in
     let text = it.in_ok-text.field-0 in
-    let program : Program false bodies it.args.main left text = rw it.deref-5.ensures.value at (it.program-text.ensures.value _ it.in_ok-text.is) in
-    let both : it.borrow-extend_from_slice-3.new ≡ (first ++ setup) ++ text =
-      appended it.extend_from_slice-3.ensures.value
-      ∙ rw (it.deref-6.ensures.value, appended it.extend_from_slice-2.ensures.value, it.deref-4.ensures.value) refl in
-    let few_globals : length globals < 8191 = omega (it.if-len-ge8191.is, it.len.ensures.value) in
-    let whole_pages : length memory % 65536 ≡ 0 = omega (it.if-len-ne0.is, it.len-2.ensures.value) in
-    let fits : length memory ≤ most * 65536 = omega (it.if-len-most_pages.is, it.len-else-len-ne0.ensures.value) in
-    let globals_are : base.globals ≡ length globals = count ∙ it.len-3.ensures.value in
+    let program : Program false bodies it.args.main left text = rw it.deref-2.ensures.value at (it.program-text.ensures.value _ it.in_ok-text.is) in
+    let both : it.borrow-extend_from_slice-2.new ≡ (first ++ setup) ++ text =
+      appended it.extend_from_slice-2.ensures.value ∙ rw (it.deref-3.ensures.value, code_is) refl in
+    let (most_fits, globals_fit, whole_pages, fits) = it.has_room.ensures.value it.if-not-has_room.is in
+    let few_globals : length globals < 8191 = omega (globals_fit, it.len.ensures.value) in
+    let globals_are : base.globals ≡ length globals = count ∙ it.len-2.ensures.value in
     let behaves : Behaves ((first ++ setup) ++ text) (told left end) =
       Whole.behaves bodies it.args.main b main_is omega left gas (starting (gas ∷ frame) memory globals) ps codes first setup begins spells
-        text program (λ log o. (log ≡ []) × Matches base f.gives end o × (o ≢ Out.Broken))
+        text false program (λ log o. (log ≡ []) × Matches base f.gives end o × (o ≢ Out.Broken))
         (λ start blank. from_begin longest base all bodies known f b suits frame memory globals most gas elf-STACK_WORDS
-          globals_are limit size omega few_globals it.if-most_pages-gt512.is whole_pages fits
+          globals_are limit size omega few_globals most_fits whole_pages fits
           (small 256 omega memory it.ranges.begin-memory-items) (small 18446744073709551616 omega globals it.ranges.begin-globals-items)
           fair silent price short n omega end runs start (λ a below. blank a omega))
-        (λ log o is. is.0) (λ log is. is.2 refl)
+        refl (λ log o is. is.0) (λ log is. is.2 refl)
         (told left end) (λ _ o is. agree base f.gives left shown end o is.1) in
-    let linked : it.deref-7.result.now ≡ (first ++ setup) ++ text = it.deref-7.ensures.value ∙ both in
+    let linked : it.deref-4.result.now ≡ (first ++ setup) ++ text = it.deref-4.ensures.value ∙ both in
     (sizes fs, sizes hs, f, main_there, params_are, shown, end, (n, [], runs),
       subst (λ exe. Shows exe left end) (same is) (ends end (subst (λ code. Behaves code (told left end)) (sym linked) behaves)))
   where
@@ -287,10 +297,85 @@ body-compile-returns it exe is =
     host_is_not e = cc
 
 
-    ends : (end : Finish) → Behaves it.deref-7.result.now (told it.args.left end) → Shows it.link.result it.args.left end
+    ends : (end : Finish) → Behaves it.deref-4.result.now (told it.args.left end) → Shows it.link.result it.args.left end
     ends (Finish.Gives r w gas) computes = it.link.ensures.prints (slot (cond it.args.left gas r)) computes
     ends Finish.Trapped fails = it.link.ensures.fails 2 fails
     ends Finish.Spent fails = it.link.ensures.fails 3 fails
     ends Finish.Deep fails = it.link.ensures.fails 4 fails
     ends Finish.Outside fails = it.link.ensures.fails 5 fails
     ends Finish.Broken fails = it.link.ensures.fails 6 fails
+
+-- ---- A program with a host
+
+-- Of the functions that were compiled, those with code have it from the module.
+code_is : (m : module-Module) (base : Shape) (bodies : List (Option Body)) → Tried m base (length bodies) bodies → (k : ℕ) (f : Func)
+    → get_elem? (funcs_of m 0 (sizes bodies)) k ≡ some (some (Part.Code f)) → (words : ℕ) × (func_of m k words ≡ some (Part.Code f))
+code_is m base bodies tried k f there = which (get_elem? bodies k) (sym (funcs_at m bodies 0 k k omega) ∙ there)
+  where
+    which : (it : Option (Option Body))
+        → elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ] ≡ some (some (Part.Code f))
+        → (words : ℕ) × (func_of m k words ≡ some (Part.Code f))
+    which none is = absurd cc
+    which (some none) is = absurd cc
+    which (some (some b)) is = (b.words, same is)
+
+at_end : (all : Parts) (w : World) (gas : ℕ) (log : Log) (trace : Trace) (o : Out) → Spoken log trace → Ruled all w gas log o
+    → Served_by all w gas trace (exited (status_out o))
+at_end all w gas log trace o spoken it =
+    subst (λ t. Served_by all w gas t (exited (status_out o))) (append-nil trace) (so_served all w gas log trace [] o spoken (inl refl) (inl refl) it)
+
+pub body-hosted-returns : needs.body-hosted-returns-goal
+body-hosted-returns it exe is =
+    let m = it.args.m.now in
+    let gas = it.args.begin.gas in
+    let memory = it.args.begin.memory.now in
+    let globals = it.args.begin.globals.now in
+    let most = it.args.begin.most in
+    let offers = it.args.offers.now in
+    let w : World = record { memory = memory; globals = globals; most = most } in
+    let table = it.args.begin.table.now in
+    let made = it.in_ok-all_bodies.field-0.0 in
+    let b = it.in_ok-first.field-0 in
+    let bodies = made ++ [ some b ] in
+    let (fs, hs, base, made_is, many, count, limit, has_host, known, tried, calls_are, imports_are) =
+      it.functions-all_bodies.ensures.value made it.in_ok-all_bodies.field-0.1 it.in_ok-all_bodies.field-0.2 it.in_ok-all_bodies.is in
+    let all : Parts = record { funcs = funcs_of m 0 (sizes fs); hands = hands_of m table 0 (sizes hs); offers = offers } in
+    let hosts : Hosts base starter b = it.starter-first.ensures.value b it.in_ok-first.is base has_host
+      (calls_are ∙ sym it.deref.ensures.value) (imports_are ∙ sym it.len-3.ensures.value) (sym known.offers) in
+    let known' = one_more_body base all made (some b) known in
+    let main_is : get_elem? bodies it.len-main.result ≡ some (some b) = rw it.len-main.ensures.value (get_last made (some b)) in
+    let (longest, long) = longest_of all.funcs in
+    let fair : Fair longest all.funcs = λ k g there.
+      let (words, is_f) = code_is m base fs tried k g there in (priced_of m it.requires k words g is_f, long k g there) in
+    let few : b.limit ≡ 21 = it.if-limit-ne21.is in
+    let all_is : it.borrow-add_zeros.new ≡ gas ∷ replicate 20 0 =
+      it.add_zeros.ensures.value ∙ rw (it.push-2.ensures.value, it.new-all.ensures.value) refl in
+    let (first, setup, ps, code_is, begins, spells, codes_) = it.set_up-code.ensures.value _ it.in_ok-code.is in
+    let codes : CodesAll b.limit (starting (gas ∷ replicate 20 0) memory globals) ps = rw (it.deref-2.ensures.value, all_is) at codes_ in
+    let text = it.in_ok-text.field-0 in
+    let program : Program true bodies it.len-main.result false text =
+      rw (it.deref-3.ensures.value, it.push.ensures.value) at (it.program-text.ensures.value _ it.in_ok-text.is) in
+    let last = it.exit.result in
+    let whole_code : it.deref-6.result.now ≡ ((first ++ setup) ++ text) ++ last =
+      it.deref-6.ensures.value ∙ appended it.extend_from_slice-2.ensures.value
+      ∙ rw (it.deref-5.ensures.value, appended it.extend_from_slice.ensures.value, it.deref-4.ensures.value, code_is) refl in
+    let (most_fits, globals_fit, whole_pages, fits) = it.has_room.ensures.value it.if-not-has_room.is in
+    let few_globals : length globals < 8191 = omega (globals_fit, it.len.ensures.value) in
+    let globals_are : base.globals ≡ length globals = count ∙ it.len-2.ensures.value in
+    let concludes : Concludes (((first ++ setup) ++ text) ++ last) (Served_by all w gas) =
+      Whole.concludes bodies it.len-main.result b main_is omega false gas (starting (gas ∷ replicate 20 0) memory globals) ps codes first setup begins spells
+        text true program (Ruled all w gas)
+        (λ start blank. from_start longest base all bodies known' b hosts memory globals most gas globals_are limit few_globals most_fits whole_pages fits
+          (small 256 omega memory it.ranges.begin-memory-items) (small 18446744073709551616 omega globals it.ranges.begin-globals-items)
+          fair start (λ a below. blank a omega))
+        last it.exit.ensures.runs (Served_by all w gas) (settled all w gas) in
+    (sizes fs, sizes hs, subst (λ exe. Ends_so exe (Served_by all w gas)) (same is)
+      (it.conclude.ensures.ends all w gas (subst (λ code. Concludes code (Served_by all w gas)) (sym whole_code) concludes)))
+  where
+    settled : (all : Parts) (w : World) (gas : ℕ) (log : Log) (trace : Trace) (o : Out) → Spoken log trace → Ruled all w gas log o → Settled (Served_by all w gas) trace o
+    settled all w gas log trace (Out.Gives r bytes g) spoken it = at_end all w gas log trace (Out.Gives r bytes g) spoken it
+    settled all w gas log trace Out.Trapped spoken it = at_end all w gas log trace Out.Trapped spoken it
+    settled all w gas log trace Out.Spent spoken it = at_end all w gas log trace Out.Spent spoken it
+    settled all w gas log trace Out.Deep spoken it = at_end all w gas log trace Out.Deep spoken it
+    settled all w gas log trace Out.Outside spoken it = at_end all w gas log trace Out.Outside spoken it
+    settled all w gas log trace Out.Broken spoken it = λ more cut. so_served all w gas log trace more Out.Broken spoken cut (inr refl) it

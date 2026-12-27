@@ -3,13 +3,16 @@
 
 //! What to compile.
 
-use crate::body::{Begin, MOST_PAGES, compile};
+use crate::body::{Begin, MOST_PAGES, compile, hosted};
 use wasm::exec::instantiate;
 use wasm::module;
 
 const MAX_MODULE: usize = 1 << 26;
 
 /// Finds the function, the gas, whether to print what is left of it, and the arguments, and compiles the function.
+///
+/// With just a name, the program is for a contract and its host, which has it call `allocate` (0), this function (1) and `deallocate` (2). The
+/// host limits the gas.
 pub fn build(input: &[u8]) -> Option<Vec<u8>> {
     let mut at = 0;
     while at < input.len() && input[at] != b' ' && input[at] != b'\n' {
@@ -26,11 +29,9 @@ pub fn build(input: &[u8]) -> Option<Vec<u8>> {
         }
         given.push(value);
     }
-    if at >= input.len() || input[at] != b'\n' || given.len() < 2 {
+    if at >= input.len() || input[at] != b'\n' || given.len() == 1 {
         return None;
     }
-    let gas = given[0];
-    let left = given[1] != 0;
     let Ok(m) = module::decode(&input[at + 1..], MAX_MODULE) else {
         return None
     };
@@ -44,6 +45,14 @@ pub fn build(input: &[u8]) -> Option<Vec<u8>> {
     let m = &inst.module;
     let index = m.find_export(name, 0)?;
     let memory = inst.memory.read(0, 0, inst.memory.len())?;
+    if given.len() == 0 {
+        // The number that no function has is for one that the module doesn't have.
+        let offers = [m.find_export(b"allocate", 0).unwrap_or(usize::MAX), index, m.find_export(b"deallocate", 0).unwrap_or(usize::MAX)];
+        let begin = Begin { args: &[], table: &inst.table, memory, globals: &inst.globals, most, gas: u64::MAX };
+        return hosted(m, &offers, begin);
+    }
+    let gas = given[0];
+    let left = given[1] != 0;
     let begin = Begin { args: &given[2..], table: &inst.table, memory, globals: &inst.globals, most, gas };
     compile(m, index, begin, left)
 }

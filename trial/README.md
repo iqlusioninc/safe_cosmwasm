@@ -81,16 +81,16 @@ agree.
 
 ## Comparing compiled contracts with the interpreter
 
-Compiled contracts can't call their host yet ([the design](compiler/HOST.md)). [`host`](host/README.md) is the program that they will call: proved, and with the interpreter's outcome, gas and storage in 33,650 jobs. These tools are ready for when they can. A compiled contract plugs in at one
-place, the class `Compiled` in `tools/runners.py`, whose docstring says what it has to give.
+A contract that [`wasmc`](compiler/README.md#contracts) compiled runs as a process that speaks to another one, its [`host`](host/README.md), in [these messages](compiler/HOST.md). Both are proved. All 15,136 calls that cosmwasm-vm's results were recorded for end
+the same as in the interpreter, with the same replies, storage and gas.
 
 - `tools/survey.py WASMC INTERPRETER CONTRACT..` says for each contract what it imports, how many of its functions `wasmc` compiles, and why not the others.
 - `tools/contracts.py compare WORK INTERPRETER --second ...` runs the calls of `harness seq`, `drive` and `probe` in two runners, each from the same storage, and
   compares the end, the reply, the storage, the gas and the requests to the chain. It runs some again with just their gas and with 1 less.
-  What the two can't agree on for a known reason is counted apart from mismatches.
+  `--cuts N` adds N random limits of gas. What the two can't agree on for a known reason is counted apart from mismatches.
 - `tools/contracts.py selftest WORK INTERPRETER` compares the interpreter with itself, and then with runners that are wrong on purpose in 18 ways.
 - `tools/contracts.py time WORK INTERPRETER --second ...` times each message in both.
-- `tools/rogue_host.py PROGRAM` is a host that sends short messages, bad addresses, too much gas, calls of functions that aren't there and requests without end, or goes away. It speaks the messages of `compiler/HOST.md`.
+- `tools/rogue_host.py PROGRAM` is a host that sends short messages, bad addresses, too much gas, calls of functions that aren't there and requests without end, or goes away. It speaks the messages of `compiler/HOST.md`. With `--wasmc WASMC` it tries that on a compiled contract.
 
 ## What is proved
 

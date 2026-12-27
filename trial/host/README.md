@@ -16,7 +16,8 @@ The launcher makes a socket pair (`AF_UNIX`, `SOCK_STREAM`), and starts two proc
 
 - **The launcher has to close its own copies of both ends**, and neither process may have the other's. Otherwise the host doesn't see that the program has ended, and waits for ever.
 - **The host has no clock.** A program that computes for ever, or stops in the middle of a message, keeps it waiting. The launcher needs a time limit for both.
-- The compiled program begins with some gas of its own. Give it the job's limit. The smaller of the two holds.
+- The compiled program begins with some gas of its own. The smaller of that and the job's limit holds. A contract's program from `wasmc` has the most there can be, so it is the job's.
+- Start the compiled program with SIGPIPE ignored. Otherwise a write to a host that is gone ends it by that signal, and not with status 6. Its theorem assumes that no signal comes.
 - The host exits with 0, or with 1 if a call on descriptor 0 or 1 failed. The outcome is in the output, not in the status.
 - If the job has nothing to run (no module, no such function, no call), the host never uses the socket and exits. The program then finds its socket closed, and exits with 6.
 
@@ -75,7 +76,7 @@ No proof uses an axiom beyond Rattle's own.
 **Not proved**, and only tested:
 
 - `start.rt`, which reads the job and writes the outcome, is proved to end and not to panic. No theorem says that the session it makes is that of the job, or that the output says how the run ended.
-- The theorems are about one host call and about what follows an `allocate`. They aren't joined into one on a whole run, or with the theorem on the compiled program.
+- The theorems are about one host call and about what follows an `allocate`. They aren't joined into one on a whole run, or with the theorem on the compiled program, which says the same of the program's side for any messages (`../compiler/wasmc/specs/Served.antt`).
 - An ending isn't shown to be the interpreter's. If the host ends a run, the theorem only says that the storage stays. That the interpreter ends there too, with the same words and gas, is tested. A host that wrongly ended every run would still be proved, and `host_bugs.py` shows it with one such bug.
 - What the address functions answer has no contract in the interpreter either, but for the gas, the region and the length.
 - `debug`, `print` and the input's functions have only what `Does` says of them.

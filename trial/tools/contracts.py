@@ -1,6 +1,6 @@
 """contracts.py: runs the same messages of real contracts in two runners (runners.py), and compares or times them.
 
-  contracts.py compare WORK INTERPRETER [--second control|compiled|FAULT] [--inputs seq,drive,probe] [--exact N] [--wasmc W --host H]
+  contracts.py compare WORK INTERPRETER [--second control|compiled|FAULT] [--inputs seq,drive,probe] [--exact N] [--cuts N] [--wasmc W --host H]
   contracts.py selftest WORK INTERPRETER       the control has to give no difference, and each fault of runners.FAULTS has to be found
   contracts.py time WORK INTERPRETER [--second ...] [--inputs seq] [--runs 9] [--json FILE]
 
@@ -10,7 +10,7 @@ WORK has what `harness` makes, and an input that isn't there is an error:
   probe   WORK/probe.txt, probe.err and probe.wasm from `harness probe WORK`: addresses and requests to the chain
 
 `compare` compares for each call how it ended, the reply, every entry of the storage after it, the gas that is left, and what it asked the chain. Then it runs
-N calls (by default all of seq and 200 of the others) again with exactly the gas that they took, and with 1 less. The verdicts:
+N calls (by default all of seq and 200 of the others) again with exactly the gas that they took, with 1 less, and with --cuts random amounts below that (0). The verdicts:
   equal      all of that is the same
   expected   the runners can't agree, for a reason that is known beforehand, and that is checked as far as it can be:
              - both came to a host function that neither has (signatures, `abort`), and all is the same up to there;
@@ -36,7 +36,7 @@ class Plans:
     def __init__(self): self.known, self.lock = {}, threading.Lock()
     def of(self, wasm):
         with self.lock:
-            if wasm not in self.known: self.known[wasm] = survey.Plan(wasm)
+            if wasm not in self.known: self.known[wasm] = survey.Plan(wasm, imports_return=True)
             return self.known[wasm]
     def left_out(self, call):
         """The functions left out that this call may come to"""
@@ -78,7 +78,7 @@ class Comparison:
         self.first, self.second, self.plans, self.show = first, second, plans or Plans(), show
         self.verdicts, self.exact, self.fields, self.wrong = (collections.Counter() for _ in range(4))
         self.bad, self.bad_exact, self.shown = {}, {}, 0; self.lock = threading.Lock(); self.refusals = {}
-        self.cache = None  # {key and gas: result} of the first runner, if it is run on the same calls again
+        self.cuts = 0; self.cache = None  # {key and gas: result} of the first runner, if it is run on the same calls again
     def first_run(self, call):
         if self.cache is None: return self.first.run(call)
         k = call.key(), call.gas
@@ -105,13 +105,14 @@ class Comparison:
         b = self.second.run(call); verdict, why = judge(self.plans, call, a, b); self.note(self.verdicts, self.bad, call, verdict, why, a, b)
         used = call.gas - (a.left if a.left is not None else call.gas)
         if not tight or not used or a.end not in (R.REPLY, R.REFUSED, R.TRAP) or b.end == R.OUTSIDE and verdict == EXPECTED: return
-        for less in 0, 1:
+        cuts = random.Random(repr(call.key())); lesses = [0, 1] + [cuts.randrange(2, used) for _ in range(self.cuts if used > 2 else 0)]
+        for less in lesses:
             c = dataclasses.replace(call, gas=used - less); x = self.first_run(c); y = self.second.run(c)
             # The first runner by itself: the same end with nothing left, and no other end than the gas's with 1 less.
-            sane = x == dataclasses.replace(a, left=0, seconds=x.seconds) if not less else (x.end, x.left) == (R.SPENT, 0)
+            sane = x == dataclasses.replace(a, left=0, seconds=x.seconds) if not less else less > 1 or (x.end, x.left) == (R.SPENT, 0)
             if not sane:
                 with self.lock: self.wrong['with little gas'] += 1; print('The first runner with', c.gas, 'gas:', *c.key(), brief(x))
-            verdict, why = judge(self.plans, c, x, y); self.note(self.exact, self.bad_exact, c, verdict, why, x, y, f' with {"1 less than" if less else "just"} its gas')
+            verdict, why = judge(self.plans, c, x, y); self.note(self.exact, self.bad_exact, c, verdict, why, x, y, f' with {f"{less} less than" if less else "just"} its gas')
     def run(self, jobs):
         for wasm in {c.wasm for c, _, _ in jobs}:
             why = self.second.prepare(wasm)
@@ -121,7 +122,7 @@ class Comparison:
         return self
     def count(self, verdict): return sum(n for c in (self.verdicts, self.exact) for (v, _), n in c.items() if v == verdict)
     def report(self):
-        for title, c in ('calls', self.verdicts), ('runs with exactly the gas and with 1 less', self.exact):
+        for title, c in ('calls', self.verdicts), (f'runs with exactly the gas, with 1 less, and with {self.cuts} random limits below', self.exact):
             print(f'{sum(c.values())} {title}:'); [print(f'  {n:6} {v}: {w}') for (v, w), n in sorted(c.items())]
         if self.fields: print('  fields that differ:', dict(self.fields))
         print(f'The first runner differs from cosmwasm-vm or from itself in {sum(self.wrong.values())} fields. ' f'Mismatches: {self.count(MISMATCH)}')
@@ -145,7 +146,8 @@ def second_runner(a):
 def compare(a):
     inputs = read_inputs(a.work, a.inputs.split(',')); first, second = R.Interpreter(a.interpreter), second_runner(a)
     print(f'{first.name} and {second.name}:', ', '.join(f'{len(c)} calls of {len({x.contract for x, _ in c})} contracts from {n}' for n, c in inputs.items()))
-    try: c = Comparison(first, second).run(chosen(inputs, a.exact)); c.report()
+    c = Comparison(first, second); c.cuts = a.cuts
+    try: c.run(chosen(inputs, a.exact)); c.report()
     finally: first.close(); second.close()
     return bool(c.count(MISMATCH) or c.wrong)
 
@@ -254,7 +256,7 @@ def timing(a):
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument('mode', choices=('compare', 'selftest', 'time')); p.add_argument('work'); p.add_argument('interpreter')
-    p.add_argument('--second', default='control'); p.add_argument('--inputs'); p.add_argument('--exact', type=int); p.add_argument('--runs', type=int, default=9)
+    p.add_argument('--second', default='control'); p.add_argument('--inputs'); p.add_argument('--exact', type=int); p.add_argument('--cuts', type=int, default=0); p.add_argument('--runs', type=int, default=9)
     p.add_argument('--calls', type=int, help='time only so many calls'); p.add_argument('--wasmc'); p.add_argument('--host'); p.add_argument('--json')
     a = p.parse_args(); a.inputs = a.inputs or ('seq' if a.mode == 'time' else 'seq,drive,probe')
     try: return {'compare': compare, 'selftest': selftest, 'time': timing}[a.mode](a)

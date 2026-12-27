@@ -11,7 +11,7 @@ from Rattle.wasmc.specs.Lines use free
 from Rattle.wasmc.specs.Module use Import, Part, func_of
 from Rattle.wasmc.specs.Serving use callable, doors, goes, landing, landings, serving
 from Rattle.wasmc.specs.Suits use Hosts
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Sig as Sig
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape, slots-Sig as Sig
 from RattleLemmas.Proofs.Tests use by_order
 from Rattle.wasmc.crate.proofs.Answering use never, same
 from Rattle.wasmc.crate.proofs.Functions {𝓁} use equal_bools
@@ -88,55 +88,73 @@ drop_all [] (suc j) past = refl
 drop_all (x ∷ list) zero past = absurd omega
 drop_all (x ∷ list) (suc j) past = drop_all list j omega
 
-pub serve-import-loop-j-preserved : needs.serve-import-loop-j-preserved-goal
-serve-import-loop-j-preserved it =
-    let s = it.args.shape in
+pub serve-served-loop-j-preserved : needs.serve-served-loop-j-preserved-goal
+serve-served-loop-j-preserved it =
+    let calls = it.args.calls.now in
+    let imports = it.args.imports in
+    let offers = it.args.offers.now in
     let (inside, so_far, fit) = it.loop-j.invariant in
-    let k = it.element-shape-offers.value in
+    let k = it.element-offers.value in
     let is_next : it.j.result ≡ suc it.loop-j.j = it.j.is ∙ omega in
-    (omega (it.j.is, it.loop-j-test.is, it.len-6.ensures.value),
+    (omega (it.j.is, it.loop-j-test.is, it.len-3.ensures.value),
      rw (is_next, it.land.ensures.value, it.called-it.ensures.value) (append_assoc it.loop-j.lines _ _)
-       ∙ rw (drop_there s.offers.now it.loop-j.j k it.element-shape-offers.is) at so_far,
+       ∙ rw (drop_there offers it.loop-j.j k it.element-offers.is) at so_far,
      λ j k' g below there can. by_order j it.loop-j.j (λ before. fit j k' g before there can) λ past.
        let last : j ≡ it.loop-j.j = omega (past, below, it.j.is) in
-       let is_k : k ≡ k' = same (sym it.element-shape-offers.is ∙ rw last at there) in
-       let can' : callable s.calls.now s.imports k ≡ some g = rw is_k can in
+       let is_k : k ≡ k' = same (sym it.element-offers.is ∙ rw last at there) in
+       let can' : callable calls imports k ≡ some g = rw is_k can in
        elim it.after-match-it.branch [
          | inl way ↦ subst (λ g. g.params ≤ 3) (same (sym way.in-Some.is ∙ it.called-it.ensures.value ∙ can')) way.if-params-gt3.is
          | inr way ↦ never (sym way.in-None.is ∙ it.called-it.ensures.value ∙ can')
        ])
+
+pub serve-served-returns : needs.serve-served-returns-goal
+serve-served-returns it b is =
+    let calls = it.args.calls.now in
+    let imports = it.args.imports in
+    let offers = it.args.offers.now in
+    let (inside, lines_are, fit) = it.loop-j.invariant in
+    let done : length offers ≤ it.loop-j.j = omega (it.loop-j-test.is, it.len-3.ensures.value) in
+    let whole : it.loop-j.lines ≡ serving it.args.id calls imports offers =
+      sym (append-nil it.loop-j.lines) ∙ rw (drop_all offers it.loop-j.j done) at lines_are in
+    subst (λ b. (b.words ≡ 20) × ((base : Shape) → base.host ≡ true → base.calls.now ≡ calls → base.imports ≡ imports → base.offers.now ≡ offers
+        → Hosts base (record { id = it.args.id; params = it.args.params; gives = it.args.gives; words = 20 }) b))
+      (same is)
+      (refl, λ base host_is calls_are imports_are offers_are. record {
+        host = host_is;
+        params = refl;
+        few = it.requires;
+        locals = refl;
+        gives = refl;
+        words = refl;
+        lines = whole ∙ rw (calls_are, imports_are, offers_are) refl;
+        fit = λ j k g offered can.
+          let offered' : get_elem? offers j ≡ some k = rw (← offers_are) offered in
+          fit j k g (omega (below_all offers j k offered', done)) offered' (rw (← calls_are, ← imports_are) can);
+      })
+  where
+    below_all : (list : List ℕ) (j v : ℕ) → get_elem? list j ≡ some v → j < length list
+    below_all [] j v is = absurd cc
+    below_all (x ∷ list) zero v is = omega
+    below_all (x ∷ list) (suc j) v is = omega (below_all list j v is)
 
 pub serve-import-returns : needs.serve-import-returns-goal
 serve-import-returns it b is =
     let s = it.args.shape in
     let i = it.element-value.value in
     let ty = it.element-value-2.value in
-    let (inside, lines_are, fit) = it.loop-j.invariant in
-    let done : length s.offers.now ≤ it.loop-j.j = omega (it.loop-j-test.is, it.len-6.ensures.value) in
-    let whole : it.loop-j.lines ≡ serving i.host s.calls.now s.imports s.offers.now =
-      sym (append-nil it.loop-j.lines) ∙ rw (drop_all s.offers.now it.loop-j.j done) at lines_are in
+    let (words, hosts) = it.served.ensures.value b is in
     let below : ltb it.args.k (length it.args.m.now.imports) ≡ true = grind_qf only (it.if-k-len.is, it.len.ensures.value) in
     let few : ltb 1 (length ty.results) ≡ false = grind_qf only (it.if-len-gt1.is, it.len-4.ensures.value) in
     let there : get_elem? it.args.m.now.imports it.args.k ≡ some i = rw it.deref-i.ensures.value at it.element-value.is in
     let typed : get_elem? it.args.m.now.types i.ty ≡ some ty = rw it.deref-ty.ensures.value at it.element-value-2.is in
+    let params_is : it.len-params.result ≡ length ty.params = it.len-params.ensures.value in
     let gives_is : it.gives.result ≡ eqb (length ty.results) 1 = it.gives.is ∙ ap (λ n. eqb n 1) it.len-3.ensures.value in
     let h : Import = record { id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = 20 } in
-    subst (λ b. (h : Import) × (func_of it.args.m.now it.args.k b.words ≡ some (Part.Host h)) × Hosts s h b × (it.args.g ≡ record { params = h.params; gives = h.gives }))
-      (same is)
-      (h, rw (below, there, typed, few) refl, record {
-        host = it.if-not-host.is;
-        params = it.len-params.ensures.value;
-        few = omega (it.if-params-gt4.is, it.len-params.ensures.value);
-        locals = ap (λ n. 20 - n) it.len-params.ensures.value;
-        gives = gives_is;
-        words = refl;
-        lines = whole;
-        fit = λ j k g offered. fit j k g (omega (below_all s.offers.now j k offered, done)) offered;
-      },
-      ap (λ n. record { params = n; gives = it.args.g.gives }) (sym it.if-params-params.is ∙ it.len-params.ensures.value)
+    let h_is : record { id = i.host; params = it.len-params.result; gives = it.gives.result; words = 20 } ≡ h = rw (params_is, gives_is) refl in
+    (h, rw (below, there, typed, few, words) refl, subst (λ h. Hosts s h b) h_is (hosts s it.if-not-host.is refl refl refl),
+      ap (λ n. record { params = n; gives = it.args.g.gives }) (sym it.if-params-params.is ∙ params_is)
         ∙ ap (λ g. record { params = length ty.params; gives = g }) (sym (equal_bools _ _ it.if-gives-gives.is) ∙ gives_is))
-  where
-    below_all : (list : List ℕ) (j v : ℕ) → get_elem? list j ≡ some v → j < length list
-    below_all [] j v is = absurd cc
-    below_all (x ∷ list) zero v is = omega
-    below_all (x ∷ list) (suc j) v is = omega (below_all list j v is)
+
+pub serve-starter-returns : needs.serve-starter-returns-goal
+serve-starter-returns it b is = (it.served.ensures.value b is).1

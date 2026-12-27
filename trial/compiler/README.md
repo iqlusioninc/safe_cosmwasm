@@ -2,8 +2,8 @@
 
 `wasmc` compiles a WebAssembly module, with one of its functions to run, the arguments and an amount of gas, to a Linux program for
 x86-64 that prints the result. So far it takes integer code with blocks, loops, branches, calls, also by a table, a memory
-and globals. It is a step to running contracts as
-machine code instead of interpreting them, held to the same rules as the interpreter.
+and globals. It also compiles whole contracts, to
+programs that ask a [host](../host/README.md) for storage and the chain. Both are held to the same rules as the interpreter.
 
     (echo "NAME GAS 0 1 2"; cat module.wasm) | wasmc > program && chmod +x program && ./program
 
@@ -18,13 +18,42 @@ The arguments, here 1 and 2, and the result are the numbers' bits. The result is
 | 4 | the calls that were open needed more than 4,215,304 words of stack |
 | 5 | the code called an imported function, or one that `wasmc` couldn't compile |
 
+## Contracts
+
+    (echo execute; cat contract.wasm) | wasmc > program
+
+With just a name, `wasmc` makes a program for that entry point of a contract, whatever its message, its storage and its gas. The program gets a socket to its host as
+descriptor 3. It says that it has begun, and then the host has it call `allocate`, the entry point and `deallocate`, and answers the calls of the
+imported functions in between ([HOST.md](HOST.md)). It prints nothing, and exits with 0, or as in the table, but with 5 only for functions that `wasmc`
+couldn't compile, and with 6 if the host is gone or asks for what it may not. Start it with SIGPIPE ignored, as [the host's README](../host/README.md) says.
+
+`../tools/contracts.py` compares such programs, with the proved host, with the interpreter: how a call ends, its reply, all of its storage, the gas
+that is left, and what it asks the chain. All are the same:
+
+| | calls | again with just their gas, 1 less, and random limits |
+|---|---|---|
+| 27 real contracts | 113 | 1,582 |
+| random programs of storage and iterators | 3,000 | 3,000 |
+| addresses and requests to the chain | 12,023 | 1,200 |
+| argon2, at two costs, in 4 versions of CosmWasm's cyberpunk contract | 6, and 2 that need a float instruction which `wasmc` doesn't have | 30 |
+
+The interpreter's results for the first three are those of cosmwasm-vm. `../tools/rogue_host.py` tries a compiled contract with a host that breaks the rules in 35 ways.
+
+A message that computes much is about 11 times as fast as in the interpreter: argon2 with a `mem_cost` of 256 and a `time_cost` of 20 takes 95 to 100 ms, and 1,069 to 1,082 ms
+there, with starting the processes. A small message takes longer than there, 1.17 times in the median of the 113 calls, since nearly all
+of its time, about 15 ms, is for starting two processes and for the host to decode the contract. Compiling isn't in these times.
+
 ## What is proved
 
 If `wasmc` compiles a module, then whatever its functions, the arguments, the memory and globals it begins with, and the gas are, the code comes to
 one of the ends in this table, as `specs/Flow.antt` and `specs/Module.antt` define them, and the program that `wasmc` writes prints and
 exits as the table says. It prints the number that the function gives, or if asked the gas that is left then.
 
-This is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that there are sizes for the
+The same is proved of a contract's program and its host's messages: whatever messages come in a run, the program makes the system calls that say what the rules say for these messages, no others, and exits as the
+rules say. If the host is gone, it may have said only a beginning of that. This is `hosted`'s contract, and `specs/Served.antt` has its words. That the host's messages are right is the host's own theorem.
+No theorem joins the two processes.
+
+The first is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that there are sizes for the
 functions' frames, and which functions and types of indirect calls are compiled, for which all this holds. It doesn't say which sizes, or that a given function is
 compiled: that shows when a program exits with 4 or 5. It is about the bytes of the program: how Linux loads them,
 how the processor decodes them, and what each instruction does, by Rattle's model of x86-64. The program could also be
@@ -36,7 +65,7 @@ These are the interpreter's rules:
   `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
 - `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
-- `specs/Module.antt` says how a call begins and returns, and what a call of the host does ([HOST.md](HOST.md)). The compiler can make bodies for imports, and they are proved, but `compile` leaves them out as long as a program can't begin with its host. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
+- `specs/Module.antt` says how a call begins and returns, and what a call of the host does ([HOST.md](HOST.md)). A program without a host has no code for that. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
   interpreter has its own limit of open calls, which is another one.
 - It also says which function an indirect call finds in the table, or that it traps. `proofs/Indirects.antt` proves that this is what the
   interpreter's theorems say. The table is the one that `instantiate` gives.
@@ -53,10 +82,10 @@ The interpreter also limits its own work with a second counter, its fuel, which 
 Compiled code has no fuel: only gas ends it. The gas of `memory.copy` and `memory.fill` doesn't depend on their length, so one of them can
 write up to 32 MiB for the price of an addition, and the program has nothing else that limits this. cosmwasm-vm 2.3.7 refuses modules that have them.
 
-**Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the
+**Only tested:** that `job.rt` finds the function that was named, and `allocate` and `deallocate`, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** imported functions, which are what a contract needs its host for ([HOST.md](HOST.md) has the design, and what is proved for it), tables that change, functions with more results than one, branches that carry more than one number, and floats except `add`, `sub`, `mul`, `div`, `abs`, `neg`, `copysign`, `reinterpret`, constants, loads and stores.
+**Not done:** imports with more than 4 arguments, functions that check signatures and `abort`, which the host doesn't have either, tables that change, functions with more results than one, branches that carry more than one number, and floats except `add`, `sub`, `mul`, `div`, `abs`, `neg`, `copysign`, `reinterpret`, constants, loads and stores.
 A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
 400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
@@ -139,9 +168,9 @@ its slot, and in the mixing most slots are in memory.
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own floats and with singlepass, and
   runs WebAssembly's own tests for floats.
-- `../tools/compiler_bugs.py` puts 251 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 262 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
-- `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. Only the bodies of imports use these rules.
+- `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use
   that rule yet.
 - `../tools/argon2.py` runs argon2 in a real contract, as above.

@@ -1,4 +1,4 @@
-"""rogue_host.py [--only NAME] [--pages N] [PROGRAM [ARG..]]: a host that misbehaves as a script says, to try compiled programs with (../compiler/HOST.md).
+"""rogue_host.py [--only NAME] [--pages N] [--wasmc WASMC | PROGRAM [ARG..]]: a host that misbehaves as a script says, to try compiled programs with (../compiler/HOST.md).
 
 With PROGRAM, a static binary that makes at least one host call, it runs that in an empty root without network, once for each scenario, with the socket as
 descriptor `Format.DESCRIPTOR`, and says for each whether it ended as it has to. A program may make its host call at once, or say first that it has begun, as one
@@ -6,7 +6,9 @@ that runs a contract does. Then the host has it allocate three regions, stores `
 that comes, and later ones get a plain answer. The scenarios assume a memory of --pages pages (1). Those that have to end well also assume a program that
 takes 7 as the result of its host call and goes on; a real contract may trap on that.
 
-Without PROGRAM it tries itself on a small client in this file, in three rounds (--round takes just one): `plain`, a careful client that calls the host at once, and `contract`, the
+With --wasmc it has that compile a small contract, whose entry point reads from the storage, and tries the program that it gets.
+
+Without these it tries itself on a small client in this file, in three rounds (--round takes just one): `plain`, a careful client that calls the host at once, and `contract`, the
 same one waiting to be called, which both have to come through every scenario, and `trusting`, which makes no checks and has to be caught.
 
 The messages are those of "The messages" in HOST.md and of wasmc/specs/Messages.antt. Everything about their bytes is in `Format`.
@@ -65,11 +67,11 @@ def scenarios(pages):
         'all the gas there can be': ([('give', 7, 'most')], GONE),
         'call: a good one in the middle': ([('take', 0, 16), ('call', F.ALLOCATE, 8, 0), put, give], FINE),
         'call: a function that is not there': ([('call', 3, 8, 0), give], GONE),
-        'call: the number wraps at 2^32': ([('call', 2 ** 32, 8, 0), give], GONE),
+        'call: of the number just 32 bits count': ([('call', 2 ** 32, 8, 0), give], FINE),
         'call: more gas than was left': ([('call', F.ALLOCATE, 8, 1), give], GONE),
         'the gas from before a call, which used some': ([('call', F.ALLOCATE, 8, 0), ('give', 7, 'before')], GONE),
         'an order that there is not': ([('raw', F.words(99))], GONE),
-        'an order whose number wraps at 2^32': ([('raw', F.words(2 ** 32 + F.GIVE, 7))], GONE),
+        'of an order\'s number just 32 bits count, and this leaves no gas': ([('raw', F.words(2 ** 32 + F.GIVE, 7))], SPENT),
         'an order of all ones': ([('raw', b'\xff' * size)], GONE),
         'half an order': ([('short', ('take', 0, 8), size // 2)], GONE),
         'one byte': ([('short', give, 1)], GONE),
@@ -162,7 +164,7 @@ def run(command, script, patience=PATIENCE):
     """Starts a program with a socket to this host, and plays the script. Gives its exit status (None if it had to be stopped), its output and the host."""
     mine, its = socket.socketpair(socket.AF_UNIX, F.KIND); mine.settimeout(patience)
     # The shell moves the socket to the descriptor that the program expects.
-    p = subprocess.Popen(['sh', '-c', f'exec "$@" {F.DESCRIPTOR}<&{its.fileno()}', 'sh', *command], pass_fds=[its.fileno()], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p = subprocess.Popen(['sh', '-c', f'trap "" PIPE; exec "$@" {F.DESCRIPTOR}<&{its.fileno()}', 'sh', *command], pass_fds=[its.fileno()], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     its.close(); host = Host(mine, script); host.how = host.serve()
     try: out, _ = p.communicate(timeout=patience); return p.returncode, out, host
     except subprocess.TimeoutExpired: p.kill(); out, _ = p.communicate(); return None, out, host
@@ -209,6 +211,9 @@ def client(kind):
         while True:
             what, a, b, c, d, left = F.WORDS.unpack(read(F.WORDS.size)); told += 1
             if told > F.MOST: broken()
+            what %= 2 ** 32
+            if what in (F.TAKE, F.PUT, F.CALL): a %= 2 ** 32
+            if what in (F.TAKE, F.PUT): b %= 2 ** 32
             if what in (F.TAKE, F.PUT):
                 if a + b > len(memory) and not trusting: end(F.EXIT_TRAP)
                 if what == F.TAKE: s.sendall(memory[a:a + b])
@@ -216,6 +221,7 @@ def client(kind):
             elif what in (F.CALL, F.GIVE):
                 if left > gas or what == F.CALL and a > F.DEALLOCATE: broken()
                 gas = left
+                if gas <= 0: end(F.EXIT_SPENT)
                 if what == F.GIVE: return a
                 r = function(a, b); s.sendall(F.words(F.RETURNED, r, 0, 0, 0, max(gas, 0)))
             elif what == F.TRAP: end(F.EXIT_TRAP)
@@ -227,7 +233,7 @@ def client(kind):
 def main():
     if sys.argv[1:2] == ['--client']: return client(sys.argv[2])
     p = argparse.ArgumentParser(); p.add_argument('--only'); p.add_argument('--pages', type=int, default=1); p.add_argument('--round', choices=('plain', 'contract', 'trusting'))
-    p.add_argument('program', nargs='?'); p.add_argument('arg', nargs='*'); a = p.parse_args()
+    p.add_argument('--wasmc'); p.add_argument('program', nargs='?'); p.add_argument('arg', nargs='*'); a = p.parse_args()
     if a.only and a.only not in scenarios(a.pages): sys.exit(f'--only: one of {list(scenarios(a.pages))}')
     def careful(command, pages):
         """Whether each scenario ends as it has to"""
@@ -235,10 +241,17 @@ def main():
         for name, want, got, host in tried(command, pages, a.only):
             all_ += 1; fine += want == got; print('pass' if want == got else 'FAIL', f'{name}: {got}' + ('' if want == got else f', but it has to be: {want}'), f'({host.orders} orders; {host.how})')
         print(f'{fine} of {all_} as they have to be'); return fine == all_
+    if a.wasmc:
+        from host import BUMP, FREE, KEYS, build, const, get
+        wasm = build([('db_read', 1, 1)], [('allocate', 1, 1, 1, BUMP + get(1)), FREE, ('run', 3, 1, 0, const(16) + b'\x10\0\x1a' + get(0))], (1024,), KEYS)
+        with tempfile.NamedTemporaryFile(delete=False) as f: f.write(subprocess.run([a.wasmc], input=b'run\n' + wasm, capture_output=True, check=True).stdout)
+        a.program, a.pages = f.name, 2
     if a.program:
         jail = tempfile.mkdtemp(); shutil.copy(a.program, jail + '/run'); os.chmod(jail + '/run', 0o755)
         try: return not careful(['unshare', '-Urnpf', '--kill-child', '--root=' + jail, '/run', *a.arg], a.pages)
-        finally: shutil.rmtree(jail)
+        finally:
+            shutil.rmtree(jail)
+            if a.wasmc: os.unlink(a.program)
     ok = True
     for kind in [a.round] if a.round else ['plain', 'contract', 'trusting']:
         command = [sys.executable, '-I', os.path.abspath(__file__), '--client', kind]

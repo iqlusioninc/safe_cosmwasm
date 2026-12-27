@@ -11,7 +11,7 @@ in a copy of the module that exports them all; with `out` only for those that sh
 
 If a module is refused for an import that the decoder doesn't know, it is tried again with the imports replaced by functions that trap.
 A function that calls an import, or one that is left out, is compiled itself, and the program exits with 5 at that call. What comes after a call of an import can't
-be reached, so WASMC doesn't look at it. `later` counts the functions that will be left out once imports can be called and return.
+be reached, so WASMC doesn't look at it. That is so for a program without a host. `later` counts the functions that are left out besides when it has one.
 WASMC and INTERPRETER are static binaries, which get an empty root and no network. It uses 8 processes. Run it with den1-heavy."""
 import argparse, collections, concurrent.futures as cf, json, os, shutil, struct, subprocess, sys, tempfile
 
@@ -105,7 +105,9 @@ COPY, FILL, INIT, DROP_DATA = 0xF0, 0xF1, 0xF2, 0xF3
 PLAIN = {1: (0, 0), 26: (1, 0), 27: (3, 1), 32: (0, 1), 33: (1, 0), 34: (1, 1), 35: (0, 1), 36: (1, 0), 63: (0, 1), 64: (1, 1),
     **{k: (1, 1) for k in range(40, 54)}, **{k: (2, 0) for k in range(54, 63)}, **{k: (0, 1) for k in range(65, 69)},
     **{k: (1, 1) for k in (69, 80, 103, 104, 105, 121, 122, 123, 167, 172, 173, 192, 193, 194, 195, 196)},
-    **{k: (2, 1) for k in (*range(70, 80), *range(81, 91), *range(106, 121), *range(124, 139))}}
+    **{k: (2, 1) for k in (*range(70, 80), *range(81, 91), *range(106, 121), *range(124, 139))},
+    # The floats that it has: add, sub, mul, div, copysign, abs, neg and reinterpret
+    **{k: (2, 1) for k in (*range(0x92, 0x96), 0x98, *range(0xa0, 0xa4), 0xa6)}, **{k: (1, 1) for k in (0x8b, 0x8c, 0x99, 0x9a, *range(0xbc, 0xc0))}}
 def is_float(op): return op in range(0x5b, 0x67) or op in range(0x8b, 0xc0) and op not in PLAIN or op in range(0xE0, 0xE8)
 def kind_of(op):
     return {COPY: 'memory.copy', FILL: 'memory.fill', INIT: 'memory.init', DROP_DATA: 'data.drop'}.get(op) or ('floats' if is_float(op) else f'instruction {op:#x}')
@@ -221,8 +223,8 @@ class Plan:
         self.m = m = Module(w); self.refused, self.out = None, {}; self.first = len(m.imports)
         sig = lambda t: (len(m.types[t][0]), len(m.types[t][1])) if len(m.types[t][1]) <= 1 else None
         self.code = [decode(m, b) for b in m.bodies]; self.largest = 0
-        # Imports have no body, so nothing can call them now. With `imports_return`, as if they had one.
-        calls = [sig(t) if imports_return else None for _, t in m.imports] + [sig(t) for t in m.func_types]
+        # Without a host imports have no body, so nothing can call them. With one (`imports_return`) they have, if they take at most 4 arguments.
+        calls = [sig(t) if imports_return and len(m.types[t][0]) <= 4 else None for _, t in m.imports] + [sig(t) for t in m.func_types]
         used = {i[1] for _, code, _ in self.code for i in code if i[0] == INDIRECT}
         hands = [sig(t) if t in used and m.table <= MOST_PLACES else None for t in range(len(m.types))]
         for k, g in enumerate(calls):
@@ -325,10 +327,10 @@ def main():
     t = total
     print(f"\n{t['contracts']} contracts, {t['taken']} taken by wasmc (known from it), {t['imports replaced']} with imports replaced. In those taken, {t['functions']} functions: "
           f"{t['compiled']} compiled and {t['left out']} left out.\n{t['whole']} contracts have nothing left out now. The largest frame has {t['largest frame']} words.")
-    print(f"{t['call an import']} functions call an import: that doesn't leave them out, but the program exits with 5 at the call.")
+    print(f"{t['call an import']} functions call an import: that doesn't leave them out, but without a host the program exits with 5 at the call.")
     print('left out, by the first instruction that is in the way:', dict(reasons.most_common()))
     print('left out, by all that they have:', dict(needs.most_common()))
-    print(f"left out too once imports return: {t['left out later']}", dict(later.most_common()), f"and then {t['whole later']} contracts have nothing left out")
+    print(f"left out too in a program with a host: {t['left out later']}", dict(later.most_common()), f"and then {t['whole later']} contracts have nothing left out")
     print('contracts that import each function:', dict(imports.most_common()))
     print(f"wasmc was asked about {t['asked']} functions, and says otherwise of {t['disagreeing']}. Modules where the working out is wrong: {t['modules where the working out is wrong']}")
     if a.json: json.dump(all_, open(a.json, 'w'), indent=1)

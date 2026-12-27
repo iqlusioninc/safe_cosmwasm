@@ -31,8 +31,8 @@ mod Stack
 from Load use loads, starts_at_code
 from Prim.Native.Nat use ℕ
 from Rattle.wasmc.specs.Elf use Fits, Parses
-from Rattle.wasmc.specs.Machine use Begins, Code, Process, Registers, Setting
-from Rattle.wasmc.specs.Process use ExitStatus, Ready, Trace, Wrote, exited, file, writes_succeed
+from Rattle.wasmc.specs.Machine use Begins, Code, Hosted, Process, Registers, Setting
+from Rattle.wasmc.specs.Process use Ends_so, ExitStatus, Has_host, Ready, Trace, Wrote, exited, file, writes_succeed
 from Rattle.wasmc.types use elf-HEADERS
 from WasmThread.Setup use linux
 from Rules use Ends
@@ -78,7 +78,30 @@ file_ends head code stack post sized fits parses ends host launch ready =
         (loads (head ++ code) stack launch parses ready.launch_valid) refl refl in
     ((first, can_start),
       λ start started.
-        let (x, registers, at_code, whole, config) =
+        let (x, registers, at_code, whole, config, _) =
           starts_at_code head code stack sized fits parses ready started in
         subst (λ it. Total x86Isa it linux writes_succeed start λ _. post) config
           (ends x whole start registers at_code))
+
+-- The same for a program that has a host
+pub file_ends_hosted : (head code : Code) (stack : ℕ) (post : Trace → ExitStatus → Type 0)
+    → length head ≡ elf-HEADERS
+    → Fits (length (head ++ code)) stack
+    → Parses (head ++ code) stack
+    → ((x : Setting)
+        → x.file ≡ head ++ code
+        → Hosted x
+        → (start : Process) (g : Registers) → Begins x start code g
+        → Ends x post start)
+    → Ends_so (head ++ code) post
+unfolding isTaskId BitVec.toNat BitVec.ofNat
+file_ends_hosted head code stack post sized fits parses ends host launch ready has =
+    let (first, can_start, _) =
+      startExists _ host writes_succeed _ launch (1 # 64) tt ready.settings_valid
+        (loads (head ++ code) stack launch parses ready.launch_valid) refl refl in
+    ((first, can_start),
+      λ start started.
+        let (x, registers, at_code, whole, config, hosted) =
+          starts_at_code head code stack sized fits parses ready started in
+        subst (λ it. Total x86Isa it linux writes_succeed start λ _. post) config
+          (ends x whole (hosted has) start registers at_code))

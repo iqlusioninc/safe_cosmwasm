@@ -271,11 +271,14 @@ fn hand_sigs(m: &Module) -> Vec<Option<Sig>> {
 }
 
 /// Leaving out a function changes those that call it, so this goes on until none is left out. It says how many of the bodies
-/// are for functions.
+/// are for functions, and which can be called.
 /// With a host, the imports are bodies too, and it may call the functions in `offers`.
-pub fn functions(m: &Module, table: &[usize], globals: usize, most: u32, host: bool, offers: &[usize]) -> Option<(Vec<Option<Body>>, usize)>
+pub fn functions(m: &Module, table: &[usize], globals: usize, most: u32, host: bool, offers: &[usize]) -> Option<(Vec<Option<Body>>, usize, Vec<Option<Sig>>)>
     requires { Sound m.now }
-    ensures { (bodies : _) (count : _) → result ≡ Option.some (bodies, count) → Whole_known m.now table.now globals most host offers.now bodies count }
+    ensures {
+        (bodies : _) (count : _) (calls : _) → result ≡ Option.some (bodies, count, calls)
+        → Whole_known m.now table.now globals most host offers.now bodies count calls
+    }
 {
     let imports = m.imports.len();
     let mut calls = sigs(m, host);
@@ -285,7 +288,8 @@ pub fn functions(m: &Module, table: &[usize], globals: usize, most: u32, host: b
         let mut bodies = attempt(m, Shape { globals, most, gives: false, calls: &calls, hands: &hands, imports, offers, host });
         attempt_hands(&mut bodies, m, table, &calls, &hands);
         if settled(&calls, &bodies, 0) && settled(&hands, &bodies, calls.len()) {
-            return Some((bodies, calls.len()));
+            let count = calls.len();
+            return Some((bodies, count, calls));
         }
         let fewer = without(&calls, &bodies, 0);
         hands = without(&hands, &bodies, calls.len());

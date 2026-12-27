@@ -36,7 +36,7 @@ These are the interpreter's rules:
   `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
 - `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
-- `specs/Module.antt` says how a call begins and returns, and what a call of the host does ([HOST.md](HOST.md)). No import is compiled yet, so the latter is in no program. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
+- `specs/Module.antt` says how a call begins and returns, and what a call of the host does ([HOST.md](HOST.md)). The compiler can make bodies for imports, and they are proved, but `compile` leaves them out as long as a program can't begin with its host. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
   interpreter has its own limit of open calls, which is another one.
 - It also says which function an indirect call finds in the table, or that it traps. `proofs/Indirects.antt` proves that this is what the
   interpreter's theorems say. The table is the one that `instantiate` gives.
@@ -139,9 +139,9 @@ its slot, and in the mixing most slots are in memory.
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own floats and with singlepass, and
   runs WebAssembly's own tests for floats.
-- `../tools/compiler_bugs.py` puts 215 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 251 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
-- `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. The compiler doesn't use these rules yet either.
+- `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. Only the bodies of imports use these rules.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use
   that rule yet.
 - `../tools/argon2.py` runs argon2 in a real contract, as above.

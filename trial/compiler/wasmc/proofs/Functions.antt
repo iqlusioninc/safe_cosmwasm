@@ -9,8 +9,9 @@ from Rattle.wasm.specs.Machine use type_of
 from Rattle.wasm.types use module-FuncType, module-Module
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last
-from Rattle.wasmc.specs.Module use Func, Hand, aim, aims_of, func_of, funcs_of, hand_of, hands_of, same_values
-from Rattle.wasmc.specs.Suits use Filled, Handed_as, Known, Known_as, Lands, Made, Made_hand, Passes, Suits, Tried, Tried_hands, free, sizes
+from Rattle.wasmc.specs.Module use Func, Hand, Import, Part, aim, aims_of, func_of, funcs_of, gives_of, hand_of, hands_of, params_of, same_values
+from Rattle.wasmc.specs.Lines use free
+from Rattle.wasmc.specs.Suits use Filled, Handed_as, Hosts, Known, Known_as, Lands, Made, Made_hand, Passes, Suits, Tried, Tried_hands, sizes
 from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
 from RattleLemmas.Proofs.Tests use by_order
 from native.List use get_elem?, length, length-append
@@ -52,12 +53,18 @@ functions-attempt-loop-k-preserved it =
     new : Option Body
     new = it.match-calls.it
     base : Shape
-    base = record { globals = it.args.globals; most = it.args.most; gives = false; calls = it.args.calls; hands = it.args.hands }
+    base = it.args.shape
     newest : (b : Body) → new ≡ some b → Made it.args.m.now base it.loop-k.k b
     newest b is = elim it.match-calls.branch [
       | inl way ↦
-          let (f, is_f, suits, is_g) = way.function-it.ensures.value b (sym way.it-is ∙ is) in
-          (f, is_f, suits, it.element-calls.is ∙ ap some (way.in-Some.is ∙ ap some is_g))
+          elim way.if-k-imports.branch [
+            | inl host ↦
+                let (h, is_h, hosts, is_g) = host.import-it.ensures.value b (sym host.it-is ∙ sym way.it-is ∙ is) in
+                (Part.Host h, is_h, (host.if-k-imports.is, hosts), it.element-calls.is ∙ ap some (way.in-Some.is ∙ ap some is_g))
+            | inr code ↦
+                let (f, is_f, suits, is_g) = code.function-it.ensures.value b (sym code.it-is ∙ sym way.it-is ∙ is) in
+                (Part.Code f, is_f, (code.if-k-imports.is, suits), it.element-calls.is ∙ ap some (way.in-Some.is ∙ ap some is_g))
+          ]
       | inr way ↦ never (sym way.it-is ∙ is)
     ]
 
@@ -84,7 +91,7 @@ past_all (x ∷ list) (suc k) is = omega (past_all list k is)
 
 -- ---- The types of indirect calls
 
-equal_bools : (a b : Bool) → beq a b ≡ true → a ≡ b
+pub equal_bools : (a b : Bool) → beq a b ≡ true → a ≡ b
 equal_bools true true is = refl
 equal_bools false false is = refl
 equal_bools true false is = absurd cc
@@ -342,8 +349,9 @@ known : (m : module-Module) (table : List ℕ) (base : Shape) (fs hs : List (Opt
     → Tried m base (length base.calls.now) fs → Tried_hands m table base (length base.hands.now) hs
     → ((k : ℕ) (g : Sig) → get_elem? base.calls.now k ≡ some (some g) → (b : Body) × (get_elem? (fs ++ hs) (0 + k) ≡ some (some b)))
     → ((t : ℕ) (g : Sig) → get_elem? base.hands.now t ≡ some (some g) → (b : Body) × (get_elem? (fs ++ hs) (length base.calls.now + t) ≡ some (some b)))
-    → Known base (record { funcs = funcs_of m 0 (sizes fs); hands = hands_of m table 0 (sizes hs); offers = [] }) (fs ++ hs)
+    → Known base (record { funcs = funcs_of m 0 (sizes fs); hands = hands_of m table 0 (sizes hs); offers = base.offers.now }) (fs ++ hs)
 known m table base fs hs (long, all) (long', all') settled settled' = record {
+    offers = refl;
     direct = λ k. rw (funcs_at m fs 0 k k omega) (which k (get_elem? fs k) refl);
     indirect = λ t. rw (hands_at m table hs 0 t t omega) (which' t (get_elem? hs t) refl);
   }
@@ -361,7 +369,15 @@ known m table base fs hs (long, all) (long', all') settled settled' = record {
     which k none is = λ g has. let (b, found) = in_front k g has in never (sym is ∙ found)
     which k (some none) is = λ g has. let (b, found) = in_front k g has in never (same (sym is ∙ found))
     which k (some (some b)) is =
-        let (f, is_f, suits, has) = all k b is in rw is_f (b, get_front fs hs k (there fs k (some b) is) ∙ is, suits, has)
+        let (g, is_g, suits, has) = all k b is in rw is_g (either g suits has)
+      where
+        found_ : get_elem? (fs ++ hs) k ≡ some (some b)
+        found_ = get_front fs hs k (there fs k (some b) is) ∙ is
+        either : (g : Part) → elim g [ Part.Code f ↦ (base.imports ≤ k) × Suits base f b | Part.Host h ↦ (k < base.imports) × Hosts base h b ]
+            → get_elem? base.calls.now k ≡ some (some (record { params = params_of g; gives = gives_of g }))
+            → Known_as base (fs ++ hs) k (some (some g))
+        either (Part.Code f) (high, suits) has = (b, high, found_, suits, has)
+        either (Part.Host h) (low, hosts) has = (b, low, found_, hosts, has)
 
     which' : (t : ℕ) (it : Option (Option Body)) → get_elem? hs t ≡ it
         → Handed_as base (fs ++ hs) t (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t b.words) ])
@@ -374,7 +390,7 @@ pub functions-functions-returns-then-settled : needs.functions-functions-returns
 functions-functions-returns-then-settled it bodies count is =
     let calls = it.deref.result in
     let hands = it.deref-2.result in
-    let base : Shape = record { globals = it.args.globals; most = it.args.most; gives = false; calls = calls; hands = hands } in
+    let base : Shape = record { globals = it.args.globals; most = it.args.most; gives = false; calls = calls; hands = hands; imports = it.len-imports.result; offers = it.args.offers; host = it.args.host } in
     let calls_3 : calls.now ≡ it.deref-3.result.now = it.deref.ensures.value ∙ sym it.deref-3.ensures.value in
     let hands_4 : hands.now ≡ it.deref-4.result.now = it.deref-2.ensures.value ∙ sym it.deref-4.ensures.value in
     let calls_5 : it.deref-5.result.now ≡ calls.now = it.deref-5.ensures.value ∙ sym it.deref.ensures.value in
@@ -392,4 +408,4 @@ functions-functions-returns-then-settled it bodies count is =
       (rw (hands_5, bodies_7, count_is) at (it.settled-then-settled.ensures.value it.if-settled-then-settled.is)) in
     let bodies_are : bodies ≡ fs ++ hs = sym (ap (λ p. p.0) (same is)) ∙ added in
     let count_are : count ≡ length fs = sym (ap (λ p. p.1) (same is)) ∙ count_too ∙ sym tried.0 in
-    (fs, hs, base, bodies_are, count_are, refl, refl, rw bodies_are known_, (refl, tried.1))
+    (fs, hs, base, bodies_are, count_are, refl, refl, refl, rw bodies_are known_, (refl, tried.1))

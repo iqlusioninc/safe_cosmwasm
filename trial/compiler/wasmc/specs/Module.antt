@@ -142,10 +142,10 @@ abbrev pub Runs : Type 0
 Runs = Func → (room : ℕ) → At → Talk → Result
 
 -- One thing that the host asks for, or the result that it gives. `again` is what comes after it. Its addresses and lengths have 32 bits, like all
--- of WebAssembly's. The function that the compiler makes for this has `words` words of the stack, and `room` is for it and what the host calls.
+-- of WebAssembly's, and so do the numbers of the message and the function. The function that the compiler makes for this has `words` words of the stack, and `room` is for it and what the host calls.
 abbrev pub answers : Parts → Runs → (again : World → ℕ → Talk → Result) → (words room : ℕ) (w : World) (gas : ℕ) → (text : List ℕ) → Talk → Result
 answers all go again words room w gas text t =
-  let kind = word_of text 0 in
+  let kind = word_of text 0 % 4294967296 in
   let p = word_of text 1 % 4294967296 in
   let n = word_of text 2 % 4294967296 in
   let left_gas = word_of text 5 in
@@ -156,7 +156,7 @@ answers all go again words room w gas text t =
     (cond (ltb (length w.memory) (p + n)) (Some (Finish.Trapped, t))
       (cond (eqb n 0) (again w gas t) (hears n t λ bytes t. again (with_memory w (with_mem w.memory p bytes)) gas t))) (
   cond (eqb kind 3)
-    (cond (ltb gas left_gas) (Some (Finish.Broken, t)) (elim (get_elem? all.offers (word_of text 1)) [
+    (cond (ltb gas left_gas) (Some (Finish.Broken, t)) (elim (get_elem? all.offers p) [
       | None ↦ Some (Finish.Broken, t)
       | Some k ↦ found (get_elem? all.funcs k) (Some (Finish.Outside, t)) λ it. elim it [
           | Part.Host _ ↦ Some (Finish.Outside, t)
@@ -222,10 +222,17 @@ Comes_to all f room frame w gas told e log =
 
 -- ---- The functions of a module
 
--- Function k of the module, by its place among all functions, of which the imports come first. These aren't compiled yet. A frame
--- of it takes so many words.
+-- Function k of the module, by its place among all functions, of which the imports come first. A frame of it takes so many words.
 abbrev pub func_of : module-Module → (k words : ℕ) → Option Part
-func_of m k words = cond (ltb k (length m.imports)) None (elim (get_elem? m.funcs (k - length m.imports)) [
+func_of m k words = cond (ltb k (length m.imports)) (elim (get_elem? m.imports k) [
+  | None ↦ None
+  | Some i ↦ elim (get_elem? m.types i.ty) [
+      | None ↦ None
+      | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (Part.Host (record {
+          id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = words;
+        })))
+    ]
+]) (elim (get_elem? m.funcs (k - length m.imports)) [
   | None ↦ None
   | Some f ↦ elim (get_elem? m.types f.ty) [
       | None ↦ None

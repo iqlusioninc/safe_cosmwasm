@@ -6,17 +6,17 @@ toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern = sys.argv[3] if
 here = os.path.dirname(os.path.realpath(__file__)); crate = f'{here}/../compiler/wasmc'
 T, W = 'proofs/Machine/Talking.antt', 'specs/Process.antt'
 BUGS = [('control', T, '', ''),
-        ('recvfrom may return early', T, 'c.gpr 10 ≡ 256', 'c.gpr 10 ≡ 0'),
+        ('recvfrom may return early', T, 'c.gpr 10 ≡ 256 → c.gpr 8 ≡ 0\n', 'c.gpr 10 ≡ 0 → c.gpr 8 ≡ 0\n'),
         ('the last byte may be read-only', T, '      → ((index : ℕ) → index < size →', '      → ((index : ℕ) → index + 1 < size →'),
         ('another descriptor', T, 'c.gpr 0 ≡ 45 → c.gpr 7 ≡ 3', 'c.gpr 0 ≡ 45 → c.gpr 7 ≡ 4'),
         ('r11 is kept', T, 'n ≢ 1 → n ≢ 11 → d.gpr n', 'n ≢ 1 → n ≢ 12 → d.gpr n'),
         ('memory is as it was', T, '          → IsFilled c.mem first text d.mem\n', '          → ((a : ℕ) → d.mem a ≡ c.mem a)\n'),
-        ('every byte always comes', T, '          → Kept c d (Bits.toNat reply.result)\n          → IsFilled', '          → Kept c d size\n          → IsFilled'),
+        ('every byte always comes', T, 'text\n          → Kept c d (Bits.toNat reply.result)\n', 'text\n          → Kept c d size\n'),
         ('other bytes are sent', T, '(Bits.toNat b ≡ c.mem (first + index))', '(Bits.toNat b ≡ c.mem (first + index + 1))'),
         ('a reply may be a signal', W, '(raised_signal (Event.reply i q a) ≡ none);', '(raised_signal (Event.reply i q a) ≡ raised_signal (Event.reply i q a));'),
         ('the host may never reply', W, 'willReply = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q)', 'willReply = λ _ _ q. writes (1 # 64) q || writes HOST q')]
-for name, file, old, new in BUGS:
-    if old and open(f'{crate}/{file}').read().count(old) != 1: sys.exit(f'{name}: not found once')
+lost = [name for name, file, old, new in BUGS if old and open(f'{crate}/{file}').read().count(old) != 1]
+if lost: sys.exit(f'not found once: {lost}')
 bad = ran = 0
 for name, file, old, new in BUGS:
     if not re.search(pattern, name): continue

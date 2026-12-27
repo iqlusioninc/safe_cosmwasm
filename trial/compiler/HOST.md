@@ -50,6 +50,7 @@ words of 64 bits, little-endian; words that aren't named here are 0, and the rea
   of the socket, or a 65th message in one host call.
 - A range of 0 bytes is checked like any other, and then nothing is sent or received for it. A host that has to know whether an empty region
   at p fits takes the byte at p - 1 instead; p isn't 0 in a region.
+- Of the numbers of a message, the kind, the addresses, the lengths and the number of the function are read as 32 bits. The rest is ignored.
 - `allocate` may call the host too. While the host waits for a function that it called, it takes a new host call as it comes, and goes on with the
   outer one after it. The gas in the last message is always the gas that is left.
 - To run a contract, the host waits for the program to begin, has it call `allocate` and stores each argument, calls the entry point, takes the reply's region, calls `deallocate`, and
@@ -78,11 +79,12 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | Sending a part of memory: `writes`, the same file | proved |
 | A world in which the host may reply anything, or an error: `writes_succeed` in `wasmc/specs/Process.antt` | done, and the compiler proves with it |
 | What the two system calls do to the core that compiled code works on: `receive` and `send` in `wasmc/proofs/Machine/Talking.antt` | proved |
-| The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved, but no body has them yet, so it hasn't run |
+| The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved. No program that is written yet has them, so it hasn't run |
 | Host calls in the WebAssembly rules, with the host's messages: `answers` and `serves` in `wasmc/specs/Module.antt` | done. `wasmc/proofs/Hosted.antt` works out an example of each message by these rules |
-| The compiler's proof for any messages that come while the program runs: `Answers` in `wasmc/proofs/Calling.antt` | proved for all code but the imports, which aren't compiled yet |
+| The compiler's proof for any messages that come while the program runs: `Answers` in `wasmc/proofs/Calling.antt` | proved, the bodies of the imports included |
 | That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | done for each host call and for what follows `allocate`: `../host/proofs/Whole.antt`. That an ending is the interpreter's is only tested |
-| Bodies for the imports, with `allocate` | not started |
+| Bodies for the imports, with `allocate`: `wasmc/src/serve.rt` makes the lines of `wasmc/specs/Serving.antt`, and `wasmc/proofs/Serving.antt` has that they do what the rules say, whatever the host sends | proved, for imports with up to 4 arguments, when the host's functions take up to 3 |
+| A program that begins with the host, so that a contract runs | not done: `compile` still leaves the imports out |
 | The host program | done: [`../host`](../host/README.md). It runs with a small interpreter in Python in place of a compiled program |
 
 The theorem will not assume that the host is right. The world may give any reply to `recvfrom`: any bytes, fewer than were asked for, or an
@@ -106,7 +108,7 @@ Two things follow for the code:
 
 ## The lines that do it
 
-The body of an import will be made of lines like any other, and these are the new ones. `wasmc/specs/Lines.antt` says what each does to the slots,
+The body of an import is made of lines like any other, and these are the ones that only it has. `wasmc/specs/Lines.antt` says what each does to the slots,
 `wasmc/specs/Emitted.antt` what code it has, and `wasmc/specs/Conversation.antt` which system calls a trace has for what was said.
 
 | step | what it does |

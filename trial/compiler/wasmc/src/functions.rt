@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! All the functions of a module as lines, by their numbers. A function that has something that isn't supported is left out,
-//! and so is every import: code that calls one of these leaves the program there.
+//! and so is every import, unless the program has a host: code that calls one of these leaves the program there.
 //!
 //! After them come the bodies for the types of indirect calls. Each takes the arguments and then the index, and has two lines for
 //! each place of the table, which call its function or trap.
 
 use crate::flow::{Body, Carry, Exit, Line, Step, callee, depths, is_deep, lines};
+use crate::serve::import;
 use crate::slots::{Shape, Sig};
 use wasm::module::{FuncType, Ins, Module, same};
 
@@ -46,7 +47,7 @@ fn function(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
     if ty.results.len() > 1 || params != g.params || gives != g.gives {
         return None;
     }
-    let shape = Shape { globals: shape.globals, most: shape.most, gives, calls: shape.calls, hands: shape.hands };
+    let shape = Shape { globals: shape.globals, most: shape.most, gives, calls: shape.calls, hands: shape.hands, imports: shape.imports, offers: shape.offers, host: shape.host };
     let count = params.checked_add(f.locals)?;
     let depths = depths(&f.code, count, shape);
     if !is_deep(&depths, 0, count) {
@@ -60,16 +61,17 @@ fn function(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
 }
 
 /// The functions that can be called, when they are what `calls` says and call only those.
-fn attempt(m: &Module, calls: &[Option<Sig>], hands: &[Option<Sig>], globals: usize, most: u32) -> Vec<Option<Body>>
+fn attempt(m: &Module, shape: Shape<'_>) -> Vec<Option<Body>>
     requires { Sound m.now }
-    ensures { Tried m.now (record { globals = globals; most = most; gives = false; calls = calls; hands = hands }) (length calls.now) result }
+    requires { shape.imports ≡ length m.now.imports }
+    ensures { Tried m.now shape (length shape.calls.now) result }
 {
-    let shape = Shape { globals, most, gives: false, calls, hands };
+    let calls = shape.calls;
     let mut out = Vec::new();
     let mut k = 0;
     while k < calls.len() {
         let it = match calls[k] {
-            Some(g) => function(m, k, g, shape),
+            Some(g) => if k < shape.imports { import(m, k, g, shape) } else { function(m, k, g, shape) },
             None => None,
         };
         out.push(it);
@@ -219,11 +221,11 @@ fn sig(m: &Module, t: usize) -> Option<Sig> {
 }
 
 /// What the module says of its functions. Nothing is claimed of this.
-fn sigs(m: &Module) -> Vec<Option<Sig>> {
+fn sigs(m: &Module, host: bool) -> Vec<Option<Sig>> {
     let mut out = Vec::new();
     let mut k = 0;
     while k < m.imports.len() {
-        out.push(None);
+        out.push(if host { sig(m, m.imports[k].ty) } else { None });
         k += 1;
     }
     let mut k = 0;
@@ -270,15 +272,17 @@ fn hand_sigs(m: &Module) -> Vec<Option<Sig>> {
 
 /// Leaving out a function changes those that call it, so this goes on until none is left out. It says how many of the bodies
 /// are for functions.
-pub fn functions(m: &Module, table: &[usize], globals: usize, most: u32) -> Option<(Vec<Option<Body>>, usize)>
+/// With a host, the imports are bodies too, and it may call the functions in `offers`.
+pub fn functions(m: &Module, table: &[usize], globals: usize, most: u32, host: bool, offers: &[usize]) -> Option<(Vec<Option<Body>>, usize)>
     requires { Sound m.now }
-    ensures { (bodies : _) (count : _) → result ≡ Option.some (bodies, count) → Whole_known m.now table.now globals most bodies count }
+    ensures { (bodies : _) (count : _) → result ≡ Option.some (bodies, count) → Whole_known m.now table.now globals most host offers.now bodies count }
 {
-    let mut calls = sigs(m);
+    let imports = m.imports.len();
+    let mut calls = sigs(m, host);
     let mut hands = hand_sigs(m);
     let mut rounds = calls.len().saturating_add(hands.len()).saturating_add(1);
     while rounds > 0 {
-        let mut bodies = attempt(m, &calls, &hands, globals, most);
+        let mut bodies = attempt(m, Shape { globals, most, gives: false, calls: &calls, hands: &hands, imports, offers, host });
         attempt_hands(&mut bodies, m, table, &calls, &hands);
         if settled(&calls, &bodies, 0) && settled(&hands, &bodies, calls.len()) {
             return Some((bodies, calls.len()));

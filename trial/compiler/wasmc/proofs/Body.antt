@@ -8,9 +8,9 @@ mod Body {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasm.specs.Gas use Priced
-from Rattle.wasm.types use module-Func, module-FuncType, module-Module
+from Rattle.wasm.types use module-Func, module-FuncType, module-Import, module-Module
 from Rattle.wasmc.crate.proofs.Beginning use from_begin, silence
-from Rattle.wasmc.crate.proofs.Calling use Matches, zeros_size
+from Rattle.wasmc.crate.proofs.Answering use Matches, zeros_size
 from Rattle.wasmc.crate.proofs.Ending use Fair, Silent, always_ends, bound, longest_of
 from Rattle.wasmc.crate.proofs.Functions {𝓁} use funcs_at
 from Rattle.wasmc.crate.proofs.Lists use appended
@@ -26,7 +26,7 @@ from Rattle.wasmc.specs.Pieces use CodesAll, start as start_pieces
 from Rattle.wasmc.specs.Ran use Out
 from Rattle.wasmc.specs.Shows use Shows
 from Rattle.wasmc.specs.Starts use starting
-from Rattle.wasmc.specs.Suits use Sound, Tried, sizes
+from Rattle.wasmc.specs.Suits use Hosts, Made, Sound, Suits, Tried, sizes
 from Rattle.wasmc.specs.World use World
 from Rattle.wasmc.types use elf-STACK_WORDS, flow-Body as Body, slots-Shape as Shape
 from native.Bool use eqb, ltb
@@ -44,6 +44,9 @@ small : (n : ℕ) → 0 < n → (list : List ℕ) → ((k x : ℕ) → get_elem?
 small n some_there [] each k = some_there
 small n some_there (x ∷ list) each zero = each 0 x refl
 small n some_there (x ∷ list) each (suc k) = small n some_there list (λ k y is. each (suc k) y is) k
+
+not_both : true ≡ false → ⊥
+not_both e = cc
 
 -- ---- The start
 
@@ -79,7 +82,15 @@ priced_of m sound k words f is = imported (ltb k (length m.imports)) is
   where
     Found : Option Part → Type 0
     Found it = it ≡ some (Part.Code f) → (locals : ℕ) × Priced f.code locals
-    imported : (b : Bool) → Found (cond b none (elim (get_elem? m.funcs (k - length m.imports)) [
+    imported : (b : Bool) → Found (cond b (elim (get_elem? m.imports k) [
+        | none ↦ none
+        | some i ↦ elim (get_elem? m.types i.ty) [
+            | none ↦ none
+            | some ty ↦ cond (ltb 1 (length ty.results)) none (some (Part.Host (record {
+                id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = words;
+              })))
+          ]
+      ]) (elim (get_elem? m.funcs (k - length m.imports)) [
         | none ↦ none
         | some f ↦ elim (get_elem? m.types f.ty) [
             | none ↦ none
@@ -88,7 +99,34 @@ priced_of m sound k words f is = imported (ltb k (length m.imports)) is
               })))
           ]
       ]))
-    imported true is = absurd cc
+    imported true is = given (get_elem? m.imports k) is
+      where
+        given : (it : Option module-Import) → elim it [
+            | none ↦ none
+            | some i ↦ elim (get_elem? m.types i.ty) [
+                | none ↦ none
+                | some ty ↦ cond (ltb 1 (length ty.results)) none (some (Part.Host (record {
+                    id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = words;
+                  })))
+              ]
+          ] ≡ some (Part.Code f) → (locals : ℕ) × Priced f.code locals
+        given none is = absurd cc
+        given (some i) is = typed (get_elem? m.types i.ty) is
+          where
+            typed : (it : Option module-FuncType) → elim it [
+                | none ↦ none
+                | some ty ↦ cond (ltb 1 (length ty.results)) none (some (Part.Host (record {
+                    id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = words;
+                  })))
+              ] ≡ some (Part.Code f) → (locals : ℕ) × Priced f.code locals
+            typed none is = absurd cc
+            typed (some ty) is = few (ltb 1 (length ty.results)) is
+              where
+                few : (b : Bool) → cond b none (some (Part.Host (record {
+                    id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = words;
+                  }))) ≡ some (Part.Code f) → (locals : ℕ) × Priced f.code locals
+                few true is = absurd cc
+                few false is = absurd cc
     imported false is = defined (get_elem? m.funcs (k - length m.imports)) refl is
       where
         defined : (it : Option module-Func) → get_elem? m.funcs (k - length m.imports) ≡ it → Found (elim it [
@@ -119,9 +157,9 @@ priced_of m sound k words f is = imported (ltb k (length m.imports)) is
                 few false is = subst (λ f. (locals : ℕ) × Priced f.code locals) (ap code_of (same is)) (g.locals, (sound (k - length m.imports) g there).1)
 
 -- So each function that was compiled has its prices, and none of them is the host's.
-which_is : (m : module-Module) (base : Shape) (bodies : List (Option Body)) → Tried m base (length bodies) bodies → (k : ℕ) (g : Part)
+which_is : (m : module-Module) (base : Shape) (bodies : List (Option Body)) → base.host ≡ false → Tried m base (length bodies) bodies → (k : ℕ) (g : Part)
     → get_elem? (funcs_of m 0 (sizes bodies)) k ≡ some (some g) → (f : Func) × (words : ℕ) × (g ≡ Part.Code f) × (func_of m k words ≡ some (Part.Code f))
-which_is m base bodies tried k g there = which (get_elem? bodies k) refl (sym (funcs_at m bodies 0 k k omega) ∙ there)
+which_is m base bodies alone tried k g there = which (get_elem? bodies k) refl (sym (funcs_at m bodies 0 k k omega) ∙ there)
   where
     which : (it : Option (Option Body)) → get_elem? bodies k ≡ it
         → elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ] ≡ some (some g)
@@ -132,7 +170,19 @@ which_is m base bodies tried k g there = which (get_elem? bodies k) refl (sym (f
         differ : some none ≡ some (some g) → ⊥
         differ e = cc
     which (some (some b)) found is =
-        let (f, is_f, _, _) = tried.1 k b found in (f, b.words, same (sym (same is) ∙ is_f), is_f)
+        let (it, is_it, suits, _) = tried.1 k b found in no_host it is_it suits
+      where
+        no_host : (it : Part) → func_of m k b.words ≡ some it
+            → elim it [ Part.Code f ↦ (base.imports ≤ k) × Suits base f b | Part.Host h ↦ (k < base.imports) × Hosts base h b ]
+            → (f : Func) × (words : ℕ) × (g ≡ Part.Code f) × (func_of m k words ≡ some (Part.Code f))
+        no_host (Part.Code f) is_f suits = (f, b.words, same (sym (same is) ∙ is_f), is_f)
+        no_host (Part.Host h) is_h (_, hosts) = absurd (not_both (sym hosts.host ∙ alone))
+
+
+code_there : (m : module-Module) (base : Shape) (k : ℕ) (b : Body) → base.host ≡ false → Made m base k b
+    → (f : Func) × (func_of m k b.words ≡ some (Part.Code f)) × Suits base f b
+code_there m base k b alone (Part.Code f, is, (_, suits), _) = (f, is, suits)
+code_there m base k b alone (Part.Host h, is, (_, hosts), _) = absurd (not_both (sym hosts.host ∙ alone))
 
 abbrev told : (left : Bool) → Finish → Says
 told left (Finish.Gives r w gas) = Says.Prints (cond left gas r)
@@ -170,7 +220,7 @@ body-compile-returns it exe is =
     let table = it.args.begin.table.now in
     let bodies = it.in_ok-bodies.field-0.0 in
     let b = it.in-Some.field-0 in
-    let (fs, hs, base, bodies_are, many, count, limit, known, tried_all) = it.functions-bodies.ensures.value bodies it.in_ok-bodies.field-0.1 it.in_ok-bodies.is in
+    let (fs, hs, base, bodies_are, many, count, limit, alone, known, tried_all) = it.functions-bodies.ensures.value bodies it.in_ok-bodies.field-0.1 it.in_ok-bodies.is in
     let (_, tried) = tried_all in
     let funcs = funcs_of m 0 (sizes fs) in
     let all : Parts = record { funcs = funcs; hands = hands_of m table 0 (sizes hs); offers = [] } in
@@ -178,7 +228,7 @@ body-compile-returns it exe is =
       rw it.deref-body.ensures.value at it.element-value.is ∙ ap some it.in-Some.is in
     let below : it.args.main < length fs = omega (it.if-main-count.is, many) in
     let main_in : get_elem? fs it.args.main ≡ some (some b) = sym (get_front fs hs it.args.main below) ∙ rw bodies_are at main_is in
-    let (f, f_is, suits, _) = tried it.args.main b main_in in
+    let (f, f_is, suits) = code_there m base it.args.main b alone (tried it.args.main b main_in) in
     let main_there : get_elem? funcs it.args.main ≡ some (some (Part.Code f)) =
       funcs_at m fs 0 it.args.main it.args.main omega ∙ rw (main_in, f_is) refl in
     let frame = args ++ replicate f.locals 0 in
@@ -193,7 +243,7 @@ body-compile-returns it exe is =
       | inr way ↦ sym suits.gives ∙ way.if-gives.is
     ] in
     let (longest, long) = longest_of funcs in
-    let is_code = which_is m base fs tried_all in
+    let is_code = which_is m base fs alone tried_all in
     let fair : Fair longest funcs = λ k g there.
       let (f, words, same_f, is_f) = is_code k (Part.Code g) there in
       (priced_of m it.requires k words g (is_f ∙ ap some (sym same_f)), long k g there) in
@@ -236,8 +286,6 @@ body-compile-returns it exe is =
     host_is_not : {h : Import} {f : Func} → Part.Host h ≡ Part.Code f → ⊥
     host_is_not e = cc
 
-    not_both : true ≡ false → ⊥
-    not_both e = cc
 
     ends : (end : Finish) → Behaves it.deref-7.result.now (told it.args.left end) → Shows it.link.result it.args.left end
     ends (Finish.Gives r w gas) computes = it.link.ensures.prints (slot (cond it.args.left gas r)) computes

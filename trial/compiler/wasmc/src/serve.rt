@@ -1,0 +1,167 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The body of an imported function. It tells the host which function was called, with what arguments, and then does what the
+//! host asks until that gives a result. `specs/Serving.antt` has the lines.
+
+use crate::flow::{Body, Carry, Exit, Line, Step};
+use crate::slots::{Op, Shape, Sig};
+use wasm::module::Module;
+
+ghost { from native.List use length };
+ghost { use Rattle.wasmc.specs.Lines as Lines };
+ghost { use Rattle.wasmc.specs.Serving as Serving };
+ghost { from Rattle.wasmc.specs.Messages use MOST };
+ghost { from Rattle.wasmc.specs.Module use Part, func_of };
+ghost { from Rattle.wasmc.specs.Serving use before, callable, doors, landing, landings, serving };
+ghost { from Rattle.wasmc.specs.Suits use Hosts };
+
+/// Where the lines are, as `Serving` numbers them
+const NEXT: usize = 7;
+const LOST: usize = 25;
+const RETURNED: usize = 26;
+const LANDINGS: usize = 32;
+
+/// The most messages that it takes
+const MESSAGES: u64 = 64;
+
+const SUB: u8 = 107;
+
+/// More functions than any host needs to call
+const MOST_OFFERS: usize = 1000;
+
+fn free(step: Step) -> Line
+    ensures { result ≡ Lines.free step }
+{
+    Line { cost: 0, step }
+}
+
+fn goes(to: usize) -> Exit
+    ensures { result ≡ Serving.goes to }
+{
+    Exit::To { to, carry: Carry::Nothing }
+}
+
+/// Where the lines for each function begin that the host may call
+fn ways(many: usize) -> Vec<Exit>
+    requires { many ≤ 1000 }
+    ensures { result ≡ doors 32 many }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < many {
+        out.push(goes(LANDINGS + 3 * k));
+        k += 1;
+    }
+    out
+}
+
+fn fixed(id: u64, many: usize) -> Vec<Line>
+    requires { many ≤ 1000 }
+    ensures { result ≡ before id many }
+{
+    vec![
+        free(Step::Plain { op: Op::Const { to: 15, value: id } }),
+        free(Step::Plain { op: Op::Move { to: 14, from: 0 } }),
+        free(Step::Plain { op: Op::Move { to: 13, from: 1 } }),
+        free(Step::Plain { op: Op::Move { to: 12, from: 2 } }),
+        free(Step::Plain { op: Op::Move { to: 11, from: 3 } }),
+        free(Step::Say { from: 10 }),
+        free(Step::Plain { op: Op::Const { to: 16, value: MESSAGES } }),
+        // The next message, if there may be one
+        free(Step::Unless { c: 16, to: LOST }),
+        free(Step::Plain { op: Op::Const { to: 1, value: 1 } }),
+        free(Step::Plain { op: Op::Bin { op: SUB, to: 16, a: 16, b: 1 } }),
+        free(Step::Hear { to: 10 }),
+        free(Step::Table { c: 15, from: 14, ways: vec![goes(LOST), goes(12), goes(14), goes(16), goes(21), goes(23), goes(24)], other: goes(LOST) }),
+        // Take
+        free(Step::Send { at: 14, count: 13 }),
+        free(Step::Goto { to: NEXT, carry: Carry::Nothing }),
+        // Put
+        free(Step::Fetch { at: 14, count: 13 }),
+        free(Step::Goto { to: NEXT, carry: Carry::Nothing }),
+        // Call
+        free(Step::Settle { from: 10 }),
+        free(Step::Plain { op: Op::Move { to: 17, from: 13 } }),
+        free(Step::Plain { op: Op::Move { to: 18, from: 12 } }),
+        free(Step::Plain { op: Op::Move { to: 19, from: 11 } }),
+        free(Step::Table { c: 14, from: 14, ways: ways(many), other: goes(LOST) }),
+        // Give
+        free(Step::Settle { from: 10 }),
+        free(Step::Return { from: 14 }),
+        free(Step::Trap),
+        free(Step::Spent),
+        free(Step::Lost),
+        // A function that the host called gave what is in 14.
+        free(Step::Plain { op: Op::Const { to: 15, value: 0 } }),
+        free(Step::Plain { op: Op::Const { to: 13, value: 0 } }),
+        free(Step::Plain { op: Op::Const { to: 12, value: 0 } }),
+        free(Step::Plain { op: Op::Const { to: 11, value: 0 } }),
+        free(Step::Say { from: 10 }),
+        free(Step::Goto { to: NEXT, carry: Carry::Nothing }),
+    ]
+}
+
+/// What function k is, if the host may call it
+fn called(calls: &[Option<Sig>], imports: usize, k: usize) -> Option<Sig>
+    ensures { result ≡ callable calls.now imports k }
+{
+    if k < imports || k >= calls.len() {
+        return None;
+    }
+    calls[k]
+}
+
+fn land(lines: &mut Vec<Line>, k: usize, it: Option<Sig>)
+    ensures { lines.new ≡ lines.old ++ landing k it }
+{
+    match it {
+        Some(g) => {
+            lines.push(free(Step::Call { f: k, first: 17 }));
+            let op = if g.gives { Op::Move { to: 14, from: 17 } } else { Op::Const { to: 14, value: 0 } };
+            lines.push(free(Step::Plain { op }));
+            lines.push(free(Step::Goto { to: RETURNED, carry: Carry::Nothing }));
+        }
+        None => {
+            lines.push(free(Step::Outside));
+            lines.push(free(Step::Outside));
+            lines.push(free(Step::Outside));
+        }
+    }
+}
+
+/// Import `k` as lines, if it is what `g` says.
+pub fn import(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
+    ensures {
+        (b : _) → result ≡ Option.some b
+        → (h : _) × (func_of m.now k b.words ≡ Some (Part.Host h)) × Hosts shape h b × (g ≡ record { params = h.params; gives = h.gives })
+    }
+{
+    if !shape.host || k >= m.imports.len() || shape.offers.len() > MOST_OFFERS {
+        return None;
+    }
+    let i = m.imports[k];
+    if i.ty >= m.types.len() {
+        return None;
+    }
+    let ty = &m.types[i.ty];
+    let params = ty.params.len();
+    let gives = ty.results.len() == 1;
+    if ty.results.len() > 1 || params > 4 || params != g.params || gives != g.gives {
+        return None;
+    }
+    let mut lines = fixed(i.host as u64, shape.offers.len());
+    let mut j = 0;
+    while j < shape.offers.len() {
+        let f = shape.offers[j];
+        let it = called(shape.calls, shape.imports, f);
+        if let Some(g) = it {
+            if g.params > 3 {
+                return None;
+            }
+        }
+        land(&mut lines, f, it);
+        j += 1;
+    }
+    Some(Body { lines, params, locals: 20 - params, gives, limit: 21, words: 20 })
+}

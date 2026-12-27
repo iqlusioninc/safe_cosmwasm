@@ -6,7 +6,7 @@ import concurrent.futures as cf, os, queue, re, shutil, subprocess, sys, time
 toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern, batch, workers = (sys.argv[3:] + [''] * 3)[:3]; workers = int(workers or 2)
 here = os.path.dirname(os.path.abspath(__file__))
 crate = f'{here}/../compiler/wasmc'
-P, S, A, L, B, F, E, N, X = 'pieces.rt', 'slots.rt', 'assemble.rt', 'link.rt', 'body.rt', 'flow.rt', 'emit.rt', 'functions.rt', 'elf.rt'
+P, S, A, L, B, F, E, N, X, V = 'pieces.rt', 'slots.rt', 'assemble.rt', 'link.rt', 'body.rt', 'flow.rt', 'emit.rt', 'functions.rt', 'elf.rt', 'serve.rt'
 BUGS = [('control', P, '', ''),
  ('sub adds', P, 'Arith::Sub => AluOp::Sub', 'Arith::Sub => AluOp::Add'),
  ('or is xor', P, 'Arith::Or => AluOp::Or', 'Arith::Or => AluOp::Xor'),
@@ -222,7 +222,43 @@ BUGS = [('control', P, '', ''),
  ('a program without a host may speak', E, 'say(code, from, count, offsets, limit, host)', 'say(code, from, count, offsets, limit, true)'),
  ('spent gas is a lost host', E, 'Step::Spent => jump(code, None, count + 1, offsets)', 'Step::Spent => jump(code, None, count + 5, offsets)'),
  ('a lost host exits with 5', E, 'const BROKEN: u64 = 6', 'const BROKEN: u64 = 5'),
- ('memory.copy with two operands', S, 'MEMORY_COPY if have >= 3', 'MEMORY_COPY if have >= 2')]
+ ('memory.copy with two operands', S, 'MEMORY_COPY if have >= 3', 'MEMORY_COPY if have >= 2'),
+ ('an import is compiled as a function', N, 'if k < shape.imports { import(m, k, g, shape) }', 'if k < 0 { import(m, k, g, shape) }'),
+ ('a function is compiled as an import', N, 'if k < shape.imports { import(m, k, g, shape) }', 'if k <= shape.imports { import(m, k, g, shape) }'),
+ ('an import tells another function', V, 'fixed(i.host as u64,', 'fixed(i.host as u64 + 1,'),
+ ('an import tells its place among the imports', V, 'fixed(i.host as u64,', 'fixed(k as u64,'),
+ ('the first two arguments of an import are swapped', V, 'free(Step::Plain { op: Op::Move { to: 14, from: 0 } }),\n        free(Step::Plain { op: Op::Move { to: 13, from: 1 } })', 'free(Step::Plain { op: Op::Move { to: 14, from: 1 } }),\n        free(Step::Plain { op: Op::Move { to: 13, from: 0 } })'),
+ ('an import leaves out its last argument', V, 'Op::Move { to: 11, from: 3 }', 'Op::Move { to: 11, from: 4 }'),
+ ('an import says nothing before it listens', V, 'free(Step::Say { from: 10 }),\n        free(Step::Plain { op: Op::Const { to: 16', 'free(Step::Settle { from: 10 }),\n        free(Step::Plain { op: Op::Const { to: 16'),
+ ('one more message is taken', V, 'const MESSAGES: u64 = 64', 'const MESSAGES: u64 = 65'),
+ ('messages are not counted', V, 'op: SUB, to: 16, a: 16, b: 1', 'op: SUB, to: 16, a: 16, b: 0'),
+ ('no message left is a trap', V, 'Step::Unless { c: 16, to: LOST }', 'Step::Unless { c: 16, to: 23 }'),
+ ('take and put are swapped', V, 'goes(LOST), goes(12), goes(14)', 'goes(LOST), goes(14), goes(12)'),
+ ('a trap of the host is spent gas', V, 'goes(23), goes(24)]', 'goes(24), goes(23)]'),
+ ('a message of an unknown kind gives a result', V, 'goes(24)], other: goes(LOST)', 'goes(24)], other: goes(21)'),
+ ('a message of kind 0 is a take', V, 'ways: vec![goes(LOST), goes(12)', 'ways: vec![goes(12), goes(12)'),
+ ('the range to take has its length first', V, 'Step::Send { at: 14, count: 13 }', 'Step::Send { at: 13, count: 14 }'),
+ ('the bytes to put are sent', V, 'Step::Fetch { at: 14, count: 13 }', 'Step::Send { at: 14, count: 13 }'),
+ ('nothing is heard after a put', V, 'Step::Fetch { at: 14, count: 13 }),\n        free(Step::Goto { to: NEXT,', 'Step::Fetch { at: 14, count: 13 }),\n        free(Step::Goto { to: 21,'),
+ ("a call does not take the host's gas", V, 'free(Step::Settle { from: 10 }),\n        free(Step::Plain { op: Op::Move { to: 17', 'free(Step::Plain { op: Op::Keep }),\n        free(Step::Plain { op: Op::Move { to: 17'),
+ ("a result does not take the host's gas", V, 'free(Step::Settle { from: 10 }),\n        free(Step::Return', 'free(Step::Plain { op: Op::Keep }),\n        free(Step::Return'),
+ ("the host's arguments are swapped", V, 'Op::Move { to: 17, from: 13 } }),\n        free(Step::Plain { op: Op::Move { to: 18, from: 12 }', 'Op::Move { to: 17, from: 12 } }),\n        free(Step::Plain { op: Op::Move { to: 18, from: 13 }'),
+ ("an import gives the message's kind", V, 'Step::Return { from: 14 }', 'Step::Return { from: 15 }'),
+ ("a function that isn't offered is the first one", V, 'ways: ways(many), other: goes(LOST)', 'ways: ways(many), other: goes(LANDINGS)'),
+ ("the host's calls go to the next function", V, 'goes(LANDINGS + 3 * k)', 'goes(LANDINGS + 3 * k + 3)'),
+ ('a function that returned is a call of the host', V, 'Op::Const { to: 15, value: 0 }', 'Op::Const { to: 15, value: 1 }'),
+ ("the host isn't told that a function returned", V, 'free(Step::Say { from: 10 }),\n        free(Step::Goto', 'free(Step::Settle { from: 10 }),\n        free(Step::Goto'),
+ ('the host may call an import', V, 'if k < imports || k >= calls.len()', 'if k >= calls.len()'),
+ ('the host calls the function before', V, 'Step::Call { f: k, first: 17 }', 'Step::Call { f: k.saturating_sub(1), first: 17 }'),
+ ("the host's call has its arguments a slot too low", V, 'Step::Call { f: k, first: 17 }', 'Step::Call { f: k, first: 16 }'),
+ ('no result is told as one', V, 'if g.gives { Op::Move { to: 14, from: 17 } }', 'if !g.gives { Op::Move { to: 14, from: 17 } }'),
+ ('a function that is left out traps', V, 'None => {\n            lines.push(free(Step::Outside));', 'None => {\n            lines.push(free(Step::Trap));'),
+ ('an import with five arguments is taken for one with four', V, 'let params = ty.params.len();', 'let params = ty.params.len().min(4);'),
+ ('an import that gives nothing gives a number', V, 'locals: 20 - params, gives,', 'locals: 20 - params, gives: true,'),
+ ('the host calls functions with four arguments', V, 'g.params > 3', 'g.params > 4'),
+ ('the frame of an import is a word short', V, 'limit: 21, words: 20', 'limit: 21, words: 19'),
+ ('a program without a host has imports', B, 'most_pages, false, &[])', 'most_pages, true, &[])'),
+ ('an import costs gas', V, 'Line { cost: 0, step }', 'Line { cost: 1, step }')]
 for name, file, old, new in BUGS:
     count = open(f'{crate}/src/{file}').read().count(old)
     if old and count != 1: sys.exit(f'{name}: found {count} times')

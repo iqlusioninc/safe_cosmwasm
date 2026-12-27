@@ -14,7 +14,7 @@ from WasmThread.Setup use IsInherited, Outside, Process, Setup
 from WasmThread.Thread use IsPlain, IsReady
 use X86.Base.Bits
 use X86.Base.Table
-from X86.Init use Option, inl, inr, none, refl, some, true, ◌∈◌, ◌≡◌
+from X86.Init use false, Option, inl, inr, none, refl, some, true, ◌∈◌, ◌≡◌
 use X86.Proofs.Unfold
 from X86.State.Regs use UserRegs
 from X86.State.Translation use AccessKind
@@ -26,6 +26,7 @@ from X86User.Linux.Execve.Loaded use
     ProcessImage-machine, ProcessImage-state, State-pageIn, WellFormed
 use X86User.Linux.Host
 from X86User.Linux.Host use Host
+from X86User.Linux.Mm.Freed use MmState-lazyFree
 use X86User.Linux.State
 from X86User.Linux.State use Boot, PageMap-space, PageState, UserPage, UserPage-promised
 use X86User.Machine.AddressSpace
@@ -123,6 +124,12 @@ mod _ {image : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
           | inr shared ↦ absurd (cc (rw Table.get_const at shared))
         ]
 
+  is_kept : (address : ℕ)
+      → can_read (permissions address) ≡ true
+      → MmState-lazyFree (ProcessImage-state image boot launch).mm (address / 4096) ≡ false
+  unfolding ProcessImage-state MmState-lazyFree
+  is_kept address used = rw (page_at address used).0 grind_qf
+
   abbrev first_setup : UserConfig → WellFormed (ProcessImage-machine image boot launch) → Setup
   first_setup config well_formed = record {
     config = config;
@@ -134,6 +141,7 @@ mod _ {image : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
     no_aliases = λ one other written.
         no_aliases well_formed one other (reads_if_permits AccessKind.write _ written);
     is_mapped = unfold ProcessImage-state in is_mapped;
+    is_kept = is_kept;
   }
 
 starts_plain : {entry : ℕ} {user : UserRegs} → EntryRegs entry user → IsPlain user

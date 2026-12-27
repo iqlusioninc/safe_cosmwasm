@@ -17,14 +17,15 @@ from WasmThread.Plan use Handles, Plan, Sight
 from WasmThread.Proofs.Calls.Returning use
     IsSettled-no_signal, IsSettled-singleThreaded, IsSettled-writes_no_files, Stays, Stays-syscall,
     Stays-syscallReturn, Stays-toWord, bind_assoc, numbering, requests
-from WasmThread.Setup use IsInherited, IsSettled, Outside, Setup, Trace
+from WasmThread.Setup use IsInherited, IsSettled, IsUsed, Outside, Setup, Trace
 from WasmThread.Thread use Shows
-from X86.Base.Address use Contents
+from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
 from X86.Base.Bits use Bits, Byte
 use X86.Base.Table
 from X86.Init use Bool, List, [], false, id, none, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌
 from X86.State.Regs use Gpr, UserRegs, eqGpr
+from X86.State.Translation use AccessKind
 use X86.Std.List
 from X86User.Linux.External.Marshal use
     Param-buffer, Param-nullable, Result-allows, Result-interruptible, Signature-invoke,
@@ -54,18 +55,18 @@ of_admitIf : (test : SyscallReply → Bool) (reply : SyscallReply) (before after
 unfolding admitIf
 of_admitIf _ _ _ _ admitted = grind_qf admitted
 
-mod _ (world : Outside) (memory : Contents) (Ends : Trace → ExitStatus → Type 0)
-    (Then : UserRegs → State → Trace → Type 0) (next : U64 → M UserRegs) (state : State)
-    (trace : Trace) where
+mod _ (world : Outside) (Writable : PAddr → Type 0) (Ends : Trace → ExitStatus → Type 0)
+    (Then : UserRegs → Contents → State → Trace → Type 0) (next : U64 → M UserRegs) (memory : Contents)
+    (state : State) (trace : Trace) where
   performs : (file start count : U64) (unused : List U64)
       → MmState-bufferMustFault state.mm (source start (Bits.toNat count)) ≡ false
       → let given = words (Param-truncate file Param.int) start count state in
-        Stays world memory Ends Then
+        Stays world Writable Ends Then
           (KernelProg.bind (Signature-invoke row 0 state given any_result (marshalArg given)) next)
-          [] state trace
-        → Stays world memory Ends Then
+          [] memory state trace
+        → Stays world Writable Ends Then
             (KernelProg.bind (Signature-perform row 0 (file ∷ start ∷ count ∷ unused)) next)
-            [] state trace
+            [] memory state trace
   unfolding Signature-perform Signature-words Signature.fd State-argMustFault Param-nullable
       Param-buffer Param-truncate Result-allows MmState-bufferMustFault argNat requests
   performs _ _ _ _ mapped stays = (id, rw mapped stays)
@@ -76,14 +77,14 @@ mod _ (world : Outside) (memory : Contents) (Ends : Trace → ExitStatus → Typ
       → ((reply : SyscallReply)
           → IsSent (List.length text) reply
           → world.Replies tt 0 (writing fd text count) reply tt
-          → Stays world memory Ends Then (next reply.result) pins state (
+          → Stays world Writable Ends Then (next reply.result) pins memory state (
               (trace ++ [ Event.request 0 (writing fd text count) ])
               ++ [ Event.reply 0 (writing fd text count) reply ]))
-      → Stays world memory Ends Then
+      → Stays world Writable Ends Then
           (KernelProg.bind
             (drainThenSend 0 row any_result (arguments fd text (List.length text) count))
             λ reply. KernelProg.bind (result_of reply) next)
-          pins state trace
+          pins memory state trace
   unfolding drainThenSend sendAndReceive expose unmarshal Result-interruptible requests
   asks_world {fd} {count} {text} _ settled accepts replied =
       let single : List.length state.tasks ≡ 1 = ap List.length settled.one_task in
@@ -119,17 +120,18 @@ mod _ (setup : Setup) (world : Outside) (plan : Plan) (Seen : Sight) (user : Use
   unfolding numbering syscallArgs residentSpace Allocator.any KernelProg.bind
   handles_write {text} shows asks passes inherited accepts seen =
       let (mapped, accessible, found) = finds_text shows asks in
-      let Then = λ (back : UserRegs) (state : State) (later : Trace).
-        (state ≡ setup.kernel) × Seen back memory later in
-      Stays-syscall world memory plan.Ends Then user setup.kernel trace asks.call passes refl (
+      let Then = λ (back : UserRegs) (left : Contents) (state : State) (later : Trace).
+        (state ≡ setup.kernel) × Seen back left later in
+      let Writable = IsUsed setup AccessKind.write in
+      Stays-syscall world Writable plan.Ends Then user memory setup.kernel trace asks.call passes refl (
         rw (dispatch-write user asks.call) (
-          Stays-toWord world memory plan.Ends Then _ _ [] setup.kernel trace (
-            performs world memory plan.Ends Then _ setup.kernel trace _ _ _ _ (rw asks.count mapped)
+          Stays-toWord world Writable plan.Ends Then _ _ [] memory setup.kernel trace (
+            performs world Writable plan.Ends Then _ memory setup.kernel trace _ _ _ _ (rw asks.count mapped)
               (rw (asks.file, invoke-write _ _ _ setup.kernel asks.is_low, asks.count) (accessible,
                   rw (found, append-nil text, bind_assoc,
                       on_table_inherited _ _ _ setup.kernel _ setup.is_settled inherited)
-                    (asks_world world memory plan.Ends Then _ setup.kernel trace _ setup.is_settled
+                    (asks_world world Writable plan.Ends Then _ memory setup.kernel trace _ setup.is_settled
                       accepts
                       λ reply sent replies.
-                        Stays-syscallReturn world memory plan.Ends Then setup.is_settled _ _ user
+                        Stays-syscallReturn world Writable plan.Ends Then setup.is_settled _ _ _ user
                           reply.result λ junk. (refl, seen reply junk sent replies)))))))

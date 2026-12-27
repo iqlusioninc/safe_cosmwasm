@@ -5,15 +5,17 @@
 -- What Linux does on each entry that the rules cover.
 
 pub mod Returning
+mod Receive
 mod Write
 from RattleX86Process.Proofs.Steps use switchTo_alone
 from WasmThread.Kernel use IsSteady
 from WasmThread.Plan use Handles, Plan, Sight
-from WasmThread.Setup use IsSettled, Outside, Setup, Trace
+from WasmThread.Setup use IsSettled, IsUsed, Outside, Setup, Trace
 from Returning use
     IsSettled-alone, Stays-enter, Stays-exitToUser, Stays-syscall, decode-callNumber, numbering,
     requests
 pub from Returning use IsSettled-no_signal
+pub from Receive use handles_receive
 pub from Write use handles_write
 from X86.Base.Address use Contents, PAddr
 use X86.Base.Bits
@@ -22,7 +24,7 @@ use X86.Base.Table
 from X86.Init use List, [], id, none, refl, some, true, ◌#◌, ◌≡◌
 from X86.State.Interrupt use Exception
 from X86.State.Regs use Gpr, UserRegs
-from X86.State.Translation use Access, PageFaultCause
+from X86.State.Translation use Access, AccessKind, PageFaultCause
 from X86User.Abi.Sysno use Sysno
 from X86User.Linux.Exit use exitGroup, processEnd
 from X86User.Linux.Interface use ExitStatus
@@ -63,16 +65,19 @@ ends_at_once _ _ root alone alive = rw (alone, root) (refl, rw alive)
 
 mod _ (setup : Setup) (world : Outside) (plan : Plan) (Seen : Sight) (user : UserRegs)
     (memory : Contents) (trace : Trace) where
-  abbrev Back : UserRegs → State → Trace → Type 0
-  Back back state later = (state ≡ setup.kernel) × Seen back memory later
+  abbrev Back : UserRegs → Contents → State → Trace → Type 0
+  Back back left state later = (state ≡ setup.kernel) × Seen back left later
+
+  abbrev Writable : PAddr → Type 0
+  Writable = IsUsed setup AccessKind.write
 
   pub handles_interrupt :
       ((junk : Bits 896) → Seen (clobber user junk) memory trace)
       → Handles setup world plan Seen KernelEntry.interrupt user memory trace
   unfolding enter
   handles_interrupt seen =
-      Stays-enter world memory plan.Ends Back user _ trace KernelEntry.interrupt (
-        Stays-exitToUser world memory plan.Ends Back setup.is_settled [] trace user
+      Stays-enter world Writable plan.Ends Back user memory _ trace KernelEntry.interrupt (
+        Stays-exitToUser world Writable plan.Ends Back setup.is_settled [] memory trace user
           λ junk. (refl, seen junk))
 
   pub handles_paging : (address : U64) (access : Access) (cause : PageFaultCause) {place : PAddr}
@@ -83,10 +88,10 @@ mod _ (setup : Setup) (world : Outside) (plan : Plan) (Seen : Sight) (user : Use
           user memory trace
   unfolding enter fault pageFault faultIn requests Allocator.any
   handles_paging address access cause mapped seen =
-      Stays-enter world memory plan.Ends Back user _ trace
+      Stays-enter world Writable plan.Ends Back user memory _ trace
         (KernelEntry.fault (Exception.pageFault address access cause)) (id,
           rw mapped (
-            Stays-exitToUser world memory plan.Ends Back setup.is_settled [] trace user
+            Stays-exitToUser world Writable plan.Ends Back setup.is_settled [] memory trace user
               λ junk. (refl, seen junk)))
 
   pub handles_exit :
@@ -100,6 +105,6 @@ mod _ (setup : Setup) (world : Outside) (plan : Plan) (Seen : Sight) (user : Use
       let (silent, over) =
         ends_at_once (record setup.kernel { groupExit = none }) _ settled.is_root
           (IsSettled-alone settled) refl in
-      Stays-syscall world memory plan.Ends Back user _ trace call passes refl (
+      Stays-syscall world Writable plan.Ends Back user memory _ trace call passes refl (
         rw (dispatch-exit_group user call, settled.exits_unseen)
           (id, rw settled.not_exiting (silent, _, over, ends)))

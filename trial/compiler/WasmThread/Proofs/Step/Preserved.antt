@@ -9,40 +9,48 @@ from RattleX86Execution.User use fixed_part
 from WasmThread.Plan use Handles, IsFollowed, IsPoised, Plan, space
 from WasmThread.Proofs.Calls use IsSettled-no_signal, IsSettled-steady
 from WasmThread.Proofs.Memory use
-    Keeps, Keeps-Internal, Keeps-addPrefetched, Keeps-forget, answer_is_expected, same_hidden, same_keys,
-    same_null
+    Becomes-enqueueAll, Keeps, Keeps-Internal, Keeps-addPrefetched, Keeps-forget, answer_is_expected, same_hidden, same_keys,
+    same_null, stores
 from WasmThread.Proofs.Step.Alone use
     is_the_thread, no_contest, of_each_thread, others_fill_nothing
 from WasmThread.Proofs.Step.Invariant use
-    Expected, Holds, Holds-owes, Holds-seenBy, Holds-undisturbed, Owes
+    Expected, Holds, Holds-owes, Holds-seenBy, Holds-undisturbed, Owes,
+    uncontested
 from WasmThread.Setup use IsStill, Outside, Process, Setup, Trace, linux
 from WasmThread.Thread use HasEnded, IsAlone, IsPrivate, view
 from X86.Init use
-    Bool, Nat, Option, [], false, inl, inr, none, refl, some, true, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+    Bool, List, Nat, Option, [], eqBits, eqNat, false, inl, inr, none, refl, some, true, ◌++◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Contents-write, Loc, PAddr, byteAfter
+from X86.Base.Bits use Byte
+use X86.Base.Table
 from X86.Isa use x86Isa
-from X86.Machine.Memory use Memory
+from X86.Proofs.Basics use by_cases
+from X86.Proofs.Bytes use Contents-get_write, written_outside
+from X86.Machine.Memory use BufferEntry-bytes, Memory
 from X86.Machine.Request use Req
 from X86.State.Regs use Regs, UserRegs
 use X86.Std.List
 from X86User.Linux.Interface use interface
 from X86User.Linux.Monad use M
 from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use Buffer-forStore, Buffer-loc
 use X86User.Machine.Closed
 from X86User.Machine.Interface use Event
 from X86User.Machine.Kernel use KernelEntry
 from X86User.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans
 from X86User.Machine.Pins use
     Buffer-pin, KernelReq-pinnedAfter, KernelReq-pinsAfter, Pin-intact, Thread-pinned
-from X86User.Machine.Step use Activity, KernelAnswer, KernelStep, Step, StepLabel, UserStep
+from X86User.Machine.Step use enqueueAll, Activity, KernelAnswer, KernelStep, Step, StepLabel, UserStep
 use X86User.Machine.UserMachine
 from X86User.Machine.UserMachine use
-    Pins, Pins-empty, Thread, Thread-entering, Thread-isAbsent, Threads-get, Threads-set,
+    Pin, Pins, Pins-empty, Thread, Thread-entering, Thread-isAbsent, Threads-get, Threads-set,
     UserMachine
 use X86User.Machine.World
-from X86User.Proofs.Lent use Buffer-pin_intact, UserMachine-input_one
+from X86User.Proofs.Basics use contains_of_mem, forall_mem_append, mem_left, mem_of_contains, mem_right, not_contains
+from X86User.Proofs.Lent use Buffer-pin_intact, UserMachine-input_one, fills_at
 from X86User.Proofs.Reach use Kernel-loc_reach
 from X86User.Proofs.Threads use Threads-get_set_ne, Threads-get_set_same
-from std.Path use ap, ◌∙◌
+from std.Path use ap, sym, ◌∙◌
 
 abbrev Machine : Type 0
 Machine = UserMachine interface State
@@ -58,6 +66,43 @@ extended trace (some event) = trace ++ [ event ]
 abbrev IsHeard : Outside → Option (Event interface) → Type 0
 IsHeard _ none = Unit {0}
 IsHeard world (some event) = (task : Option Nat) × World.Step world tt (task, some event) tt
+
+-- Two stores that leave the same byte wherever one of them writes come to the same.
+same_store : (whole parts : Bytes) (memory : Contents)
+    → ((place : PAddr)
+        → place ∈ Bytes-loc whole ++ Bytes-loc parts
+        → byteAfter place (Table.get memory place) parts
+          ≡ byteAfter place (Table.get memory place) whole)
+    → Contents-write memory parts ≡ Contents-write memory whole
+same_store whole parts memory same = Table.ext _ _ λ place.
+    let old = Table.get memory place in
+    let either = List.contains (Bytes-loc whole ++ Bytes-loc parts) place in
+    Contents-get_write memory parts place
+    ∙ by_cases either (λ inside. same place (mem_of_contains _ place inside))
+        (λ outside.
+          written_outside parts place old
+              (not_contains _ place λ here. cc only (contains_of_mem (mem_right _ here), outside))
+          ∙ sym (written_outside whole place old
+              (not_contains _ place λ here. cc only (contains_of_mem (mem_left _ here), outside))))
+    ∙ sym (Contents-get_write memory whole place)
+
+all_of_filter : {A : Type 0} (test keep : A → Bool) (list : List A)
+    → List.all list test ≡ true
+    → List.all (List.filter keep list) test ≡ true
+all_of_filter _ _ [] _ = refl
+all_of_filter test keep (it ∷ rest) all =
+    let later = all_of_filter test keep rest (grind_qf only all) in
+    by_cases (keep it) (λ kept. rw (kept, later) (grind_qf only all)) λ dropped. rw dropped later
+
+zip_within : (places : Loc) (bytes : List Byte) (place : PAddr)
+    → place ∈ Bytes-loc (List.zip places bytes)
+    → place ∈ places
+unfolding Bytes-loc
+zip_within [] _ _ inside = elim inside [ ]
+zip_within (_ ∷ _) [] _ inside = elim inside [ ]
+zip_within (_ ∷ _) (_ ∷ _) _ ◌∈◌.head = ◌∈◌.head
+zip_within (_ ∷ places) (_ ∷ bytes) place (◌∈◌.tail inside) =
+    ◌∈◌.tail (zip_within places bytes place inside)
 
 keeps_fixed : (setup : Setup) (start : Regs) (request : Req)
     → AllowsSaving (space setup (fixed_part start) (Unit {0})) start request
@@ -144,7 +189,8 @@ mod _ {setup : Setup} {world : Outside} {plan : Plan} (still : IsStill world)
           now.trace
   unfolding Pins-empty
   enters later entry user same handled =
-      becomes _ (rw same (refl, IsSettled-steady setup.is_settled, handled))
+      becomes _
+        (rw same (refl, IsSettled-steady setup.is_settled, (λ _ inside. elim inside [ ]), handled))
 
   user_step : {old new : Thread interface State} {label : StepLabel interface} {memory : Memory Nat}
       → UserStep x86Isa setup.config linux now.machine 0 old label new memory
@@ -213,22 +259,32 @@ mod _ {setup : Setup} {world : Outside} {plan : Plan} (still : IsStill world)
               (next answer)))
           (extended now.trace event)
   unfolding KernelReq-pinnedAfter UserMachine.reach Buffer-pin Pin-intact
-  kernel_answer _ _ (KernelAnswer.choose allowed) _ (calm, steady, rest) =
-      becomes _ (calm, steady, rest _ allowed)
-  kernel_answer _ _ KernelAnswer.getModify _ (calm, steady, (keeps, rest)) =
-      becomes _ (calm, keeps steady, rest)
-  kernel_answer _ _ KernelAnswer.send _ (calm, steady, (keeps, rest)) =
-      becomes _ (calm, keeps steady, rest)
+  kernel_answer _ _ (KernelAnswer.choose allowed) _ (calm, steady, filled, rest) =
+      becomes _ (calm, steady, filled, rest _ allowed)
+  kernel_answer _ _ KernelAnswer.getModify _ (calm, steady, filled, (keeps, rest)) =
+      becomes _ (calm, keeps steady, filled, rest)
+  kernel_answer _ _ (KernelAnswer.unpin {kept}) _ (calm, steady, filled, rest) =
+      becomes _ (calm, (all_of_filter _ (λ (it : Pin). kept it.buffer) _ steady.0, steady.1), filled, rest)
+  kernel_answer _ _ KernelAnswer.send _ (calm, steady, filled, (keeps, rest)) =
+      becomes _ (calm, keeps steady, filled, rest)
   kernel_answer _ _ (KernelAnswer.receive admitted) (_, World.Step.reply replies)
-        (calm, steady, waits) =
-      let (keeps, rest) = waits.4 _ _ admitted replies in becomes _ (calm, keeps steady, rest)
-  kernel_answer _ _ (KernelAnswer.noReply released) _ owed = absurd (cc only (released, owed.2.0))
-  kernel_answer _ _ (KernelAnswer.pinLoose {buffer} junk) _ (calm, steady, (granted, rest)) =
+        (calm, steady, filled, waits) =
+      let (keeps, rest) = waits.4 _ _ admitted replies in
+      becomes _ (calm, keeps steady, filled, rest)
+  kernel_answer _ _ (KernelAnswer.noReply released) _ owed = absurd (cc only (released, owed.3.0))
+  kernel_answer _ _ (KernelAnswer.pinLoose {buffer} junk) _ (calm, steady, filled, (granted, rest)) =
       rw (UserMachine-input_one now.machine 0 junk buffer _ (others_fill_nothing holds.is_alone),
           Kernel-loc_reach linux now.kernel buffer granted)
         (becomes _ (ap (List.filter _) calm,
-          (rw (Buffer-pin_intact buffer _ granted) steady.0, steady.1), rest))
-  kernel_answer _ _ _ _ owed = absurd owed.2
+          (rw (Buffer-pin_intact buffer _ granted) steady.0, steady.1), filled, rest))
+  kernel_answer _ _ (KernelAnswer.store {a = start} {bytes} served) _
+        (calm, steady, filled, (granted, writable, rest)) =
+      let same = Kernel-loc_reach linux now.kernel (Buffer-forStore start bytes) granted in
+      let (after, seen) =
+        stores holds.is_alone.memory (λ place inside. writable place (zip_within _ bytes place inside))
+          (rw same at served) in
+      goes_on _ after (calm, steady, filled, rw seen rest)
+  kernel_answer _ _ _ _ owed = absurd owed.3
 
   kernel_step :
       {pins : Pins} {rest : M UserRegs} {event : Option (Event interface)} {after : Machine}
@@ -236,13 +292,29 @@ mod _ {setup : Setup} {world : Outside} {plan : Plan} (still : IsStill world)
       → IsHeard world event
       → Owed (Thread.inKernel pins rest)
       → Next committed after (extended now.trace event)
-  kernel_step KernelStep.resume _ (_, _, (same, seen)) = resumes _ _ same seen
-  kernel_step (KernelStep.endThread survives _) _ owed = absurd (cc only (survives, owed.2.2))
-  kernel_step (KernelStep.endAll over) _ (_, _, (silent, status, ends, good)) =
+  unfolding UserMachine.loc UserMachine.reach enqueueAll KernelReq-pinnedAfter
+  kernel_step KernelStep.resume _ (_, _, _, (same, seen)) = resumes _ _ same seen
+  kernel_step (KernelStep.endThread survives _) _ owed = absurd (cc only (survives, owed.3.2))
+  kernel_step (KernelStep.endAll over) _ (_, _, _, (silent, status, ends, good)) =
       rw silent (inl (inr (refl, status, cc only (over, ends), good)))
   kernel_step (KernelStep.answer {k = next} answered) heard owed =
       kernel_answer _ next answered heard owed
-  kernel_step (KernelStep.copyOut _ _ _ _) _ owed = absurd owed.2
+  kernel_step {pins} (KernelStep.copyOut {a = start} {bytes} {loc = places} pieces target _ copied)
+        _ (calm, steady, filled, (granted, writable, rest)) =
+      let parts = List.flatMap BufferEntry-bytes pieces in
+      let whole = List.zip places bytes in
+      let same : places ≡ Buffer-loc (Buffer-forStore start bytes) (linux.space now.kernel) =
+        target ∙ Kernel-loc_reach linux now.kernel (Buffer-forStore start bytes) granted in
+      let may_write = forall_mem_append places pins.written (rw same writable) filled in
+      let (after, seen) =
+        Becomes-enqueueAll pieces holds.is_alone.memory λ place inside.
+          may_write place ((fills_at now.machine 0 (places ++ pins.written) whole parts copied place
+            (mem_right _ inside)).1) in
+      let agree : Contents-write (view now.mem) parts ≡ Contents-write (view now.mem) whole =
+        same_store whole parts (view now.mem) λ place inside.
+          (fills_at now.machine 0 (places ++ pins.written) whole parts copied place inside).2
+            (uncontested setup world plan _ holds.owes) in
+      goes_on _ after (calm, steady, may_write, rw (seen, agree, same) rest)
 
   background : {memory : Memory Nat}
       → Keeps setup now.mem memory

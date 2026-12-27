@@ -9,12 +9,15 @@ from WasmThread.Plan use Attempts, Plan, Sight
 from WasmThread.Proofs.Calls use IsSettled-steady
 from WasmThread.Proofs.Memory use allowed_is_modeled
 from WasmThread.Proofs.Step.Alone use is_the_thread, no_race, undisturbed
-from WasmThread.Setup use IsStill, Outside, Process, Setup, Trace, linux
+from RattleX86Words.Lists use Every
+from WasmThread.Setup use IsStill, IsUsed, Outside, Process, Setup, Trace, linux
 from WasmThread.Thread use IsAlone, view
 from X86.Base.Address use Contents
 from X86.Init use Bool, Nat, [], eqNat, false, inl, none, refl, true, ◌≡◌
 from X86.Machine.Prog use Exit, Prog
+from X86.State.Translation use AccessKind
 from X86User.Linux.Interface use interface
+from X86User.Machine.AddressSpace use Buffer-forStore
 from X86User.Linux.State use State
 use X86User.Machine.KernelProg
 from X86User.Machine.KernelProg use KernelExit, KernelProg, KernelReq, KernelReq-ranges
@@ -47,9 +50,11 @@ mod _ (setup : Setup) (world : Outside) (plan : Plan) where
   Owes committed state memory trace (Thread.inKernel pins rest) =
       (pins.contested ≡ [])
       × IsSteady pins.held state
-      × kernel_wp world memory plan.Ends
-          (λ back last later. (last ≡ setup.kernel) × Expected committed back memory later) rest
-          pins.held state trace
+      -- What pieces of a store have filled
+      × Every pins.written (IsUsed setup AccessKind.write)
+      × kernel_wp world (IsUsed setup AccessKind.write) plan.Ends
+          (λ back left last later. (last ≡ setup.kernel) × Expected committed back left later) rest
+          pins.held memory state trace
 
   pub record Holds (is_committed : Bool) (process : Process) : Type 0 where
     pub is_alone : IsAlone setup process
@@ -67,7 +72,7 @@ mod _ (setup : Setup) (world : Outside) (plan : Plan) where
     is_current (Thread.inKernel _ _) owes = owes.1.1
     is_current _ owes = rw owes.1 (IsSettled-steady setup.is_settled).1
 
-    uncontested : (thread : Thread interface State)
+    pub uncontested : (thread : Thread interface State)
         → Owes committed state memory trace thread
         → Thread-contested thread ≡ []
     unfolding Thread-contested underLoose
@@ -90,17 +95,20 @@ mod _ (setup : Setup) (world : Outside) (plan : Plan) where
                   attempt.settled attempt.null_segments attempt.is_safe.0))
           | Thread.inKernel _ (KernelProg.ret _) ↦ λ owes. intact _ owes.1.0
           | Thread.inKernel _ (KernelProg.exit (KernelExit.thread _)) ↦ λ owes. intact _ owes.1.0
-          | Thread.inKernel _ (KernelProg.exit _) ↦ λ owes. owes.2
+          | Thread.inKernel _ (KernelProg.exit _) ↦ λ owes. absurd owes.3
           | Thread.inKernel _ (KernelProg.ask (KernelReq.choose choice) _) ↦
               λ owes. (answerExists choice, intact _ owes.1.0)
           | Thread.inKernel _ (KernelProg.ask (KernelReq.pinLoose buffer) _) ↦
-              λ owes. rw (Kernel-accessible_reach linux state buffer owes.2.0) (intact _ owes.1.0)
-          | Thread.inKernel _ (KernelProg.ask (KernelReq.pinRead _) _) ↦ λ owes. absurd owes.2
-          | Thread.inKernel _ (KernelProg.ask (KernelReq.pin _) _) ↦ λ owes. absurd owes.2
-          | Thread.inKernel _ (KernelProg.ask (KernelReq.load _ _) _) ↦ λ owes. absurd owes.2
-          | Thread.inKernel _ (KernelProg.ask (KernelReq.store _ _) _) ↦ λ owes. absurd owes.2
-          | Thread.inKernel _ (KernelProg.ask (KernelReq.rmw _ _) _) ↦ λ owes. absurd owes.2
-          | Thread.inKernel _ (KernelProg.ask (KernelReq.exec _ _) _) ↦ λ owes. absurd owes.2
+              λ owes. rw (Kernel-accessible_reach linux state buffer owes.3.0) (intact _ owes.1.0)
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.pinRead _) _) ↦ λ owes. absurd owes.3
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.pin _) _) ↦ λ owes. absurd owes.3
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.load _ _) _) ↦ λ owes. absurd owes.3
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.store start bytes) _) ↦
+              λ owes.
+                rw (Kernel-accessible_reach linux state (Buffer-forStore start bytes) owes.3.0)
+                  (intact _ owes.1.0)
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.rmw _ _) _) ↦ λ owes. absurd owes.3
+          | Thread.inKernel _ (KernelProg.ask (KernelReq.exec _ _) _) ↦ λ owes. absurd owes.3
           | Thread.inKernel _ (KernelProg.ask _ _) ↦ λ owes. intact _ owes.1.0
           | _ ↦ λ _. tt
         ]
@@ -133,11 +141,11 @@ mod _ {setup : Setup} {world : Outside} {plan : Plan} {committed : Bool} {proces
     worldRaceFree = λ _ _ _ _ moves _. absurd (still.never_moves _ _ moves);
     defined = λ _ _ _ _ moves. absurd (still.never_moves _ _ moves);
     describes =
-        λ _ _ _ _ _ _ now. rw (is_the_thread holds.is_alone now refl) (Holds-owes now refl).2.1;
+        λ _ _ _ _ _ _ now. rw (is_the_thread holds.is_alone now refl) (Holds-owes now refl).3.1;
     describesChange = λ index _ _ disturbed. cc (Holds-undisturbed index);
     promises = record {
       replies = λ _ _ _ _ _ _ now _ _.
-          let (reply, after, admitted, replies) = (Holds-owes now refl).2.3 in
+          let (reply, after, admitted, replies) = (Holds-owes now refl).3.3 in
           rw (is_the_thread holds.is_alone now refl, Holds-seenBy)
             (reply, after, tt, admitted, replies);
       samples = λ _ _ _ _ _ now. absurd (Holds-owes now refl).2.is_safe.0;
@@ -154,7 +162,7 @@ mod _ {setup : Setup} {world : Outside} {plan : Plan} {committed : Bool} {proces
           → Owes setup world plan committed process.kernel (view process.mem) process.trace thread
           → Closed-blocked linux world process 0 ≡ false
       by_thread Thread.absent _ owes = absurd owes
-      by_thread (Thread.inKernel _ (KernelProg.ask (KernelReq.block _) _)) _ owes = absurd owes.2
+      by_thread (Thread.inKernel _ (KernelProg.ask (KernelReq.block _) _)) _ owes = absurd owes.3
       by_thread (Thread.inKernel _ (KernelProg.ask (KernelReq.receive _ _ _) _)) now owes =
-          rw (now, Holds-seenBy, owes.2.0, owes.2.2)
+          rw (now, Holds-seenBy, owes.3.0, owes.3.2)
       by_thread _ now _ = rw now

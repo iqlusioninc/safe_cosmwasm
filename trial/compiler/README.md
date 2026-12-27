@@ -55,7 +55,7 @@ Compiled code has no fuel: only gas ends it.
 **Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** imported functions, which are what a contract needs its host for, tables that change, functions with more results than one, branches that carry more than one number, floats, `memory.copy`
+**Not done:** imported functions, which are what a contract needs its host for ([HOST.md](HOST.md) has the design, and what is proved for it), tables that change, functions with more results than one, branches that carry more than one number, floats, `memory.copy`
 and `memory.fill`. A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
 400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
@@ -129,4 +129,6 @@ its slot, and in the mixing most slots are in memory.
 - `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes.
 - `../tools/compiler_bugs.py` puts 155 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
-- `../tools/argon2.py` runs argon2 in a real contract, as below.
+- `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use
+  that rule yet.
+- `../tools/argon2.py` runs argon2 in a real contract, as above.

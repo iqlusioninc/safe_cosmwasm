@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- Adapted from Rattle's examples/exprc/logic (Copyright 2026 Anthropic PBC, Apache-2.0).
 
--- The three rules that a program's proof uses.
+-- The four rules that a program's proof uses.
 
 pub mod Attempts
 mod SystemCall
@@ -12,10 +12,10 @@ from RattleX86Execution.Proofs.Rules use Wp_weaken
 from RattleX86Instructions.Cycle use after_fetch
 from RattleX86Instructions.Proofs.Fetching use IsUserState-after_fetch
 from WasmThread.Instructions use
-    Accepts, AsksToWrite, Computes, Integers, IsCode, IsSent, Returns, integers, with_integers,
-    writing
+    Accepts, AsksToReceive, AsksToWrite, Computes, Integers, IsCode, IsFilled, IsReceived, IsSent,
+    Returns, Sends, integers, receiving, with_integers, writing
 from WasmThread.Plan use Handles, IsFollowed, IsPoised, Plan, Sight
-from WasmThread.Proofs.Calls use handles_exit, handles_write
+from WasmThread.Proofs.Calls use handles_exit, handles_receive, handles_write
 from WasmThread.Proofs.Reaches use here, then, total, total_of_ended
 from WasmThread.Proofs.Step use step
 from WasmThread.Setup use IsInherited, IsStill, Outside, Process, Setup, Trace, linux
@@ -188,6 +188,41 @@ mod _ {setup : Setup} {world : Outside} (still : IsStill world) {start : Process
                 (reply, clobber back junk,
                   is_ready bytes (IsPlain-clobber {user = back} junk (assumption only plain)) shows,
                   sent, rw count at replies, rw count at heard, rip,
+                  record { has_result = refl; keeps = λ _ other. rw gpr (grind_qf only other) }))
+
+    -- The bytes of the reply are in memory from where the call asks for them.
+    abbrev pub Received : (fd : U64) (size : ℕ) → Process → Type 0
+    Received fd size end =
+        let call = receiving fd size (Table.get user.gpr Gpr.rdx) in
+        (reply : SyscallReply) × (text : List Byte) × (after : UserRegs) × (new : ℕ → ℕ)
+        × IsReady setup end after new
+        × IsReceived size reply text
+        × world.Replies tt 0 call reply tt
+        × IsFilled bytes (Bits.toNat (Table.get user.gpr Gpr.rsi)) text new
+        × (end.trace ≡ (start.trace ++ [ Event.request 0 call ]) ++ [ Event.reply 0 call reply ])
+        × (after.rip ≡ next)
+        × Returns user.gpr reply.result after.gpr
+
+    pub receives : {fd : U64} {size : ℕ}
+        → AsksToReceive setup user.gpr fd size
+        → ((args : List U64) → (State.task setup.kernel 0).seccomp 45 args ≡ none)
+        → IsInherited setup.kernel (Bits.toNat fd)
+        → Sends world fd size (Table.get user.gpr Gpr.rdx)
+        → Reaches setup.config world start (Received fd size)
+    unfolding clobber nullDataSegments Table.get Table.set
+    receives {fd} {size} asks passes inherited sends = goes_on (Received fd size) (
+        is_call (Meets (Received fd size)) (λ _ _. ⊥)
+          λ given _ memory plain rip gpr shows.
+            let count : Table.get given.gpr Gpr.rdx ≡ Table.get user.gpr Gpr.rdx = rw gpr in
+            let place : Table.get given.gpr Gpr.rsi ≡ Table.get user.gpr Gpr.rsi = rw gpr in
+            handles_receive setup world (going_on (Received fd size)) (Meets (Received fd size)) given
+              memory start.trace {fd = fd} {size = size} shows (rw gpr (assumption only asks))
+              passes inherited (rw count sends)
+              λ reply text new left junk received replies filled seen _ heard is_ready.
+                let back = record given { gpr = Table.set given.gpr Gpr.rax reply.result } in
+                (reply, text, clobber back junk, new,
+                  is_ready new (IsPlain-clobber {user = back} junk (assumption only plain)) seen,
+                  received, rw count at replies, rw place at filled, rw count at heard, rip,
                   record { has_result = refl; keeps = λ _ other. rw gpr (grind_qf only other) }))
 
     pub exits :

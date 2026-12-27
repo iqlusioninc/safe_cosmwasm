@@ -1,0 +1,231 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Linux's table-driven code for external calls comes to for `recvfrom`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from WasmThread.Proofs.Calls.Returning use decode-callNumber, numbering, requests
+from WasmThread.Proofs.Calls.Receive.Buffer use target
+from WasmThread.Setup use IsInherited, IsSettled
+use X86.Base.Bits
+from X86.Base.Prelude use compareNat, leb_iff, ◌≤ᵇ◌
+use X86.Base.Table
+from WasmThread.Instructions use IsReceived
+from X86.Base.Bits use Byte
+from X86.Init use inl, inr, ◌↔◌, Bool, List, Option, [], eqBits, eqNat, false, none, refl, some, true, ◌#◌, ◌==◌, ◌||◌, !◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Basics use by_cases
+from X86.State.Regs use Gpr, UserRegs, eqGpr
+from X86.State.Translation use AccessKind, eqAccessKind
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+from X86.Std.Nat use min
+from X86User.Abi.Limits use taskSize
+from X86User.Abi.Sysno use Sysno, eqSysno
+from X86User.Linux.Descriptors use State-notFound, onReply
+from X86User.Linux.External.AttrUses use CallView-uses
+from X86User.Linux.External.FdPromises use
+    FdInfo-lacks, FdNeed-refusal, FdNeed-takesPath, FdUse-closesOne, Param-fdRefusal, Param-goodFd,
+    Signature-fdPromises, Signature-success, Signature-transferPromises, State-goodFd,
+    keepingPromises
+from X86User.Linux.External.Marshal use
+    Arg-contents, FdUse-around, FdUse-placing, Signature-onFiles, writtenFor,
+    Locking-drains, Marshalled, Param-buffer, Param-lacks, Param-marshal, Param-needs, Param-nullable,
+    Param-readsLate, Param-refusals, Raise-allows, Result-allows, Result-refusable, Signature-admits,
+    Signature-ask, Signature-invoke, Signature-mayRaise, Signature-onTable, Signature-perform,
+    Signature-refusals, argNat, attrsAround, demandUserStart, drainThenSend, external, keepingRule,
+    marshalArg, marshalIn, marshalOut, outAtLeast, outputs, pinData, pinOutputs, totalSize,
+    OutBuffer-fits, wellFormedReply
+from X86User.Linux.External.OpenFiles use FileUse
+from X86User.Linux.External.Replies use
+    Answered-address, Answered-after, Answered-failed, Answered-fills, Answered-input, Answered-int,
+    Answered-kept, Answered-output, Answered-word, replyRule
+use X86User.Linux.External.Rows
+from X86User.Linux.External.Rows use Signature-external, Signature-find
+use X86User.Linux.External.Signature
+from X86User.Linux.External.Signature use
+    Locking, Param, Param-accepts, Param-truncate, Raise, Result, Signature
+from X86User.Linux.External.Sockets use recvfrom
+from X86User.Linux.Interface use Arg, SyscallReply
+from X86User.Linux.Kernel use dispatch
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Mm.Freed use MmState-freedUnder, fillingFreed
+from X86User.Linux.Monad use M, forM, ofWord, orUnmodelled, isErrno, syscallArgs, toWord, u64At, unpinReads, void
+from X86User.Linux.Return use syscallReturn
+from X86User.Linux.Signal.Pending use raiseOnSelf
+from X86User.Linux.State use Scope-alone, State
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use admitIf
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelReq
+from X86User.Proofs.Basics use all_of_forall
+use X86User.Proofs.Unfold
+from native.Nat use add-zero, min-eq_left
+from std.Path use ap, fun_ext, subst, sym
+
+unfoldable pub row : Signature
+row =
+    Signature.locking Sysno.recvfrom Result.wide [
+      Signature.socketFd, Param.outReceived 2, Param.long, Rows.recvFlags, Param.null
+    ]
+
+finds-row : (file start count last : U64)
+    → Signature-find Sysno.recvfrom [ file, start, count, 256 # 64, 0 # 64, last ] ≡ some row
+unfolding Unfold.all row
+finds-row _ _ _ _ = refl
+
+abbrev pub given : UserRegs → List U64
+given user = [
+  Table.get user.gpr Gpr.rdi,
+  Table.get user.gpr Gpr.rsi,
+  Table.get user.gpr Gpr.rdx,
+  256 # 64,
+  0 # 64,
+  Table.get user.gpr Gpr.r9,
+]
+
+pub dispatch-recvfrom : (user : UserRegs)
+    → Table.get user.gpr Gpr.rax ≡ 45 # 64
+    → Table.get user.gpr Gpr.r10 ≡ 256 # 64
+    → Table.get user.gpr Gpr.r8 ≡ 0 # 64
+    → dispatch Allocator.any Scope-alone 0 user
+      ≡ KernelProg.bind
+          (toWord
+            (recvfrom (given user) (KernelProg.bind (Signature-perform row 0 (given user)) ofWord)))
+          (syscallReturn 0 user)
+unfolding dispatch doSyscall external syscallArgs orUnmodelled requests
+dispatch-recvfrom user call waits nameless =
+    rw (decode-callNumber user Sysno.recvfrom call unfold numbering in refl, waits, nameless, dispatch, finds-row _ _ _ _)
+
+-- ## The buffer
+
+abbrev pub any_result : U64 → Bool
+any_result _ = true
+
+abbrev pub lent : (fd start count : U64) (size : ℕ) → List Marshalled
+lent fd start count size = [
+  record { arg = Arg.value fd; out = none; maxResult = none },
+  record {
+    arg = Arg.output size;
+    out = some (outAtLeast [ target start size ] λ result. min result size);
+    maxResult = some size;
+  },
+  record { arg = Arg.value count; out = none; maxResult = none },
+  record { arg = Arg.value (256 # 64); out = none; maxResult = none },
+  record { arg = Arg.value (0 # 64); out = none; maxResult = none },
+]
+
+unfoldable pub result_of : SyscallReply → M U64
+result_of reply =
+    KernelProg.bind
+      (forM (raiseOnSelf 0 none)
+        (List.ofOption (Option.filter (Signature-mayRaise row []) reply.signal)))
+      λ _. KernelProg.ret reply.result
+
+pub result_of_quiet :
+    (reply : SyscallReply) → reply.signal ≡ none → result_of reply ≡ KernelProg.ret reply.result
+unfolding result_of requests
+result_of_quiet _ quiet = rw quiet
+
+or_true : (either : Bool) → (either || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+mod _ (fd start count : U64) (state : State) where
+  abbrev pub words : List U64
+  words = [ fd, start, count, 256 # 64, 0 # 64 ]
+
+  -- What Linux knows of the call and checks in the reply
+  abbrev pub ruled : List Marshalled → M SyscallReply
+  ruled given = Signature-onTable row 0 state words given (
+      attrsAround 0 state Sysno.recvfrom words given
+        (keepingRule state words given (drainThenSend 0 row any_result given) (replyRule Sysno.recvfrom)))
+
+  pub invoke-receive :
+      Bits.toNat start ≤ taskSize
+      → MmState-freedUnder state.mm (target start (Bits.toNat count)) ≡ []
+      → Signature-invoke row 0 state words any_result (marshalArg words)
+        ≡ KernelProg.ask (KernelReq.pinLoose (target start (Bits.toNat count))) λ _.
+          KernelProg.ask (KernelReq.unpin λ x. x.kind == AccessKind.write) λ _.
+          KernelProg.bind (ruled (lent fd start count (Bits.toNat count))) result_of
+  unfolding row Signature-invoke Signature-ask Signature-admits Signature-refusals Signature-mayRaise
+      Signature.fd Signature.locking Signature.socketFd Rows.recvFlags Locking-drains Raise-allows
+      Result-allows Result-refusable Param-readsLate
+      Param-truncate Param-nullable Param-marshal Param-buffer Param-refusals Param-lacks
+      Param-needs marshalArg marshalOut marshalIn pinData pinOutputs outputs demandUserStart argNat
+      unpinReads fillingFreed result_of requests totalSize
+      outAtLeast void
+  invoke-receive low kept = rw ((leb_iff _ _).1 low, kept, add-zero (Bits.toNat count))
+
+  -- The rule asks nothing of the bytes, as no address is wanted.
+  pub ruled_plainly : (size : ℕ)
+      → IsSettled state
+      → IsInherited state (Bits.toNat fd)
+      → ruled (lent fd start count size)
+        ≡ KernelProg.interpret
+            (onReply λ (reply : SyscallReply) (now : State). some now)
+            (drainThenSend 0 row any_result (lent fd start count size))
+  unfolding row Signature-onTable Signature-onFiles Signature-fdPromises Signature-transferPromises
+      Signature-success Signature.fd Signature.locking Signature.socketFd keepingPromises Param-fdRefusal
+      Param-goodFd State-goodFd State-notFound FdNeed-refusal FdNeed-takesPath FdInfo-lacks FdUse-around
+      FdUse-placing FdUse-closesOne argNat Table.get Table.const attrsAround CallView-uses keepingRule
+      replyRule Answered-address Answered-fills Answered-kept Answered-after Answered-input
+      Answered-output Answered-int Answered-word Answered-failed writtenFor Arg-contents
+      Rows.recvFlags admitIf u64At Bits.ofBytes Bits.ofList Bits.field Bits.slice Bits.zext
+      BitVec.setWidth BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+  ruled_plainly size settled inherited =
+      let single : List.length state.tasks ≡ 1 = ap List.length settled.one_task in
+      let each = λ (uses : List FileUse). all_of_forall (λ _. true) uses λ _ _. refl in
+      rw (inherited.is_held, inherited.any_kind, inherited.any_access, single, settled.opened_nothing, each,
+          or_true (! state.lowestFds))
+        (ap (λ (rule : SyscallReply → State → Option State).
+            KernelProg.interpret (onReply rule) (drainThenSend 0 row any_result (lent fd start count size)))
+          (fun_ext λ reply. fun_ext λ now.
+            by_cases (isErrno reply.result) (λ failed. rw (failed, or_true _) refl)
+              λ fine. rw (fine, or_true _) refl))
+
+one_only : {A : Type 0} {one other : A} → [ one ] ≡ [ other ] → one ≡ other
+one_only same = cc same
+
+pub wellFormedReply-receive : (fd start count : U64) (size : ℕ) (reply : SyscallReply)
+    → wellFormedReply any_result (lent fd start count size) reply ≡ true
+      ↔ (bytes : List Byte) × IsReceived size reply bytes
+unfolding wellFormedReply OutBuffer-fits outAtLeast totalSize
+wellFormedReply-receive fd start count size reply = with_outputs reply.outputs
+  where
+    with_outputs : (filled : List (List Byte))
+        → let it = record reply { outputs = filled } in
+          wellFormedReply any_result (lent fd start count size) it ≡ true
+          ↔ (bytes : List Byte) × IsReceived size it bytes
+    with_outputs [] = (λ none. absurd (cc none), λ (_, received). absurd (cc received.has_bytes))
+    with_outputs [ bytes ] =
+        let long = leb_iff (List.length bytes) size in
+        let told = leb_iff (Bits.toNat reply.result) (List.length bytes) in
+        let most = leb_iff (Bits.toNat reply.result) size in
+        (λ formed. (bytes, record {
+            has_bytes = refl;
+            fits = long.0 (grind_qf only formed);
+            counted =
+                by_cases (isErrno reply.result) (λ failed. inl failed) λ fine.
+                  let upper = most.0 (grind_qf only (formed, fine)) in
+                  let least = min-eq_left upper in
+                  let enough : (Nat.min (Bits.toNat reply.result) size ≤ᵇ List.length bytes) ≡ true =
+                    grind_qf only (formed, fine) in
+                  inr (told.0 (rw least at enough), upper);
+          }),
+          λ (text, received).
+            let same : text ≡ bytes = sym (one_only received.has_bytes) in
+            let fits : List.length bytes ≤ size = subst (λ it. List.length it ≤ size) same received.fits in
+            elim received.counted [
+              | inl failed ↦ rw (add-zero, long.1 fits, failed) refl
+              | inr (enough, upper) ↦
+                  let enough' : Bits.toNat reply.result ≤ List.length bytes =
+                    subst (λ it. Bits.toNat reply.result ≤ List.length it) same enough in
+                  let least = min-eq_left upper in
+                  rw (add-zero, long.1 fits, least, told.1 enough', most.1 upper, or_true (isErrno reply.result)) refl
+            ])
+    with_outputs (_ ∷ _ ∷ more) =
+        (λ many. let never : ⊥ = grind_qf only many in absurd never, λ (_, received). absurd (cc received.has_bytes))

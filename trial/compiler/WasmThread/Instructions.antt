@@ -4,8 +4,8 @@
 
 -- What the rules ask of an instruction.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
-from RattleLemmas.Memory use can_fetch, can_read
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLemmas.Memory use can_fetch, can_read, can_write
 from RattleX86Decoding.Decoding use Decodes
 from RattleX86Execution.Environment use CanPage, Environment, HasBytes, Wp
 from RattleX86Execution.User use IsUserState
@@ -106,6 +106,55 @@ pub record Accepts (world : Outside) (fd : U64) (text : List Byte) (count : U64)
       × world.Replies tt 0 (writing fd text count) reply tt
   pub no_signal : (reply : SyscallReply)
       → world.Replies tt 0 (writing fd text count) reply tt
+      → reply.signal ≡ none
+
+-- ## `recvfrom`
+
+-- The registers ask for up to `size` bytes in memory from `start` on. Flag 256 is `MSG_WAITALL`, with which Linux waits for all of
+-- them, and there is no place for the sender's address.
+pub record AsksToReceive (setup : Setup) (gpr : Table Gpr U64) (fd : U64) (size : ℕ) : Type 0 where
+  pub call : Table.get gpr Gpr.rax ≡ 45 # 64
+  pub file : Param-truncate (Table.get gpr Gpr.rdi) Param.int ≡ fd
+  pub count : Bits.toNat (Table.get gpr Gpr.rdx) ≡ size
+  pub waits : Table.get gpr Gpr.r10 ≡ 256 # 64
+  pub nameless : Table.get gpr Gpr.r8 ≡ 0 # 64
+  pub is_low : Bits.toNat (Table.get gpr Gpr.rsi) ≤ taskSize
+  pub is_writable : (index : ℕ)
+      → index < size
+      → can_write (setup.permissions (Bits.toNat (Table.get gpr Gpr.rsi) + index)) ≡ true
+
+abbrev pub receiving : (fd : U64) (size : ℕ) (count : U64) → Request
+receiving fd size count =
+    Request.syscall Sysno.recvfrom
+      [ Arg.value fd, Arg.output size, Arg.value count, Arg.value (256 # 64), Arg.value (0 # 64) ]
+      false
+
+-- The replies that Linux accepts. It may store more bytes than it says.
+pub record IsReceived (size : ℕ) (reply : SyscallReply) (bytes : List Byte) : Type 0 where
+  pub has_bytes : reply.outputs ≡ [ bytes ]
+  pub fits : List.length bytes ≤ size
+  pub counted :
+      (isErrno reply.result ≡ true)
+      ⊎ ((Bits.toNat reply.result ≤ List.length bytes) × (Bits.toNat reply.result ≤ size))
+
+-- `new` has the text from `first` on, and is otherwise as before.
+pub record IsFilled (bytes : ℕ → ℕ) (first : ℕ) (text : List Byte) (new : ℕ → ℕ) : Type 0 where
+  pub inside : (index : ℕ) (byte : Byte)
+      → List.get? text index ≡ some byte
+      → new (first + index) ≡ Bits.toNat byte
+  pub outside : (address : ℕ)
+      → (address < first) ⊎ (first + List.length text ≤ address)
+      → new address ≡ bytes address
+
+-- The world is sure to reply, with no signal.
+pub record Sends (world : Outside) (fd : U64) (size : ℕ) (count : U64) : Type 0 where
+  pub describes : world.describes tt 0 (receiving fd size count) ≡ true
+  pub will_reply : world.willReply tt 0 (receiving fd size count) ≡ true
+  pub can_reply :
+      (reply : SyscallReply) × (bytes : List Byte) × IsReceived size reply bytes
+      × world.Replies tt 0 (receiving fd size count) reply tt
+  pub no_signal : (reply : SyscallReply)
+      → world.Replies tt 0 (receiving fd size count) reply tt
       → reply.signal ≡ none
 
 -- The registers after a call, which loses `rcx` and `r11`.

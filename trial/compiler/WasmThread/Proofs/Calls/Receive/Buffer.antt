@@ -1,0 +1,209 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes that the kernel stores, as the program sees them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLemmas.Memory use Permission, can_read, can_write
+from RattleX86Execution.Environment use to_physical
+from RattleX86Words.Lists use Every
+from RattleX86Words.Proofs.Lists use Every-cons, Every-nil
+from WasmThread.Instructions use AsksToReceive, IsFilled
+from WasmThread.Setup use IsUsed, Setup
+from WasmThread.Thread use Shows
+from X86.Base.Address use Contents, Contents-write, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use List, [], eqNat, false, inl, inr, refl, some, true, if◌then◌else◌, ◌==◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Proofs.Basics use beq_self, by_cases, eq_of_beq
+from X86.State.Regs use Gpr, eqGpr
+from X86.State.Translation use AccessKind
+use X86.Std.List
+use X86.Std.Option
+from X86User.Linux.Mm.Freed use MmState-freedUnder, MmState-lazyFree, pagesUnder
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.Pages use MmState-bufferMustFault, MmState-mustFault
+use X86User.Linux.State
+from X86User.Linux.State use State
+use X86User.Machine.AddressSpace
+from X86User.Machine.AddressSpace use
+    Buffer, Buffer-accessible, Buffer-addresses, Buffer-forStore, Buffer-loc
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use filter_none, mem_range'
+from native.Nat use add-zero
+from std.Path use ap, subst, sym
+
+abbrev pub target : (start : U64) (size : ℕ) → Buffer
+target start size = record { start = start; size = size; kind = AccessKind.write }
+
+readable : (permission : Permission) → can_write permission ≡ true → can_read permission ≡ true
+readable Permission.unmapped written = written
+readable _ _ = refl
+
+differ : (one other : ℕ) → (one < other) ⊎ (other < one) → (one == other) ≡ false
+differ one other apart =
+    by_cases (one == other)
+      (λ same. let equal : one ≡ other = eq_of_beq one other same in elim apart [
+        | inl below ↦ absurd (omega only (equal, below))
+        | inr above ↦ absurd (omega only (equal, above))
+      ])
+      λ it. it
+
+mod _ (setup : Setup) where
+  abbrev place : ℕ → PAddr
+  place = to_physical setup.frame_of
+
+  abbrev Holds : (first size : ℕ) → Type 0
+  Holds first size =
+      (index : ℕ) → index < size → can_write (setup.permissions (first + index)) ≡ true
+
+  holds_later : (first size : ℕ) → Holds first (suc size) → Holds (suc first) size
+  holds_later first size holds index small =
+      let shift : suc first + index ≡ first + suc index = omega in
+      rw shift (holds (suc index) (omega only small))
+
+  abbrev put : (bytes : ℕ → ℕ) (at : ℕ) → Byte → ℕ → ℕ
+  put bytes at byte address = if address == at then Bits.toNat byte else bytes address
+
+  shows_put : (memory : Contents) (bytes : ℕ → ℕ) (at : ℕ) (byte : Byte)
+      → can_write (setup.permissions at) ≡ true
+      → Shows setup memory bytes
+      → Shows setup (Table.set memory (place at) byte) (put bytes at byte)
+  shows_put memory bytes at byte written shows address used =
+      by_cases (address == at)
+        (λ same.
+          let here : place address ≡ place at = ap place (eq_of_beq address at same) in
+          rw (Table.get_set, here, beq_self (place at), same) refl)
+        λ other.
+          let apart : (place address == place at) ≡ false =
+            by_cases (place address == place at)
+              (λ clash.
+                let one = setup.no_aliases at address written used (sym (eq_of_beq (place address) (place at) clash)) in
+                absurd (cc (other, subst (λ it. (it == at) ≡ true) one (beq_self at))))
+              λ it. it in
+          rw (Table.get_set, apart, other) (shows address used)
+
+  places : (first size : ℕ)
+      → Holds first size
+      → let found = List.map (AddressSpace.lookup (State.space setup.kernel) AccessKind.write)
+            (List.range' first size) in
+        (List.all found Option.isSome ≡ true)
+        × (List.filterMap (λ it. it) found ≡ List.map place (List.range' first size))
+  places _ zero _ = (refl, refl)
+  places first (suc size) holds =
+      let mapped = setup.is_mapped AccessKind.write first (rw add-zero at (holds 0 (omega))) in
+      let (all, found) = places (suc first) size (holds_later first size holds) in
+      rw mapped (all, rw found)
+
+  used : (first size : ℕ)
+      → Holds first size
+      → Every (List.map place (List.range' first size)) (IsUsed setup AccessKind.write)
+  used _ zero _ = Every-nil _
+  used first (suc size) holds =
+      Every-cons (first, rw add-zero at (holds 0 (omega)), refl)
+        (used (suc first) size (holds_later first size holds))
+
+  fills : (text : List Byte) (first : ℕ) (memory : Contents) (bytes : ℕ → ℕ)
+      → Holds first (List.length text)
+      → Shows setup memory bytes
+      → (new : ℕ → ℕ) × IsFilled bytes first text new
+        × Shows setup
+            (Contents-write memory
+              (List.zip (List.map place (List.range' first (List.length text))) text))
+            new
+  unfolding Contents-write
+  fills [] first memory bytes _ shows =
+      (bytes, record { inside = λ _ _ none. absurd (cc none); outside = λ _ _. refl }, shows)
+  fills (byte ∷ rest) first memory bytes holds shows =
+      let (new, filled, seen) =
+        fills rest (suc first) (Table.set memory (place first) byte) (put bytes first byte)
+          (holds_later first _ holds)
+          (shows_put memory bytes first byte (rw add-zero at (holds 0 (omega))) shows) in
+      (new, record {
+        inside = elim [
+          | zero ↦ λ it same.
+              rw (add-zero, filled.outside first (inl (omega)), beq_self first) (cc only same)
+          | suc index ↦ λ it at.
+              let shift : first + suc index ≡ suc first + index = omega in
+              rw shift (filled.inside index it at)
+        ];
+        outside = λ address away.
+            let (later, other) : ((address < suc first) ⊎ (suc first + List.length rest ≤ address))
+                × ((address == first) ≡ false) =
+              elim away [
+                | inl below ↦ (inl (omega only below), differ _ _ (inl below))
+                | inr above ↦ (inr (omega only above), differ _ _ (inr (omega only above)))
+              ] in
+            rw (filled.outside address later, other);
+      }, seen)
+
+positive : (size : ℕ) → (size == 0) ≡ false → 0 < size
+positive zero none = absurd (cc none)
+positive (suc _) _ = omega
+
+from_page : (first size page : ℕ)
+    → (k : ℕ) × (k < (first % 4096 + size + 4095) / 4096) × (page ≡ first / 4096 + k)
+    → 0 < size
+    → (index : ℕ) × (index < size) × ((first + index) / 4096 ≡ page)
+from_page first size page (k, small, same) some_bytes =
+    choose k small same
+  where
+    choose : (k : ℕ)
+        → k < (first % 4096 + size + 4095) / 4096
+        → page ≡ first / 4096 + k
+        → (index : ℕ) × (index < size) × ((first + index) / 4096 ≡ page)
+    choose zero small same = (0, some_bytes, omega same)
+    choose (suc k) small same = (page * 4096 - first, omega (small, same), omega (small, same))
+
+never_faults : (state : State) (start : U64) (size : ℕ)
+    → Buffer-accessible (target start size) (State.space state) ≡ true
+    → MmState-bufferMustFault state.mm (target start size) ≡ false
+unfolding MmState-bufferMustFault MmState-mustFault Buffer-accessible Buffer-addresses
+never_faults _ _ zero _ = refl
+never_faults _ _ (suc _) accessible = grind_qf accessible
+
+mod _ {setup : Setup} {gpr : Table Gpr U64} {fd : U64} {size : ℕ}
+    (asks : AsksToReceive setup gpr fd size) where
+  abbrev start : U64
+  start = Table.get gpr Gpr.rsi
+
+  -- Linux finds room for any reply that fits.
+  pub is_accessible : (count : ℕ)
+      → count ≤ size
+      → Buffer-accessible (target start count) (State.space setup.kernel) ≡ true
+  unfolding Buffer-accessible Buffer-addresses
+  is_accessible count fits =
+      (places setup (Bits.toNat start) count λ index small. asks.is_writable index (omega (small, fits))).0
+
+  pub cannot_fault : MmState-bufferMustFault setup.kernel.mm (target start size) ≡ false
+  cannot_fault = never_faults setup.kernel start size (is_accessible size (omega))
+
+  pub is_present : MmState-freedUnder setup.kernel.mm (target start size) ≡ []
+  unfolding MmState-freedUnder pagesUnder PageRange.around PageRange.pagesFor PageRange.nowhere
+  is_present =
+      by_cases (size == 0) (λ none. rw none refl) λ some_bytes.
+        rw some_bytes
+          (filter_none (MmState-lazyFree setup.kernel.mm) _ λ page member.
+            let (k, small, same) = mem_range' _ _ member in
+            let (index, inside, at) =
+              from_page (Bits.toNat start) size page (k, omega small, same) (positive size some_bytes) in
+            rw at at
+              (setup.is_kept (Bits.toNat start + index)
+                (readable _ (asks.is_writable index inside))))
+
+  pub takes_text : {memory : Contents} {bytes : ℕ → ℕ} (text : List Byte)
+      → List.length text ≤ size
+      → Shows setup memory bytes
+      → let found = Buffer-loc (Buffer-forStore start text) (State.space setup.kernel) in
+        Every found (IsUsed setup AccessKind.write)
+        × (new : ℕ → ℕ) × IsFilled bytes (Bits.toNat start) text new
+        × Shows setup (Contents-write memory (List.zip found text)) new
+  unfolding Buffer-loc Buffer-addresses
+  takes_text {memory} {bytes} text fits shows =
+      let holds : Holds setup (Bits.toNat start) (List.length text) =
+        λ index small. asks.is_writable index (omega (small, fits)) in
+      let (new, filled, seen) = fills setup text (Bits.toNat start) memory bytes holds shows in
+      rw (places setup (Bits.toNat start) (List.length text) holds).1
+        (used setup (Bits.toNat start) (List.length text) holds, new, filled, seen)

@@ -17,7 +17,7 @@ from Rattle.wasmc.specs.Machine use Code, HasFile, Process, Setting, unsigned
 from Rattle.wasmc.specs.Process use Trace, writes_succeed
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Instr use instr
-from Rattle.x64.specs.Needs use Needs, beyond, state
+from Rattle.x64.specs.Needs use Feature, Needs, beyond, state
 from Rattle.x64.specs.State use Core, State
 from Rattle.x64.types use Inst
 from Rattle.x64_performs.specs.Lemmas.All use performs
@@ -33,6 +33,7 @@ from WasmThread.Proofs.Reaches use then
 from WasmThread.Thread use Reaches
 from X86.Init use Fin, refl, some, suc, ◌≡◌
 from X86.Syntax.Operand use Encoding
+from std.Logic use inl, inr, ◌⊎◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -52,12 +53,15 @@ Runs x Goal trace code core =
 pub record Legit (i : Inst) : Type 0 where
   pub fit : Fit i
   pub real : Encodable i
-  pub baseline : beyond i ≡ []
+  pub baseline : (beyond i ≡ []) ⊎ (beyond i ≡ [ Feature.sse41 ])
   pub legacy : state i ≡ Encoding.legacy
 
 mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) (i : Inst) (legit : Legit i) (rest : Code) where
   has_needs : (cpu : Fin (suc x.setup.config.lastCore)) → Needs (x.setup.config.cfg.cpu cpu) i
-  has_needs cpu = rw legit.baseline (x.has_baseline cpu)
+  has_needs cpu = elim legit.baseline [
+    | inl is ↦ rw is (grind_qf only (x.has_baseline cpu))
+    | inr is ↦ rw is (x.has_baseline cpu)
+  ]
 
   spelled : (core : Core)
       → HasFile core.mem x.file

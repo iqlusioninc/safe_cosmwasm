@@ -8,6 +8,7 @@ use crate::elf::{ROOM, SPACE, STACK, STACK_TOP};
 use crate::slots::Op;
 use machine::{Float, Reg, Scale, Size, Vreg, Width};
 use x64::{AluOp, Coding, Cond, FloatOp, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp, Xm};
+use machine::FloatUn;
 
 ghost { use Rattle.wasmc.specs.Pieces as model };
 ghost { use Rattle.wasmc.specs.Speech as speech };
@@ -78,6 +79,21 @@ pub enum Calc {
     /// The first float with the sign of the second
     CopySign,
     Float { op: Sum },
+    /// Compares two floats.
+    Compare { how: Relation },
+    /// The less of two floats, or the greater
+    Pick { least: bool },
+}
+
+/// How two floats may compare. With a NaN only `Ne` holds.
+#[derive(Clone, Copy)]
+pub enum Relation {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
 }
 
 /// Arithmetic on floats
@@ -103,6 +119,28 @@ pub enum Change {
     /// A float without its sign, or with the other one
     Abs { s: Size },
     Neg { s: Size },
+    /// A float's square root
+    Root { s: Size },
+    /// The whole number next to a float
+    Whole { way: Way, s: Size },
+    /// The float nearest to a signed integer, or to an unsigned one of 32 bits
+    OfSigned { to: Size, from: Size },
+    OfLow { to: Size },
+    OfWide { to: Size },
+    /// The same float in the other format, or the nearest
+    Promote,
+    Demote,
+    /// A float's whole part as an integer. If it doesn't fit, it traps, or with `sat` gives the nearest that does.
+    Cast { from: Size, signed: bool, to: Size, sat: bool },
+}
+
+/// `Near` is the nearest whole number, or the even one of two as near.
+#[derive(Clone, Copy)]
+pub enum Way {
+    Up,
+    Down,
+    Cut,
+    Near,
 }
 
 /// How a load gets its bytes
@@ -816,7 +854,7 @@ fn width(op: u8) -> Option<Width>
 }
 
 fn change(op: u8) -> Option<Change>
-    ensures { (how : _) → result ≡ Option.some how → (a : ℕ) → unop op a ≡ Some (model.changed how a) }
+    ensures { (how : _) → result ≡ Option.some how → (a : ℕ) → unop op a ≡ model.changed how a }
 {
     Some(match op {
         69 => Change::IsZero { s: Size::S32 },
@@ -831,6 +869,42 @@ fn change(op: u8) -> Option<Change>
         140 => Change::Neg { s: Size::S32 },
         153 => Change::Abs { s: Size::S64 },
         154 => Change::Neg { s: Size::S64 },
+        141 => Change::Whole { way: Way::Up, s: Size::S32 },
+        142 => Change::Whole { way: Way::Down, s: Size::S32 },
+        143 => Change::Whole { way: Way::Cut, s: Size::S32 },
+        144 => Change::Whole { way: Way::Near, s: Size::S32 },
+        155 => Change::Whole { way: Way::Up, s: Size::S64 },
+        156 => Change::Whole { way: Way::Down, s: Size::S64 },
+        157 => Change::Whole { way: Way::Cut, s: Size::S64 },
+        158 => Change::Whole { way: Way::Near, s: Size::S64 },
+        168 => Change::Cast { from: Size::S32, signed: true, to: Size::S32, sat: false },
+        169 => Change::Cast { from: Size::S32, signed: false, to: Size::S32, sat: false },
+        170 => Change::Cast { from: Size::S64, signed: true, to: Size::S32, sat: false },
+        171 => Change::Cast { from: Size::S64, signed: false, to: Size::S32, sat: false },
+        174 => Change::Cast { from: Size::S32, signed: true, to: Size::S64, sat: false },
+        175 => Change::Cast { from: Size::S32, signed: false, to: Size::S64, sat: false },
+        176 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: false },
+        177 => Change::Cast { from: Size::S64, signed: false, to: Size::S64, sat: false },
+        224 => Change::Cast { from: Size::S32, signed: true, to: Size::S32, sat: true },
+        225 => Change::Cast { from: Size::S32, signed: false, to: Size::S32, sat: true },
+        226 => Change::Cast { from: Size::S64, signed: true, to: Size::S32, sat: true },
+        227 => Change::Cast { from: Size::S64, signed: false, to: Size::S32, sat: true },
+        228 => Change::Cast { from: Size::S32, signed: true, to: Size::S64, sat: true },
+        229 => Change::Cast { from: Size::S32, signed: false, to: Size::S64, sat: true },
+        230 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: true },
+        231 => Change::Cast { from: Size::S64, signed: false, to: Size::S64, sat: true },
+        181 => Change::OfWide { to: Size::S32 },
+        186 => Change::OfWide { to: Size::S64 },
+        145 => Change::Root { s: Size::S32 },
+        159 => Change::Root { s: Size::S64 },
+        178 => Change::OfSigned { to: Size::S32, from: Size::S32 },
+        179 => Change::OfLow { to: Size::S32 },
+        180 => Change::OfSigned { to: Size::S32, from: Size::S64 },
+        182 => Change::Demote,
+        183 => Change::OfSigned { to: Size::S64, from: Size::S32 },
+        184 => Change::OfLow { to: Size::S64 },
+        185 => Change::OfSigned { to: Size::S64, from: Size::S64 },
+        187 => Change::Promote,
         189 | 191 => Change::Same,
         167 | 173 | 188 | 190 => Change::Low,
         172 | 196 => Change::SignLow,
@@ -853,6 +927,22 @@ fn calc(op: u8) -> Option<(Size, Calc)>
         106..=120 => (Size::S32, op - 106 + 10),
         81..=90 => (Size::S64, op - 81),
         124..=138 => (Size::S64, op - 124 + 10),
+        91 => return Some((Size::S32, Calc::Compare { how: Relation::Eq })),
+        92 => return Some((Size::S32, Calc::Compare { how: Relation::Ne })),
+        93 => return Some((Size::S32, Calc::Compare { how: Relation::Lt })),
+        94 => return Some((Size::S32, Calc::Compare { how: Relation::Gt })),
+        95 => return Some((Size::S32, Calc::Compare { how: Relation::Le })),
+        96 => return Some((Size::S32, Calc::Compare { how: Relation::Ge })),
+        97 => return Some((Size::S64, Calc::Compare { how: Relation::Eq })),
+        98 => return Some((Size::S64, Calc::Compare { how: Relation::Ne })),
+        99 => return Some((Size::S64, Calc::Compare { how: Relation::Lt })),
+        100 => return Some((Size::S64, Calc::Compare { how: Relation::Gt })),
+        101 => return Some((Size::S64, Calc::Compare { how: Relation::Le })),
+        102 => return Some((Size::S64, Calc::Compare { how: Relation::Ge })),
+        150 => return Some((Size::S32, Calc::Pick { least: true })),
+        151 => return Some((Size::S32, Calc::Pick { least: false })),
+        164 => return Some((Size::S64, Calc::Pick { least: true })),
+        165 => return Some((Size::S64, Calc::Pick { least: false })),
         152 => return Some((Size::S32, Calc::CopySign)),
         166 => return Some((Size::S64, Calc::CopySign)),
         146 => return Some((Size::S32, Calc::Float { op: Sum::Add })),
@@ -959,6 +1049,17 @@ fn push_change(out: &mut Vec<Piece>, how: Change)
         Change::Same => {}
         Change::Abs { s } => push_abs(out, s),
         Change::Neg { s } => push_neg(out, s),
+        Change::Root { s } => push_one(out, FloatUn::Sqrt, s),
+        Change::Whole { way, s } => push_one(out, rounding(way), s),
+        Change::OfWide { to } => push_of_wide(out, to),
+        Change::Cast { from, signed, to, sat } => push_cast(out, from, signed, to, sat),
+        Change::OfSigned { to, from } => push_of_int(out, to, from),
+        Change::OfLow { to } => {
+            out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax }));
+            push_of_int(out, to, Size::S64);
+        }
+        Change::Promote => push_between(out, Size::S64, Size::S32),
+        Change::Demote => push_between(out, Size::S32, Size::S64),
     }
 }
 
@@ -989,6 +1090,8 @@ fn push_calc(out: &mut Vec<Piece>, s: Size, how: Calc)
         Calc::RemSigned => push_remainder_signed(out, s),
         Calc::CopySign => push_copy_sign(out, s),
         Calc::Float { op } => push_float(out, s, op),
+        Calc::Compare { how } => push_compare(out, s, how),
+        Calc::Pick { least } => push_pick(out, s, least),
     }
 }
 
@@ -1061,20 +1164,229 @@ fn float_op(op: Sum) -> FloatOp
     }
 }
 
-/// The processor's result, unless it is a NaN: a comparison with itself tells that.
+const FIRST: Vreg = Vreg { n: 0 };
+const SECOND: Vreg = Vreg { n: 1 };
+
+/// The result in `xmm0`, unless it is a NaN: a comparison with itself tells that.
+fn push_settled(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.settling s }
+{
+    out.push(act(Does::Ucomis { f: as_float(s), a: FIRST, b: Xm::Xmm { xmm: FIRST } }));
+    out.push(act(Does::FromXmm { s, dst: RAX, src: FIRST }));
+    out.push(act(Does::Const { dst: RCX, value: one_nan(s) }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+fn rounding(way: Way) -> FloatUn
+    ensures { result ≡ model.rounding way }
+{
+    match way {
+        Way::Up => FloatUn::Ceil,
+        Way::Down => FloatUn::Floor,
+        Way::Cut => FloatUn::Trunc,
+        Way::Near => FloatUn::RoundEven,
+    }
+}
+
+fn push_one(out: &mut Vec<Piece>, op: FloatUn, s: Size)
+    ensures { out.new ≡ out.old ++ model.on_one op s }
+{
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::FloatArith { op: FloatOp::Of { op }, f: as_float(s), dst: FIRST, first: FIRST, src: Xm::Xmm { xmm: FIRST } }));
+    push_settled(out, s);
+}
+
+/// There is a float near every integer, so no NaN comes out.
+fn push_of_int(out: &mut Vec<Piece>, to: Size, from: Size)
+    ensures { out.new ≡ out.old ++ model.of_integer to from }
+{
+    out.push(act(Does::IntToFloat { f: as_float(to), s: from, dst: FIRST, first: FIRST, src: Rm::Reg { reg: RAX } }));
+    out.push(act(Does::FromXmm { s: to, dst: RAX, src: FIRST }));
+}
+
+fn plus_rcx(reg: Reg) -> Does
+    ensures { result ≡ model.plus_rcx reg }
+{
+    Does::Lea { s: Size::S64, dst: reg, src: Mem::Indexed { base: reg, index: RCX, scale: Scale::X1, disp: 0 } }
+}
+
+/// The weight of the lowest digit of a float's exponent.
+fn next_power(s: Size) -> u64
+    ensures { result ≡ model.next_power s }
+{
+    match s {
+        Size::S32 => 0x80_0000,
+        Size::S64 => 0x10_0000_0000_0000,
+    }
+}
+
+/// The processor reads the integer as signed. From 2^63 on it gets half of it, with the lowest bit set if the half isn't
+/// exact: that rounds as the integer itself does, and the exponent is one less than it should be.
+fn push_of_wide(out: &mut Vec<Piece>, to: Size)
+    ensures { out.new ≡ out.old ++ model.of_wide to }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rdx, count: 1 }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RCX, src: rax }));
+    out.push(act(Does::AluImm { op: AluOp::And, dst: rcx, imm: Imm::I32 { bits: 1 } }));
+    out.push(act(Does::Alu { op: AluOp::Or, w: Width::W64, dst: RDX, src: rcx }));
+    out.push(act(Does::Test { w: Width::W64, a: rax, b: RAX }));
+    out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RAX, src: rdx }));
+    out.push(act(Does::Const { dst: RCX, value: 0 }));
+    out.push(act(Does::Const { dst: RDX, value: next_power(to) }));
+    out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RCX, src: rdx }));
+    push_of_int(out, to, Size::S64);
+    out.push(act(plus_rcx(RAX)));
+}
+
+/// The bits of the least and of the first too large float, whether the least one is itself too small, and what `sat` gives
+fn bounds(from: Size, signed: bool, to: Size) -> (u64, bool, u64, u64, u64)
+    ensures { result ≡ model.bounds from signed to }
+{
+    match (from, signed, to) {
+        (Size::S32, false, Size::S32) => (0xbf80_0000, true, 0x4f80_0000, 0, 0xffff_ffff),
+        (Size::S64, false, Size::S32) => (0xbff0_0000_0000_0000, true, 0x41f0_0000_0000_0000, 0, 0xffff_ffff),
+        (Size::S32, true, Size::S32) => (0xcf00_0000, false, 0x4f00_0000, 0x8000_0000, 0x7fff_ffff),
+        (Size::S64, true, Size::S32) => (0xc1e0_0000_0020_0000, true, 0x41e0_0000_0000_0000, 0x8000_0000, 0x7fff_ffff),
+        (Size::S32, false, Size::S64) => (0xbf80_0000, true, 0x5f80_0000, 0, 0xffff_ffff_ffff_ffff),
+        (Size::S64, false, Size::S64) => (0xbff0_0000_0000_0000, true, 0x43f0_0000_0000_0000, 0, 0xffff_ffff_ffff_ffff),
+        (Size::S32, true, Size::S64) => (0xdf00_0000, false, 0x5f00_0000, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+        (Size::S64, true, Size::S64) => (0xc3e0_0000_0000_0000, false, 0x43e0_0000_0000_0000, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+    }
+}
+
+/// How far a float's digits are below the top, if its value is from 2^63 to 2^64.
+fn digits_up(from: Size) -> u8
+    ensures { result ≡ model.digits_up from }
+{
+    match from {
+        Size::S32 => 40,
+        Size::S64 => 11,
+    }
+}
+
+/// The whole part of the float in `rax` and `xmm0`, if it fits. The processor has only the conversion to a signed integer
+/// of 64 bits. From 2^63 on that sets the sign, and then the float's digits are shifted to their place.
+fn push_whole_part(out: &mut Vec<Piece>, from: Size, signed: bool, to: Size)
+    ensures { out.new ≡ out.old ++ model.whole_part from signed to }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    let whole = Does::FloatToInt { f: as_float(from), s: Size::S64, dst: RAX, src: Xm::Xmm { xmm: FIRST } };
+    match to {
+        Size::S32 => {
+            out.push(act(whole));
+            out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax }));
+        }
+        Size::S64 => {
+            if signed {
+                out.push(act(whole));
+            } else {
+                out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+                out.push(act(Does::Shift { op: ShiftOp::Shl, s: Size::S64, dst: rdx, count: digits_up(from) }));
+                out.push(act(Does::Const { dst: RCX, value: 0x8000_0000_0000_0000 }));
+                out.push(act(plus_rcx(RDX)));
+                out.push(act(whole));
+                out.push(act(Does::Test { w: Width::W64, a: rax, b: RAX }));
+                out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RAX, src: rdx }));
+            }
+        }
+    }
+}
+
+fn push_cast(out: &mut Vec<Piece>, from: Size, signed: bool, to: Size, sat: bool)
+    ensures { out.new ≡ out.old ++ model.casting from signed to sat }
+{
+    let rcx = Rm::Reg { reg: RCX };
+    let (low, strict, high, least, most) = bounds(from, signed, to);
+    let compare = Does::Ucomis { f: as_float(from), a: FIRST, b: Xm::Xmm { xmm: SECOND } };
+    out.push(act(Does::ToXmm { s: from, dst: FIRST, src: RAX }));
+    if sat {
+        push_whole_part(out, from, signed, to);
+        out.push(act(Does::Const { dst: RCX, value: low }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(act(Does::Const { dst: RCX, value: least }));
+        out.push(act(compare));
+        out.push(act(Does::Cmov { cond: if strict { Cond::Be } else { Cond::B }, s: Size::S64, dst: RAX, src: rcx }));
+        out.push(act(Does::Const { dst: RCX, value: high }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(act(Does::Const { dst: RCX, value: most }));
+        out.push(act(compare));
+        out.push(act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RAX, src: rcx }));
+        out.push(act(Does::Const { dst: RCX, value: 0 }));
+        out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: rcx }));
+    } else {
+        let inst = Inst::Op { coding: Coding::Plain, op: compare };
+        out.push(act(Does::Const { dst: RCX, value: low }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(Piece::Guard { inst, cond: if strict { Cond::A } else { Cond::Ae } });
+        out.push(act(Does::Const { dst: RCX, value: high }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(Piece::Guard { inst, cond: Cond::B });
+        push_whole_part(out, from, signed, to);
+    }
+}
+
+/// The processor keeps a NaN's sign and the top of its payload, as the rule wants it.
+fn push_between(out: &mut Vec<Piece>, to: Size, from: Size)
+    ensures { out.new ≡ out.old ++ model.reformatting to from }
+{
+    out.push(act(Does::ToXmm { s: from, dst: FIRST, src: RAX }));
+    out.push(act(Does::FloatToFloat { to: as_float(to), dst: FIRST, first: FIRST, src: Xm::Xmm { xmm: FIRST } }));
+    out.push(act(Does::FromXmm { s: to, dst: RAX, src: FIRST }));
+}
+
+/// The flags of one comparison, for which the two may change places. It says less and equal at once of a NaN, so that gets its own answer.
+fn push_compare(out: &mut Vec<Piece>, s: Size, how: Relation)
+    ensures { out.new ≡ out.old ++ model.relating how s }
+{
+    let (a, b, cond, with_nan) = match how {
+        Relation::Eq => (FIRST, SECOND, Cond::E, 0),
+        Relation::Ne => (FIRST, SECOND, Cond::Ne, 1),
+        Relation::Lt => (FIRST, SECOND, Cond::B, 0),
+        Relation::Gt => (SECOND, FIRST, Cond::B, 0),
+        Relation::Le => (FIRST, SECOND, Cond::Be, 0),
+        Relation::Ge => (SECOND, FIRST, Cond::Be, 0),
+    };
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));
+    out.push(act(Does::Ucomis { f: as_float(s), a, b: Xm::Xmm { xmm: b } }));
+    push_flag(out, cond);
+    out.push(act(Does::Const { dst: RCX, value: with_nan }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+/// `rdx` gets what holds if the two are equal: they may be the two zeros, and then the sign of the first tells which one it is.
+fn push_pick(out: &mut Vec<Piece>, s: Size, least: bool)
+    ensures { out.new ≡ out.old ++ model.picking least s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    let (plus, minus, other) = if least { (rcx, rax, Cond::Ae) } else { (rax, rcx, Cond::B) };
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));
+    out.push(act(Does::FromXmm { s, dst: RAX, src: FIRST }));
+    out.push(act(Does::FromXmm { s, dst: RCX, src: SECOND }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: plus }));
+    out.push(act(Does::Test { w: wide(s), a: rax, b: RAX }));
+    out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RDX, src: minus }));
+    out.push(act(Does::Ucomis { f: as_float(s), a: FIRST, b: Xm::Xmm { xmm: SECOND } }));
+    out.push(act(Does::Cmov { cond: other, s: Size::S64, dst: RAX, src: rcx }));
+    out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+    out.push(act(Does::Const { dst: RCX, value: one_nan(s) }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: rcx }));
+}
+
 fn push_float(out: &mut Vec<Piece>, s: Size, op: Sum)
     ensures { out.new ≡ out.old ++ model.summing op s }
 {
-    let first = Vreg { n: 0 };
-    let second = Vreg { n: 1 };
-    let f = as_float(s);
-    out.push(act(Does::ToXmm { s, dst: first, src: RAX }));
-    out.push(act(Does::ToXmm { s, dst: second, src: RCX }));
-    out.push(act(Does::FloatArith { op: float_op(op), f, dst: first, first, src: Xm::Xmm { xmm: second } }));
-    out.push(act(Does::Ucomis { f, a: first, b: Xm::Xmm { xmm: first } }));
-    out.push(act(Does::FromXmm { s, dst: RAX, src: first }));
-    out.push(act(Does::Const { dst: RCX, value: one_nan(s) }));
-    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));
+    out.push(act(Does::FloatArith { op: float_op(op), f: as_float(s), dst: FIRST, first: FIRST, src: Xm::Xmm { xmm: SECOND } }));
+    push_settled(out, s);
 }
 
 fn sign_at(s: Size) -> u8

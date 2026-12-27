@@ -1,7 +1,7 @@
 # wasmc: a small proved compiler
 
 `wasmc` compiles a WebAssembly module, with one of its functions to run, the arguments and an amount of gas, to a Linux program for
-x86-64 that prints the result. So far it takes integer code with blocks, loops, branches, calls, also by a table, a memory
+x86-64 that prints the result. So far it takes all instructions on integers and floats, blocks, loops, branches, calls, also by a table, a memory
 and globals. It also compiles whole contracts, to
 programs that ask a [host](../host/README.md) for storage and the chain. Both are held to the same rules as the interpreter.
 
@@ -35,7 +35,7 @@ that is left, and what it asks the chain. All are the same:
 | 27 real contracts | 113 | 1,582 |
 | random programs of storage and iterators | 3,000 | 3,000 |
 | addresses and requests to the chain | 12,023 | 1,200 |
-| argon2, at two costs, in 4 versions of CosmWasm's cyberpunk contract | 6, and 2 that need a float instruction which `wasmc` doesn't have | 30 |
+| argon2, at two costs, in 4 versions of CosmWasm's cyberpunk contract | 8 | 40 |
 
 The interpreter's results for the first three are those of cosmwasm-vm. `../tools/rogue_host.py` tries a compiled contract with a host that breaks the rules in 35 ways.
 
@@ -85,7 +85,7 @@ write up to 32 MiB for the price of an addition, and the program has nothing els
 **Only tested:** that `job.rt` finds the function that was named, and `allocate` and `deallocate`, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** imports with more than 4 arguments, functions that check signatures and `abort`, which the host doesn't have either, tables that change, functions with more results than one, branches that carry more than one number, and floats except `add`, `sub`, `mul`, `div`, `abs`, `neg`, `copysign`, `reinterpret`, constants, loads and stores.
+**Not done:** imports with more than 4 arguments, functions that check signatures and `abort`, which the host doesn't have either, tables that change, functions with more results than one, and branches that carry more than one number.
 A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
 400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
@@ -120,8 +120,12 @@ memory always traps, so any such offset is made the same one.
 work: down if the target is above the source, so that no byte is written before it is read. A loop is one piece (`Piece::Loop`) with a short
 jump out and a short jump back.
 
-Floats are kept as their bits. `add`, `sub`, `mul` and `div` use the processor's instructions, and then a comparison of the result with itself
-tells whether it is a NaN: x86 makes a negative one, and it is replaced by the one that the rules fix.
+Floats are kept as their bits. `add`, `sub`, `mul`, `div`, `sqrt` and the four roundings use the processor's instructions, and then a comparison of the result with itself
+tells whether it is a NaN: x86 makes a negative one, and it is replaced by the one that the rules fix. The roundings (`ceil`, `floor`, `trunc`, `nearest`)
+need SSE4.1, so the theorem assumes a processor that has it, besides `cmov`, SSE and SSE2. The other conversions and comparisons are SSE2.
+x86 converts only from and to signed integers. A `u64` from 2^63 on is halved first, with the lowest bit kept so that it still rounds as the whole
+number does, and then the exponent is made one more. A cast to an integer compares the float with the least and the first too large one, and traps or takes
+the nearest integer. A float from 2^63 on becomes a `u64` by shifting its digits to the top. `proofs/Machine/Digits.antt` and `Casts.antt` prove the arithmetic of this.
 
 `br_table` compares its index with each number in turn. The theorem assumes a processor without `lzcnt`, `tzcnt` and `popcnt`, so
 `clz` and `ctz` halve the number in steps, and `popcnt` adds up the bits one at a time, which is slow.
@@ -166,10 +170,10 @@ its slot, and in the mixing most slots are in memory.
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
 - `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes. Where a test first calls
   other functions, the program makes these calls too.
-- `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own floats and with singlepass, and
-  runs WebAssembly's own tests for floats.
-- `../tools/compiler_bugs.py` puts 262 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
-  removed something that a proof names.
+- `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own results and with singlepass, and
+  runs WebAssembly's own tests for floats: 12,513 assertions pass, and 46 aren't tried since they depend on earlier calls.
+- `../tools/compiler_bugs.py` puts 294 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+  removed something that a proof names. For some of them the compiler's own description of its code has the same error, so that the proofs about the processor have to refuse it.
 - `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use
   that rule yet.

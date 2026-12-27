@@ -1,0 +1,467 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for the conversions between floats and integers that the processor has no instruction for: from integers of 64 bits
+-- without a sign, and from floats to the whole part, with a trap or the nearest integer if it doesn't fit.
+
+from Prim.Native.Nat use bit_and, bit_or, max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasm.specs.Numerics use fconvert_, signed_
+from Rattle.wasmc.crate.proofs.Machine.Casts use cast_is, found, part, shifted, too_low, within
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
+from Rattle.wasmc.crate.proofs.Machine.Digits use by_half, sticky, sticky_is
+from Rattle.wasmc.crate.proofs.Machine.Floats use integer, low_word, sign_flag
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
+from Rattle.wasmc.crate.proofs.Machine.Scratch use
+    Comes, Gives, Has, chooses, constant, copy, cut_fits, here, lowest, only_flags, plain, put0, put1, put2, shift, sum, width_of, word_fits, zero_test
+from Rattle.wasmc.crate.proofs.Machine.Sums use compares, either, enters, fits_word, set_low, vector, wider
+from Rattle.wasmc.specs.Pieces use
+    act, as_float, bits_of, bounds, casting, changed, cut, digits_up, format_of, next_power, of_integer, of_wide, plus_rcx, rax, rcx, rdx, reg,
+    to_whole, versus, whole_part, xmm
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.types use elf-BASE, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Change as Change, pieces-Piece as Piece
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Floats use compare_flags, to_int
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64.types use AluOp, Cond, Op-Type as Op, Rm, ShiftOp, Xm
+from Rattle.machine.types use Width
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_val_cut, and_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Floats use Word, compare_flags_is, to_int-lt, to_int_is
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_lt, shift_shl, shift_shr
+from RattleIeee.Bits use hid, nan_bits, of_bits, top
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, Format, is_nan
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use bits, w32, w64
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, to_bits-lt
+from RattleSep.Proofs.Ieee.Fits use of_int-fits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int
+from RattleX86Floats.Results use truncate_value
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use or-false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One instruction
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  joined : Does (plain (Op.Alu AluOp.Or Width.W64 (reg 2) rcx)) c
+      (set_gpr (set_flags c (alu_flags AluOp.Or 0 w64 (c.gpr 2) (c.gpr 1))) 2 (alu_val AluOp.Or 0 w64 (c.gpr 2) (c.gpr 1)))
+  joined = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  raised : (r k : ℕ)
+      → Does (plain (Op.Shift ShiftOp.Shl Size.S64 (Rm.Reg (reg r)) k)) c
+          (set_gpr (set_flags c (shift_flags ShiftOp.Shl w64 (c.gpr r) (k % 64) c.flags)) r
+            (shift_val ShiftOp.Shl w64 (c.gpr r) (k % 64)))
+  raised r k = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  whole : (s : Size) → Does (plain (Op.FloatToInt (as_float s) Size.S64 (reg 0) (Xm.Xmm (xmm 0)))) c
+      (set_gpr c 0 (to_int (format_of s) w64 (c.vec 0 % 2 ^ bits (width_of s))))
+  whole Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  whole Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+-- ---- Values
+
+lowest_is : (a : ℕ) → alu_val AluOp.And 0 w32 (a % 2 ^ 32) 1 ≡ a % 2
+lowest_is a = and_is w32 (a % 2 ^ 32) 1 omega ∙ bit_and-two-pow-sub-one 1 (a % 2 ^ 32) ∙ omega
+
+either_or : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → alu_val AluOp.Or 0 w64 a b ≡ bit_or a b
+either_or a b small few = alu_val_cut AluOp.Or false w64 a b ∙ rw (mod-eq_of_lt small, mod-eq_of_lt few) refl
+
+halved_down : (a : ℕ) → a < 2 ^ 64 → shift_val ShiftOp.Shr w64 a 1 ≡ a / 2
+halved_down a small = shift_shr w64 a small 1
+
+-- A float's bits fit in a register.
+result_fits : (to : Size) (x : ℕ) → fconvert_ (format_of to) (pos x) < 2 ^ 64
+unfolding fconvert_ N.float_bits
+result_fits to x = rw (is_nan-of_int (format_of to) (pos x)) (by to (to_bits-lt (format_of to) (of_int (format_of to) (pos x)) (of_int-fits (format_of to) (pos x))))
+  where
+    by : (to : Size) {n : ℕ} → n < 2 * top (format_of to) → n < 2 ^ 64
+    by Size.S32 below = omega
+    by Size.S64 below = omega
+
+wide_sum : (to : Size) (x r : ℕ) → x < 2 ^ 64 → fconvert_ (format_of to) (pos x) < 2 ^ 64
+    → fconvert_ (format_of to) (signed_ 64 (cond (leb (2 ^ 63) x) (sticky x) x)) ≡ r
+    → (r + cond (leb (2 ^ 63) x) (next_power to) 0 * 1 + 0) % 2 ^ 64 ≡ fconvert_ (format_of to) (pos x)
+wide_sum to x r small fits is = by (leb (2 ^ 63) x) refl
+  where
+    power : (to : Size) → next_power to ≡ hid (format_of to)
+    power Size.S32 = refl
+    power Size.S64 = refl
+
+    by : (big : Bool) → leb (2 ^ 63) x ≡ big
+        → (r + cond big (next_power to) 0 * 1 + 0) % 2 ^ 64 ≡ fconvert_ (format_of to) (pos x)
+    by true big =
+        let least : 2 ^ 63 ≤ x = grind_qf only big in
+        let below : ltb (sticky x) (2 ^ 63) ≡ true = rw (sticky_is x) (grind_qf only small) in
+        let half : fconvert_ (format_of to) (pos (sticky x)) ≡ r = rw (big, below) at is in
+        let sum_is = by_half (format_of to) x least small in
+        omega (half, sum_is, power to, fits)
+    by false big =
+        let below : ltb x (2 ^ 63) ≡ true = grind_qf only big in
+        let same : fconvert_ (format_of to) (pos x) ≡ r = rw (big, below) at is in
+        omega (same, fits)
+
+-- The two bounds of a cast are numbers, and all of its constants fit.
+abbrev Plain_bounds : (from_ : Size) (signed : Bool) (to : Size) → Type 0
+Plain_bounds from_ signed to =
+    let b = bounds from_ signed to in
+    (is_nan (of_bits (format_of from_) b.0) ≡ false) × (is_nan (of_bits (format_of from_) b.2) ≡ false)
+    × (b.0 < 2 ^ bits (width_of from_)) × (b.2 < 2 ^ bits (width_of from_)) × (b.3 < 2 ^ 64) × (b.4 < 2 ^ 64)
+
+plain_bounds : (from_ : Size) (signed : Bool) (to : Size) → Plain_bounds from_ signed to
+plain_bounds Size.S32 false Size.S32 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S32 true Size.S32 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S64 false Size.S32 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S64 true Size.S32 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S32 false Size.S64 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S32 true Size.S64 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S64 false Size.S64 = (refl, refl, omega, omega, omega, omega)
+plain_bounds Size.S64 true Size.S64 = (refl, refl, omega, omega, omega, omega)
+
+mod _ (f : Format) (a b : ℕ) (small : Word f a) (few_b : Word f b) (number : is_nan (of_bits f b) ≡ false) where
+  abbrev u : Bool
+  u = is_nan (of_bits f a)
+
+  flags : compare_flags f a b ≡ record {
+    cf = some (u || lt (of_bits f a) (of_bits f b)); pf = some u; zf = some (u || eq (of_bits f a) (of_bits f b));
+    sf = some false; of = some false }
+  flags = compare_flags_is f a b small few_b ∙ rw (nan_bits_is f a, nan_bits_is f b, number, or-false) refl
+
+  under : (strict : Bool) → holds (cond strict Cond.Be Cond.B) (compare_flags f a b)
+      ≡ some (u || (lt (of_bits f a) (of_bits f b) || (strict && eq (of_bits f a) (of_bits f b))))
+  under true = holds_is Cond.Be _ ∙ rw flags (ap some (shared (is_nan (of_bits f a)) (lt (of_bits f a) (of_bits f b)) (eq (of_bits f a) (of_bits f b))))
+    where
+      shared : (u l e : Bool) → ((u || l) || (u || e)) ≡ (u || (l || e))
+      shared u l e = grind_qf
+  under false = holds_is Cond.B _ ∙ rw (flags, or-false) refl
+
+  over : (strict : Bool) → holds (cond strict Cond.A Cond.Ae) (compare_flags f a b)
+      ≡ some (not (u || (lt (of_bits f a) (of_bits f b) || (strict && eq (of_bits f a) (of_bits f b)))))
+  over true = holds_is Cond.A _ ∙ rw flags (ap some (shared (is_nan (of_bits f a)) (lt (of_bits f a) (of_bits f b)) (eq (of_bits f a) (of_bits f b))))
+    where
+      shared : (u l e : Bool) → not ((u || l) || (u || e)) ≡ not (u || (l || e))
+      shared u l e = grind_qf
+  over false = holds_is Cond.Ae _ ∙ rw (flags, or-false) refl
+
+  neither : holds Cond.P (compare_flags f a b) ≡ some u
+  neither = holds_is Cond.P _ ∙ rw flags refl
+
+shifts_up : (s : Size) (x : ℕ) → x < 2 ^ 64 → shift_val ShiftOp.Shl w64 x (digits_up s % 64) ≡ x * 2 ^ digits_up s % 2 ^ 64
+shifts_up Size.S32 x small = shift_shl w64 x small 40
+shifts_up Size.S64 x small = shift_shl w64 x small 11
+
+-- By the value of a condition
+by_answer : {P : Type 0} (v : Bool) → (v ≡ true → P) → (v ≡ false → P) → P
+by_answer true yes_then no_then = yes_then refl
+by_answer false yes_then no_then = no_then refl
+
+last_of : (u w l : Bool) (least most n : ℕ)
+    → cond u 0 (cond (not (u || w)) most (cond (u || l) least n)) ≡ cond u 0 (cond w (cond l least n) most)
+last_of true w l least most n = refl
+last_of false true l least most n = refl
+last_of false false l least most n = refl
+
+whole_word : (v : Bool) {a b : ℕ} → a < 2 ^ 64 → b < 2 ^ 64 → cond v a b < 2 ^ 64
+whole_word v p q = either {P = λ n. n < 2 ^ 64} v p q
+
+-- ---- The machine code
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : elf-BASE + size.file + elf-STACK < elf-STACK_TOP)
+    (e : Slots) where
+  pub wide_integer_gives : (to : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (of_wide to) c (changed (Change.OfWide to) (c.gpr 0))
+  wide_integer_gives to c holds_all =
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let z = c.gpr 2 in
+      let small : x < 2 ^ 64 = holds_all.formed.0 0 in
+      let big = leb (2 ^ 63) x in
+      let c₁ = set_gpr c 2 x in
+      let has₁ = put2 limit size few room fits e c x y z (here limit size few room fits e c holds_all) c.flags x x refl small in
+      let f₂ = shift_flags ShiftOp.Shr w64 (c₁.gpr 2) 1 c₁.flags in
+      let v₂ = shift_val ShiftOp.Shr w64 (c₁.gpr 2) 1 in
+      let c₂ = set_gpr (set_flags c₁ f₂) 2 v₂ in
+      let v₂_is : v₂ ≡ x / 2 = rw has₁.second (halved_down x small) in
+      let has₂ = put2 limit size few room fits e c₁ x y x has₁ f₂ v₂ (x / 2) v₂_is (rw v₂_is omega) in
+      let c₃ = set_gpr c₂ 1 (c₂.gpr 0) in
+      let has₃ = put1 limit size few room fits e c₂ x y (x / 2) has₂ f₂ (c₂.gpr 0) x has₂.zeroth (has₂.holds.formed.0 0) in
+      let f₄ = alu_flags AluOp.And 0 w32 (c₃.gpr 1 % 2 ^ 32) 1 in
+      let v₄ = alu_val AluOp.And 0 w32 (c₃.gpr 1 % 2 ^ 32) 1 in
+      let c₄ = set_gpr (set_flags c₃ f₄) 1 v₄ in
+      let v₄_is : v₄ ≡ x % 2 = rw has₃.first (lowest_is x) in
+      let has₄ = put1 limit size few room fits e c₃ x x (x / 2) has₃ f₄ v₄ (x % 2) v₄_is (rw v₄_is omega) in
+      let f₅ = alu_flags AluOp.Or 0 w64 (c₄.gpr 2) (c₄.gpr 1) in
+      let v₅ = alu_val AluOp.Or 0 w64 (c₄.gpr 2) (c₄.gpr 1) in
+      let c₅ = set_gpr (set_flags c₄ f₅) 2 v₅ in
+      let v₅_is : v₅ ≡ sticky x = rw (has₄.second, has₄.first) (either_or (x / 2) (x % 2) omega omega) in
+      let sticky_small : sticky x < 2 ^ 64 = rw (sticky_is x) (grind_qf only small) in
+      let has₅ = put2 limit size few room fits e c₄ x (x % 2) (x / 2) has₄ f₅ v₅ (sticky x) v₅_is (rw v₅_is sticky_small) in
+      let f₆ = alu_flags AluOp.And 0 w64 (c₅.gpr 0) (c₅.gpr 0) in
+      let c₆ = set_flags c₅ f₆ in
+      let has₆ = only_flags limit size few room fits e c₅ x (x % 2) (sticky x) f₆ has₅ in
+      let sign : holds Cond.S f₆ ≡ some big = rw has₅.zeroth (sign_flag Size.S64 x small) in
+      let v₇ = cond big (c₆.gpr 2) (c₆.gpr 0) in
+      let v₇_is : v₇ ≡ cond big (sticky x) x = rw (has₆.second, has₆.zeroth) refl in
+      let c₇ = set_gpr c₆ 0 v₇ in
+      let has₇ = put0 limit size few room fits e c₆ x (x % 2) (sticky x) has₆ f₆ v₇ _ v₇_is
+        (either {P = λ n. n < 2 ^ 64} big (has₆.holds.formed.0 2) (has₆.holds.formed.0 0)) in
+      let c₈ = set_gpr c₇ 1 0 in
+      let has₈ = put1 limit size few room fits e c₇ _ (x % 2) (sticky x) has₇ f₆ 0 0 refl omega in
+      let c₉ = set_gpr c₈ 2 (next_power to % 2 ^ 64) in
+      let has₉ = put2 limit size few room fits e c₈ _ 0 (sticky x) has₈ f₆ _ (next_power to) (power_word to) omega in
+      let v₁₀ = cond big (c₉.gpr 2) (c₉.gpr 1) in
+      let v₁₀_is : v₁₀ ≡ cond big (next_power to) 0 = rw (has₉.second, has₉.first) refl in
+      let c₁₀ = set_gpr c₉ 1 v₁₀ in
+      let has₁₀ = put1 limit size few room fits e c₉ _ 0 (next_power to) has₉ f₆ v₁₀ _ v₁₀_is
+        (either {P = λ n. n < 2 ^ 64} big (has₉.holds.formed.0 2) (has₉.holds.formed.0 1)) in
+      let (d, converts, has) = integer limit size few room fits e to Size.S64 c₁₀ _ _ _ has₁₀ in
+      let last = (d.gpr 0 + d.gpr 1 * 1 + 0) % 2 ^ 64 in
+      let last_is : last ≡ fconvert_ (format_of to) (pos x) =
+        rw (has.first) (wide_sum to x (d.gpr 0) small (result_fits to x) (sym (has.zeroth ∙ ap (λ a. fconvert_ (format_of to) (signed_ 64 a)) has₁₀.zeroth))) in
+      let has_last = put0 limit size few room fits e d _ _ _ has d.flags last _ last_is omega in
+      (_, (_, copy c 2 0, (_, shift c₁ 2 1, (_, copy c₂ 1 0, (_, lowest c₃ 1, (_, joined c₄, (_, zero_test c₅ Size.S64 0,
+          (_, chooses c₆ Cond.S 0 2 big sign, (_, constant c₇ 1 0, (_, constant c₈ 2 (next_power to), (_, chooses c₉ Cond.S 1 2 big sign,
+          acts_then (of_integer to Size.S64) [ act (plus_rcx (reg 0)) ] c₁₀ d _ converts (_, sum d 0 0 1, refl))))))))))),
+        has_last.holds, has_last.zeroth)
+    where
+      power_word : (to : Size) → next_power to % 2 ^ 64 ≡ next_power to
+      power_word Size.S32 = refl
+      power_word Size.S64 = refl
+
+  abbrev State : (c : Core) (x y z : ℕ) → Type 0
+  State c x y z = Has limit size few room fits e c x y z
+
+  mod _ (from_ : Size) (x : ℕ) (small : x < 2 ^ 64) where
+    abbrev M : ℕ
+    M = 2 ^ bits (width_of from_)
+
+    abbrev bits_in : ℕ
+    bits_in = cut from_ x
+
+    abbrev float : Float
+    float = of_bits (format_of from_) (cut from_ x)
+
+    word_in : Word (format_of from_) (cut from_ x)
+    word_in = fits_word from_ _ (cut_fits from_ x small)
+
+    -- The whole part, from `xmm0`
+    takes_whole : (c : Core) (y z : ℕ) → State c x y z → c.vec 0 % 2 ^ bits (width_of from_) ≡ cut from_ x
+        → let r = to_int (format_of from_) w64 (c.vec 0 % 2 ^ bits (width_of from_)) in
+          State (set_gpr c 0 r) (truncate_value w64 (of_bits (format_of from_) (cut from_ x))) y z
+    takes_whole c y z has is =
+        let r = to_int (format_of from_) w64 (c.vec 0 % 2 ^ bits (width_of from_)) in
+        let r_is : r ≡ truncate_value w64 (of_bits (format_of from_) (cut from_ x)) =
+          rw is (to_int_is (format_of from_) w64 (cut from_ x) word_in) in
+        put0 limit size few room fits e c x y z has c.flags r _ r_is (to_int-lt (format_of from_) w64 _)
+
+    abbrev Parted : (signed : Bool) (to : Size) → Core → Type 0
+    Parted signed to c =
+        (y : ℕ) × (z : ℕ) × (d : Core) × Acts (whole_part from_ signed to) c (some d)
+        × State d (part from_ signed to (of_bits (format_of from_) (cut from_ x)) x) y z
+        × (d.vec 0 % 2 ^ bits (width_of from_) ≡ cut from_ x)
+
+    parts : (signed : Bool) (to : Size) (c : Core) (y z : ℕ) → State c x y z
+        → c.vec 0 % 2 ^ bits (width_of from_) ≡ cut from_ x → Parted signed to c
+    parts signed Size.S32 c y z has is =
+        let r = to_int (format_of from_) w64 (c.vec 0 % 2 ^ bits (width_of from_)) in
+        let c₁ = set_gpr c 0 r in
+        let has₁ = takes_whole c y z has is in
+        let has₂ = put0 limit size few room fits e c₁ _ y z has₁ c₁.flags (c₁.gpr 0 % 4294967296) _ (ap (λ n. n % 4294967296) has₁.zeroth) omega in
+        (y, z, _, (_, whole c from_, (_, low_word c₁, refl)), has₂, is)
+    parts true Size.S64 c y z has is = (y, z, _, (_, whole c from_, refl), takes_whole c y z has is, is)
+    parts false Size.S64 c y z has is =
+        let t = truncate_value w64 (of_bits (format_of from_) (cut from_ x)) in
+        let k = digits_up from_ in
+        let up_there = x * 2 ^ k % 2 ^ 64 in
+        let c₁ = set_gpr c 2 (c.gpr 0) in
+        let has₁ = put2 limit size few room fits e c x y z has c.flags _ x has.zeroth (has.holds.formed.0 0) in
+        let f₂ = shift_flags ShiftOp.Shl w64 (c₁.gpr 2) (k % 64) c₁.flags in
+        let v₂ = shift_val ShiftOp.Shl w64 (c₁.gpr 2) (k % 64) in
+        let v₂_is : v₂ ≡ up_there = rw has₁.second (shifts_up from_ x small) in
+        let c₂ = set_gpr (set_flags c₁ f₂) 2 v₂ in
+        let has₂ = put2 limit size few room fits e c₁ x y x has₁ f₂ v₂ up_there v₂_is (shift_lt ShiftOp.Shl w64 _ _) in
+        let c₃ = set_gpr c₂ 1 9223372036854775808 in
+        let has₃ = put1 limit size few room fits e c₂ x y up_there has₂ f₂ 9223372036854775808 9223372036854775808 refl omega in
+        let v₄ = (c₃.gpr 2 + c₃.gpr 1 * 1 + 0) % 2 ^ 64 in
+        let v₄_is : v₄ ≡ shifted from_ x = rw (has₃.second, has₃.first) omega in
+        let c₄ = set_gpr c₃ 2 v₄ in
+        let has₄ = put2 limit size few room fits e c₃ x _ up_there has₃ f₂ v₄ _ v₄_is omega in
+        let c₅ = set_gpr c₄ 0 (to_int (format_of from_) w64 (c₄.vec 0 % 2 ^ bits (width_of from_))) in
+        let has₅ = takes_whole c₄ _ _ has₄ is in
+        let f₆ = alu_flags AluOp.And 0 w64 (c₅.gpr 0) (c₅.gpr 0) in
+        let c₆ = set_flags c₅ f₆ in
+        let has₆ = only_flags limit size few room fits e c₅ t _ (shifted from_ x) f₆ has₅ in
+        let sign : holds Cond.S f₆ ≡ some (leb (2 ^ 63) t) =
+          rw has₅.zeroth (sign_flag Size.S64 t (rw has₅.zeroth at (has₅.holds.formed.0 0))) in
+        let v₇ = cond (leb (2 ^ 63) t) (c₆.gpr 2) (c₆.gpr 0) in
+        let v₇_is : v₇ ≡ cond (leb (2 ^ 63) t) (shifted from_ x) t = rw (has₆.second, has₆.zeroth) refl in
+        let has₇ = put0 limit size few room fits e c₆ t _ _ has₆ f₆ v₇ _ v₇_is
+          (whole_word (leb (2 ^ 63) t) (has₆.holds.formed.0 2) (has₆.holds.formed.0 0)) in
+        (_, _, _, (_, copy c 2 0, (_, raised c₁ 2 k, (_, constant c₂ 1 9223372036854775808, (_, sum c₃ 2 2 1, (_, whole c₄ from_,
+          (_, zero_test c₅ Size.S64 0, (_, chooses c₆ Cond.S 0 2 (leb (2 ^ 63) t) sign, refl))))))), has₇, is)
+
+    -- The number b goes to `xmm1` by way of `rcx`.
+    abbrev Loaded : (c : Core) (w b z : ℕ) → Core → Type 0
+    Loaded c w b z d = State d w b z × (d.vec 0 % 2 ^ bits (width_of from_) ≡ cut from_ x) × (d.vec 1 % 2 ^ bits (width_of from_) ≡ b)
+
+    abbrev after_load : Core → ℕ → Core
+    after_load c b = let c₁ = set_gpr c 1 (b % 2 ^ 64) in set_low c₁ 1 (cut from_ (c₁.gpr 1))
+
+    loads : (c : Core) (w y z b : ℕ) → State c w y z → c.vec 0 % 2 ^ bits (width_of from_) ≡ cut from_ x → b < 2 ^ bits (width_of from_)
+        → Loaded c w b z (after_load c b)
+    loads c w y z b has is few_b =
+        let same : b % 2 ^ 64 ≡ b = mod-eq_of_lt (word_fits from_ b few_b) in
+        let has₁ = put1 limit size few room fits e c w y z has c.flags (b % 2 ^ 64) b same omega in
+        let c₁ = set_gpr c 1 (b % 2 ^ 64) in
+        let v_is : cut from_ (c₁.gpr 1) ≡ b = ap (cut from_) has₁.first ∙ cut_same from_ b few_b in
+        let v_small : cut from_ (c₁.gpr 1) < 2 ^ bits (width_of from_) = rw v_is few_b in
+        (vector limit size few room fits e c₁ 1 _ w b z has₁ (wider from_ _ v_small),
+          ap (λ v. v % 2 ^ bits (width_of from_)) (update_other c₁.vec 1 _ 0 (λ same. omega)) ∙ is,
+          ap (λ v. v % 2 ^ bits (width_of from_)) (update_same c₁.vec 1 _) ∙ mod-eq_of_lt v_small ∙ v_is)
+      where
+        cut_same : (s : Size) (b : ℕ) → b < 2 ^ bits (width_of s) → cut s b ≡ b
+        cut_same Size.S32 b small = mod-eq_of_lt small
+        cut_same Size.S64 b small = refl
+
+    against : (c : Core) (b : ℕ) → c.vec 0 % 2 ^ bits (width_of from_) ≡ cut from_ x → c.vec 1 % 2 ^ bits (width_of from_) ≡ b
+        → Does (plain (versus from_)) c (set_flags c (compare_flags (format_of from_) (cut from_ x) b))
+    against c b one two = rw (one, two) at (compares c from_ 0 1)
+
+  pub cast_gives : (from_ : Size) (signed : Bool) (to : Size) (sat : Bool) (c : Core) → Holds limit size e c
+      → Gives limit size e (casting from_ signed to sat) c (changed (Change.Cast from_ signed to sat) (c.gpr 0))
+  cast_gives from_ signed to false c holds_all =
+      let x = c.gpr 0 in
+      let small : x < 2 ^ 64 = holds_all.formed.0 0 in
+      let f = format_of from_ in
+      let a = cut from_ x in
+      let v = of_bits f a in
+      let word_a = word_in from_ x small in
+      let (low_number, high_number, low_fits, high_fits, _, _) = plain_bounds from_ signed to in
+      let (L, strict, H, _, _) = bounds from_ signed to in
+      let c₁ = set_low c 0 a in
+      let a_small = cut_fits from_ x small in
+      let has₁ = vector limit size few room fits e c 0 a _ _ _ (here limit size few room fits e c holds_all) (wider from_ a a_small) in
+      let is₁ : c₁.vec 0 % 2 ^ bits (width_of from_) ≡ a =
+        ap (λ n. n % 2 ^ bits (width_of from_)) (update_same c.vec 0 a) ∙ mod-eq_of_lt a_small in
+      let (has₂, one₂, two₂) = loads from_ x small c₁ _ _ _ L has₁ is₁ low_fits in
+      let c₂ = after_load from_ x small c₁ L in
+      let g₂ = compare_flags f a L in
+      let d₂ = set_flags c₂ g₂ in
+      let has₃ = only_flags limit size few room fits e c₂ _ _ _ g₂ has₂ in
+      let bad = is_nan v || too_low from_ signed to v in
+      let passes = over f a L word_a (fits_word from_ L low_fits) low_number strict in
+      let rest = act (Op.Const (reg 1) H) ∷ act (Op.ToXmm from_ (xmm 1) (reg 1))
+        ∷ Piece.Guard (plain (versus from_)) Cond.B ∷ whole_part from_ signed to in
+      let first_part : (result : Option Core)
+          → ((not bad ≡ false) × (result ≡ none) × AtTop d₂) ⊎ ((not bad ≡ true) × Acts rest d₂ result)
+          → Acts (casting from_ signed to false) c result = λ result more.
+        (_, enters c from_ 0 0, (_, constant c₁ 1 L, (_, enters (set_gpr c₁ 1 (L % 2 ^ 64)) from_ 1 1,
+          (d₂, against from_ x small c₂ L one₂ two₂, not bad, passes, more)))) in
+      rw (cast_is from_ signed to false x small) (by_answer bad
+        (λ is_bad. rw is_bad (first_part none (inl (rw is_bad refl, refl, has₃.holds.top))))
+        λ is_good.
+          let (has₄, one₄, two₄) = loads from_ x small d₂ _ _ _ H has₃ one₂ high_fits in
+          let c₄ = after_load from_ x small d₂ H in
+          let g₄ = compare_flags f a H in
+          let d₄ = set_flags c₄ g₄ in
+          let has₅ = only_flags limit size few room fits e c₄ _ _ _ g₄ has₄ in
+          let fitting = within from_ signed to v in
+          let number : is_nan v ≡ false = not_first _ _ is_good in
+          let fits_there : holds Cond.B g₄ ≡ some fitting =
+            under f a H word_a (fits_word from_ H high_fits) high_number false ∙ rw (number, or-false) refl in
+          let second_part : (result : Option Core)
+              → ((fitting ≡ false) × (result ≡ none) × AtTop d₄) ⊎ ((fitting ≡ true) × Acts (whole_part from_ signed to) d₄ result)
+              → Acts rest d₂ result = λ result more.
+            (_, constant d₂ 1 H, (_, enters (set_gpr d₂ 1 (H % 2 ^ 64)) from_ 1 1,
+              (d₄, against from_ x small c₄ H one₄ two₄, fitting, fits_there, more))) in
+          rw is_good (by_answer fitting
+            (λ is_within.
+              let (_, _, d, acts, has, _) = parts from_ x small signed to d₄ _ _ has₅ one₄ in
+              rw is_within (d, first_part (some d) (inr (rw is_good refl, second_part (some d) (inr (is_within, acts)))), has.holds, has.zeroth))
+            λ is_beyond.
+              rw is_beyond (first_part none (inr (rw is_good refl, second_part none (inl (is_beyond, refl, has₅.holds.top)))))))
+    where
+      not_first : (a b : Bool) → (a || b) ≡ false → a ≡ false
+      not_first true b never = absurd cc
+      not_first false b is = refl
+  cast_gives from_ signed to true c holds_all =
+      let x = c.gpr 0 in
+      let small : x < 2 ^ 64 = holds_all.formed.0 0 in
+      let f = format_of from_ in
+      let a = cut from_ x in
+      let v = of_bits f a in
+      let word_a = word_in from_ x small in
+      let (low_number, high_number, low_fits, high_fits, least_fits, most_fits) = plain_bounds from_ signed to in
+      let (L, strict, H, least_one, most) = bounds from_ signed to in
+      let c₁ = set_low c 0 a in
+      let a_small = cut_fits from_ x small in
+      let has₁ = vector limit size few room fits e c 0 a _ _ _ (here limit size few room fits e c holds_all) (wider from_ a a_small) in
+      let is₁ : c₁.vec 0 % 2 ^ bits (width_of from_) ≡ a =
+        ap (λ n. n % 2 ^ bits (width_of from_)) (update_same c.vec 0 a) ∙ mod-eq_of_lt a_small in
+      let (y, z, d, acts, has₂, is₂) = parts from_ x small signed to c₁ _ _ has₁ is₁ in
+      let n = part from_ signed to v x in
+      let u = is_nan v in
+      let bad = u || too_low from_ signed to v in
+      let beyond = not (u || within from_ signed to v) in
+      let (has₃, one₃, two₃) = loads from_ x small d n y z L has₂ is₂ low_fits in
+      let c₃ = after_load from_ x small d L in
+      let c₄ = set_gpr c₃ 1 (least_one % 2 ^ 64) in
+      let has₄ = put1 limit size few room fits e c₃ n L z has₃ c₃.flags _ least_one (mod-eq_of_lt least_fits) omega in
+      let g₅ = compare_flags f a L in
+      let c₅ = set_flags c₄ g₅ in
+      let has₅ = only_flags limit size few room fits e c₄ n least_one z g₅ has₄ in
+      let low_tells = under f a L word_a (fits_word from_ L low_fits) low_number strict in
+      let v₆ = cond bad (c₅.gpr 1) (c₅.gpr 0) in
+      let v₆_is : v₆ ≡ cond bad least_one n = rw (has₅.first, has₅.zeroth) refl in
+      let c₆ = set_gpr c₅ 0 v₆ in
+      let has₆ = put0 limit size few room fits e c₅ n least_one z has₅ g₅ v₆ _ v₆_is
+        (whole_word bad (has₅.holds.formed.0 1) (has₅.holds.formed.0 0)) in
+      let (has₇, one₇, two₇) = loads from_ x small c₆ _ least_one z H has₆ one₃ high_fits in
+      let c₇ = after_load from_ x small c₆ H in
+      let c₈ = set_gpr c₇ 1 (most % 2 ^ 64) in
+      let has₈ = put1 limit size few room fits e c₇ _ H z has₇ g₅ _ most (mod-eq_of_lt most_fits) omega in
+      let g₉ = compare_flags f a H in
+      let c₉ = set_flags c₈ g₉ in
+      let has₉ = only_flags limit size few room fits e c₈ _ most z g₉ has₈ in
+      let high_word = fits_word from_ H high_fits in
+      let high_tells : holds Cond.Ae g₉ ≡ some beyond = over f a H word_a high_word high_number false ∙ rw or-false refl in
+      let v₁₀ = cond beyond (c₉.gpr 1) (c₉.gpr 0) in
+      let v₁₀_is : v₁₀ ≡ cond beyond most (cond bad least_one n) = rw (has₉.first, has₉.zeroth) refl in
+      let c₁₀ = set_gpr c₉ 0 v₁₀ in
+      let has₁₀ = put0 limit size few room fits e c₉ _ most z has₉ g₉ v₁₀ _ v₁₀_is
+        (whole_word beyond (has₉.holds.formed.0 1) (has₉.holds.formed.0 0)) in
+      let c₁₁ = set_gpr c₁₀ 1 0 in
+      let has₁₁ = put1 limit size few room fits e c₁₀ _ most z has₁₀ g₉ 0 0 refl omega in
+      let v₁₂ = cond u (c₁₁.gpr 1) (c₁₁.gpr 0) in
+      let v₁₂_is : v₁₂ ≡ cond u 0 (cond beyond most (cond bad least_one n)) = rw (has₁₁.first, has₁₁.zeroth) refl in
+      let has₁₂ = put0 limit size few room fits e c₁₁ _ 0 z has₁₁ g₉ v₁₂ _ v₁₂_is
+        (whole_word u (has₁₁.holds.formed.0 1) (has₁₁.holds.formed.0 0)) in
+      rw (cast_is from_ signed to true x small)
+        (_, (_, enters c from_ 0 0, acts_then (whole_part from_ signed to) _ c₁ d _ acts
+          (_, constant d 1 L, (_, enters (set_gpr d 1 (L % 2 ^ 64)) from_ 1 1, (_, constant c₃ 1 least_one,
+          (_, against from_ x small c₄ L one₃ two₃, (_, chooses c₅ (cond strict Cond.Be Cond.B) 0 1 bad low_tells,
+          (_, constant c₆ 1 H, (_, enters (set_gpr c₆ 1 (H % 2 ^ 64)) from_ 1 1, (_, constant c₇ 1 most,
+          (_, against from_ x small c₈ H one₇ two₇, (_, chooses c₉ Cond.Ae 0 1 beyond high_tells,
+          (_, constant c₁₀ 1 0, (_, chooses c₁₁ Cond.P 0 1 u (neither f a H word_a high_word high_number), refl))))))))))))),
+          has₁₂.holds, has₁₂.zeroth ∙ last_of u (within from_ signed to v) (too_low from_ signed to v) least_one most n)

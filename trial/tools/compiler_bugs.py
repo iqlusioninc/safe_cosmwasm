@@ -23,7 +23,7 @@ BUGS = [('control', P, '', ''),
  ('extend8_s takes 16 bits', P, '192 => Change::Sign { from: Narrow::N8', '192 => Change::Sign { from: Narrow::N16'),
  ('eqz tests the low half', P, '80 => Change::IsZero { s: Size::S64 }', '80 => Change::IsZero { s: Size::S32 }'),
  ('a flag keeps the high bytes', P, 'Does::Movzx { from: Narrow::N8, dst: RAX', 'Does::Movzx { from: Narrow::N16, dst: RAX'),
- ('select the wrong way', P, 'cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX }', 'cond: Cond::Ne, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX }'),
+ ('select the wrong way', P, 'cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));\n            out.push(keep(to));', 'cond: Cond::Ne, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));\n            out.push(keep(to));'),
  ('select tests 64 bits', P, 'out.push(act(Does::Test { w: Width::W32, a: Rm', 'out.push(act(Does::Test { w: Width::W64, a: Rm'),
  ('br_if tests 64 bits', P, 'Does::Test { w: Width::W32, a: Rm::Reg { reg: RCX }, b: RCX })\n}', 'Does::Test { w: Width::W64, a: Rm::Reg { reg: RCX }, b: RCX })\n}'),
  ('a slot is the first word of the memory', P, 'slot as i32 - 10', 'slot as i32 - 11'),
@@ -96,7 +96,7 @@ BUGS = [('control', P, '', ''),
  ('store16 writes four bytes', P, '59 | 61 => Width::W16', '59 | 61 => Width::W32'),
  ('the access ignores its offset', P, 'index: RAX, scale: Scale::X1, disp: offset as i32', 'index: RAX, scale: Scale::X1, disp: 0'),
  ('memory grows a page too far', P, '((most + 1) * 65536) as i32', '((most + 2) * 65536) as i32'),
- ('a failed grow still grows', P, 'act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RAX, src: rcx })', 'act(Does::Cmov { cond: Cond::B, s: Size::S64, dst: RAX, src: rcx })'),
+ ('a failed grow still grows', P, '        act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RAX, src: rcx }),', '        act(Does::Cmov { cond: Cond::B, s: Size::S64, dst: RAX, src: rcx }),'),
  ('global 0 is the size', P, 'ROOM + 8 * (global as u64 + 1)', 'ROOM + 8 * (global as u64)'),
  ('any size can be set', P, 'value <= ROOM && value % 65536 == 0', 'value % 65536 == 0'),
  ('a trap of an access has another status', A, 'exit(TRAPPED);\n    if !add(code, inst)', 'exit(TRAPPED + 1);\n    if !add(code, inst)'),
@@ -186,11 +186,11 @@ BUGS = [('control', P, '', ''),
  ('f32 sums in 64 bits', P, 'Size::S32 => Float::F32', 'Size::S32 => Float::F64'),
  ('f64.add is f32.add', P, '160 => return Some((Size::S64, Calc::Float { op: Sum::Add }))', '160 => return Some((Size::S32, Calc::Float { op: Sum::Add }))'),
  ('f64.mul divides', P, '162 => return Some((Size::S64, Calc::Float { op: Sum::Mul }))', '162 => return Some((Size::S64, Calc::Float { op: Sum::Div }))'),
- ('the operands of a float sum are swapped', P, 'dst: first, src: RAX }));\n    out.push(act(Does::ToXmm { s, dst: second, src: RCX', 'dst: first, src: RCX }));\n    out.push(act(Does::ToXmm { s, dst: second, src: RAX'),
+ ('the operands of a float sum are swapped', P, 'dst: FIRST, src: RAX }));\n    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));\n    out.push(act(Does::FloatArith', 'dst: FIRST, src: RCX }));\n    out.push(act(Does::ToXmm { s, dst: SECOND, src: RAX }));\n    out.push(act(Does::FloatArith'),
  ("the processor's own NaN", P, 'Size::S64 => 0x7ff8_0000_0000_0000', 'Size::S64 => 0xfff8_0000_0000_0000'),
  ('the NaN of f32 is a signalling one', P, 'Size::S32 => 0x7fc0_0000', 'Size::S32 => 0x7fa0_0000'),
- ('any number becomes the NaN', P, 'cond: Cond::P, s: Size::S64', 'cond: Cond::Np, s: Size::S64'),
- ('the NaN test looks at an operand', P, 'Does::Ucomis { f, a: first, b: Xm::Xmm { xmm: first } }', 'Does::Ucomis { f, a: second, b: Xm::Xmm { xmm: second } }'),
+ ('any number becomes the NaN', P, 'value: one_nan(s) }));\n    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg', 'value: one_nan(s) }));\n    out.push(act(Does::Cmov { cond: Cond::Np, s: Size::S64, dst: RAX, src: Rm::Reg'),
+ ('the NaN test looks at an operand', P, 'a: FIRST, b: Xm::Xmm { xmm: FIRST } }', 'a: SECOND, b: Xm::Xmm { xmm: SECOND } }'),
  ('abs keeps the sign', P, 'Size::S64 => 0x7fff_ffff_ffff_ffff', 'Size::S64 => 0xffff_ffff_ffff_ffff'),
  ('f32.abs keeps the high half', P, 'Size::S32 => 0x7fff_ffff,', 'Size::S32 => 0xffff_ffff_7fff_ffff,'),
  ('f32.neg adds in 64 bits', P, 'AluOp::Add, w: wide(s), dst: RAX, src: Rm::Reg { reg: RCX } }));\n}\n\n/// Two shifts', 'AluOp::Add, w: wide(Size::S64), dst: RAX, src: Rm::Reg { reg: RCX } }));\n}\n\n/// Two shifts'),
@@ -252,6 +252,39 @@ BUGS = [('control', P, '', ''),
  ('the host calls the function before', V, 'Step::Call { f: k, first: 17 }', 'Step::Call { f: k.saturating_sub(1), first: 17 }'),
  ("the host's call has its arguments a slot too low", V, 'Step::Call { f: k, first: 17 }', 'Step::Call { f: k, first: 16 }'),
  ('no result is told as one', V, 'if g.gives { Op::Move { to: 14, from: 17 } }', 'if !g.gives { Op::Move { to: 14, from: 17 } }'),
+ # Floats: rounding, comparisons, the less and the greater, conversions
+ ('ceil is floor', P, 'Way::Up => FloatUn::Ceil', 'Way::Up => FloatUn::Floor'),
+ ('nearest cuts off', P, 'Way::Near => FloatUn::RoundEven', 'Way::Near => FloatUn::Trunc'),
+ ('f64.trunc is f32.trunc', P, '157 => Change::Whole { way: Way::Cut, s: Size::S64 }', '157 => Change::Whole { way: Way::Cut, s: Size::S32 }'),
+ ('f32.sqrt is f64.sqrt', P, '145 => Change::Root { s: Size::S32 }', '145 => Change::Root { s: Size::S64 }'),
+ ('f32.lt is le', P, '93 => return Some((Size::S32, Calc::Compare { how: Relation::Lt }))', '93 => return Some((Size::S32, Calc::Compare { how: Relation::Le }))'),
+ ('f64.gt is lt', P, '100 => return Some((Size::S64, Calc::Compare { how: Relation::Gt }))', '100 => return Some((Size::S64, Calc::Compare { how: Relation::Lt }))'),
+ ('a NaN equals itself', P, 'Relation::Eq => (FIRST, SECOND, Cond::E, 0)', 'Relation::Eq => (FIRST, SECOND, Cond::E, 1)', 'asked_of Relation.Eq = (0, 1, Cond.E, 0)', 'asked_of Relation.Eq = (0, 1, Cond.E, 1)'),
+ ('a NaN is not different from itself', P, 'Relation::Ne => (FIRST, SECOND, Cond::Ne, 1)', 'Relation::Ne => (FIRST, SECOND, Cond::Ne, 0)', 'asked_of Relation.Ne = (0, 1, Cond.Ne, 1)', 'asked_of Relation.Ne = (0, 1, Cond.Ne, 0)'),
+ ('ge compares the other way', P, 'Relation::Ge => (SECOND, FIRST, Cond::Be, 0)', 'Relation::Ge => (FIRST, SECOND, Cond::Be, 0)', 'asked_of Relation.Ge = (1, 0, Cond.Be, 0)', 'asked_of Relation.Ge = (0, 1, Cond.Be, 0)'),
+ ('f32.max is min', P, '151 => return Some((Size::S32, Calc::Pick { least: false }))', '151 => return Some((Size::S32, Calc::Pick { least: true }))'),
+ ('min of the two zeros is the first', P, 'if least { (rcx, rax, Cond::Ae) }', 'if least { (rax, rax, Cond::Ae) }', 'act (Does.Mov Size.S64 (reg 2) (cond least rcx rax))', 'act (Does.Mov Size.S64 (reg 2) (cond least rax rax))'),
+ ('max takes the less', P, 'else { (rax, rcx, Cond::B) }', 'else { (rax, rcx, Cond::Ae) }', '(cond least Cond.Ae Cond.B)', '(cond least Cond.Ae Cond.Ae)'),
+ ('i32 is converted without its sign', P, '183 => Change::OfSigned { to: Size::S64, from: Size::S32 }', '183 => Change::OfLow { to: Size::S64 }'),
+ ('u32 is converted with a sign', P, '184 => Change::OfLow { to: Size::S64 }', '184 => Change::OfSigned { to: Size::S64, from: Size::S32 }'),
+ ('u64 is converted with a sign', P, '186 => Change::OfWide { to: Size::S64 }', '186 => Change::OfSigned { to: Size::S64, from: Size::S64 }'),
+ ('promote demotes', P, '187 => Change::Promote', '187 => Change::Demote'),
+ ('the half of a u64 forgets its lowest bit', P, 'dst: rcx, imm: Imm::I32 { bits: 1 }', 'dst: rcx, imm: Imm::I32 { bits: 0 }', 'act (Does.AluImm AluOp.And rcx (Imm.I32 1))', 'act (Does.AluImm AluOp.And rcx (Imm.I32 0))'),
+ ('a quarter of a u64 in place of its half', P, 'dst: rdx, count: 1 }', 'dst: rdx, count: 2 }', 'act (Does.Shift ShiftOp.Shr Size.S64 rdx 1), act (Does.Mov Size.S64 (reg 1) rax)', 'act (Does.Shift ShiftOp.Shr Size.S64 rdx 2), act (Does.Mov Size.S64 (reg 1) rax)'),
+ ('the exponent after the half is two more', P, 'Size::S32 => 0x80_0000,', 'Size::S32 => 0x100_0000,', 'next_power Size.S32 = 8388608', 'next_power Size.S32 = 16777216'),
+ ('every u64 gets the greater exponent', P, 'out.push(act(Does::Const { dst: RCX, value: 0 }));\n    out.push(act(Does::Const { dst: RDX, value: next_power(to) }));', 'out.push(act(Does::Const { dst: RCX, value: next_power(to) }));\n    out.push(act(Does::Const { dst: RDX, value: next_power(to) }));', 'act (Does.Const (reg 1) 0), act (Does.Const (reg 2) (next_power to))', 'act (Does.Const (reg 1) (next_power to)), act (Does.Const (reg 2) (next_power to))'),
+ ('-1 is cast to u32', P, '(Size::S32, false, Size::S32) => (0xbf80_0000, true,', '(Size::S32, false, Size::S32) => (0xbf80_0000, false,', 'bounds Size.S32 false Size.S32 = (3212836864, true,', 'bounds Size.S32 false Size.S32 = (3212836864, false,'),
+ ('-2^31 does not fit in i32', P, '(Size::S32, true, Size::S32) => (0xcf00_0000, false,', '(Size::S32, true, Size::S32) => (0xcf00_0000, true,', 'bounds Size.S32 true Size.S32 = (3472883712, false,', 'bounds Size.S32 true Size.S32 = (3472883712, true,'),
+ ('-2147483648.5 does not fit in i32', P, '(0xc1e0_0000_0020_0000, true, 0x41e0', '(0xc1e0_0000_0000_0000, false, 0x41e0', '(13970166044105375744, true,', '(13970166044103278592, false,'),
+ ('2^63 fits in i64', P, '0x43e0_0000_0000_0000,', '0x43f0_0000_0000_0000,', '14114281232179134464, false, 4890909195324358656', '14114281232179134464, false, 4895412794951729152'),
+ ('u64 ends at 2^63', P, 'true, 0x5f80_0000,', 'true, 0x5f00_0000,', 'true, 1602224128,', 'true, 1593835520,'),
+ ('a float too large saturates to one less', P, '0x5f00_0000, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff', '0x5f00_0000, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_fffe', '1593835520, 9223372036854775808, 9223372036854775807', '1593835520, 9223372036854775808, 9223372036854775806'),
+ ('the digits of a large f64 are shifted too far', P, 'Size::S64 => 11,', 'Size::S64 => 12,', 'digits_up Size.S64 = 11', 'digits_up Size.S64 = 12'),
+ ('a large u64 is cut like an i64', P, 'out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RAX, src: rdx }));\n            }', 'out.push(act(Does::Cmov { cond: Cond::Ns, s: Size::S64, dst: RAX, src: rdx }));\n            }', 'act (Does.Test Width.W64 rax (reg 0)), act (Does.Cmov Cond.S Size.S64 (reg 0) rdx) ]', 'act (Does.Test Width.W64 rax (reg 0)), act (Does.Cmov Cond.Ns Size.S64 (reg 0) rdx) ]'),
+ ('a NaN is cast', P, 'Piece::Guard { inst, cond: if strict { Cond::A } else { Cond::Ae } }', 'Piece::Guard { inst, cond: if strict { Cond::A } else { Cond::B } }', '(cond strict Cond.A Cond.Ae)', '(cond strict Cond.A Cond.B)'),
+ ('a NaN saturates to the most', P, 'out.push(act(Does::Const { dst: RCX, value: 0 }));\n        out.push(act(Does::Cmov { cond: Cond::P', 'out.push(act(Does::Const { dst: RCX, value: most }));\n        out.push(act(Does::Cmov { cond: Cond::P', 'act (Does.Const (reg 1) 0), act (Does.Cmov Cond.P Size.S64 (reg 0) rcx) ]\ncasting', 'act (Does.Const (reg 1) most), act (Does.Cmov Cond.P Size.S64 (reg 0) rcx) ]\ncasting'),
+ ('a cast to i32 keeps 64 bits', P, 'out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax }));\n        }', 'out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: rax }));\n        }', '[ to_whole from_, act (Does.Mov Size.S32 (reg 0) rax) ]', '[ to_whole from_, act (Does.Mov Size.S64 (reg 0) rax) ]'),
+ ('a trapping cast saturates', P, '176 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: false }', '176 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: true }'),
  ('a function that is left out traps', V, 'None => {\n            lines.push(free(Step::Outside));', 'None => {\n            lines.push(free(Step::Trap));'),
  ('an import with five arguments is taken for one with four', V, 'let params = ty.params.len();', 'let params = ty.params.len().min(4);'),
  ('an import that gives nothing gives a number', V, 'locals: 20 - params, gives,', 'locals: 20 - params, gives: true,'),
@@ -270,17 +303,21 @@ BUGS = [('control', P, '', ''),
  ('a program with a host has no code', L, '{\n    elf(body)\n}', '{\n    elf(&body[..0])\n}'),
  ('a program with a host leaves out its imports', B, 'most_pages, true, offers)', 'most_pages, false, offers)'),
  ('the memory of the start is not all there', B, 'fill(all, memory, globals, limit)?', 'fill(all, &memory[..0], globals, limit)?')]
-lost = [name for name, file, old, new in BUGS if old and open(f'{crate}/src/{file}').read().count(old) != 1]
+# Some have the same error in the description of the code too, which nobody has to trust. Then the proof about the processor has to refuse it.
+MODEL = 'specs/Pieces.antt'
+def changes(bug): return [(f'src/{bug[1]}', *bug[2:4])] + ([(MODEL, *bug[4:6])] if bug[4:] else [])
+lost = [bug[0] for bug in BUGS for file, old, new in changes(bug) if old and open(f'{crate}/{file}').read().count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')
 todo = [b for b in BUGS if re.search(pattern, b[0])]
 if batch: k, n = map(int, batch.split('/')); todo = BUGS[:1] + [b for b in todo if b[0] != 'control'][k::n]
 free = queue.Queue(); [free.put(i) for i in range(workers)]
 def tried(bug):
-    name, file, old, new = bug; i = free.get()
+    name = bug[0]; i = free.get()
     try:
         shutil.rmtree(f'{work}/bug{i}', ignore_errors=True); shutil.copytree(crate, f'{work}/bug{i}')
-        path = f'{work}/bug{i}/src/{file}'; text = open(path).read()
-        if old: open(path, 'w').write(text.replace(old, new))
+        for file, old, new in changes(bug):
+            path = f'{work}/bug{i}/{file}'; text = open(path).read()
+            if old: open(path, 'w').write(text.replace(old, new))
         began = time.time()
         p = subprocess.run([f'{here}/jail', toolchain, work, 'env', f'OUT=/w/bugout{i}', f'THREADS={8 // workers}', 'bash', 'scripts/theorem.sh', f'bug{i}'],
             capture_output=True, text=True)

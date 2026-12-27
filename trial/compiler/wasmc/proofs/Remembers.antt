@@ -7,12 +7,12 @@
 -- the memory.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.wasm.specs.Access use Floats, Globals, Loads, Or_stops, Stores, Wholes, size
-from Rattle.wasm.specs.Numerics use on_float, on_i32, takes_one, takes_two
+from Rattle.wasm.specs.Access use Floats, Globals, Loads, Or_stops, Or_traps, Stores, Wholes, size
+from Rattle.wasm.specs.Numerics use on_float, on_i32, funop, on_top, one_float, takes_one, takes_two
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.crate.proofs.Agrees use ends, ends_three, ends_two, found, three
-from Rattle.wasmc.crate.proofs.Frames use step_binary
-from Rattle.wasmc.crate.proofs.Worlds use plain_two, step_plain
+from Rattle.wasmc.crate.proofs.Frames use step_binary, step_unary
+from Rattle.wasmc.crate.proofs.Worlds use plain_one, plain_two, step_plain
 from Rattle.wasmc.specs.Straight use top, under
 from Rattle.wasmc.specs.World use World, is_load, is_store, step_in, with_memory
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
@@ -21,7 +21,7 @@ from native.List use drop, get_or, length, set, take
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌⊎◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -46,7 +46,7 @@ loads i w s after result it is some_there =
       (λ past. it.outside (under 1 s) (top 0 s) (ends s some_there) (grind_qf only past))
       (λ past. (it.inside (under 1 s) (top 0 s) (ends s some_there) (grind_qf only past), refl)))
 
--- Arithmetic on floats: both have the same bits, a NaN's too.
+-- Comparisons and arithmetic on floats: both have the same bits, a NaN's too.
 pub floats : (i : module-Ins) (w : World) (s after : List ℕ) (result : Result ⊤ ℕ)
     → Floats i s after result → on_float i.op ≡ true → 2 ≤ length s
     → elim (step_in i w s) [ some (s', w') ↦ Or_stops result (after ≡ s') × (w' ≡ w) | none ↦ ⊥ ]
@@ -55,7 +55,31 @@ floats i w s after result it is enough =
     let one : takes_one i.op ≡ false = grind_qf only is in
     let narrow : on_i32 i.op ≡ false = grind_qf only is in
     rw (step_plain i w s (plain_two two), step_binary i s one two, narrow, is)
-      (it.gives (under 2 s) (top 1 s) (top 0 s) (ends_two s enough ∙ sym (append_assoc (under 2 s) [ top 1 s ] [ top 0 s ])), refl)
+      (it.gives (under 2 s) (top 1 s) (top 0 s) is (ends_two s enough ∙ sym (append_assoc (under 2 s) [ top 1 s ] [ top 0 s ])), refl)
+
+abbrev beside : World → Option (List ℕ) → Option (List ℕ × World)
+beside w it = elim it [ some t ↦ some (t, w) | none ↦ none ]
+
+carried : (w : World) (after : List ℕ) (result : Result ⊤ ℕ) (it : Option (List ℕ)) → Or_traps result after it
+    → elim (beside w it) [ some (s', w') ↦ Or_stops result (after ≡ s') × (w' ≡ w) | none ↦ (n : ⊤) → result ≢ Ok n ]
+carried w after (Ok _) (some t) is = (grind_qf only is, refl)
+carried w after (Ok _) none is = absurd cc
+carried w after (Err code) (some t) (inl full) = (inl full, refl)
+carried w after (Err code) (some t) (inr (inl spent)) = (inr spent, refl)
+carried w after (Err code) (some t) (inr (inr never)) = absurd cc
+carried w after (Err code) none is = λ n same. absurd cc
+
+-- Conversions, roundings and square roots. One trap is as good as another.
+pub floats_one : (i : module-Ins) (w : World) (s after : List ℕ) (result : Result ⊤ ℕ)
+    → Floats i s after result → one_float i.op ≡ true → 1 ≤ length s
+    → elim (step_in i w s) [
+        | some (s', w') ↦ Or_stops result (after ≡ s') × (w' ≡ w)
+        | none ↦ (n : ⊤) → result ≢ Ok n
+      ]
+floats_one i w s after result it is enough =
+    let one : takes_one i.op ≡ true = rw is refl in
+    rw (step_plain i w s (plain_one one), step_unary i s one, is)
+      (carried w after result (on_top (under 1 s) (funop i.op (top 0 s))) (it.one (under 1 s) (top 0 s) is (ends s enough)))
 
 pub stores : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
     → Stores i w.memory memory' s after result → is_store i.op ≡ true → 2 ≤ length s

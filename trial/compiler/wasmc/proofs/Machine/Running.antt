@@ -18,7 +18,7 @@ from Rattle.wasmc.specs.Process use ExitStatus, Trace, exited, writes_succeed
 from Rattle.wasmc.types use pieces-Piece as Piece, pieces-Round as Round
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Flags use holds
-from Rattle.x64.specs.Needs use beyond, state
+from Rattle.x64.specs.Needs use Feature, beyond, state
 from Rattle.x64.specs.State use Core
 from Rattle.x64.specs.Values use alu_flags
 from Rattle.x64.types use AluOp, Coding, Cond, Inst, Op-Type as Op
@@ -38,9 +38,9 @@ from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- This instruction only goes on to the next one, and any x86-64 processor has it.
+-- This instruction only goes on to the next one, and the processor has it.
 pub record Does (i : Inst) (c d : Core) : Type 0 where
-  pub baseline : beyond i ≡ []
+  pub baseline : (beyond i ≡ []) ⊎ (beyond i ≡ [ Feature.sse41 ])
   pub legacy : state i ≡ Encoding.legacy
   pub ran : (next : ℕ) → exec i next c ≡ some (at next d)
 
@@ -204,7 +204,7 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) where
         → Runs x Goal trace (cond b rest (turn ++ (back ++ rest))) d
         → Runs x Goal trace (out ++ (turn ++ (back ++ rest))) d
     parts d b flag next =
-        step x Goal trace (leaves_by T) (record { fit = leaves.0; real = leaves.1; baseline = refl; legacy = refl })
+        step x Goal trace (leaves_by T) (record { fit = leaves.0; real = leaves.1; baseline = inl refl; legacy = refl })
           (turn ++ (back ++ rest)) d
           (at (cond b (unsigned (address x (turn ++ (back ++ rest))) + (T + 2)) (unsigned (address x (turn ++ (back ++ rest))))) d)
           (cond b rest (turn ++ (back ++ rest)))
@@ -232,7 +232,7 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) where
     unfolding exec
     returns begins f next =
         let there = unsigned (address x (code ++ rest)) in
-        step x Goal trace (again (length first) T) (record { fit = goes_back.0; real = goes_back.1; baseline = refl; legacy = refl })
+        step x Goal trace (again (length first) T) (record { fit = goes_back.0; real = goes_back.1; baseline = inl refl; legacy = refl })
           rest f (at there f) (code ++ rest)
           (λ here.
             let far : there + (length first + T + 4) ≡ unsigned (address x rest) =
@@ -275,7 +275,7 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) where
       let code_is : code ++ rest ≡ bytes_of (check s) ++ (bytes_of (skip (length out)) ++ (out ++ (after ++ rest))) =
         rw is (simp append_assoc) in
       rw code_is (
-        one (check s) c (tested s c) _ (record { baseline = refl; legacy = refl; ran = λ next. ran_check s next c })
+        one (check s) c (tested s c) _ (record { baseline = inl refl; legacy = refl; ran = λ next. ran_check s next c })
           first.0 first.1
           (elim acts [
             | inl (zeroed, never, top) ↦
@@ -302,7 +302,7 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) where
           → Runs x Goal trace (bytes_of (skip (length out)) ++ (out ++ (after ++ rest))) (tested s c)
       jump b zf target there lands next =
           let i = skip (length out) in
-          step x Goal trace i (record { fit = second.0; real = second.1; baseline = refl; legacy = refl })
+          step x Goal trace i (record { fit = second.0; real = second.1; baseline = inl refl; legacy = refl })
             (out ++ (after ++ rest)) (tested s c)
             (at (cond b (unsigned (address x (out ++ (after ++ rest))))
                   (unsigned (address x (out ++ (after ++ rest))) + length out)) (tested s c))
@@ -340,7 +340,7 @@ mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) where
           → Runs x Goal trace (bytes_of (skip_if k' (length out)) ++ (out ++ (after ++ rest))) d
       jump b flag target there lands next =
           let i = skip_if k' (length out) in
-          step x Goal trace i (record { fit = second.0; real = second.1; baseline = refl; legacy = refl })
+          step x Goal trace i (record { fit = second.0; real = second.1; baseline = inl refl; legacy = refl })
             (out ++ (after ++ rest)) d
             (at (cond b (unsigned (address x (out ++ (after ++ rest))) + length out)
                   (unsigned (address x (out ++ (after ++ rest))))) d)

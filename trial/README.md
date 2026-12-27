@@ -13,7 +13,7 @@ First result, with stubbed host functions, for VarunChopra261/rattle-wasm at 369
 against 208 ms in wasmi and 39 ms in Wasmer's singlepass.
 
 `compiler/` is a small compiler to machine code, proved against the same rules as the interpreter in `runtime/`. So far
-it takes integer code with blocks, loops, branches, calls, also by the table, a memory, globals and gas, but no calls of the host.
+it takes instructions on integers and floats, blocks, loops, branches, calls, also by the table and of the host, a memory, globals and gas.
 An argon2 call of a real contract that needs no host takes 76 to 85 ms in it. See its README.
 
 ## Storage
@@ -26,6 +26,7 @@ pushing an ordinary frame, so the interpreter still never recurses.
 - `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
 - `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
+- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions one at a time, and the proof has to refuse each.
 
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
 all are equal.
@@ -120,9 +121,9 @@ the same as in the interpreter, with the same replies, storage and gas.
   standard says, in one step of the interpreter: the values left on the stack, or a trap, and nothing else changed.
   So do loads and stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `global.get` and `global.set`.
   A step may instead stop where the stack is full or the fuel or gas is gone.
-- So do `add`, `sub`, `mul` and `div` on floats, bit for bit: the exact result, rounded once to the nearest. Where it is a NaN, the standard
-  allows several, and this is always the positive one with nothing else in it, `7ff8000000000000` or `7fc00000`. So do `abs`, `neg`, `copysign` and
-  `reinterpret`, which keep a NaN's other bits.
+- So do all instructions on floats, bit for bit: arithmetic, `sqrt` and conversions give the exact result, rounded once to the nearest. Where the result is a NaN, the standard
+  allows several, and this is always the positive one with nothing else in it, `7ff8000000000000` or `7fc00000`. `abs`, `neg`, `copysign` and
+  `reinterpret` keep a NaN's other bits. `promote` and `demote` keep its sign and as much of the rest as there is room for, and make it quiet, as x86 does.
 - A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
   label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. A branch
   to the function's own label returns.
@@ -151,8 +152,7 @@ the integer definitions, in `proofs/Standard.antt`.
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
-  floats other than `add`, `sub`, `mul`, `div`, `abs`, `neg`, `copysign`, `reinterpret`, constants, loads and stores, `memory.init` and `data.drop`, and filling the table. Of the floats that
-  aren't proved, all but `promote` and `demote` give that same NaN. That the decoder reads each block's type right, and gives
+  `memory.init` and `data.drop`, and filling the table. That the decoder reads each block's type right, and gives
   each function the type that its module declares.
 
 One difference from `cosmwasm-vm` with floats is known: `f64.neg` right after an instruction that made a NaN gives `fff8000000000000` here, as the

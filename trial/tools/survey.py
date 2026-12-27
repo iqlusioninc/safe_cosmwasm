@@ -106,9 +106,10 @@ PLAIN = {1: (0, 0), 26: (1, 0), 27: (3, 1), 32: (0, 1), 33: (1, 0), 34: (1, 1), 
     **{k: (1, 1) for k in range(40, 54)}, **{k: (2, 0) for k in range(54, 63)}, **{k: (0, 1) for k in range(65, 69)},
     **{k: (1, 1) for k in (69, 80, 103, 104, 105, 121, 122, 123, 167, 172, 173, 192, 193, 194, 195, 196)},
     **{k: (2, 1) for k in (*range(70, 80), *range(81, 91), *range(106, 121), *range(124, 139))},
-    # The floats that it has: add, sub, mul, div, copysign, abs, neg and reinterpret
-    **{k: (2, 1) for k in (*range(0x92, 0x96), 0x98, *range(0xa0, 0xa4), 0xa6)}, **{k: (1, 1) for k in (0x8b, 0x8c, 0x99, 0x9a, *range(0xbc, 0xc0))}}
-def is_float(op): return op in range(0x5b, 0x67) or op in range(0x8b, 0xc0) and op not in PLAIN or op in range(0xE0, 0xE8)
+    # The floats
+    **{k: (2, 1) for k in (*range(0x5b, 0x67), *range(0x92, 0x99), *range(0xa0, 0xa7))},
+    **{k: (1, 1) for k in (*range(0x8b, 0x92), *range(0x99, 0xa0), *range(0xa8, 0xc0), *range(0xe0, 0xe8))}}
+def is_float(op): return op not in PLAIN and op in range(0x8b, 0xc0) or op in range(0xE0, 0xE8)
 def kind_of(op):
     return {COPY: 'memory.copy', FILL: 'memory.fill', INIT: 'memory.init', DROP_DATA: 'data.drop'}.get(op) or ('floats' if is_float(op) else f'instruction {op:#x}')
 

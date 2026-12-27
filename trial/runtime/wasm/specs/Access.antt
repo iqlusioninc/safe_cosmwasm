@@ -5,11 +5,11 @@
 -- `specification/wasm-3.0/4.3-execution.instructions.spectec` of github.com/WebAssembly/spec.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use Err, List, Ok, Result, Some, [], cond, eqb, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, [], cond, eqb, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
 from native.List use drop, get_elem?, length, replicate, set, take
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
-from Rattle.wasm.specs.Numerics use extend_s, farith
+from Rattle.wasm.specs.Numerics use extend_s, farith, funop, on_float, on_top, one_float
 from Rattle.wasm.types use module-Ins
 
 -- How many bytes a load or store moves.
@@ -54,9 +54,14 @@ with_mem memory at bytes = take at memory ++ bytes ++ drop (at + length bytes) m
 abbrev pub Or_stops : Result ⊤ ℕ → Type 0 → Type 0
 Or_stops result Done = elim result [ Ok _ ↦ Done | Err code ↦ (code ≡ 9) ⊎ (code ≡ 11) ]
 
--- Arithmetic on floats. The runtime takes more fuel where numbers are subnormal.
+-- The same, or a trap, where there is nothing that the stack is after it.
+abbrev pub Or_traps : Result ⊤ ℕ → List ℕ → Option (List ℕ) → Type 0
+Or_traps result after it = elim result [ Ok _ ↦ it ≡ Some after | Err code ↦ (code ≡ 9) ⊎ (code ≡ 11) ⊎ (it ≡ None) ]
+
+-- The instructions on floats. The runtime takes more fuel where numbers are subnormal.
 pub record Floats (i : module-Ins) (before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
-  pub gives : (s : List ℕ) (a b : ℕ) → before ≡ s ++ [ a ] ++ [ b ] → Or_stops result (after ≡ s ++ [ farith i.op a b ])
+  pub one : (s : List ℕ) (x : ℕ) → one_float i.op ≡ true → before ≡ s ++ [ x ] → Or_traps result after (on_top s (funop i.op x))
+  pub gives : (s : List ℕ) (a b : ℕ) → on_float i.op ≡ true → before ≡ s ++ [ a ] ++ [ b ] → Or_stops result (after ≡ s ++ [ farith i.op a b ])
 
 -- Addresses are added up in ℕ, as in the standard, so none wraps around. Error 4 is the trap.
 pub record Loads (i : module-Ins) (memory before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where

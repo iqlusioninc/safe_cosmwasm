@@ -5,18 +5,27 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Floats {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.wasm.crate.needs {𝓁} as needs
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≤◌
-from Rattle.wasm.specs.Numerics use fadd_, fdiv_, float_bits, fmul_, fsub_
-from RattleIeee.Arithmetic use add, div, mul, sub
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use
+    Gives, bool, fadd_, farith, fcompare_, fconvert_, fdemote_, fdiv_, float_bits, fmax_, fmin_, fmul_, fpromote_, frounding, fsqrt_, fsub_, funop, fwhole_, itrunc,
+    itrunc_s, itrunc_sat_s, itrunc_sat_u, itrunc_u, one_float, signed_
+from RattleIeee.Arithmetic use Rounding, add, div, mul, sqrt, sub, ties_even, to_whole, toward_negative, toward_positive, toward_zero
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded, to_signed
 from RattleIeee.Bits use of_bits
-from RattleIeee.Float use Float, Format, canonicalize, fin, inf, nan
+from RattleIeee.Float use Float, Format, canonicalize, down, fin, inf, nan, up
 from RattleIeee.Float use binary32, binary64, is_nan
-from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
-from RattleIeee.Bits use to_bits, top
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, positive_part, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleGenerated.Prelude use Err, Ok
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int, is_nan-round
+from native.Bool use eqb, leb, ltb
+from RattleIeee.Bits use nan_bits, to_bits, top
 from native.Bits use bit_and-two-pow-sub-one
-from std.Bool use false, true
-from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 add_forgets : (f : Format) (x y : Float) → add f (canonicalize x) (canonicalize y) ≡ add f x y
 add_forgets f (nan _ _ _) y = refl
@@ -137,3 +146,324 @@ float-arith64-returns known low high =
             ])
         ])
     ]
+
+-- ---- min and max
+
+nan_forgets : (x : Float) → is_nan (canonicalize x) ≡ is_nan x
+nan_forgets (nan _ _ _) = refl
+nan_forgets (inf _) = refl
+nan_forgets (fin _ _ _) = refl
+
+lt_forgets : (x y : Float) → lt (canonicalize x) (canonicalize y) ≡ lt x y
+lt_forgets (nan _ _ _) y = refl
+lt_forgets (inf _) (nan _ _ _) = refl
+lt_forgets (inf _) (inf _) = refl
+lt_forgets (inf _) (fin _ _ _) = refl
+lt_forgets (fin _ _ _) (nan _ _ _) = refl
+lt_forgets (fin _ _ _) (inf _) = refl
+lt_forgets (fin _ _ _) (fin _ _ _) = refl
+
+eq_forgets : (x y : Float) → eq (canonicalize x) (canonicalize y) ≡ eq x y
+eq_forgets (nan _ _ _) y = refl
+eq_forgets (inf _) (nan _ _ _) = refl
+eq_forgets (inf _) (inf _) = refl
+eq_forgets (inf _) (fin _ _ _) = refl
+eq_forgets (fin _ _ _) (nan _ _ _) = refl
+eq_forgets (fin _ _ _) (inf _) = refl
+eq_forgets (fin _ _ _) (fin _ _ _) = refl
+
+either_true : (b : Bool) → (b || true) ≡ true
+either_true true = refl
+either_true false = refl
+
+same_both : (b : Bool) (n : ℕ) → n ≡ cond b n n
+same_both true n = refl
+same_both false n = refl
+
+pub float-minmax32-returns-then-is_nan : needs.float-minmax32-returns-then-is_nan-goal
+unfolding fmin_ fmax_
+float-minmax32-returns-then-is_nan known =
+    let x = of_bits binary32 (known.args.a % 4294967296) in
+    let y = of_bits binary32 (known.args.b % 4294967296) in
+    let some_nan : (is_nan x || is_nan y) ≡ true = elim known.after-if-is_nan-2.branch [
+      | inl way ↦ rw (sym (nan_forgets x) ∙ ap is_nan (sym known.f32_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ way.if-is_nan.is) refl
+      | inr way ↦ rw (sym (nan_forgets y) ∙ ap is_nan (sym known.f32_of-y.ensures.value) ∙ sym way.is_nan-else-is_nan.ensures.value ∙ way.if-is_nan-else-is_nan.is) (either_true (is_nan x))
+    ] in
+    rw some_nan (same_both known.args.is_min _)
+
+pub float-minmax32-returns : needs.float-minmax32-returns-goal
+unfolding fmin_ fmax_
+float-minmax32-returns known =
+    let x = of_bits binary32 (known.args.a % 4294967296) in
+    let y = of_bits binary32 (known.args.b % 4294967296) in
+    let no_x : is_nan x ≡ false = sym (nan_forgets x) ∙ ap is_nan (sym known.f32_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ known.if-is_nan.is in
+    let no_y : is_nan y ≡ false = sym (nan_forgets y) ∙ ap is_nan (sym known.f32_of-y.ensures.value) ∙ sym known.is_nan-else-is_nan.ensures.value ∙ known.if-is_nan-else-is_nan.is in
+    let less : lt known.f32_of-x.result known.f32_of-y.result ≡ lt x y = rw (known.f32_of-x.ensures.value, known.f32_of-y.ensures.value) (lt_forgets x y) in
+    let more : lt known.f32_of-y.result known.f32_of-x.result ≡ lt y x = rw (known.f32_of-x.ensures.value, known.f32_of-y.ensures.value) (lt_forgets y x) in
+    let N = binary32 in
+    rw (no_x, no_y) (grind_qf only (less, more, known.if-x-y.branch, known.if-first-is_min.branch, known.a.is, known.b.is))
+
+pub float-minmax64-returns-then-is_nan : needs.float-minmax64-returns-then-is_nan-goal
+unfolding fmin_ fmax_
+float-minmax64-returns-then-is_nan known =
+    let x = of_bits binary64 (known.args.a) in
+    let y = of_bits binary64 (known.args.b) in
+    let some_nan : (is_nan x || is_nan y) ≡ true = elim known.after-if-is_nan-2.branch [
+      | inl way ↦ rw (sym (nan_forgets x) ∙ ap is_nan (sym known.f64_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ way.if-is_nan.is) refl
+      | inr way ↦ rw (sym (nan_forgets y) ∙ ap is_nan (sym known.f64_of-y.ensures.value) ∙ sym way.is_nan-else-is_nan.ensures.value ∙ way.if-is_nan-else-is_nan.is) (either_true (is_nan x))
+    ] in
+    rw some_nan (same_both known.args.is_min _)
+
+pub float-minmax64-returns : needs.float-minmax64-returns-goal
+unfolding fmin_ fmax_
+float-minmax64-returns known =
+    let x = of_bits binary64 (known.args.a) in
+    let y = of_bits binary64 (known.args.b) in
+    let no_x : is_nan x ≡ false = sym (nan_forgets x) ∙ ap is_nan (sym known.f64_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ known.if-is_nan.is in
+    let no_y : is_nan y ≡ false = sym (nan_forgets y) ∙ ap is_nan (sym known.f64_of-y.ensures.value) ∙ sym known.is_nan-else-is_nan.ensures.value ∙ known.if-is_nan-else-is_nan.is in
+    let less : lt known.f64_of-x.result known.f64_of-y.result ≡ lt x y = rw (known.f64_of-x.ensures.value, known.f64_of-y.ensures.value) (lt_forgets x y) in
+    let more : lt known.f64_of-y.result known.f64_of-x.result ≡ lt y x = rw (known.f64_of-x.ensures.value, known.f64_of-y.ensures.value) (lt_forgets y x) in
+    let N = binary64 in
+    rw (no_x, no_y) (grind_qf only (less, more, known.if-x-y.branch, known.if-first-is_min.branch))
+
+-- ---- Comparisons
+
+test_is : (test : Float → Float → Bool) (f : Format) (a b : ℕ)
+    → ((x y : Float) → test (canonicalize x) (canonicalize y) ≡ test x y)
+    → bool (test (canonicalize (of_bits f a)) (canonicalize (of_bits f b))) ≡ fcompare_ test f a b
+unfolding fcompare_
+test_is test f a b forgets = ap bool (forgets (of_bits f a) (of_bits f b))
+
+ne_forgets : (x y : Float) → ne (canonicalize x) (canonicalize y) ≡ ne x y
+ne_forgets x y = ap not (eq_forgets x y)
+
+le_forgets : (x y : Float) → le (canonicalize x) (canonicalize y) ≡ le x y
+le_forgets x y = rw (lt_forgets x y, eq_forgets x y) refl
+
+pub float-compare32-returns : needs.float-compare32-returns-goal
+unfolding fcompare_
+float-compare32-returns known low high =
+    let x = of_bits binary32 (known.args.a % 4294967296) in
+    let y = of_bits binary32 (known.args.b % 4294967296) in
+    let same : eq known.f32_of-x.result known.f32_of-y.result ≡ eq x y = rw (known.f32_of-x.ensures.value, known.f32_of-y.ensures.value) (eq_forgets x y) in
+    let less : lt known.f32_of-x.result known.f32_of-y.result ≡ lt x y = rw (known.f32_of-x.ensures.value, known.f32_of-y.ensures.value) (lt_forgets x y) in
+    let more : lt known.f32_of-y.result known.f32_of-x.result ≡ lt y x = rw (known.f32_of-x.ensures.value, known.f32_of-y.ensures.value) (lt_forgets y x) in
+    let back : eq known.f32_of-y.result known.f32_of-x.result ≡ eq y x = rw (known.f32_of-x.ensures.value, known.f32_of-y.ensures.value) (eq_forgets y x) in
+    known.flag.ensures.value ∙ grind_qf only (same, less, more, back, low, high, known.if-op-eq91.branch)
+
+pub float-compare64-returns : needs.float-compare64-returns-goal
+unfolding fcompare_
+float-compare64-returns known low high =
+    let x = of_bits binary64 known.args.a in
+    let y = of_bits binary64 known.args.b in
+    let same : eq known.f64_of-x.result known.f64_of-y.result ≡ eq x y = rw (known.f64_of-x.ensures.value, known.f64_of-y.ensures.value) (eq_forgets x y) in
+    let less : lt known.f64_of-x.result known.f64_of-y.result ≡ lt x y = rw (known.f64_of-x.ensures.value, known.f64_of-y.ensures.value) (lt_forgets x y) in
+    let more : lt known.f64_of-y.result known.f64_of-x.result ≡ lt y x = rw (known.f64_of-x.ensures.value, known.f64_of-y.ensures.value) (lt_forgets y x) in
+    let back : eq known.f64_of-y.result known.f64_of-x.result ≡ eq y x = rw (known.f64_of-x.ensures.value, known.f64_of-y.ensures.value) (eq_forgets y x) in
+    known.flag.ensures.value ∙ grind_qf only (same, less, more, back, low, high, known.if-op-eq97.branch)
+
+-- ---- Rounding and the square root
+
+whole_forgets : (way : Rounding) (f : Format) (x : Float) → to_whole way f (canonicalize x) ≡ to_whole way f x
+whole_forgets way f x = grind_qf
+
+sqrt_forgets : (f : Format) (x : Float) → sqrt f (canonicalize x) ≡ sqrt f x
+sqrt_forgets f (nan _ _ _) = refl
+sqrt_forgets f (inf _) = refl
+sqrt_forgets f (fin _ _ _) = refl
+
+pub float-round32-returns : needs.float-round32-returns-goal
+unfolding fsqrt_ fwhole_
+float-round32-returns known low high =
+    let x = of_bits binary32 (known.args.a % 4294967296) in
+    let X = known.f32_of-x.result in
+    let whole : (way : Rounding) → to_whole way binary32 X ≡ to_whole way binary32 x = λ way. ap (to_whole way binary32) known.f32_of-x.ensures.value ∙ whole_forgets way binary32 x in
+    let root : sqrt binary32 X ≡ sqrt binary32 x = ap (sqrt binary32) known.f32_of-x.ensures.value ∙ sqrt_forgets binary32 x in
+    ap some known.b32.ensures.value ∙ elim known.if-op-eq141.branch [
+      | inl way ↦ rw (way.value-is, way.if-op-eq141.is, way.ceil.ensures.value, whole toward_positive) refl
+      | inr w1 ↦ rw w1.value-is (elim w1.if-op-eq142.branch [
+          | inl way ↦ rw (way.value-is, way.if-op-eq142.is, way.floor.ensures.value, whole toward_negative) refl
+          | inr w2 ↦ rw w2.value-is (elim w2.if-op-eq143.branch [
+              | inl way ↦ rw (way.value-is, way.if-op-eq143.is, way.trunc.ensures.value, whole toward_zero) refl
+              | inr w3 ↦ rw w3.value-is (elim w3.if-op-eq144.branch [
+                  | inl way ↦ rw (way.value-is, way.if-op-eq144.is, way.new.ensures.value, way.round_ties_even.ensures.value, way.from_bits.ensures.value, bit_and-two-pow-sub-one 32 known.args.a) refl
+                  | inr last ↦
+                      let is : known.args.op ≡ 145 = omega (low, high, w1.if-op-eq141.is, w2.if-op-eq142.is, w3.if-op-eq143.is, last.if-op-eq144.is) in
+                      rw (last.value-is, is, last.sqrt.ensures.value, root) refl
+                ])
+            ])
+        ])
+    ]
+
+pub float-round64-returns : needs.float-round64-returns-goal
+unfolding fsqrt_ fwhole_
+float-round64-returns known low high =
+    let x = of_bits binary64 known.args.a in
+    let X = known.f64_of-x.result in
+    let whole : (way : Rounding) → to_whole way binary64 X ≡ to_whole way binary64 x = λ way. ap (to_whole way binary64) known.f64_of-x.ensures.value ∙ whole_forgets way binary64 x in
+    let root : sqrt binary64 X ≡ sqrt binary64 x = ap (sqrt binary64) known.f64_of-x.ensures.value ∙ sqrt_forgets binary64 x in
+    ap some known.b64.ensures.value ∙ elim known.if-op-eq155.branch [
+      | inl way ↦ rw (way.value-is, way.if-op-eq155.is, way.ceil.ensures.value, whole toward_positive) refl
+      | inr w1 ↦ rw w1.value-is (elim w1.if-op-eq156.branch [
+          | inl way ↦ rw (way.value-is, way.if-op-eq156.is, way.floor.ensures.value, whole toward_negative) refl
+          | inr w2 ↦ rw w2.value-is (elim w2.if-op-eq157.branch [
+              | inl way ↦ rw (way.value-is, way.if-op-eq157.is, way.trunc.ensures.value, whole toward_zero) refl
+              | inr w3 ↦ rw w3.value-is (elim w3.if-op-eq158.branch [
+                  | inl way ↦ rw (way.value-is, way.if-op-eq158.is, way.new.ensures.value, way.round_ties_even.ensures.value, way.from_bits.ensures.value) refl
+                  | inr last ↦
+                      let is : known.args.op ≡ 159 = omega (low, high, w1.if-op-eq155.is, w2.if-op-eq156.is, w3.if-op-eq157.is, last.if-op-eq158.is) in
+                      rw (last.value-is, is, last.sqrt.ensures.value, root) refl
+                ])
+            ])
+        ])
+    ]
+
+-- ---- Conversions
+
+rounded_nan : (f : Format) (x : Float) → is_nan (rounded f x) ≡ is_nan x
+rounded_nan f (nan _ _ _) = refl
+rounded_nan f (inf _) = refl
+rounded_nan f (fin s m e) = is_nan-round f s _ _
+
+rounded_forgets : (f : Format) (x : Float) → rounded f (canonicalize x) ≡ rounded f x
+rounded_forgets f (nan _ _ _) = refl
+rounded_forgets f (inf _) = refl
+rounded_forgets f (fin _ _ _) = refl
+
+pub float-promote-returns-then-is_nan : needs.float-promote-returns-then-is_nan-goal
+unfolding fpromote_
+float-promote-returns-then-is_nan known =
+    let is : nan_bits binary32 (known.args.a % 4294967296) ≡ true = nan_bits_is binary32 (known.args.a % 4294967296) ∙ sym (nan_forgets (of_bits binary32 (known.args.a % 4294967296))) ∙ ap is_nan (sym known.f32_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ known.if-is_nan.is in
+    rw (known.bits.is, is) refl
+
+pub float-promote-returns : needs.float-promote-returns-goal
+unfolding fpromote_ float_bits
+float-promote-returns known =
+    let x = of_bits binary32 (known.args.a % 4294967296) in
+    let is : nan_bits binary32 (known.args.a % 4294967296) ≡ false = nan_bits_is binary32 (known.args.a % 4294967296) ∙ sym (nan_forgets (of_bits binary32 (known.args.a % 4294967296))) ∙ ap is_nan (sym known.f32_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ known.if-is_nan.is in
+    let value : known.cast-v.result ≡ rounded binary64 x = known.cast-v.ensures.value ∙ ap (rounded binary64) known.f32_of-x.ensures.value ∙ rounded_forgets binary64 x in
+    let number : is_nan (rounded binary64 x) ≡ false = rounded_nan binary64 x ∙ sym (nan_bits_is binary32 (known.args.a % 4294967296)) ∙ is in
+    known.b64.ensures.value ∙ rw (value, is, number) refl
+
+pub float-demote-returns-then-is_nan : needs.float-demote-returns-then-is_nan-goal
+unfolding fdemote_
+float-demote-returns-then-is_nan known =
+    let is : nan_bits binary64 known.args.a ≡ true = nan_bits_is binary64 known.args.a ∙ sym (nan_forgets (of_bits binary64 known.args.a)) ∙ ap is_nan (sym known.f64_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ known.if-is_nan.is in
+    rw (is) refl
+
+pub float-demote-returns : needs.float-demote-returns-goal
+unfolding fdemote_ float_bits
+float-demote-returns known =
+    let x = of_bits binary64 known.args.a in
+    let is : nan_bits binary64 known.args.a ≡ false = nan_bits_is binary64 known.args.a ∙ sym (nan_forgets (of_bits binary64 known.args.a)) ∙ ap is_nan (sym known.f64_of-x.ensures.value) ∙ sym known.is_nan.ensures.value ∙ known.if-is_nan.is in
+    let value : known.cast-v.result ≡ rounded binary32 x = known.cast-v.ensures.value ∙ ap (rounded binary32) known.f64_of-x.ensures.value ∙ rounded_forgets binary32 x in
+    let number : is_nan (rounded binary32 x) ≡ false = rounded_nan binary32 x ∙ sym (nan_bits_is binary64 known.args.a) ∙ is in
+    known.b32.ensures.value ∙ rw (value, is, number) refl
+
+pub float-converted-returns : needs.float-converted-returns-goal
+unfolding fconvert_
+float-converted-returns known low high =
+    let word : known.low.result ≡ known.args.a % 4294967296 = known.low.is ∙ bit_and-two-pow-sub-one 32 known.args.a in
+    grind_qf only (word, low, high, known.if-op-eq182.branch)
+
+-- ---- To an integer
+
+of_nan : (x : Float) → is_nan x ≡ true → (N : ℕ) → (itrunc_u N x ≡ none) × (itrunc_s N x ≡ none) × (itrunc_sat_u N x ≡ 0) × (itrunc_sat_s N x ≡ 0)
+unfolding itrunc_u itrunc_s itrunc_sat_u itrunc_sat_s
+of_nan (nan _ _ _) is N = (refl, refl, refl, refl)
+of_nan (inf _) is N = absurd cc
+of_nan (fin _ _ _) is N = absurd cc
+
+no_none : {A : Type 0} (b : Bool) (v : A) → cond b none (some v) ≡ none → b ≡ true
+no_none true v is = refl
+no_none false v is = absurd cc
+
+nothing : (from32 sat : Bool) (k : ℕ) (x y : Float) → ltb (k % 4) 2 ≡ from32 → is_nan (cond from32 x y) ≡ true
+    → (N : ℕ) → (ltb (k % 4) 2 ≡ true → (itrunc_u N x ≡ none) × (itrunc_s N x ≡ none) × (itrunc_sat_u N x ≡ 0) × (itrunc_sat_s N x ≡ 0))
+      × (ltb (k % 4) 2 ≡ false → (itrunc_u N y ≡ none) × (itrunc_s N y ≡ none) × (itrunc_sat_u N y ≡ 0) × (itrunc_sat_s N y ≡ 0))
+nothing true sat k x y is missing N = ((λ _. of_nan x missing N), λ other. absurd cc)
+nothing false sat k x y is missing N = ((λ other. absurd cc), λ _. of_nan y missing N)
+
+pub float-truncate-returns-else-whole_part : needs.float-truncate-returns-else-whole_part-goal
+float-truncate-returns-else-whole_part known low is range =
+    let k = known.if-sat.k in
+    let x = of_bits binary32 (known.args.a % 4294967296) in
+    let y = of_bits binary64 known.args.a in
+    let missing : is_nan (cond (ltb (k % 4) 2) x y) ≡ true = no_none _ _ (sym known.whole_part-whole.ensures.value ∙ known.in-None.is) in
+    let short = nothing _ true k x y refl missing 32 in
+    let long = nothing _ true k x y refl missing 64 in
+    grind_qf only (short, long, low, is, range, known.if-sat.branch, known.sat.is, known.if-sat-else-whole_part.branch)
+
+-- The least of the numbers, and how many there are
+unfoldable least_of : (signed wide : Bool) → ℤ
+least_of false wide = pos 0
+least_of true true = negsuc 9223372036854775807
+least_of true false = negsuc 2147483647
+
+abbrev all_of : (wide : Bool) → ℕ
+all_of wide = cond wide 18446744073709551616 4294967296
+
+too_low : (sat signed wide : Bool) (x : Float) → is_nan x ≡ false → to_signed 127 x <ℤ least_of signed wide
+    → Gives (cond sat (Ok (positive_part (cond signed (least_of signed wide +ℤ pos (all_of wide)) (pos 0)))) (Err 3)) (itrunc sat signed (cond wide 64 32) x)
+unfolding itrunc_u itrunc_s itrunc_sat_u itrunc_sat_s least_of
+too_low sat signed wide (nan _ _ _) number low = absurd cc
+too_low sat signed wide (inf s) number low = grind_qf
+too_low sat signed wide (fin s m e) number low = grind_qf
+
+too_high : (sat signed wide : Bool) (x : Float) → is_nan x ≡ false → (least_of signed wide +ℤ pos (all_of wide)) -ℤ pos 1 <ℤ to_signed 127 x
+    → Gives (cond sat (Ok (positive_part ((least_of signed wide +ℤ pos (all_of wide)) -ℤ pos 1))) (Err 3)) (itrunc sat signed (cond wide 64 32) x)
+unfolding itrunc_u itrunc_s itrunc_sat_u itrunc_sat_s least_of
+too_high sat signed wide (nan _ _ _) number high = absurd cc
+too_high sat signed wide (inf s) number high = grind_qf
+too_high sat signed wide (fin s m e) number high = grind_qf
+
+inside : (sat signed wide : Bool) (x : Float) → is_nan x ≡ false → least_of signed wide ≤ℤ to_signed 127 x
+    → to_signed 127 x ≤ℤ (least_of signed wide +ℤ pos (all_of wide)) -ℤ pos 1
+    → Gives (Ok (positive_part (cond (ltb_ℤ (to_signed 127 x) (pos 0)) (to_signed 127 x +ℤ pos (all_of wide)) (to_signed 127 x)))) (itrunc sat signed (cond wide 64 32) x)
+unfolding itrunc_u itrunc_s itrunc_sat_u itrunc_sat_s least_of
+inside sat signed wide (nan _ _ _) number low high = absurd cc
+inside sat signed wide (inf s) number low high = grind_qf
+inside sat signed wide (fin s m e) number low high = grind_qf
+
+pub float-fitted-returns-then-whole-low : needs.float-fitted-returns-then-whole-low-goal
+unfolding least_of
+float-fitted-returns-then-whole-low known x number is =
+    let sat = known.args.sat in
+    let signed = known.args.signed in
+    let wide = known.args.wide in
+    let all : known.if-wide.all ≡ pos (all_of wide) = grind_qf only (known.if-wide.branch) in
+    let low : known.if-not-signed.low ≡ least_of signed wide = grind_qf only (known.if-not-signed.branch) in
+    let same : known.if-sat.value ≡ cond sat (Ok (positive_part (cond signed (least_of signed wide +ℤ pos (all_of wide)) (pos 0)))) (Err 3) =
+      grind_qf only (all, low, known.if-sat.branch) in
+    subst (λ r. Gives r (itrunc sat signed (cond wide 64 32) x)) (sym same)
+      (too_low sat signed wide x number (rw (is, low) at known.if-whole-low.is))
+
+pub float-fitted-returns-then-whole-high : needs.float-fitted-returns-then-whole-high-goal
+unfolding least_of
+float-fitted-returns-then-whole-high known x number is =
+    let sat = known.args.sat in
+    let signed = known.args.signed in
+    let wide = known.args.wide in
+    let all : known.if-wide.all ≡ pos (all_of wide) = grind_qf only (known.if-wide.branch) in
+    let low : known.if-not-signed.low ≡ least_of signed wide = grind_qf only (known.if-not-signed.branch) in
+    let high : known.high.result ≡ (least_of signed wide +ℤ pos (all_of wide)) -ℤ pos 1 = known.high.is ∙ rw (low, all) refl in
+    let same : known.if-sat-then-whole-high.value ≡ cond sat (Ok (positive_part ((least_of signed wide +ℤ pos (all_of wide)) -ℤ pos 1))) (Err 3) =
+      grind_qf only (high, known.if-sat-then-whole-high.branch) in
+    subst (λ r. Gives r (itrunc sat signed (cond wide 64 32) x)) (sym same)
+      (too_high sat signed wide x number (rw (is, high) at known.if-whole-high.is))
+
+pub float-fitted-returns : needs.float-fitted-returns-goal
+unfolding least_of
+float-fitted-returns known x number is =
+    let sat = known.args.sat in
+    let signed = known.args.signed in
+    let wide = known.args.wide in
+    let all : known.if-wide.all ≡ pos (all_of wide) = grind_qf only (known.if-wide.branch) in
+    let low : known.if-not-signed.low ≡ least_of signed wide = grind_qf only (known.if-not-signed.branch) in
+    let high : known.high.result ≡ (least_of signed wide +ℤ pos (all_of wide)) -ℤ pos 1 = known.high.is ∙ rw (low, all) refl in
+    let same : known.if-whole-lt0.value ≡ cond (ltb_ℤ known.args.whole (pos 0)) (known.args.whole +ℤ pos (all_of wide)) known.args.whole =
+      grind_qf only (all, known.if-whole-lt0.branch) in
+    let T = to_signed 127 x in
+    let value : cond (ltb_ℤ T (pos 0)) (T +ℤ pos (all_of wide)) T ≡ known.if-whole-lt0.value = sym (same ∙ ap (λ z. cond (ltb_ℤ z (pos 0)) (z +ℤ pos (all_of wide)) z) is) in
+    subst (λ v. Gives (Ok (positive_part v)) (itrunc sat signed (cond wide 64 32) x)) value
+      (inside sat signed wide x number (rw (is, low) at known.if-whole-low.is) (rw (is, high) at known.if-whole-high.is))

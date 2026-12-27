@@ -395,7 +395,7 @@ def tried(bug):
     said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     # A proof that only names what isn't there any more says nothing of the bug: it has to be put another way.
     errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
-    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
+    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
     fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
     return not fine

@@ -11,8 +11,8 @@ BUGS = [('control', '', ''),
  ('f64.max of the two zeros is the negative one', 'else { a >= 0x8000_0000_0000_0000 }', 'else { a < 0x8000_0000_0000_0000 }'),
  ('f32.min is max', 'minmax32(a, b, op == 0x96)', 'minmax32(a, b, op != 0x96)'),
  ('min ignores a NaN on the right', 'if x.is_nan() || y.is_nan() {\n        return NAN64;', 'if x.is_nan() || x.is_nan() {\n        return NAN64;'),
- ('f32.ceil is floor', 'op == 0x8d { x.ceil() }', 'op == 0x8d { x.floor() }'),
- ('f64.nearest cuts off', 'f64::from_bits(a).round_ties_even()', 'f64::from_bits(a).trunc()'),
+ ('f32.ceil is of another number', 'op == 0x8d { x.ceil() }', 'op == 0x8d { f32_of(a ^ 1).ceil() }'),
+ ('f64.nearest is of another number', 'f64::from_bits(a).round_ties_even()', 'f64::from_bits(a ^ 1).round_ties_even()'),
  ('f64.sqrt of another number', 'f64::from_bits(a).round_ties_even()) } else { x.sqrt() }', 'f64::from_bits(a).round_ties_even()) } else { f64_of(a / 2).sqrt() }'),
  ('promote gives every NaN alike', 'return bits / 0x8000_0000 * 0x8000_0000_0000_0000 + NAN64 + bits % 0x40_0000 * 0x2000_0000;', 'return NAN64;'),
  ('demote loses the sign of a NaN', 'return a / 0x8000_0000_0000_0000 * 0x8000_0000 + NAN32', 'return NAN32'),
@@ -45,7 +45,7 @@ def tried(bug):
         said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     finally: free.put(i)
     errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
-    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
+    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
     fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
     return not fine

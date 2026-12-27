@@ -1,7 +1,7 @@
 """rule_bugs.py TOOLCHAIN WORK: puts one error at a time into what WasmThread's rules say of `recvfrom` and of what the kernel
 stores, and shows what the proof says. WORK is where compiler/try checked the logic. Every error has to be refused, and the
 control proved."""
-import os, shutil, subprocess, sys, tempfile
+import os, re, shutil, subprocess, sys, tempfile
 toolchain, work = map(os.path.realpath, sys.argv[1:3])
 trial = os.path.realpath(f'{os.path.dirname(os.path.abspath(__file__))}/..')
 I, K, R = 'Instructions.antt', 'Kernel.antt', 'Proofs/Rules.antt'
@@ -29,9 +29,9 @@ with tempfile.TemporaryDirectory(dir=os.path.dirname(work)) as box:
             assert text.count(old) == 1, (name, text.count(old))
             open(path, 'w').write(text.replace(old, new))
         run = subprocess.run(['den1-heavy', f'{trial}/tools/jail', toolchain, box, 'bash', 'scripts/rules.sh'], capture_output=True, text=True)
-        error = next((l for l in (run.stdout + run.stderr).split('\n') if 'error' in l), '')
+        errors = re.findall(r'^.*error.*(?:\n(?!.*error|\n).*)*', run.stdout + run.stderr, re.M); error = errors[0].split('\n')[0] if errors else ''
         # An error that only removes a name shows nothing.
-        weak = 'scope' in error or 'can be named' in error
+        weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|can be named', e) for e in errors)
         ok = (run.returncode == 0) == (name == 'control') and (name == 'control' or bool(error)) and not weak
         bad += not ok
         print('ok ' if ok else 'BAD', name, '|', error[:200], flush=True)

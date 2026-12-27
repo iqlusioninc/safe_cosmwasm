@@ -28,10 +28,10 @@ for name, file, old, new in BUGS:
     shutil.rmtree(f'{work}/bug', ignore_errors=True); shutil.copytree(crate, f'{work}/bug'); path = f'{work}/bug/{file}'; text = open(path).read()
     if old: open(path, 'w').write(text.replace(old, new))
     p = subprocess.run([f'{here}/jail', toolchain, work, 'env', 'OUT=/w/bugout', 'bash', 'scripts/theorem.sh', 'bug'], capture_output=True, text=True)
-    errors = re.findall(r'^error.*', p.stdout + p.stderr, re.M)
+    errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
     # An error that only removes a name shows nothing.
-    weak = bool(errors) and all(re.search('has no field|not in scope|can be named', e) for e in errors)
+    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|can be named', e) for e in errors)
     ok = p.returncode == 0 if name == 'control' else p.returncode != 0 and bool(errors) and not weak
     ran += 1; bad += not ok
-    print('ok ' if ok else 'BAD', name, '|', ' | '.join(errors)[:230], flush=True)
+    print('ok ' if ok else 'BAD', name, '|', ' | '.join(e.split('\n')[0] for e in errors)[:230], flush=True)
 print(f'{ran} tried, {bad} not as they should be'); sys.exit(bad > 0)

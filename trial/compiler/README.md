@@ -27,7 +27,7 @@ These are the interpreter's rules:
 
 - `specs/Straight.antt` takes the meaning of every numeric instruction from the interpreter's `specs/Numerics.antt`.
   `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
-- `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches and returns, from the interpreter's
+- `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
 - The prices are those that the decoder gives, which are proved to follow the runtime's `specs/Gas.antt`. The price of each
   instruction is paid before it runs. In code with these prices every loop costs gas, so all code ends.
@@ -38,9 +38,9 @@ time. There is no theorem that joins them to one about a whole run of the interp
 **Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the number of
 locals right. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** signed division and remainder, `clz`, `ctz`, `popcnt`, `br_table`, and branches that carry more than one number,
-for which it refuses the function, and floats, calls, memory and globals. The runtime doesn't check types, and neither
-does this: for an invalid module the program still does what `specs/Flow.antt` says.
+**Not done:** branches that carry more than one number, for which it refuses the function, and floats, calls, memory and
+globals. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
+`specs/Flow.antt` says.
 
 ## How it works
 
@@ -50,6 +50,9 @@ gets there, so labels need no code. `pieces.rt` makes instructions for one opera
 scratch registers, compute, store. The first 12 slots are registers, and the others are words below the stack pointer. The
 first slot of all has the gas. `emit.rt` puts the lines one after another with the jumps, `assemble.rt` encodes them with Rattle's own encoder, and
 `link.rt` adds the code that prints and makes the ELF file. There is no other optimization.
+
+`br_table` compares its index with each number in turn. The theorem assumes a processor without `lzcnt`, `tzcnt` and `popcnt`, so
+`clz` and `ctz` halve the number in steps, and `popcnt` adds up the bits one at a time, which is slow.
 
 `flow.rt` and `emit.rt` each find something out first, the depths and where each line begins, of which nothing is proved, and
 then check it line by line.
@@ -77,4 +80,4 @@ its slot, and in the mixing most slots are in memory.
 
 - `../tools/compiled.py` compares random compiled programs with the interpreter: the result, the gas left, and where they
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
-- `../tools/compiler_bugs.py` puts 61 bugs into the compiler one at a time. The proof has to refuse each.
+- `../tools/compiler_bugs.py` puts 81 bugs into the compiler one at a time. The proof has to refuse each.

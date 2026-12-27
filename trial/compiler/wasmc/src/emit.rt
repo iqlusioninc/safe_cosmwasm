@@ -8,15 +8,16 @@
 //! first time. The second checks that each line begins where the jumps say.
 
 use crate::assemble::{TRAPPED, add, assemble};
-use crate::flow::{Carry, Line, Step};
+use crate::flow::{Carry, Exit, Line, Step};
 use crate::link::exit;
-use crate::pieces::{Piece, generate, load, low_test, pay};
+use crate::pieces::{Piece, compare, generate, load, low_test, pay};
 use crate::slots::Op;
 use x64::{Cond, Inst, RAX, RCX, Rel};
 
 ghost { from Rattle.wasmc.specs.Assembled use Spells };
 ghost { use Rattle.wasmc.specs.Emitted as model };
-ghost { from Rattle.wasmc.specs.Pieces use Codes };
+ghost { from Rattle.wasmc.specs.Pieces use Codes, reg };
+ghost { use Rattle.wasmc.specs.Pieces as model_pieces };
 
 /// What a program exits with when its gas runs out. It prints nothing then.
 pub const SPENT: u64 = 3;
@@ -158,17 +159,120 @@ fn charge(code: &mut Vec<u8>, cost: u32, count: usize, offsets: &[usize]) -> boo
     jump(code, Some(Cond::B), count + 1, offsets)
 }
 
+/// Reads the slot into `rcx`.
+fn read(code: &mut Vec<u8>, c: usize, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × Spells bytes [ model_pieces.load (reg 1) (c + 1) ] × (c + 1 < limit)
+    }
+{
+    if c >= limit || c + 1 >= limit {
+        return false;
+    }
+    straight(code, &[load(RCX, c + 1)])
+}
+
+/// What one branch of a table does before it jumps, and where to
+fn leave(code: &mut Vec<u8>, way: Exit, from: usize, count: usize, limit: usize, left: bool) -> Option<usize>
+    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) }
+    ensures {
+        (to : _) → result ≡ Option.some to
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × Spells bytes ps × model.Way limit left count from way ps to
+    }
+{
+    match way {
+        Exit::Home => {
+            if !give(code, from, left, limit) {
+                return None;
+            }
+            Some(count + 2)
+        }
+        Exit::To { to, carry } => {
+            if to > count || !operate(code, carrying(carry), limit) {
+                return None;
+            }
+            Some(to)
+        }
+    }
+}
+
+/// A branch of a table that is taken if `rcx` is this number.
+fn branch(code: &mut Vec<u8>, k: u32, way: Exit, from: usize, count: usize, offsets: &[usize], limit: usize, left: bool) -> bool
+    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes) × (ps : _) × (to : _) × model.Way limit left count from way ps to
+          × model.Written offsets.now (length code.old) bytes [ model.Part.Straight [ model.comparing k ], model.Part.Skip ps to ]
+    }
+{
+    if !straight(code, &[compare(k)]) {
+        return false;
+    }
+    let mut inner = Vec::new();
+    let Some(to) = leave(&mut inner, way, from, count, limit, left) else {
+        return false
+    };
+    if code.len() > MOST_BYTES || inner.len() > MOST_BYTES {
+        return false;
+    }
+    let past = code.len() + inner.len() + 11;
+    if !jump(code, Some(Cond::Ne), 0, &[past]) {
+        return false;
+    }
+    code.extend_from_slice(&inner);
+    if !jump(code, None, to, offsets) {
+        return false;
+    }
+    code.len() == past
+}
+
+/// The branches of a table, one comparison after another, and then the other branch
+fn table(
+    code: &mut Vec<u8>,
+    ways: &[Exit],
+    other: Exit,
+    from: usize,
+    count: usize,
+    offsets: &[usize],
+    limit: usize,
+    left: bool,
+) -> bool
+    requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) }
+    ensures {
+        result ≡ true
+        → (bytes : _) × (code.new ≡ code.old ++ bytes)
+          × (parts : _) × model.Written offsets.now (length code.old) bytes parts
+          × model.Tabled limit left count from other 0 ways.now parts
+    }
+{
+    if ways.len() > MOST_BYTES {
+        return false;
+    }
+    let mut k = 0;
+    while k < ways.len() {
+        if !branch(code, k as u32, ways[k], from, count, offsets, limit, left) {
+            return false;
+        }
+        k += 1;
+    }
+    let Some(to) = leave(code, other, from, count, limit, left) else {
+        return false
+    };
+    jump(code, None, to, offsets)
+}
+
 /// The code of one step of the line at `pc`, in a body of `count` lines
-fn step(code: &mut Vec<u8>, it: Step, pc: usize, count: usize, offsets: &[usize], limit: usize, left: bool) -> bool
+fn step(code: &mut Vec<u8>, it: &Step, pc: usize, count: usize, offsets: &[usize], limit: usize, left: bool) -> bool
     requires { (limit ≤ 1000000) × (count + 3 < 2 ^ 64) × (pc < count) }
     ensures {
         result ≡ true
         → (bytes : _) × (code.new ≡ code.old ++ bytes)
           × (parts : _) × model.Written offsets.now (length code.old) bytes parts
-          × model.Steps limit left count pc it parts
+          × model.Steps limit left count pc it.now parts
     }
 {
-    match it {
+    match *it {
         Step::Dead | Step::Trap => jump(code, None, count, offsets),
         Step::Plain { op } => operate(code, op, limit),
         Step::Goto { to, carry } => {
@@ -191,6 +295,12 @@ fn step(code: &mut Vec<u8>, it: Step, pc: usize, count: usize, offsets: &[usize]
                 return false;
             }
             jump(code, None, to, offsets)
+        }
+        Step::Table { c, from, ref ways, other } => {
+            if !read(code, c, limit) {
+                return false;
+            }
+            table(code, ways, other, from, count, offsets, limit, left)
         }
         Step::Return { from } => {
             if !give(code, from, left, limit) {
@@ -227,8 +337,8 @@ pub fn measure(lines: &[Line], limit: usize, left: bool) -> Option<Vec<usize>>
     let mut pc = 0;
     while pc < count {
         offsets.push(code.len());
-        let l = lines[pc];
-        if !charge(&mut code, l.cost, count, &guess) || !step(&mut code, l.step, pc, count, &guess, limit, left) {
+        let l = &lines[pc];
+        if !charge(&mut code, l.cost, count, &guess) || !step(&mut code, &l.step, pc, count, &guess, limit, left) {
             return None;
         }
         pc += 1;
@@ -253,10 +363,10 @@ pub fn emit(lines: &[Line], offsets: &[usize], limit: usize, left: bool) -> Opti
     let mut code = Vec::new();
     let mut pc = 0;
     while pc < count {
-        let l = lines[pc];
+        let l = &lines[pc];
         if offsets[pc] != code.len()
             || !charge(&mut code, l.cost, count, offsets)
-            || !step(&mut code, l.step, pc, count, offsets, limit, left)
+            || !step(&mut code, &l.step, pc, count, offsets, limit, left)
         {
             return None;
         }

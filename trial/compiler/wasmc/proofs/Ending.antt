@@ -3,7 +3,7 @@
 
 -- Every body comes to an end, since its gas does: whatever doesn't just go on to the next instruction costs gas.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.wasm.specs.Gas use Priced, control
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.crate.proofs.Follow use What, acts_plain, what
@@ -22,7 +22,7 @@ abbrev Onward : (op pc gas : ℕ) → Next → Type 0
 Onward op pc gas (Next.Ends e) = Unit {0}
 Onward op pc gas (Next.Goes m) = (m.gas ≡ gas) × ((m.pc ≡ pc + 1) ⊎ (control op ≡ true))
 
-mod _ (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : ℕ) where
+mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : ℕ) where
   branches : (depth : ℕ) (t : List ℕ) → control i.op ≡ true → Onward i.op pc gas (branch depth t labels gas)
   branches depth t costs = go (drop depth labels)
     where
@@ -38,7 +38,7 @@ mod _ (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : �
       go [] = tt
       go (l ∷ outer) = (refl, inr costs)
 
-  onward : Onward i.op pc gas (acts i pc s labels gas)
+  onward : Onward i.op pc gas (acts targets i pc s labels gas)
   onward = elim (what i.op) [
     | What.unreachable is ↦ rw is tt
     | What.block is ↦ rw is (refl, inl refl)
@@ -48,8 +48,9 @@ mod _ (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : �
     | What.end_ is ↦ rw is (closes labels)
     | What.br is ↦ rw is (rw is at (branches i.a s (rw is refl)))
     | What.br_if is ↦ rw is (either (eqb (top 0 s % 4294967296) 0) (rw is at (branches i.a (under 1 s) (rw is refl))))
+    | What.br_table is ↦ rw is (tabled is (get_elem? targets (i.x + min (top 0 s % 4294967296) i.a)))
     | What.return is ↦ rw is tt
-    | What.plain is ↦ rw (acts_plain i pc s labels gas is) (goes_on (step i s))
+    | What.plain is ↦ rw (acts_plain targets i pc s labels gas is) (goes_on (step i s))
   ]
     where
       chooses : {l : Label} (zeroed past : Bool) → Onward 4 pc gas
@@ -74,6 +75,13 @@ mod _ (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : �
       either true out = (refl, inr refl)
       either false out = out
 
+      tabled : i.op ≡ 14 → (it : Option ℕ) → Onward 14 pc gas (elim it [
+          | some depth ↦ branch depth (under 1 s) labels gas
+          | none ↦ Next.Ends End.Trapped
+        ])
+      tabled is none = tt
+      tabled is (some depth) = rw is at (branches depth (under 1 s) (rw is refl))
+
       goes_on : (it : Option (List ℕ)) → Onward i.op pc gas (elim it [
           | some after ↦ Next.Goes (record { pc = pc + 1; s = after; labels = labels; gas = gas })
           | none ↦ Next.Ends End.Trapped
@@ -81,9 +89,9 @@ mod _ (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : �
       goes_on none = tt
       goes_on (some after) = (refl, inl refl)
 
-mod _ (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) where
+mod _ (targets : List ℕ) (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) where
   abbrev Ending : At → Type 0
-  Ending m = (e : End) × (n : ℕ) × (run n code m ≡ some e)
+  Ending m = (e : End) × (n : ℕ) × (run targets n code m ≡ some e)
 
   inside : (list : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? list p ≡ some i → p < length list
   inside [] p i is = absurd cc
@@ -94,9 +102,9 @@ mod _ (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) wher
   dear p i there costs = omega (rw costs at (priced p i (inside code p i there) there))
 
   data Told (m : At) : Type 0 where
-    ended : (e : End) → move code m ≡ Next.Ends e → Told m
-    next : (m' : At) → move code m ≡ Next.Goes m' → m.pc < length code → m'.pc ≡ m.pc + 1 → m'.gas ≤ m.gas → Told m
-    paid : (m' : At) → move code m ≡ Next.Goes m' → m'.gas < m.gas → Told m
+    ended : (e : End) → move targets code m ≡ Next.Ends e → Told m
+    next : (m' : At) → move targets code m ≡ Next.Goes m' → m.pc < length code → m'.pc ≡ m.pc + 1 → m'.gas ≤ m.gas → Told m
+    paid : (m' : At) → move targets code m ≡ Next.Goes m' → m'.gas < m.gas → Told m
 
   tells : (m : At) → Told m
   tells m = found (get_elem? code m.pc) refl
@@ -107,9 +115,9 @@ mod _ (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) wher
         where
           pays : (short : Bool) → ltb m.gas i.cost ≡ short → Told m
           pays true is = ended End.Spent (rw (here, is) refl)
-          pays false is = goes (acts i m.pc m.s m.labels (m.gas - i.cost)) refl (onward i m.pc m.s m.labels (m.gas - i.cost))
+          pays false is = goes (acts targets i m.pc m.s m.labels (m.gas - i.cost)) refl (onward targets i m.pc m.s m.labels (m.gas - i.cost))
             where
-              goes : (it : Next) → acts i m.pc m.s m.labels (m.gas - i.cost) ≡ it → Onward i.op m.pc (m.gas - i.cost) it → Told m
+              goes : (it : Next) → acts targets i m.pc m.s m.labels (m.gas - i.cost) ≡ it → Onward i.op m.pc (m.gas - i.cost) it → Told m
               goes (Next.Ends e) acts_is on = ended e (rw (here, is) acts_is)
               goes (Next.Goes m') acts_is (gas, inl one) =
                   next m' (rw (here, is) acts_is) (inside code m.pc i here) one (omega (gas))
@@ -117,7 +125,7 @@ mod _ (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) wher
                   let enough : i.cost ≤ m.gas = grind_qf only is in
                   paid m' (rw (here, is) acts_is) (omega (gas, enough, dear m.pc i here costs))
 
-  more : (m m' : At) → move code m ≡ Next.Goes m' → Ending m' → Ending m
+  more : (m m' : At) → move targets code m ≡ Next.Goes m' → Ending m' → Ending m
   more m m' is (e, n, runs) = (e, suc n, rw is runs)
 
   ending : (g d : ℕ) (m : At) → m.gas ≤ g → length code - m.pc ≤ d → Told m → Ending m
@@ -127,6 +135,6 @@ mod _ (code : List module-Ins) (locals : ℕ) (priced : Priced code locals) wher
   ending zero d m rich near (paid m' is less) = absurd omega
   ending (suc g) d m rich near (paid m' is less) = more m m' is (ending g (length code) m' omega omega (tells m'))
 
-  pub always_ends : (frame : List ℕ) (gas : ℕ) → (e : End) × Comes_to code frame gas e
+  pub always_ends : (frame : List ℕ) (gas : ℕ) → (e : End) × Comes_to targets code frame gas e
   always_ends frame gas =
       let (e, n, is) = ending gas (length code) (begin frame gas) omega omega (tells (begin frame gas)) in (e, (n, is))

@@ -5,7 +5,7 @@
 //! the result in its slot.
 
 use crate::slots::Op;
-use machine::{Reg, Size, Width};
+use machine::{Reg, Scale, Size, Width};
 use x64::{AluOp, Coding, Cond, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp};
 
 ghost { use Rattle.wasmc.specs.Pieces as model };
@@ -53,6 +53,8 @@ pub enum Calc {
     Is { test: Test },
     Div,
     Rem,
+    DivSigned,
+    RemSigned,
 }
 
 /// And to one.
@@ -62,6 +64,15 @@ pub enum Change {
     Low,
     Sign { from: Narrow, s: Size },
     SignLow,
+    /// The zeros above the highest one, or below the lowest
+    Zeros { side: Side, s: Size },
+    Ones { s: Size },
+}
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    High,
+    Low,
 }
 
 /// Slots past these are in memory.
@@ -191,6 +202,12 @@ fn change(op: u8) -> Option<Change>
     Some(match op {
         69 => Change::IsZero { s: Size::S32 },
         80 => Change::IsZero { s: Size::S64 },
+        103 => Change::Zeros { side: Side::High, s: Size::S32 },
+        104 => Change::Zeros { side: Side::Low, s: Size::S32 },
+        105 => Change::Ones { s: Size::S32 },
+        121 => Change::Zeros { side: Side::High, s: Size::S64 },
+        122 => Change::Zeros { side: Side::Low, s: Size::S64 },
+        123 => Change::Ones { s: Size::S64 },
         167 | 173 => Change::Low,
         172 | 196 => Change::SignLow,
         192 => Change::Sign { from: Narrow::N8, s: Size::S32 },
@@ -228,7 +245,9 @@ fn calc(op: u8) -> Option<(Size, Calc)>
         10 => Calc::Alu { op: Arith::Add },
         11 => Calc::Alu { op: Arith::Sub },
         12 => Calc::Mul,
+        13 => Calc::DivSigned,
         14 => Calc::Div,
+        15 => Calc::RemSigned,
         16 => Calc::Rem,
         17 => Calc::Alu { op: Arith::And },
         18 => Calc::Alu { op: Arith::Or },
@@ -301,6 +320,8 @@ fn push_change(out: &mut Vec<Piece>, how: Change)
         Change::Low => out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax })),
         Change::Sign { from, s } => out.push(act(Does::Movsx { from, to: s, dst: RAX, src: rax })),
         Change::SignLow => out.push(act(Does::Movsxd { dst: RAX, src: rax })),
+        Change::Zeros { side, s } => push_zeros(out, side, s),
+        Change::Ones { s } => push_ones(out, s),
     }
 }
 
@@ -327,6 +348,8 @@ fn push_calc(out: &mut Vec<Piece>, s: Size, how: Calc)
             push_divide(out, s);
             out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
         }
+        Calc::DivSigned => push_divide_signed(out, s),
+        Calc::RemSigned => push_remainder_signed(out, s),
     }
 }
 
@@ -336,4 +359,162 @@ fn push_divide(out: &mut Vec<Piece>, s: Size)
     out.push(Piece::NonZero { s });
     out.push(act(Does::Const { dst: RDX, value: 0 }));
     out.push(act(Does::Wide { op: WideOp::Div, s, src: Rm::Reg { reg: RCX } }));
+}
+
+/// Compares the low half of `rcx` with this number.
+pub fn compare(k: u32) -> Piece
+    ensures { result ≡ emitted.comparing k }
+{
+    act(Does::AluImm { op: AluOp::Cmp, dst: Rm::Reg { reg: RCX }, imm: Imm::I32 { bits: k } })
+}
+
+/// The least signed number
+fn least(s: Size) -> u64
+    ensures { result ≡ model.least s }
+{
+    match s {
+        Size::S32 => 1 << 31,
+        Size::S64 => 1 << 63,
+    }
+}
+
+/// It traps where `rcx` is 0, and for the least number by -1, whose quotient doesn't fit: only then does `rcx` become 0.
+/// Meanwhile `rdx` has the divisor's complement.
+fn push_divide_signed(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.dividing_signed s }
+{
+    let w = wide(s);
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rcx }));
+    out.push(act(Does::Unary { op: UnaryOp::Not, w, dst: rdx }));
+    out.push(act(Does::Const { dst: RCX, value: least(s) }));
+    out.push(act(Does::Alu { op: AluOp::Sub, w, dst: RCX, src: Rm::Reg { reg: RAX } }));
+    out.push(act(Does::Alu { op: AluOp::Or, w, dst: RCX, src: rdx }));
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Unary { op: UnaryOp::Not, w, dst: rdx }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RCX, src: rdx }));
+    out.push(act(Does::Cdq { s }));
+    out.push(act(Does::Wide { op: WideOp::Idiv, s, src: rcx }));
+}
+
+/// It divides by 1 in place of -1. Both leave 0, and the processor would refuse the least number by -1.
+fn push_remainder_signed(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.remaining_signed s }
+{
+    let w = wide(s);
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rcx }));
+    out.push(act(Does::Unary { op: UnaryOp::Not, w, dst: rdx }));
+    out.push(act(Does::Test { w, a: rdx, b: RDX }));
+    out.push(act(Does::Const { dst: RDX, value: 1 }));
+    out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RCX, src: rdx }));
+    out.push(act(Does::Cdq { s }));
+    out.push(act(Does::Wide { op: WideOp::Idiv, s, src: rcx }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: rdx }));
+}
+
+/// `rcx` gets one more binary digit: 1 if one side of `rax`, the high part or its `k` low bits, is all zeros. `rax`
+/// goes on with the other side then. `mask` has the `k` low bits.
+fn push_half(out: &mut Vec<Piece>, side: Side, k: u8, mask: u32)
+    ensures { out.new ≡ out.old ++ model.halving side k mask }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rdx, count: k }));
+    push_narrower(out, side, mask);
+    out.push(act(Does::Set { cond: Cond::E, dst: rdx }));
+    out.push(act(Does::Movzx { from: Narrow::N8, dst: RDX, src: rdx }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RCX, src: Mem::Indexed { base: RDX, index: RCX, scale: Scale::X2, disp: 0 } }));
+}
+
+/// `rdx` has the high part. It goes to `rax` if that is the side to go on with.
+fn push_narrower(out: &mut Vec<Piece>, side: Side, mask: u32)
+    ensures { out.new ≡ out.old ++ model.narrower side mask }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    match side {
+        Side::High => {
+            out.push(act(Does::Test { w: Width::W64, a: rdx, b: RDX }));
+            out.push(act(Does::Cmov { cond: Cond::Ne, s: Size::S64, dst: RAX, src: rdx }));
+        }
+        Side::Low => {
+            out.push(act(Does::TestImm { a: rax, imm: Imm::I32 { bits: mask } }));
+            out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: rdx }));
+        }
+    }
+}
+
+fn push_first_half(out: &mut Vec<Piece>, side: Side, s: Size)
+    ensures { out.new ≡ out.old ++ model.first_half side s }
+{
+    match s {
+        Size::S32 => {}
+        Size::S64 => push_half(out, side, 32, 0xffff_ffff),
+    }
+}
+
+fn push_zeros(out: &mut Vec<Piece>, side: Side, s: Size)
+    ensures { out.new ≡ out.old ++ model.zeros side s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    out.push(act(Does::Mov { s, dst: RAX, src: rax }));
+    out.push(act(Does::Const { dst: RCX, value: 0 }));
+    push_first_half(out, side, s);
+    push_half(out, side, 16, 0xffff);
+    push_half(out, side, 8, 0xff);
+    push_half(out, side, 4, 15);
+    push_half(out, side, 2, 3);
+    push_half(out, side, 1, 1);
+    // One more if the last bit is 0 too
+    out.push(act(Does::AluImm { op: AluOp::And, dst: rax, imm: Imm::I32 { bits: 1 } }));
+    out.push(act(Does::Const { dst: RDX, value: 1 }));
+    out.push(act(Does::Alu { op: AluOp::Sub, w: Width::W64, dst: RDX, src: rax }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RAX, src: Mem::Indexed { base: RDX, index: RCX, scale: Scale::X1, disp: 0 } }));
+}
+
+/// Adds up the bits one at a time.
+fn push_ones(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.ones s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    out.push(act(Does::Mov { s, dst: RAX, src: rax }));
+    out.push(act(Does::Const { dst: RCX, value: 0 }));
+    push_bits(out, bits_of(s));
+    out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+fn bits_of(s: Size) -> u32
+    ensures { result ≡ model.bits_of s }
+{
+    match s {
+        Size::S32 => 32,
+        Size::S64 => 64,
+    }
+}
+
+fn push_bits(out: &mut Vec<Piece>, count: u32)
+    ensures { out.new ≡ out.old ++ model.repeated count model.one_bit }
+{
+    let mut k = 0;
+    while k < count {
+        push_bit(out);
+        k += 1;
+    }
+}
+
+fn push_bit(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ model.one_bit }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+    out.push(act(Does::AluImm { op: AluOp::And, dst: rdx, imm: Imm::I32 { bits: 1 } }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RCX, src: Mem::Indexed { base: RCX, index: RDX, scale: Scale::X1, disp: 0 } }));
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rax, count: 1 }));
 }

@@ -12,7 +12,8 @@ use wasm::module::Ins;
 
 ghost { from Rattle.wasm.specs.Blocks use open_at, outward };
 ghost { from native.List use get_elem? };
-ghost { from Rattle.wasmc.specs.Lines use Exits, Lined, Live };
+ghost { from Rattle.wasmc.specs.Lines use AllNamed, Exits, Lined, Live, Named };
+ghost { from native.List use length };
 
 /// A number that a branch takes along.
 #[derive(Clone, Copy)]
@@ -21,7 +22,7 @@ pub enum Carry {
     One { to: usize, from: usize },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 pub enum Step {
     /// The code can't get here.
     Dead,
@@ -32,10 +33,13 @@ pub enum Step {
     When { c: usize, to: usize, carry: Carry },
     Return { from: usize },
     ReturnWhen { c: usize, from: usize },
+    /// The branch whose number is in the slot, as an i32, or else the other. The result is in `from`, for branches out of
+    /// the function.
+    Table { c: usize, from: usize, ways: Vec<Exit>, other: Exit },
     Trap,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 pub struct Line {
     /// The gas to pay first
     pub cost: u32,
@@ -114,7 +118,8 @@ pub fn is_deep(depths: &[usize], pc: usize, depth: usize) -> bool
     pc < depths.len() && depths[pc] != DEAD && depths[pc] - 1 == depth
 }
 
-enum Exit {
+#[derive(Clone, Copy)]
+pub enum Exit {
     /// Out of the function
     Home,
     To { to: usize, carry: Carry },
@@ -152,12 +157,48 @@ fn exit(code: &[Ins], depths: &[usize], open: &[usize], levels: usize, depth: us
     Some(Exit::To { to, carry })
 }
 
+/// Where a table's branch goes whose depth is at this place in `targets`.
+fn way(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], at: usize, depth: usize) -> Option<Exit>
+    ensures {
+        (blocks : _) (it : _) → open.now ≡ outward blocks → result ≡ Option.some it
+        → Named code.now depths.now blocks targets.now at depth it
+    }
+{
+    if at >= targets.len() {
+        return None;
+    }
+    match exit(code, depths, open, targets[at] as usize, depth)? {
+        Exit::Home => if depth == 0 { None } else { Some(Exit::Home) },
+        Exit::To { to, carry } => Some(Exit::To { to, carry }),
+    }
+}
+
+/// Where so many branches of a table go.
+fn table(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], first: usize, many: usize, depth: usize) -> Option<Vec<Exit>>
+    ensures {
+        (blocks : _) (it : _) → open.now ≡ outward blocks → result ≡ Option.some it
+        → (length it ≡ many) × AllNamed code.now depths.now blocks targets.now first depth it
+    }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < many {
+        let at = first.checked_add(k)?;
+        let Some(way) = way(code, depths, open, targets, at, depth) else {
+            return None
+        };
+        out.push(way);
+        k += 1;
+    }
+    Some(out)
+}
+
 /// The step for the instruction `i` at `pc`, where so many blocks are open.
-fn step(code: &[Ins], count: usize, depths: &[usize], open: &[usize], pc: usize, i: Ins) -> Option<Step>
+fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[usize], pc: usize, i: Ins) -> Option<Step>
     requires { pc < length code.now }
     ensures {
         (d : _) (it : _) → open.now ≡ outward (open_at code.now pc) → result ≡ Option.some it
-        → get_elem? depths.now pc ≡ Some (d + 1) → Live code.now depths.now pc i d it
+        → get_elem? depths.now pc ≡ Some (d + 1) → Live targets.now code.now depths.now pc i d it
     }
 {
     if pc >= depths.len() {
@@ -184,7 +225,13 @@ fn step(code: &[Ins], count: usize, depths: &[usize], open: &[usize], pc: usize,
         return if is_deep(depths, pc + 1, d) { Some(Step::Plain { op: Op::Keep }) } else { None };
     }
     if i.op == BR_TABLE {
-        return None;
+        if d == 0 {
+            return None;
+        }
+        let ways = table(code, depths, open, targets, i.x, a, d - 1)?;
+        let last = i.x.checked_add(a)?;
+        let other = way(code, depths, open, targets, last, d - 1)?;
+        return Some(Step::Table { c: d - 1, from: (d - 1).saturating_sub(1), ways, other });
     }
     if i.op != IF && i.op != END && i.op != BR && i.op != BR_IF && i.op != RETURN {
         if d < count {
@@ -224,15 +271,15 @@ fn step(code: &[Ins], count: usize, depths: &[usize], open: &[usize], pc: usize,
 }
 
 /// The lines of a body, or nothing if it has an instruction that isn't supported.
-pub fn lines(code: &[Ins], count: usize, depths: &[usize]) -> Option<Vec<Line>>
-    ensures { (it : _) → result ≡ Option.some it → Lined (length code.now) code.now depths.now it }
+pub fn lines(code: &[Ins], targets: &[u32], count: usize, depths: &[usize]) -> Option<Vec<Line>>
+    ensures { (it : _) → result ≡ Option.some it → Lined targets.now (length code.now) code.now depths.now it }
 {
     let mut out = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut pc = 0;
     while pc < code.len() {
         let i = code[pc];
-        let Some(step) = step(code, count, depths, &open, pc, i) else {
+        let Some(step) = step(code, targets, count, depths, &open, pc, i) else {
             return None
         };
         out.push(Line { cost: i.cost, step });

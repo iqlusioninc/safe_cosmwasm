@@ -12,7 +12,7 @@ from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
 from Rattle.wasmc.crate.proofs.Machine.Operations use Leaves, fetch, one
 from Rattle.wasmc.crate.proofs.Machine.Places use Holds, flagged, held, in_register, number
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
-from Rattle.wasmc.specs.Emitted use giving, pay, testing, up
+from Rattle.wasmc.specs.Emitted use comparing, giving, pay, testing, up
 from Rattle.wasmc.specs.Pieces use Codes, act, cut, load, rcx, reg
 from Rattle.wasmc.specs.Slots use Slots, does, with
 from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
@@ -33,8 +33,9 @@ from RattleLemmas.Proofs.Tests use by_equality
 from RattleLemmas.Widths use w32, w64
 from native.Bool use eqb, ltb
 from native.Nat use mod-eq_of_lt
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -109,8 +110,43 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
         acts_then [ load (reg 1) (at + 1) ] [ act (Does_op.Test Width.W32 rcx (reg 1)) ] c c₁ _ acts
           (_, zero_test c₁ Size.S32 1, refl),
         record { slots = f; holds = flagged limit size few room fits f c₁ flags held₁; over = has.over },
-        holds_is Cond.E flags ∙ zero_answer limit size few room fits f Size.S32 1 c₁ (rw one_is small)
+        holds_is Cond.E flags ∙ zero_answer Size.S32 1 c₁ (rw one_is small)
           ∙ ap (λ n. some (eqb (n % 4294967296) 0)) (one_is ∙ has.over.others at))
+
+  -- The slot is in `rcx`.
+  pub reads : (at gas : ℕ) (e : Slots) (c : Core) → at + 1 < limit → Has gas e c
+      → (d : Core) × Acts [ load (reg 1) (at + 1) ] c (some d) × Has gas e d × (d.gpr 1 ≡ e at)
+  reads at gas e c inside has =
+      let f = has.slots in
+      let (acts, held₁, small) = fetch limit size few room fits 1 (at + 1) f c has.holds omega inside in
+      (set_gpr c 1 (f (at + 1)), acts, record { slots = f; holds = held₁; over = has.over },
+        update_same c.gpr 1 (f (at + 1)) ∙ has.over.others at)
+
+  -- After the comparison, `Ne` holds if the low half of `rcx` isn't k.
+  pub compared : (k v gas : ℕ) (e : Slots) (c : Core) → k < 4294967296 → Has gas e c → c.gpr 1 ≡ v
+      → (d : Core) × Acts [ comparing k ] c (some d) × Has gas e d × (d.gpr 1 ≡ v)
+        × (Rattle.x64.specs.Flags.holds Cond.Ne d.flags ≡ some (not (eqb (v % 4294967296) k)))
+  unfolding exec meaning perform
+  compared k v gas e c small has there =
+      let flags = alu_flags AluOp.Cmp 0 w32 (cut Size.S32 (c.gpr 1)) (k % 4294967296) in
+      let k_is : k % 4294967296 ≡ k = omega in
+      let whole : c.gpr 1 % 4294967296 % 2 ^ 32 ≡ c.gpr 1 % 4294967296 = omega in
+      let zf : flags.zf ≡ some (eqb (v % 4294967296) k) =
+        ap (λ f. f.zf) (alu_flags_cut AluOp.Cmp false w32 (cut Size.S32 (c.gpr 1)) (k % 4294967296))
+        ∙ rw (k_is, k_is, whole, there) (level (v % 4294967296) omega) in
+      (set_flags c flags, (set_flags c flags, record { baseline = refl; legacy = refl; ran = λ next. refl }, refl),
+        record { slots = has.slots; holds = flagged limit size few room fits has.slots c flags has.holds; over = has.over },
+        there, holds_is Cond.Ne flags ∙ rw zf refl)
+    where
+      level : (a : ℕ) → a < 4294967296 → some (eqb ((a + 4294967296 - k) % 4294967296) 0) ≡ some (eqb a k)
+      level a low = by_equality a k
+        (λ same.
+          let none_left : (a + 4294967296 - k) % 4294967296 ≡ 0 = omega (same, small) in
+          let yes : eqb a k ≡ true = grind_qf only same in rw (none_left, yes) refl)
+        λ differs.
+          let some_left : (a + 4294967296 - k) % 4294967296 ≢ 0 = λ is. differs (omega (is, low, small)) in
+          let no₁ : eqb ((a + 4294967296 - k) % 4294967296) 0 ≡ false = grind_qf only some_left in
+          let no₂ : eqb a k ≡ false = grind_qf only differs in rw (no₁, no₂) refl
 
   pub gives : (left : Bool) (from gas : ℕ) (e : Slots) (c : Core) → from + 1 < limit → Has gas e c
       → (d : Core) × Acts (giving left from) c (some d) × AtTop d × (d.gpr 0 ≡ cond left gas (e from))

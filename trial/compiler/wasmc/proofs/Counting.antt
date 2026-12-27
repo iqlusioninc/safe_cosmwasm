@@ -1,0 +1,179 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Counting a number's zeros by halves, and its ones one bit at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use iclz_, ictz_, ipopcnt_
+from Rattle.wasmc.types use pieces-Side as Side
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLemmas.Widths use of_bool
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.Nat use
+    add-mul-mod_self_left, add-suc, add-zero, div-add-mod, div-div-eq-div-mul, div-lt_iff_lt-mul, div-one, mod-eq_of_lt, mod-lt, mod-one,
+    pow-add, pow-suc, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+two : (n : ℕ) (b : ℕ) → n % 2 ≡ b → n ≡ 2 * (n / 2) + b
+two n b is = omega
+
+-- One more bit at the top of what is left
+top_bit : (b k : ℕ) → b % 2 ^ suc k ≡ b % 2 ^ k + 2 ^ k * (b / 2 ^ k % 2)
+top_bit b k =
+    let P = 2 ^ k in
+    let q = b / P in
+    let whole : P * q + b % P ≡ b = div-add-mod b P in
+    let low : b % P < P = mod-lt b (two-pow-pos k) in
+    let twice : 2 ^ suc k ≡ 2 * P = omega (pow-suc 2 k) in
+    let halves : q ≡ 2 * (q / 2) + q % 2 = omega in
+    let small : q % 2 < 2 = omega in
+    let fits : b % P + P * (q % 2) < 2 * P = bounded P (b % P) (q % 2) low small in
+    let split : b ≡ (b % P + P * (q % 2)) + (2 * P) * (q / 2) =
+      sym whole ∙ ap (λ n. P * n + b % P) halves ∙ omega in
+    ap (λ n. b % n) twice ∙ ap (λ n. n % (2 * P)) split
+      ∙ add-mul-mod_self_left (b % P + P * (q % 2)) (2 * P) (q / 2) ∙ mod-eq_of_lt fits
+  where
+    bounded : (P r d : ℕ) → r < P → d < 2 → r + P * d < 2 * P
+    bounded P r zero low small = omega
+    bounded P r (suc zero) low small = omega
+    bounded P r (suc (suc d)) low small = absurd omega
+
+-- And one at the bottom
+low_bit : (a k : ℕ) → a % 2 ^ suc k ≡ a % 2 + 2 * (a / 2 % 2 ^ k)
+low_bit a k =
+    let P = 2 ^ k in
+    let h = a / 2 in
+    let whole : P * (h / P) + h % P ≡ h = div-add-mod h P in
+    let low : h % P < P = mod-lt h (two-pow-pos k) in
+    let twice : 2 ^ suc k ≡ 2 * P = omega (pow-suc 2 k) in
+    let split : a ≡ (a % 2 + 2 * (h % P)) + (2 * P) * (h / P) = omega (whole) in
+    ap (λ n. a % n) twice ∙ ap (λ n. n % (2 * P)) split
+      ∙ add-mul-mod_self_left (a % 2 + 2 * (h % P)) (2 * P) (h / P) ∙ mod-eq_of_lt omega
+
+high : (n k a : ℕ)
+    → iclz_ (n + k) a ≡ cond (eqb (a / 2 ^ n % 2 ^ k) 0) (k + iclz_ n a) (iclz_ k (a / 2 ^ n))
+high n zero a = rw (mod-one (a / 2 ^ n), add-zero n) omega
+high n (suc k) a =
+    let b = a / 2 ^ n in
+    let P = 2 ^ k in
+    let further : a / 2 ^ (n + k) ≡ b / P =
+      ap (λ m. a / m) (pow-add 2 n k) ∙ sym (div-div-eq-div-mul a (2 ^ n) P) in
+    let some_part : 0 < P = two-pow-pos k in
+    rw (add-suc n k, further, high n k a, top_bit b k)
+      (by_equality (b / P % 2) 1
+        (λ one.
+          let left : b % P + P * 1 ≢ 0 = λ is. omega in
+          rw one (rw (is_false _ left) refl))
+        λ differs.
+          let none : b / P % 2 ≡ 0 = omega (differs) in
+          let same : b % P + P * 0 ≡ b % P = omega in
+          rw (none, same) (by_equality (b % P) 0
+            (λ zeroed. rw zeroed omega)
+            λ some_left. rw (is_false _ some_left) refl))
+  where
+    is_false : (n : ℕ) → n ≢ 0 → eqb n 0 ≡ false
+    is_false n differs = grind_qf only differs
+
+low : (n k a : ℕ)
+    → ictz_ (n + k) a ≡ cond (eqb (a % 2 ^ k) 0) (k + ictz_ n (a / 2 ^ k)) (ictz_ k a)
+low n zero a = rw (mod-one a, div-one a, add-zero n) omega
+low n (suc k) a =
+    let P = 2 ^ k in
+    let further : a / 2 ^ suc k ≡ a / 2 / P = ap (λ m. a / m) (pow-succ' 2 k) ∙ sym (div-div-eq-div-mul a 2 P) in
+    rw (add-suc n k, further, low n k (a / 2), low_bit a k)
+      (by_equality (a % 2) 1
+        (λ one. rw one (rw (is_false (1 + 2 * (a / 2 % P)) λ is. omega) refl))
+        λ differs.
+          let none : a % 2 ≡ 0 = omega (differs) in
+          rw none (by_equality (a / 2 % P) 0
+            (λ zeroed. rw zeroed omega)
+            λ some_left. rw (is_false _ some_left, is_false (0 + 2 * (a / 2 % P)) λ is. some_left omega) refl))
+  where
+    is_false : (n : ℕ) → n ≢ 0 → eqb n 0 ≡ false
+    is_false n differs = grind_qf only differs
+
+-- ---- By halves
+
+abbrev pub count : Side → (n x : ℕ) → ℕ
+count Side.High = iclz_
+count Side.Low = ictz_
+
+-- One side of the number has only zeros.
+abbrev pub none_there : Side → (k x : ℕ) → Bool
+none_there Side.High k x = eqb (x / 2 ^ k) 0
+none_there Side.Low k x = eqb (x % 2 ^ k) 0
+
+-- The other side then, and otherwise this one
+abbrev pub other_side : Side → (k x : ℕ) → ℕ
+other_side Side.High k x = cond (eqb (x / 2 ^ k) 0) x (x / 2 ^ k)
+other_side Side.Low k x = cond (eqb (x % 2 ^ k) 0) (x / 2 ^ k) x
+
+abbrev pub Within : Side → (n x : ℕ) → Type 0
+Within Side.High n x = x < 2 ^ n
+Within Side.Low n x = Unit {0}
+
+-- With y counted so far in steps of n, n bits are left.
+pub record Going (side : Side) (n x y total : ℕ) : Type 0 where
+  pub sum : total ≡ y * n + count side n x
+  pub within : Within side n x
+
+doubled : (y k c : ℕ) → y * (k + k) + c ≡ (0 + y * 2) * k + c
+doubled y k c = ap (λ n. n + c) (grind_qf only (twice y k))
+  where
+    twice : (y k : ℕ) → y * (k + k) ≡ (0 + y * 2) * k
+    twice y k = grind
+
+carried : (y k c : ℕ) → y * (k + k) + (k + c) ≡ (1 + y * 2) * k + c
+carried y k c = grind
+
+pub half : (side : Side) (k x y total : ℕ)
+    → Going side (k + k) x y total
+    → Going side k (other_side side k x) (of_bool (none_there side k x) + y * 2) total
+half Side.High k x y total it =
+    let b = x / 2 ^ k in
+    let less : b < 2 ^ k = (div-lt_iff_lt-mul (two-pow-pos k)).1 (subst (λ m. x < m) (pow-add 2 k k) it.within) in
+    let sum : total ≡ y * (k + k) + cond (eqb b 0) (k + iclz_ k x) (iclz_ k b) = it.sum ∙ rw (high k k x, mod-eq_of_lt less) refl in
+    by_equality b 0
+      (λ zeroed.
+        let all : x ≡ x % 2 ^ k = sym (div-add-mod x (2 ^ k)) ∙ rw zeroed omega in
+        rw zeroed (record {
+          sum = rw zeroed at sum ∙ carried y k _;
+          within = omega (all, mod-lt x (two-pow-pos k));
+        }))
+      λ some_left.
+        let other : eqb b 0 ≡ false = grind_qf only some_left in
+        rw other (record { sum = rw other at sum ∙ doubled y k _; within = less })
+half Side.Low k x y total it =
+    let sum : total ≡ y * (k + k) + cond (eqb (x % 2 ^ k) 0) (k + ictz_ k (x / 2 ^ k)) (ictz_ k x) = it.sum ∙ rw (low k k x) refl in
+    by_equality (x % 2 ^ k) 0
+      (λ zeroed. rw zeroed (record { sum = rw zeroed at sum ∙ carried y k _; within = tt }))
+      λ some_left.
+        let other : eqb (x % 2 ^ k) 0 ≡ false = grind_qf only some_left in
+        rw other (record { sum = rw other at sum ∙ doubled y k _; within = tt })
+
+pub last : (side : Side) (x y total : ℕ) → Going side 1 x y total → total ≡ 1 - x % 2 + y
+last Side.High x y total it = it.sum ∙ rw (div-one x) (by_equality (x % 2) 1 (λ one. rw one omega) λ differs.
+    let none : x % 2 ≡ 0 = omega (differs) in rw none omega)
+last Side.Low x y total it = it.sum ∙ (by_equality (x % 2) 1 (λ one. rw one omega) λ differs.
+    let none : x % 2 ≡ 0 = omega (differs) in rw none omega)
+
+pub at_most : (side : Side) (n x : ℕ) → count side n x ≤ n
+at_most Side.High zero x = omega
+at_most Side.High (suc n) x = either (eqb (x / 2 ^ n % 2) 1) (iclz_ n x) n (at_most Side.High n x)
+  where
+    either : (v : Bool) (m n : ℕ) → m ≤ n → cond v 0 (1 + m) ≤ suc n
+    either true m n less = omega
+    either false m n less = omega
+at_most Side.Low zero x = omega
+at_most Side.Low (suc n) x = either (eqb (x % 2) 1) (ictz_ n (x / 2)) n (at_most Side.Low n (x / 2))
+  where
+    either : (v : Bool) (m n : ℕ) → m ≤ n → cond v 0 (1 + m) ≤ suc n
+    either true m n less = omega
+    either false m n less = omega
+
+pub ones_at_most : (n x : ℕ) → ipopcnt_ n x ≤ n
+ones_at_most zero x = omega
+ones_at_most (suc n) x = omega (ones_at_most n (x / 2))

@@ -114,6 +114,9 @@ mod _ (x : Setting) (W : Code) (whole : EndsWith x W) where
     Walks (Part.Straight ps ∷ rest) Falls Leaps c =
         ((d : Core) × Acts ps c (some d) × Walks rest Falls Leaps d)
         ⊎ (Acts ps c none × ((start : Process) → Ends x (λ after status. (after ≡ trace) × (status ≡ exited TrapStatus)) start → Goal start))
+    Walks (Part.Skip ps to ∷ rest) Falls Leaps c =
+        (b : Bool) × (holds Cond.Ne c.flags ≡ some b)
+        × cond b (Walks rest Falls Leaps c) ((d : Core) × Acts ps c (some d) × Leaps to d)
     Walks (Part.Jump none to ∷ rest) Falls Leaps c = Leaps to c
     Walks (Part.Jump (some k) to ∷ rest) Falls Leaps c =
         (b : Bool) × (holds k c.flags ≡ some b) × cond b (Leaps to c) (Walks rest Falls Leaps c)
@@ -185,10 +188,11 @@ mod _ (x : Setting) (W : Code) (whole : EndsWith x W) where
               (λ here. rw flag refl)
               (λ here. (ends_at (at + length bytes), refl)) runs))
 
+    mod _ (offsets : List ℕ) where
       -- Bytes that spell the parts do what the parts do.
       pub walk : (parts : List Part) (at : ℕ) (bytes : List ℕ) (c : Core)
           → Written offsets at bytes parts → Cut W at bytes
-          → Walks parts (λ d. Runs x Goal trace (drop (at + length bytes) W) d) Line c
+          → Walks parts (λ d. Runs x Goal trace (drop (at + length bytes) W) d) (Line offsets) c
           → Runs x Goal trace (drop at W) c
       walk [] at bytes c is cut runs =
           let same : at + length bytes ≡ at = rw is omega in rw same at runs
@@ -208,12 +212,34 @@ mod _ (x : Setting) (W : Code) (whole : EndsWith x W) where
         where
           core : {a b : Core} → some a ≡ some b → a ≡ b
           core e = cc
+      walk (Part.Skip ps to ∷ rest) at bytes c (over, inner, leap, after, is, aimed, spells, aimed', written) cut (b, flag, runs) =
+          let (one, rest₁) = first_of over (inner ++ (leap ++ after)) (rw is at cut) in
+          let (two, rest₂) = first_of inner (leap ++ after) rest₁ in
+          let (three, four) = first_of leap after rest₂ in
+          let past = at + length over + length inner + length leap in
+          let far : past + length after ≡ at + length bytes =
+            omega (ap length is, length-append over (inner ++ (leap ++ after)), length-append inner (leap ++ after), length-append leap after) in
+          jumps_if [ past ] Cond.Ne at 0 over c b aimed one flag
+            (split b runs
+              (λ on. (past, refl, three.low, walk rest past after c written four (rw far on)))
+              λ (d, acts, on). rw two.is
+                (goes x Goal trace ps inner (drop (at + length over + length inner) W) c (some d) spells acts
+                  (λ d' same. subst (λ d. Runs x Goal trace (drop (at + length over + length inner) W) d) (core same)
+                    (jumps offsets (at + length over + length inner) to leap d aimed' three on))
+                  (λ never. absurd cc)))
+        where
+          core : {a b : Core} → some a ≡ some b → a ≡ b
+          core e = cc
+
+          split : (b : Bool) {A B C D : Type 0} → cond b A B → (A → C) → (B → D) → cond b C D
+          split true a f g = f a
+          split false b f g = g b
       walk (Part.Jump none to ∷ rest) at bytes c (first, after, is, aimed, written) cut runs =
-          jumps at to first c aimed (first_of first after (rw is at cut)).0 runs
+          jumps offsets at to first c aimed (first_of first after (rw is at cut)).0 runs
       walk (Part.Jump (some k) to ∷ rest) at bytes c (first, after, is, aimed, written) cut (b, flag, runs) =
           let (one, two) = first_of first after (rw is at cut) in
           let far : at + length first + length after ≡ at + length bytes = omega (ap length is, length-append first after) in
-          jumps_if k at to first c b aimed one flag (either b runs λ on. walk rest (at + length first) after c written two (rw far on))
+          jumps_if offsets k at to first c b aimed one flag (either b runs λ on. walk rest (at + length first) after c written two (rw far on))
         where
           either : (b : Bool) {A B C : Type 0} → cond b A B → (B → C) → cond b A C
           either true a on = a

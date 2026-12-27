@@ -8,14 +8,14 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.wasmc.crate.given {𝓁} as given
 from Rattle.core.specs.Numbers.Decimal use of_natural
 from Rattle.wasm.specs.Blocks use open_at, outward
-from Rattle.wasmc.specs.Lines use Lined
+from Rattle.wasmc.specs.Lines use AllNamed, Lined
 from Rattle.wasmc.specs.Assembler use EncodesAll, bytes_of
 from Rattle.wasmc.specs.Elf use flatMap
 from Rattle.wasmc.specs.Machine use is_negative, low_bytes, rax, rbx, slots, unsigned
 from Rattle.wasmc.specs.Process use Wrote, as_bytes
 from Rattle.wasmc.specs.Assembled use Spells
-from Rattle.wasmc.specs.Pieces use CodesAll
-from Rattle.wasmc.specs.Emitted use LineIn, Next
+from Rattle.wasmc.specs.Pieces use CodesAll, one_bit, repeated
+from Rattle.wasmc.specs.Emitted use LineIn, Next, Part, Tabled, Written
 from Rattle.wasmc.specs.Slots use setting
 from Rattle.wasmc.types use flow-Line as Line
 from native.List use drop, get_elem?, length
@@ -111,6 +111,12 @@ elf-fields = record {
   loop-values-measure = λ now. length now.values;
 }
 
+abbrev pub pieces-push_bits : given.pieces-push_bits-given
+pieces-push_bits = record {
+  loop-k = λ now. (now.k ≤ now.args.count) × (now.out.old ≡ now.args.out.old ++ repeated now.k one_bit);
+  loop-k-measure = λ now. now.args.count - now.k;
+}
+
 abbrev pub body-fill : given.body-fill-given
 body-fill = record {
   loop-k = λ now.
@@ -135,6 +141,19 @@ emit-measure = record {
 }
 
 -- The last line so far ends where the code does, and the next one has yet to be checked.
+-- What comes before the branch k, by what it needs after it.
+abbrev pub emit-table : given.emit-table-given
+emit-table = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.ways.now)
+      × (bytes : List ℕ) × (now.code.old ≡ now.args.code.old ++ bytes)
+      × (parts : List Part) × Written now.args.offsets.now (length now.args.code.old) bytes parts
+      × ((more : List Part)
+        → Tabled now.args.limit now.args.left now.args.count now.args.from now.args.other now.k (drop now.k now.args.ways.now) more
+        → Tabled now.args.limit now.args.left now.args.count now.args.from now.args.other 0 now.args.ways.now (parts ++ more));
+  loop-k-measure = λ now. length now.args.ways - now.k;
+}
+
 abbrev pub emit-emit : given.emit-emit-given
 emit-emit = record {
   loop-pc = λ now.
@@ -172,11 +191,20 @@ flow-depths = record {
   loop-pc-measure = λ now. length now.args.code - now.pc;
 }
 
+abbrev pub flow-table : given.flow-table-given
+flow-table = record {
+  loop-k = λ now.
+      (now.k ≤ now.args.many) × (length now.out ≡ now.k)
+      × ((blocks : List ℕ) → now.args.open.now ≡ outward blocks
+        → AllNamed now.args.code.now now.args.depths.now blocks now.args.targets.now now.args.first now.args.depth now.out);
+  loop-k-measure = λ now. now.args.many - now.k;
+}
+
 abbrev pub flow-lines : given.flow-lines-given
 flow-lines = record {
   loop-pc = λ now.
       (now.pc ≤ length now.args.code.now)
       × (now.open ≡ outward (open_at now.args.code.now now.pc))
-      × Lined now.pc now.args.code.now now.args.depths.now now.out;
+      × Lined now.args.targets.now now.pc now.args.code.now now.args.depths.now now.out;
   loop-pc-measure = λ now. length now.args.code - now.pc;
 }

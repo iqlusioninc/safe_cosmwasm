@@ -10,7 +10,7 @@ from Rattle.parts.specs.Table use Fit
 from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
 from Rattle.wasmc.specs.Machine use Exits
 from Rattle.wasmc.specs.Pieces use Codes, act, load, rcx, reg
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
 from Rattle.x64.types use AluOp, Cond, Imm, Inst, Op-Type as Does, Rel, Rm
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, ◌++◌, ◌∷◌, ◌≡◌
 from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
@@ -39,6 +39,10 @@ pay cost = act (Does.AluImm AluOp.Sub (Rm.Reg (reg 3)) (Imm.I64 (pos cost)))
 abbrev pub low_test : Piece
 low_test = act (Does.Test Width.W32 rcx (reg 1))
 
+-- Whether the low half of `rcx` is k
+abbrev pub comparing : ℕ → Piece
+comparing k = act (Does.AluImm AluOp.Cmp rcx (Imm.I32 k))
+
 abbrev pub testing : ℕ → List Piece
 testing c = [ load (reg 1) (c + 1), low_test ]
 
@@ -60,6 +64,8 @@ Aimed offsets at how to bytes =
 pub data Part : Type 0 where
   Straight : List Piece → Part
   Jump : Option Cond → (to : ℕ) → Part
+  -- After a comparison that finds the two equal: these pieces, and a jump. Otherwise it goes on after them.
+  Skip : List Piece → (to : ℕ) → Part
 
 abbrev pub Written : (offsets : List ℕ) (at : ℕ) (bytes : List ℕ) → List Part → Type 0
 Written offsets at bytes [] = bytes ≡ []
@@ -69,6 +75,11 @@ Written offsets at bytes (Part.Straight ps ∷ rest) =
 Written offsets at bytes (Part.Jump how to ∷ rest) =
     (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Aimed offsets at how to first
     × Written offsets (at + length first) after rest
+Written offsets at bytes (Part.Skip ps to ∷ rest) =
+    (over : List ℕ) × (inner : List ℕ) × (leap : List ℕ) × (after : List ℕ) × (bytes ≡ over ++ (inner ++ (leap ++ after)))
+    × Aimed [ at + length over + length inner + length leap ] at (Some Cond.Ne) 0 over
+    × Spells inner ps × Aimed offsets (at + length over + length inner) None to leap
+    × Written offsets (at + length over + length inner + length leap) after rest
 
 -- ---- What a line is made of. Line `count` is the way out for a trap, the next is the one for spent gas, and the one
 -- after that is what follows the body.
@@ -77,6 +88,19 @@ abbrev pub Pays : (count cost : ℕ) → List Part → Type 0
 Pays count cost parts =
     ((cost ≡ 0) × (parts ≡ []))
     ⊎ ((cost < 2147483648) × (parts ≡ [ Part.Straight [ pay cost ], Part.Jump (Some Cond.B) (count + 1) ]))
+
+-- One branch of a table
+abbrev pub Way : (limit : ℕ) (left : Bool) (count from : ℕ) → Exit → List Piece → (to : ℕ) → Type 0
+Way limit left count from Exit.Home ps to = (from + 1 < limit) × (ps ≡ giving left from) × (to ≡ count + 2)
+Way limit left count from (Exit.To aim carry) ps to = Codes limit (up (carrying carry)) ps × (aim ≤ count) × (to ≡ aim)
+
+-- The branches from number k on, and the default
+abbrev pub Tabled : (limit : ℕ) (left : Bool) (count from : ℕ) (other : Exit) (k : ℕ) → List Exit → List Part → Type 0
+Tabled limit left count from other k [] parts =
+    (ps : List Piece) × (to : ℕ) × Way limit left count from other ps to × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
+Tabled limit left count from other k (way ∷ rest) parts =
+    (ps : List Piece) × (to : ℕ) × (more : List Part) × (k < 4294967296) × Way limit left count from way ps to
+    × (parts ≡ Part.Straight [ comparing k ] ∷ Part.Skip ps to ∷ more) × Tabled limit left count from other (k + 1) rest more
 
 abbrev pub Steps : (limit : ℕ) (left : Bool) (count pc : ℕ) → Step → List Part → Type 0
 Steps limit left count pc Step.Dead parts = parts ≡ [ Part.Jump None count ]
@@ -91,6 +115,9 @@ Steps limit left count pc (Step.Unless c to) parts =
 Steps limit left count pc (Step.When c to carry) parts =
     (ps : List Piece) × Codes limit (up (carrying carry)) ps × (c + 1 < limit) × (to ≤ count)
     × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1), Part.Straight ps, Part.Jump None to ])
+Steps limit left count pc (Step.Table c from ways other) parts =
+    (more : List Part) × (c + 1 < limit) × (parts ≡ Part.Straight [ load (reg 1) (c + 1) ] ∷ more)
+    × Tabled limit left count from other 0 ways more
 Steps limit left count pc (Step.Return from) parts =
     (from + 1 < limit) × (parts ≡ [ Part.Straight (giving left from), Part.Jump None (count + 2) ])
 Steps limit left count pc (Step.ReturnWhen c from) parts =

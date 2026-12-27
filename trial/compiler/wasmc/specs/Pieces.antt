@@ -3,13 +3,13 @@
 
 -- The machine code of each operation on slots, and what this compiler's calculations give.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
-from Rattle.machine.types use Reg, Size, Width
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Reg, Scale, Size, Width
 use Rattle.wasm.specs.Numerics as N
 from Rattle.wasmc.types use
-    pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Piece as Piece, pieces-Test as Test, slots-Op as Op
+    pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Piece as Piece, pieces-Side as Side, pieces-Test as Test, slots-Op as Op
 from Rattle.x64.types use
-    AluOp, Coding, Cond, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp
+    AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌, ⊤
 from RattleIntegers.Integer use neg_ℤ, pos
 
@@ -74,6 +74,8 @@ calculated Calc.RotateRight s a b = Some (N.irotr_ (bits_of s) a b)
 calculated (Calc.Is t) s a b = Some (tested t (bits_of s) a b)
 calculated Calc.Div s a b = N.idiv_u (bits_of s) a b
 calculated Calc.Rem s a b = N.irem_u (bits_of s) a b
+calculated Calc.DivSigned s a b = N.idiv_s (bits_of s) a b
+calculated Calc.RemSigned s a b = N.irem_s (bits_of s) a b
 
 abbrev pub narrow_bits : Narrow → ℕ
 narrow_bits Narrow.N8 = 8
@@ -84,6 +86,9 @@ changed (Change.IsZero s) a = N.ieqz_ (bits_of s) (cut s a)
 changed Change.Low a = a % 4294967296
 changed (Change.Sign n s) a = N.extend_s (narrow_bits n) (bits_of s) (N.wrap__ (bits_of s) (narrow_bits n) (cut s a))
 changed Change.SignLow a = N.extend_s 32 64 (a % 4294967296)
+changed (Change.Zeros Side.High s) a = N.iclz_ (bits_of s) (cut s a)
+changed (Change.Zeros Side.Low s) a = N.ictz_ (bits_of s) (cut s a)
+changed (Change.Ones s) a = N.ipopcnt_ (bits_of s) (cut s a)
 
 -- ---- The code
 
@@ -119,14 +124,72 @@ cond_of Test.GeU = Cond.Ae
 abbrev pub flag : Cond → List Piece
 flag k = [ act (Does.Set k rax), act (Does.Movzx Narrow.N8 (reg 0) rax) ]
 
+abbrev pub rdx : Rm
+rdx = Rm.Reg (reg 2)
+
+abbrev pub narrower : Side → (mask : ℕ) → List Piece
+narrower Side.High mask = [ act (Does.Test Width.W64 rdx (reg 2)), act (Does.Cmov Cond.Ne Size.S64 (reg 0) rdx) ]
+narrower Side.Low mask = [ act (Does.TestImm rax (Imm.I32 mask)), act (Does.Cmov Cond.E Size.S64 (reg 0) rdx) ]
+
+abbrev pub halving : Side → (k mask : ℕ) → List Piece
+halving side k mask =
+    [ act (Does.Mov Size.S64 (reg 2) rax), act (Does.Shift ShiftOp.Shr Size.S64 rdx k) ] ++ narrower side mask
+    ++ [ act (Does.Set Cond.E rdx), act (Does.Movzx Narrow.N8 (reg 2) rdx),
+         act (Does.Lea Size.S64 (reg 1) (Mem.Indexed (reg 2) (reg 1) Scale.X2 (pos 0))) ]
+
+abbrev pub first_half : Side → Size → List Piece
+first_half side Size.S32 = []
+first_half side Size.S64 = halving side 32 4294967295
+
+abbrev pub zeros : Side → Size → List Piece
+zeros side s =
+    [ act (Does.Mov s (reg 0) rax), act (Does.Const (reg 1) 0) ] ++ (first_half side s
+    ++ (halving side 16 65535 ++ (halving side 8 255 ++ (halving side 4 15 ++ (halving side 2 3 ++ (halving side 1 1
+    ++ [ act (Does.AluImm AluOp.And rax (Imm.I32 1)), act (Does.Const (reg 2) 1),
+         act (Does.Alu AluOp.Sub Width.W64 (reg 2) rax),
+         act (Does.Lea Size.S64 (reg 0) (Mem.Indexed (reg 2) (reg 1) Scale.X1 (pos 0))) ]))))))
+
+abbrev pub one_bit : List Piece
+one_bit =
+    [ act (Does.Mov Size.S64 (reg 2) rax), act (Does.AluImm AluOp.And rdx (Imm.I32 1)),
+      act (Does.Lea Size.S64 (reg 1) (Mem.Indexed (reg 1) (reg 2) Scale.X1 (pos 0))),
+      act (Does.Shift ShiftOp.Shr Size.S64 rax 1) ]
+
+unfoldable pub repeated : ℕ → List Piece → List Piece
+repeated zero ps = []
+repeated (suc n) ps = repeated n ps ++ ps
+
+abbrev pub ones : Size → List Piece
+ones s = [ act (Does.Mov s (reg 0) rax), act (Does.Const (reg 1) 0) ] ++ repeated (bits_of s) one_bit
+    ++ [ act (Does.Mov Size.S64 (reg 0) rcx) ]
+
 abbrev pub changing : Change → List Piece
 changing (Change.IsZero s) = act (Does.Test (wide s) rax (reg 0)) ∷ flag Cond.E
 changing Change.Low = [ act (Does.Mov Size.S32 (reg 0) rax) ]
 changing (Change.Sign n s) = [ act (Does.Movsx n s (reg 0) rax) ]
 changing Change.SignLow = [ act (Does.Movsxd (reg 0) rax) ]
+changing (Change.Zeros side s) = zeros side s
+changing (Change.Ones s) = ones s
 
 abbrev pub dividing : Size → List Piece
 dividing s = [ Piece.NonZero s, act (Does.Const (reg 2) 0), act (Does.Wide WideOp.Div s rcx) ]
+
+abbrev pub least : Size → ℕ
+least Size.S32 = 2147483648
+least Size.S64 = 9223372036854775808
+
+abbrev pub dividing_signed : Size → List Piece
+dividing_signed s =
+    [ Piece.NonZero s, act (Does.Mov Size.S64 (reg 2) rcx), act (Does.Unary UnaryOp.Not (wide s) rdx),
+      act (Does.Const (reg 1) (least s)), act (Does.Alu AluOp.Sub (wide s) (reg 1) rax),
+      act (Does.Alu AluOp.Or (wide s) (reg 1) rdx), Piece.NonZero s, act (Does.Unary UnaryOp.Not (wide s) rdx),
+      act (Does.Mov Size.S64 (reg 1) rdx), act (Does.Cdq s), act (Does.Wide WideOp.Idiv s rcx) ]
+
+abbrev pub remaining_signed : Size → List Piece
+remaining_signed s =
+    [ Piece.NonZero s, act (Does.Mov Size.S64 (reg 2) rcx), act (Does.Unary UnaryOp.Not (wide s) rdx),
+      act (Does.Test (wide s) rdx (reg 2)), act (Does.Const (reg 2) 1), act (Does.Cmov Cond.E Size.S64 (reg 1) rdx),
+      act (Does.Cdq s), act (Does.Wide WideOp.Idiv s rcx), act (Does.Mov Size.S64 (reg 0) rdx) ]
 
 abbrev pub calculating : Calc → Size → List Piece
 calculating (Calc.Alu op) s = [ act (Does.Alu (alu_of op) (wide s) (reg 0) rcx) ]
@@ -137,6 +200,8 @@ calculating Calc.RotateRight s =
 calculating (Calc.Is t) s = act (Does.Alu AluOp.Cmp (wide s) (reg 0) rcx) ∷ flag (cond_of t)
 calculating Calc.Div s = dividing s
 calculating Calc.Rem s = dividing s ++ [ act (Does.Mov Size.S64 (reg 0) (Rm.Reg (reg 2))) ]
+calculating Calc.DivSigned s = dividing_signed s
+calculating Calc.RemSigned s = remaining_signed s
 
 -- This is code for the operation, on the first `limit` slots.
 abbrev pub Codes : (limit : ℕ) → Op → List Piece → Type 0

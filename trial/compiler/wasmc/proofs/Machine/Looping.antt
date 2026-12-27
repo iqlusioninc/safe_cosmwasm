@@ -10,21 +10,21 @@ from Rattle.wasmc.crate.proofs.Machine.Jumps use Cut, Line as At_line, Walks, cu
 from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith
 from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts
-from Rattle.wasmc.crate.proofs.Machine.Shifted use Has, gives, operates, pays, tests
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Has, compared, gives, operates, pays, reads, tests
 from Rattle.wasmc.specs.Assembled use TrapStatus
-from Rattle.wasmc.specs.Emitted use Emitted, LineIn, Next, Part, Pays, SpentStatus, Steps, Within, Written, carrying, pay
+from Rattle.wasmc.specs.Emitted use Emitted, LineIn, Next, Part, Pays, SpentStatus, Steps, Tabled, Way, Within, Written, carrying, pay
 from Rattle.wasmc.specs.Flow use End
-from Rattle.wasmc.specs.Lines use Now, Then, carried, follow, goes, steps
+from Rattle.wasmc.specs.Lines use Now, Then, carried, chosen, follow, goes, leaving, steps
 from Rattle.wasmc.specs.Machine use Code, Process, Setting
 from Rattle.wasmc.specs.Process use Trace, exited
 from Rattle.wasmc.specs.Slots use Slots, does
-from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, flow-Carry as Carry, flow-Line as Line, flow-Step as Step
+from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece
 from Rattle.x64.specs.State use Core
 from Rattle.x64.types use Cond
 from RattleLemmas.Proofs.Tests use by_equality
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, length, length-append
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
@@ -116,6 +116,37 @@ mod _ (limit : ℕ) (few : limit ≤ 1000000) (some_slots : 1 ≤ limit) (left :
     next : (d : Core) → on n (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) ≡ some end → Has' gas e d → To (pc + 1) d
     next d is has' = good (record { pc = pc + 1; e = e; gas = gas }) d is omega has'
 
+    -- One branch of a table
+    leaves : (way : Exit) (from : ℕ) (ps : List Piece) (to : ℕ) (d : Core)
+        → Way limit left count from way ps to → Has' gas e d → on n (leaving way from e gas) ≡ some end
+        → (d' : Core) × Acts ps d (some d') × To to d'
+    leaves Exit.Home from ps to d (near, ps_are, to_is) has' is =
+        let (d', acts, top, value) = gives limit (length x.file) few room x.fits left from gas e d near has' in
+        rw (ps_are, to_is) (d', acts, done (e from) gas d' top value (sym (same is)))
+    leaves (Exit.To aim carry) from ps to d (codes, low, to_is) has' is =
+        let (d', acts, has₂) = rw (carries carry) at (operates limit (length x.file) few room x.fits (carrying carry) ps gas e d codes has') in
+        rw to_is (d', acts, moves carry aim d' is low has₂)
+
+    -- The branches from number k on, when none before it is the one
+    tabled : (ways : List Exit) (other : Exit) (k v from : ℕ) (parts : List Part) (d : Core)
+        → Tabled limit left count from other k ways parts → k ≤ v % 4294967296
+        → on n (leaving (chosen ways other (v % 4294967296 - k)) from e gas) ≡ some end
+        → Has' gas e d → d.gpr 1 ≡ v → Walks' parts d
+    tabled [] other k v from parts d (ps, to, way, parts_are) low is has' there =
+        rw parts_are (inl (leaves other from ps to d way has' is))
+    tabled (one ∷ ways) other k v from parts d (ps, to, more, small, way, parts_are, next) low is has' there =
+        let (d', acts, has₂, there₂, flag) = compared limit (length x.file) few room x.fits k v gas e d small has' there in
+        rw parts_are (inl (d', acts, (not (eqb (v % 4294967296) k), flag,
+          by_equality (v % 4294967296) k
+            (λ equal.
+              let first : v % 4294967296 - k ≡ 0 = omega (equal) in
+              let yes : eqb (v % 4294967296) k ≡ true = grind_qf only equal in
+              rw yes (leaves one from ps to d' way has₂ (rw first at is)))
+            λ differs.
+              let further : v % 4294967296 - k ≡ suc (v % 4294967296 - (k + 1)) = omega (differs, low) in
+              let no_ : eqb (v % 4294967296) k ≡ false = grind_qf only differs in
+              rw no_ (tabled ways other (k + 1) v from more d' next (omega (differs, low)) (rw further at is) has₂ there₂))))
+
     pub does_step : (it : Step) (parts : List Part) → Steps limit left count pc it parts → on n (steps it pc e gas) ≡ some end → Walks' parts c
     does_step Step.Dead parts parts_are is = rw parts_are (out_of_code c (has_top has) (sym (same is)))
     does_step Step.Trap parts parts_are is = rw parts_are (out_of_code c (has_top has) (sym (same is)))
@@ -154,6 +185,12 @@ mod _ (limit : ℕ) (few : limit ≤ 1000000) (some_slots : 1 ≤ limit) (left :
         go d has' false is =
             let (d', acts, has₂) = rw (carries carry) at (operates limit (length x.file) few room x.fits (carrying carry) ps gas e d codes has') in
             inl (d', acts, moves carry to d' is low has₂)
+    does_step (Step.Table at from ways other) parts (more, near, parts_are, table) is =
+        let (d, acts, has', there) = reads limit (length x.file) few room x.fits at gas e c near has in
+        rw parts_are (inl (d, acts, tabled ways other 0 (e at) from more d table omega (rw none_less is) has' there))
+      where
+        none_less : e at % 4294967296 - 0 ≡ e at % 4294967296
+        none_less = omega
     does_step (Step.Return from) parts (near, parts_are) is =
         let (d, acts, top, value) = gives limit (length x.file) few room x.fits left from gas e c near has in
         rw parts_are (inl (d, acts, done (e from) gas d top value (sym (same is))))

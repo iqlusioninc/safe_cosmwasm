@@ -28,6 +28,15 @@ abbrev pub carried : Carry → Slots → Slots
 carried Carry.Nothing e = e
 carried (Carry.One to from) e = with e to (e from)
 
+-- A branch of a table, by where it goes. If that is out of the function, the result is in the slot `from`.
+abbrev pub leaving : Exit → (from : ℕ) (e : Slots) (gas : ℕ) → Then
+leaving Exit.Home from e gas = Then.Ends (End.Gives (e from) gas)
+leaving (Exit.To to carry) from e gas = Then.Goes (record { pc = to; e = carried carry e; gas = gas })
+
+-- The branch of this number, or the default.
+abbrev pub chosen : List Exit → (other : Exit) (v : ℕ) → Exit
+chosen ways other v = elim (get_elem? ways v) [ Some way ↦ way | None ↦ other ]
+
 abbrev pub steps : Step → (pc : ℕ) (e : Slots) (gas : ℕ) → Then
 steps Step.Dead pc e gas = Then.Ends End.Trapped
 steps (Step.Plain op) pc e gas =
@@ -45,6 +54,7 @@ steps (Step.Return from) pc e gas = Then.Ends (End.Gives (e from) gas)
 steps (Step.ReturnWhen c from) pc e gas =
     cond (eqb (e c % 4294967296) 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
       (Then.Ends (End.Gives (e from) gas))
+steps (Step.Table c from ways other) pc e gas = leaving (chosen ways other (e c % 4294967296)) from e gas
 steps Step.Trap pc e gas = Then.Ends End.Trapped
 
 abbrev pub follow : List Line → Now → Then
@@ -84,15 +94,24 @@ abbrev pub Exits : List module-Ins → (depths blocks : List ℕ) (levels d : �
 Exits code depths blocks levels d Exit.Home = length blocks ≤ levels
 Exits code depths blocks levels d (Exit.To to carry) = Out code depths blocks levels d to carry
 
+-- What the target at this place in `targets` says of a branch out of a frame of d numbers.
+abbrev pub Named : List module-Ins → (depths blocks targets : List ℕ) (at d : ℕ) → Exit → Type 0
+Named code depths blocks targets at d way =
+    (levels : ℕ) × (get_elem? targets at ≡ Some levels) × Exits code depths blocks levels d way × (way ≡ Exit.Home → 1 ≤ d)
+
+abbrev pub AllNamed : List module-Ins → (depths blocks targets : List ℕ) (first d : ℕ) → List Exit → Type 0
+AllNamed code depths blocks targets first d ways =
+    (k : ℕ) (way : Exit) → get_elem? ways k ≡ Some way → Named code depths blocks targets (first + k) d way
+
 -- It leaves the function.
 abbrev pub Home : List module-Ins → (p levels : ℕ) → Type 0
 Home code p levels = length (open_at code p) ≤ levels
 
 abbrev pub named : ℕ → Bool
-named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (eqb op 15))))
+named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (cond (eqb op 14) true (eqb op 15)))))
 
 -- The line for the instruction i at p, where the frame has d numbers.
-pub record Live (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
+pub record Live (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
   pub plain : named i.op ≡ false
       → (op : Op) × (next : ℕ) × (it ≡ Step.Plain op) × Simulates i d op next × Deep depths (p + 1) next
   pub traps : i.op ≡ 0 → it ≡ Step.Trap
@@ -112,15 +131,19 @@ pub record Live (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : modu
         × ((Home code p i.a × (2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
           ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
              × Out code depths (open_at code p) i.a (d - 1) to carry))
+  pub table : i.op ≡ 14
+      → (1 ≤ d) × (ways : List Exit) × (other : Exit) × (it ≡ Step.Table (d - 1) (d - 2) ways other)
+        × (length ways ≡ i.a) × AllNamed code depths (open_at code p) targets i.x (d - 1) ways
+        × Named code depths (open_at code p) targets (i.x + i.a) (d - 1) other
   pub returns : i.op ≡ 15 → (1 ≤ d) × (it ≡ Step.Return (d - 1))
 
-abbrev pub Fits : List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
-Fits code depths p i l =
-    (l.cost ≡ i.cost) × ((d : ℕ) → get_elem? depths p ≡ Some (d + 1) → Live code depths p i d l.step)
+abbrev pub Fits : (targets : List ℕ) → List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
+Fits targets code depths p i l =
+    (l.cost ≡ i.cost) × ((d : ℕ) → get_elem? depths p ≡ Some (d + 1) → Live targets code depths p i d l.step)
 
 -- Every instruction so far has its line.
-abbrev pub Lined : (n : ℕ) → List module-Ins → (depths : List ℕ) → List Line → Type 0
-Lined n code depths lines =
+abbrev pub Lined : (targets : List ℕ) (n : ℕ) → List module-Ins → (depths : List ℕ) → List Line → Type 0
+Lined targets n code depths lines =
     (length lines ≡ n)
     × ((p : ℕ) (i : module-Ins) → p < n → get_elem? code p ≡ Some i
-      → (l : Line) × (get_elem? lines p ≡ Some l) × Fits code depths p i l)
+      → (l : Line) × (get_elem? lines p ≡ Some l) × Fits targets code depths p i l)

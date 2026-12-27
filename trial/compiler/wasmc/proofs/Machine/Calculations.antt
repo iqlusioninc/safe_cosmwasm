@@ -8,6 +8,9 @@ from Rattle.machine.types use Reg, Size, Width
 use Rattle.wasm.specs.Numerics as N
 from Rattle.wasmc.crate.proofs.Machine.Places use Holds, flagged, scratch
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then, tested
+pub from Rattle.wasmc.crate.proofs.Machine.Scratch use
+    Gives, constant, copy, cut_fits, cut_word, narrow_width, plain, tested_is, width_of, word_fits, zero_answer, zero_test
+from Rattle.wasmc.crate.proofs.Machine.Scratch use divide_gives, ones_give, remainder_gives, zeros_give
 from Rattle.wasmc.crate.proofs.Numbers use
     compares32, compares64, rotates, rotates_back32, rotates_back64, shifts_signed32, shifts_signed64, shrinks
 from Rattle.wasmc.specs.Pieces use
@@ -48,17 +51,6 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-
-abbrev plain : Op → Inst
-plain op = Inst.Op Coding.Plain op
-
-abbrev width_of : Size → W
-width_of Size.S32 = w32
-width_of Size.S64 = w64
-
-abbrev narrow_width : Narrow → W
-narrow_width Narrow.N8 = w8
-narrow_width Narrow.N16 = w16
 
 -- ---- One instruction
 
@@ -119,12 +111,6 @@ mod _ (c : Core) where
   low_word : Does (plain (Op.Mov Size.S32 (reg 0) rax)) c (set_gpr c 0 (c.gpr 0 % 4294967296))
   low_word = record { baseline = refl; legacy = refl; ran = λ next. refl }
 
-  pub constant : (r v : ℕ) → Does (plain (Op.Const (reg r) v)) c (set_gpr c r (v % 2 ^ 64))
-  constant r v = record { baseline = refl; legacy = refl; ran = λ next. refl }
-
-  copy : (r n : ℕ) → Does (plain (Op.Mov Size.S64 (reg r) (Rm.Reg (reg n)))) c (set_gpr c r (c.gpr n))
-  copy r n = record { baseline = refl; legacy = refl; ran = λ next. refl }
-
   signs : (n : Narrow) (s : Size)
       → Does (plain (Op.Movsx n s (reg 0) rax)) c
           (set_gpr c 0 (extend_val (narrow_width n) (width_of s) (c.gpr 0 % 2 ^ narrow_bits n)))
@@ -133,12 +119,6 @@ mod _ (c : Core) where
 
   signs_low : Does (plain (Op.Movsxd (reg 0) rax)) c (set_gpr c 0 (extend_val w32 w64 (c.gpr 0 % 4294967296)))
   signs_low = record { baseline = refl; legacy = refl; ran = λ next. refl }
-
-  pub zero_test : (s : Size) (n : ℕ)
-      → Does (plain (Op.Test (wide s) (Rm.Reg (reg n)) (reg n))) c
-          (set_flags c (alu_flags AluOp.And 0 (width_of s) (cut s (c.gpr n)) (cut s (c.gpr n))))
-  zero_test Size.S32 n = record { baseline = refl; legacy = refl; ran = λ next. refl }
-  zero_test Size.S64 n = record { baseline = refl; legacy = refl; ran = λ next. refl }
 
   pub chooses : (v : Bool)
       → holds Cond.E c.flags ≡ some v
@@ -153,17 +133,6 @@ mod _ (c : Core) where
   quotient Size.S64 q r is = record { baseline = refl; legacy = refl; ran = λ next. rw is refl }
 
 -- ---- The numbers
-
-cut_fits : (s : Size) (a : ℕ) → a < 2 ^ 64 → cut s a < 2 ^ bits (width_of s)
-cut_fits Size.S32 a small = omega
-cut_fits Size.S64 a small = small
-
-cut_word : (s : Size) (a : ℕ) → a < 2 ^ 64 → cut s a % 2 ^ bits (width_of s) ≡ cut s a
-cut_word s a small = mod-eq_of_lt (cut_fits s a small)
-
-word_fits : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → a < 2 ^ 64
-word_fits Size.S32 a small = omega
-word_fits Size.S64 a small = small
 
 abbrev arith : Arith → (n a b : ℕ) → ℕ
 arith Arith.Add = N.iadd_
@@ -264,11 +233,6 @@ divides Size.S64 a b small few some_left =
 
 -- ---- Whole calculations
 
--- After this code the slots are as they were, and `rax` has the result. Without a result, it traps.
-abbrev pub Gives : (limit size : ℕ) → Slots → List Piece → Core → Option ℕ → Type 0
-Gives limit size e ps c (some r) = (d : Core) × Acts ps c (some d) × Holds limit size e d × (d.gpr 0 ≡ r)
-Gives limit size e ps c none = Acts ps c none
-
 mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP)
     (e : Slots) where
   -- `rax` gets a number, and the flags anything.
@@ -349,10 +313,6 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
         scratch limit size few room fits e c₃ 2 r holds₃ omega less,
         update_other c₃.gpr 2 r 0 (λ same. omega) ∙ rax_is (set_flags c₂ undefined) q,
         update_same c₃.gpr 2 r)
-    where
-      tested_is : (s : Size) (c : Core) → tested s c ≡ set_flags c (tested s c).flags
-      tested_is Size.S32 c = refl
-      tested_is Size.S64 c = refl
 
   pub calculates : (how : Calc) (s : Size) (c : Core)
       → Holds limit size e c
@@ -434,14 +394,10 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
               scratch limit size few room fits e d 0 left kept omega (kept.formed.0 2),
               rax_is d left ∙ left_is ∙ omega (div-add-mod a b))
 
-  -- ---- One number
+  calculates Calc.DivSigned s c holds = divide_gives limit size few room fits e s c holds
+  calculates Calc.RemSigned s c holds = remainder_gives limit size few room fits e s c holds
 
-  pub zero_answer : (s : Size) (n : ℕ) (c : Core) → c.gpr n < 2 ^ 64
-      → (alu_flags AluOp.And 0 (width_of s) (cut s (c.gpr n)) (cut s (c.gpr n))).zf
-        ≡ some (eqb (cut s (c.gpr n)) 0)
-  zero_answer s n c small =
-      ap (λ f. f.zf) (test_flags (width_of s) (cut s (c.gpr n)) ∙ logic_flags_cut (width_of s) (cut s (c.gpr n)))
-      ∙ ap (λ m. some (eqb m 0)) (cut_word s (c.gpr n) small)
+  -- ---- One number
 
   as_number : (v : Bool) → of_bool v ≡ N.bool v
   as_number true = refl
@@ -479,3 +435,5 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
   changes Change.SignLow c holds =
       let (is, small) = extends_low (c.gpr 0) in
       once _ c c.flags _ _ holds (signs_low c) (rw is small) is
+  changes (Change.Zeros side s) c holds = zeros_give limit size few room fits e side s c holds
+  changes (Change.Ones s) c holds = ones_give limit size few room fits e s c holds

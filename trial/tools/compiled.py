@@ -6,6 +6,7 @@ import sys, os, re, random, subprocess, collections, concurrent.futures as cf
 sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
 import sequences
 GAS = 10 ** 8
+TABLES = 0
 I32, I64 = 0x7f, 0x7e
 def u(n):
     out = b''
@@ -26,7 +27,7 @@ def module(params, results, local, code):
     return b'\0asm\1\0\0\0' + sec(1, b'\1' + ty) + sec(3, b'\1\0') + sec(7, b'\1\1f\0\0') + sec(10, b'\1' + u(len(body)) + body)
 signed = lambda n, w: n - (n >> (w - 1) << w)
 const = lambda t, v: b'\x41' + s(signed(v, 32)) if t == I32 else b'\x42' + s(signed(v, 64))
-ALU = lambda base: [base + k for k in (0, 1, 2, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14)]
+ALU = lambda base: [base + k for k in range(15)]
 B32, B64 = ALU(106), ALU(124); C32, C64 = range(70, 80), range(81, 91)
 EDGE = [0, 1, 2, 31, 32, 33, 63, 64, 127, 128, 255, 256, 32767, 32768, 65535, 2**31 - 1, 2**31, 2**32 - 1, 2**32, 2**63 - 1, 2**63, 2**64 - 1]
 def value(t):
@@ -44,7 +45,7 @@ def wrapped(params, result, local, code):
     return whole
 class Body:
     """Random valid code. Loops may well run until the gas ends."""
-    def __init__(self, params, local): self.names = params + local; self.out = b''; self.left = rnd.choice((3, 12, 40, 150))
+    def __init__(self, params, local): self.names = params + local; self.out = b''; self.tables = 0; self.left = rnd.choice((3, 12, 40, 150))
     def plain(self, stack):
         names = self.names; out = b''; k = rnd.random(); top = stack[-1:]; two = stack[-2:]
         if len(two) == 2 and two[0] == two[1] and k < .5:
@@ -52,7 +53,7 @@ class Body:
             out = bytes([rnd.choice((C32 if c else B32) if t == I32 else (C64 if c else B64))]); stack.append(I32 if c else t)
         elif len(stack) >= 3 and stack[-1] == I32 and stack[-2] == stack[-3] and k < .7: out = b'\x1b'; del stack[-2:]
         elif top and k < .65:
-            t = stack.pop(); op, r = rnd.choice([(69, I32), (172, I64), (173, I64), (192, I32), (193, I32)] if t == I32 else [(80, I32), (167, I32), (194, I64), (195, I64), (196, I64)])
+            t = stack.pop(); op, r = rnd.choice([(69, I32), (172, I64), (173, I64), (192, I32), (193, I32), (103, I32), (104, I32), (105, I32)] if t == I32 else [(80, I32), (167, I32), (194, I64), (195, I64), (196, I64), (121, I64), (122, I64), (123, I64)])
             out = bytes([op]); stack.append(r)
         elif names and top and k < .75 and stack[-1] in names:
             n = rnd.choice([i for i, t in enumerate(names) if t == stack[-1]]); tee = rnd.random() < .5
@@ -89,12 +90,22 @@ class Body:
                 if kind == 4 and (r or rnd.random() < .5): self.out += b'\x05'; self.seq(r, inner)
                 self.out += b'\x0b'
                 if r: stack.append(r)
-            elif k < .96 and labels:
+            elif k < .94 and labels:
                 n = rnd.randrange(len(labels)); t = labels[n]
                 if t: self.need(stack, t)
                 self.out += const(I32, rnd.choice((0, 1, 5))) if rnd.random() < .3 else b''.join((b'\x20' + u(rnd.choice([i for i, t in enumerate(self.names) if t == I32])),)) if I32 in self.names else const(I32, 0)
                 self.out += b'\x0d' + u(n)
-            elif k < .985:
+            elif k < .98 and labels:
+                t = rnd.choice(labels); same = [n for n, l in enumerate(labels) if l == t]
+                if t: self.need(stack, t)
+                if I32 in self.names and rnd.random() < .7: self.out += b'\x20' + u(rnd.choice([i for i, n in enumerate(self.names) if n == I32]))
+                else: self.out += const(I32, rnd.choice((0, 1, 2, 3, 5, 40, 2 ** 31, 2 ** 32 - 1)))
+                if rnd.random() < .5: self.out += const(I32, rnd.choice((1, 3, 7))) + b'\x71'
+                ways = [rnd.choice(same) for _ in range(rnd.choice((0, 1, 2, 3, 8, 8, 130)))]
+                self.out += b'\x0e' + u(len(ways)) + b''.join(u(n) for n in ways + [rnd.choice(same)]); self.tables += 1
+                if rnd.random() < .4: self.out += rnd.choice((b'\x41\1\x1a', b'\x6a\x1a', b'\2\x40\x0c\0\x0b'))
+                return
+            elif k < .99:
                 n = rnd.randrange(len(labels) + 1); t = (labels + [labels[-1]])[n]
                 if n == len(labels) or n == len(labels) - 1: t = labels[-1]
                 if n == len(labels) or rnd.random() < .1: self.need(stack, labels[-1]); self.out += b'\x0f'
@@ -114,7 +125,7 @@ class Body:
             self.out += b'\x1a'; stack.pop(); self.need(stack, result)
 def program():
     params = [rnd.choice((I32, I64)) for _ in range(rnd.randrange(5))]; local = [rnd.choice((I32, I64)) for _ in range(rnd.choice((0, 1, 3, 14)))]
-    body = Body(params, local); r = rnd.choice((I32, I64)); body.seq(r, [r])
+    body = Body(params, local); r = rnd.choice((I32, I64)); body.seq(r, [r]); global TABLES; TABLES += body.tables
     return wrapped(params, r, local, body.out), [(t, value(t)) for t in params], r
 def compiled(k, m, args, gas=GAS, left=False):
     head = b'f %d %d' % (gas, left) + b''.join(b' %d' % v for _, v in args) + b'\n'
@@ -187,6 +198,7 @@ def main():
                 bad += 1
                 if bad < 6: print('DIFFERS', k, said, args, m.hex())
     print('gas of the call before and after:', around)
+    print('br_tables in them:', TABLES)
     print('random programs:', dict(tally), 'differing:', bad)
     num = lambda v, n: int(v.replace('_', ''), 0) % 2 ** n
     line = re.compile(r'\(assert_(return|trap)\s+\(invoke "([\w.]+)"((?:\s+\(i(?:32|64)\.const [^)]*\))+)\)\s*(?:\(i(32|64)\.const ([^)]*)\)|"([^"]*)")\)')

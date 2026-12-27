@@ -1,0 +1,471 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The slots from `FAR` on show the memory and the globals, and the operations keep it so.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.wasm.specs.Access use loaded, size, slice, with_mem
+from Rattle.wasm.specs.Numerics use on_i32, on_i64, takes_one
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Frames use dropped, past_consts, past_two, pushed, shorter, topmost, with_other, with_same
+from Rattle.wasmc.specs.Slots use Alike, FAR, Follows, Simulates, Slots, does, far, given, global_at, grown, reached, with, with_far, with_word, word_at
+from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.specs.World use Alike_in, Shows, Simulates_in, World, grows, is_load, is_store, loads, puts, step_in, stores, with_memory
+from Rattle.wasmc.types use elf-ROOM, slots-Op as Op, slots-Shape as Shape
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, load_bytes-store_bytes_apart, load_bytes_alike, load_bytes_of_digits, store_bytes_inside, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, get_or-take, length, length-append, length-set, length-take_of_le, replicate, set, take
+from native.Nat use div-div-eq-div-mul, pow-succ'
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Near and far slots
+
+pub far_with : (e : Slots) (k v a : ℕ) → k < FAR → far (with e k v) a ≡ far e a
+unfolding far
+far_with e k v a near = with_other e k v (FAR + a) (λ same. omega)
+
+pub far_with_far : (e : Slots) (bytes : ℕ → ℕ) (a : ℕ) → far (with_far e bytes) a ≡ bytes a
+unfolding far with_far
+far_with_far e bytes a =
+    let past : ltb (FAR + a) FAR ≡ false = grind_qf in
+    let place : FAR + a - FAR ≡ a = omega in rw (past, place) refl
+
+pub near_with_far : (e : Slots) (bytes : ℕ → ℕ) (k : ℕ) → k < FAR → with_far e bytes k ≡ e k
+unfolding with_far
+near_with_far e bytes k near = let is : ltb k FAR ≡ true = grind_qf only near in rw is refl
+
+pub follows_far : (s : List ℕ) (e : Slots) (bytes : ℕ → ℕ) → length s < FAR → Follows s e → Follows s (with_far e bytes)
+follows_far s e bytes near follows k below = follows k below ∙ sym (near_with_far e bytes k omega)
+
+pub word_same : (e f : Slots) (at : ℕ) → ((a : ℕ) → at ≤ a → a < at + 8 → far f a ≡ far e a) → word_at f at ≡ word_at e at
+word_same e f at same = load_bytes_alike (far f) (far e) 8 at at λ k below. same (at + k) omega omega
+
+-- What is in the slots shows the same world if the far ones are the same.
+pub same_shows : (shape : Shape) (w : World) (e f : Slots) → Shows shape w e → ((a : ℕ) → far f a ≡ far e a) → Shows shape w f
+same_shows shape w e f it same = record {
+  count = it.count; limit = it.limit; few = it.few; room = it.room; whole = it.whole; inside = it.inside;
+  size_is = word_same e f elf-ROOM (λ a _ _. same a) ∙ it.size_is;
+  bytes = λ k below. it.bytes k below ∙ sym (same k);
+  blank = λ k past below. same k ∙ it.blank k past below;
+  values = λ k below. it.values k below ∙ sym (word_same e f (global_at k) (λ a _ _. same a));
+}
+
+pub shows_with : (shape : Shape) (w : World) (e : Slots) (k v : ℕ) → k < FAR → Shows shape w e → Shows shape w (with e k v)
+shows_with shape w e k v near it = same_shows shape w e (with e k v) it λ a. far_with e k v a near
+
+-- ---- The instructions that leave the world alone
+
+pub Plain_op : ℕ → Type 0
+Plain_op op = (is_load op ≡ false) × (is_store op ≡ false) × (eqb op 63 ≡ false) × (eqb op 64 ≡ false) × (eqb op 35 ≡ false) × (eqb op 36 ≡ false)
+
+pub plain_1 : {op : ℕ} → op ≡ 1 → Plain_op op
+unfolding Plain_op
+plain_1 is = rw is (refl, refl, refl, refl, refl, refl)
+
+pub plain_26 : {op : ℕ} → op ≡ 26 → Plain_op op
+unfolding Plain_op
+plain_26 is = rw is (refl, refl, refl, refl, refl, refl)
+
+pub plain_27 : {op : ℕ} → op ≡ 27 → Plain_op op
+unfolding Plain_op
+plain_27 is = rw is (refl, refl, refl, refl, refl, refl)
+
+pub plain_32 : {op : ℕ} → op ≡ 32 → Plain_op op
+unfolding Plain_op
+plain_32 is = rw is (refl, refl, refl, refl, refl, refl)
+
+pub plain_33 : {op : ℕ} → op ≡ 33 → Plain_op op
+unfolding Plain_op
+plain_33 is = rw is (refl, refl, refl, refl, refl, refl)
+
+pub plain_34 : {op : ℕ} → op ≡ 34 → Plain_op op
+unfolding Plain_op
+plain_34 is = rw is (refl, refl, refl, refl, refl, refl)
+
+pub plain_const : {op : ℕ} → 65 ≤ op → op ≤ 68 → Plain_op op
+unfolding Plain_op
+plain_const low high = (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub plain_one : {op : ℕ} → takes_one op ≡ true → Plain_op op
+unfolding Plain_op
+plain_one {op} is = let low = past_consts op is in (grind_qf only low, grind_qf only low, grind_qf only low, grind_qf only low, grind_qf only low, grind_qf only low)
+
+pub plain_two : {op : ℕ} → (on_i32 op || on_i64 op) ≡ true → Plain_op op
+unfolding Plain_op
+plain_two {op} is = let low = past_two op is in (grind_qf only low, grind_qf only low, grind_qf only low, grind_qf only low, grind_qf only low, grind_qf only low)
+
+pub step_plain : (i : module-Ins) (w : World) (s : List ℕ) → Plain_op i.op
+    → step_in i w s ≡ elim (step i s) [ some after ↦ some (after, w) | none ↦ none ]
+unfolding Plain_op
+step_plain i w s (a, b, c, d, f, g) = rw (a, b, c, d, f, g) refl
+
+-- An operation that writes one slot at most, below the memory's.
+pub Near : Op → Type 0
+Near op = (e f : Slots) → does op e ≡ some f → (a : ℕ) → far f a ≡ far e a
+
+near_given : (e f : Slots) (to : ℕ) (it : Option ℕ) → to < FAR → given e to it ≡ some f → (a : ℕ) → far f a ≡ far e a
+near_given e f to none low is a = absurd cc
+near_given e f to (some r) low is a = subst (λ g. far g a ≡ far e a) (same is) (far_with e to r a low)
+  where
+    same : {x y : Slots} → some x ≡ some y → x ≡ y
+    same e = cc
+
+pub near_keep : Near Op.Keep
+unfolding Near
+near_keep e f is a = let same : e ≡ f = cc in rw same refl
+
+pub near_const : (to v : ℕ) → to < FAR → Near (Op.Const to v)
+unfolding Near
+near_const to v low e f is = near_given e f to (some v) low is
+
+pub near_move : (to from : ℕ) → to < FAR → Near (Op.Move to from)
+unfolding Near
+near_move to from low e f is = near_given e f to (some (e from)) low is
+
+pub near_un : (op to from : ℕ) → to < FAR → Near (Op.Un op to from)
+unfolding Near
+near_un op to from low e f is = near_given e f to _ low is
+
+pub near_bin : (op to a b : ℕ) → to < FAR → Near (Op.Bin op to a b)
+unfolding Near
+near_bin op to a b low e f is = near_given e f to _ low is
+
+pub near_select : (to a b c : ℕ) → to < FAR → Near (Op.Select to a b c)
+unfolding Near
+near_select to a b c low e f is = near_given e f to (some _) low is
+
+pub plainly : (shape : Shape) (i : module-Ins) (depth : ℕ) (op : Op) (next : ℕ)
+    → Plain_op i.op → (depth < 1000000 → Near op) → Simulates i depth op next → Simulates_in shape i depth op next
+unfolding Near
+plainly shape i depth op next plain near does_so w s e long low follows shows =
+    rw (step_plain i w s plain) (both (step i s) (does op e) refl (does_so s e long follows))
+  where
+    both : (one : Option (List ℕ)) (other : Option Slots) → does op e ≡ other → Alike next one other
+        → Alike_in shape next (elim one [ some after ↦ some (after, w) | none ↦ none ]) other
+    both none other is alike = alike
+    both (some s') none is alike = alike
+    both (some s') (some f) is (size, all) = (size, all, same_shows shape w e f shows (near low e f is))
+
+-- ---- Bytes in lists
+
+get_drop : (list : List ℕ) (p k : ℕ) → get_or (drop p list) k 0 ≡ get_or list (p + k) 0
+get_drop list zero k = let same : 0 + k ≡ k = omega in rw same refl
+get_drop [] (suc p) k = refl
+get_drop (x ∷ list) (suc p) k = let same : suc p + k ≡ suc (p + k) = omega in rw same (get_drop list p k)
+
+reads_front : (list : List ℕ) (n : ℕ) (f : ℕ → ℕ) (p : ℕ) → n ≤ length list
+    → ((k : ℕ) → k < n → get_or list k 0 ≡ f (p + k))
+    → of_little_endian (take n list) ≡ load_bytes f n p
+unfolding load_bytes
+reads_front list zero f p inside same = refl
+reads_front [] (suc n) f p inside same = absurd omega
+reads_front (x ∷ list) (suc n) f p inside same =
+    let here : p + 0 ≡ p = omega in
+    let first : x ≡ f p = rw here at (same 0 omega) in
+    let rest : of_little_endian (take n list) ≡ load_bytes f n (suc p) =
+      reads_front list n f (suc p) omega (λ k below. let on : p + suc k ≡ suc p + k = omega in rw on at (same (suc k) omega)) in
+    rw (first, rest) refl
+
+drop_take : (list : List ℕ) (p n : ℕ) → drop p (take (p + n) list) ≡ take n (drop p list)
+drop_take list zero n = let same : 0 + n ≡ n = omega in rw same refl
+drop_take [] (suc p) n = no_more (suc p + n) ∙ sym (no_more' n)
+  where
+    no_more' : (n : ℕ) → take n (drop {A = ℕ} (suc p) []) ≡ []
+    no_more' zero = refl
+    no_more' (suc n) = refl
+
+    no_more : (n : ℕ) → drop {A = ℕ} (suc p) (take n []) ≡ []
+    no_more zero = refl
+    no_more (suc n) = refl
+drop_take (x ∷ list) (suc p) n = let same : suc p + n ≡ suc (p + n) = omega in rw same (drop_take list p n)
+
+long_drop : (list : List ℕ) (n : ℕ) → length (drop n list) ≡ length list - n
+long_drop list zero = omega
+long_drop [] (suc n) = omega
+long_drop (x ∷ list) (suc n) = omega (long_drop list n)
+
+pub reads_slice : (memory : List ℕ) (f : ℕ → ℕ) (p n : ℕ) → p + n ≤ length memory
+    → ((k : ℕ) → k < length memory → get_or memory k 0 ≡ f k)
+    → of_little_endian (slice memory p n) ≡ load_bytes f n p
+reads_slice memory f p n inside same =
+    ap of_little_endian (drop_take memory p n)
+    ∙ reads_front (drop p memory) n f p (omega (long_drop memory p)) (λ k below. get_drop memory p k ∙ same (p + k) omega)
+
+digits : (n v k : ℕ) → k < n → get_or (little_endian n v) k 0 ≡ v / 256 ^ k % 256
+digits zero v k below = absurd omega
+digits (suc n) v zero below = let same : v / 256 ^ 0 ≡ v = omega in rw same refl
+digits (suc n) v (suc k) below =
+    digits n (v / 256) k omega ∙ rw (div-div-eq-div-mul v 256 (256 ^ k), ← pow-succ' 256 k) refl
+
+long_digits : (n v : ℕ) → length (little_endian n v) ≡ n
+long_digits zero v = refl
+long_digits (suc n) v = omega (long_digits n (v / 256))
+
+mod _ (memory : List ℕ) (p n v : ℕ) (inside : p + n ≤ length memory) where
+  abbrev bytes : List ℕ
+  bytes = little_endian n v
+  abbrev behind : List ℕ
+  behind = drop (p + length bytes) memory
+
+  joined : with_mem memory p bytes ≡ take p memory ++ (bytes ++ behind)
+  joined = append_assoc (take p memory) bytes behind
+
+  pub long_with : length (with_mem memory p (little_endian n v)) ≡ length memory
+  long_with =
+      ap length joined ∙ omega (length-append (take p memory) (bytes ++ behind), length-append bytes behind,
+        length-take_of_le p memory omega, long_digits n v, long_drop memory (p + length bytes))
+
+  pub reads_with : (f : ℕ → ℕ) → ((k : ℕ) → k < length memory → get_or memory k 0 ≡ f k)
+      → (k : ℕ) → k < length memory → get_or (with_mem memory p (little_endian n v)) k 0 ≡ store_bytes f n p v k
+  reads_with f same k below =
+      let front : length (take p memory) ≡ p = length-take_of_le p memory omega in
+      let size : length bytes ≡ n = long_digits n v in
+      by_order k p
+        (λ before.
+          rw joined (get_or-append (take p memory) (bytes ++ behind) 0 k (omega front)) ∙ get_or-take p memory k 0 before ∙ same k below
+          ∙ sym (store_bytes_outside f n p v k (inl before)))
+        λ after.
+          let past : get_or (with_mem memory p bytes) k 0 ≡ get_or (bytes ++ behind) (k - p) 0 =
+            rw joined (get_or-append_right (take p memory) (bytes ++ behind) 0 k (omega front) ∙ rw front refl) in
+          by_order k (p + n)
+            (λ in_it.
+              let place : p + (k - p) ≡ k = omega in
+              past ∙ get_or-append bytes behind 0 (k - p) (omega size) ∙ digits n v (k - p) omega
+              ∙ sym (rw place at (store_bytes_inside f n p v (k - p) omega)))
+            λ beyond.
+              let place : p + n + (k - p - n) ≡ k = omega in
+              past ∙ get_or-append_right bytes behind 0 (k - p) (omega size)
+              ∙ rw size (get_drop memory (p + n) (k - p - n) ∙ rw place (same k below))
+              ∙ sym (store_bytes_outside f n p v k (inr beyond))
+
+-- ---- Loads and stores
+
+out_of_range : (i : module-Ins) (w : World) (s : List ℕ) → is_load i.op ≡ true → step_in i w s ≡ loads i w s
+out_of_range i w s is = rw is refl
+
+store_is : (i : module-Ins) (w : World) (s : List ℕ) → is_store i.op ≡ true → step_in i w s ≡ stores i w s
+store_is i w s is = let other : is_load i.op ≡ false = grind_qf only is in rw (other, is) refl
+
+pub loading : (shape : Shape) (i : module-Ins) (depth : ℕ) → is_load i.op ≡ true → 1 ≤ depth
+    → Simulates_in shape i depth (Op.Load i.op (depth - 1) (depth - 1) i.a) depth
+loading shape i depth is some_there w s e long low follows shows =
+    let p = e (depth - 1) % 4294967296 + i.a in
+    rw (out_of_range i w s is, topmost s e follows 0 (depth - 1) omega, shows.size_is)
+      (either (ltb (length w.memory) (p + size i.op)) refl)
+  where
+    p : ℕ
+    p = e (depth - 1) % 4294967296 + i.a
+
+    either : (b : Bool) → ltb (length w.memory) (p + size i.op) ≡ b
+        → Alike_in shape depth
+            (cond b none (some (under 1 s ++ [ loaded i.op (of_little_endian (slice w.memory p (size i.op))) ], w)))
+            (cond b none (some (with e (depth - 1) (loaded i.op (load_bytes (far e) (size i.op) p)))))
+    either true is = refl
+    either false is =
+        let inside : p + size i.op ≤ length w.memory = grind_qf only is in
+        let r = loaded i.op (load_bytes (far e) (size i.op) p) in
+        let short : length (under 1 s) ≡ depth - 1 = omega (shorter s e follows 1 omega) in
+        rw (reads_slice w.memory (far e) p (size i.op) inside shows.bytes)
+          (omega (length-append (under 1 s) [ r ], short),
+            pushed (under 1 s) e (dropped s e follows 1 omega) r (depth - 1) short,
+            shows_with shape w e (depth - 1) r omega shows)
+
+pub storing : (shape : Shape) (i : module-Ins) (depth : ℕ) → is_store i.op ≡ true → 2 ≤ depth
+    → Simulates_in shape i depth (Op.Store i.op (depth - 2) (depth - 1) i.a) (depth - 2)
+storing shape i depth is some_there w s e long low follows shows =
+    rw (store_is i w s is, topmost s e follows 0 (depth - 1) omega, topmost s e follows 1 (depth - 2) omega, shows.size_is)
+      (either (ltb (length w.memory) (p + n)) refl)
+  where
+    p : ℕ
+    p = e (depth - 2) % 4294967296 + i.a
+    n : ℕ
+    n = size i.op
+    v : ℕ
+    v = e (depth - 1)
+    bytes : ℕ → ℕ
+    bytes = store_bytes (far e) n p v
+
+    either : (b : Bool) → ltb (length w.memory) (p + n) ≡ b
+        → Alike_in shape (depth - 2)
+            (cond b none (some (under 2 s, with_memory w (with_mem w.memory p (little_endian n v)))))
+            (cond b none (some (with_far e bytes)))
+    either true is = refl
+    either false is =
+        let inside : p + n ≤ length w.memory = grind_qf only is in
+        let short : length (under 2 s) ≡ depth - 2 = omega (shorter s e follows 2 omega) in
+        let same_size = long_with w.memory p n v inside in
+        let whole_room : length w.memory ≤ elf-ROOM = omega (shows.inside, shows.room) in
+        let beyond = λ (a : ℕ) (out : length w.memory ≤ a).
+          far_with_far e bytes a ∙ store_bytes_outside (far e) n p v a (inr omega) in
+        (short, follows_far (under 2 s) e bytes omega (dropped s e follows 2 omega), record {
+          count = shows.count; limit = shows.limit; few = shows.few; room = shows.room;
+          whole = rw same_size shows.whole;
+          inside = rw same_size shows.inside;
+          size_is = word_same e (with_far e bytes) elf-ROOM (λ a past _. beyond a omega) ∙ shows.size_is ∙ sym same_size;
+          bytes = λ k below.
+            reads_with w.memory p n v inside (far e) shows.bytes k (omega (same_size, below)) ∙ sym (far_with_far e bytes k);
+          blank = λ k past below. beyond k (omega (same_size, past)) ∙ shows.blank k (omega (same_size, past)) below;
+          values = λ k below. shows.values k below
+            ∙ sym (word_same e (with_far e bytes) (global_at k) λ a past _. beyond a (omega (past, whole_room)));
+        })
+
+-- With an offset past every memory each access traps, whichever such offset it is.
+beyond : (shape : Shape) (w : World) (e : Slots) (from n offset : ℕ) {A : Type 0} (it : Option A) → Shows shape w e → elf-ROOM < offset
+    → cond (ltb (word_at e elf-ROOM) (reached e from offset + n)) none it ≡ none
+beyond shape w e from n offset it shows past =
+    let low : word_at e elf-ROOM < reached e from offset + n = omega (shows.size_is, shows.inside, shows.room, past) in
+    let is : ltb (word_at e elf-ROOM) (reached e from offset + n) ≡ true = grind_qf only low in rw is refl
+
+pub loading_past : (shape : Shape) (i : module-Ins) (depth offset : ℕ) → (offset ≡ i.a) ⊎ ((elf-ROOM < i.a) × (elf-ROOM < offset))
+    → is_load i.op ≡ true → 1 ≤ depth → Simulates_in shape i depth (Op.Load i.op (depth - 1) (depth - 1) offset) depth
+loading_past shape i depth offset (inl same) is some_there = rw same (loading shape i depth is some_there)
+loading_past shape i depth offset (inr (far_off, past)) is some_there = λ w s e long low follows shows.
+    let one : does (Op.Load i.op (depth - 1) (depth - 1) i.a) e ≡ none = beyond shape w e (depth - 1) (size i.op) i.a _ shows far_off in
+    let other : does (Op.Load i.op (depth - 1) (depth - 1) offset) e ≡ none = beyond shape w e (depth - 1) (size i.op) offset _ shows past in
+    subst (Alike_in shape depth (step_in i w s)) (one ∙ sym other) (loading shape i depth is some_there w s e long low follows shows)
+
+pub storing_past : (shape : Shape) (i : module-Ins) (depth offset : ℕ) → (offset ≡ i.a) ⊎ ((elf-ROOM < i.a) × (elf-ROOM < offset))
+    → is_store i.op ≡ true → 2 ≤ depth → Simulates_in shape i depth (Op.Store i.op (depth - 2) (depth - 1) offset) (depth - 2)
+storing_past shape i depth offset (inl same) is some_there = rw same (storing shape i depth is some_there)
+storing_past shape i depth offset (inr (far_off, past)) is some_there = λ w s e long low follows shows.
+    let one : does (Op.Store i.op (depth - 2) (depth - 1) i.a) e ≡ none = beyond shape w e (depth - 2) (size i.op) i.a _ shows far_off in
+    let other : does (Op.Store i.op (depth - 2) (depth - 1) offset) e ≡ none = beyond shape w e (depth - 2) (size i.op) offset _ shows past in
+    subst (Alike_in shape (depth - 2) (step_in i w s)) (one ∙ sym other) (storing shape i depth is some_there w s e long low follows shows)
+
+-- ---- The memory's size
+
+-- A word above the memory
+mod _ (e : Slots) (at v : ℕ) where
+  digit_kept : (k : ℕ) → k < 8 → v / 256 ^ k % 256 ≡ v % 18446744073709551616 / 256 ^ k % 256
+  digit_kept zero below = omega
+  digit_kept (suc zero) below = omega
+  digit_kept (suc (suc zero)) below = omega
+  digit_kept (suc (suc (suc zero))) below = omega
+  digit_kept (suc (suc (suc (suc zero)))) below = omega
+  digit_kept (suc (suc (suc (suc (suc zero))))) below = omega
+  digit_kept (suc (suc (suc (suc (suc (suc zero)))))) below = omega
+  digit_kept (suc (suc (suc (suc (suc (suc (suc zero))))))) below = omega
+  digit_kept (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) below = absurd omega
+
+  pub word_there : word_at (with_word e at v) at ≡ v % 18446744073709551616
+  word_there =
+      load_bytes_of_digits (far (with_word e at v)) 8 at (v % 18446744073709551616) omega λ k below.
+        far_with_far e _ (at + k) ∙ store_bytes_inside (far e) 8 at v k below ∙ digit_kept k below
+
+  pub far_apart : (a : ℕ) → (a < at) ⊎ (at + 8 ≤ a) → far (with_word e at v) a ≡ far e a
+  far_apart a apart = far_with_far e _ a ∙ store_bytes_outside (far e) 8 at v a apart
+
+  pub word_apart : (other : ℕ) → (other + 8 ≤ at) ⊎ (at + 8 ≤ other) → word_at (with_word e at v) other ≡ word_at e other
+  word_apart other apart = word_same e (with_word e at v) other λ a low high. far_apart a (elim apart [
+    | inl before ↦ inl omega
+    | inr after ↦ inr omega
+  ])
+
+pub sizing : (shape : Shape) (i : module-Ins) (depth : ℕ) → i.op ≡ 63
+    → Simulates_in shape i depth (Op.Size depth) (depth + 1)
+sizing shape i depth is w s e long low follows shows =
+    rw (is, shows.size_is)
+      (omega (length-append s [ length w.memory / 65536 ]), pushed s e follows _ depth long, shows_with shape w e depth _ omega shows)
+
+zeros : (n k : ℕ) → get_or {A = ℕ} (replicate n 0) k 0 ≡ 0
+unfolding replicate
+zeros zero k = refl
+zeros (suc n) zero = refl
+zeros (suc n) (suc k) = zeros n k
+
+many_zeros : (n : ℕ) → length {A = ℕ} (replicate n 0) ≡ n
+unfolding replicate
+many_zeros zero = refl
+many_zeros (suc n) = omega (many_zeros n)
+
+pub growing : (shape : Shape) (i : module-Ins) (depth : ℕ) → i.op ≡ 64 → 1 ≤ depth
+    → Simulates_in shape i depth (Op.Grow (depth - 1) (depth - 1) shape.most) depth
+growing shape i depth is some_there w s e long low follows shows =
+    rw (is, topmost s e follows 0 (depth - 1) omega, shows.size_is, ap (λ m. ltb m (pages + n)) shows.limit) (either (ltb shape.most (pages + n)) refl)
+  where
+    n : ℕ
+    n = e (depth - 1) % 4294967296
+    size_now : ℕ
+    size_now = length w.memory
+    pages : ℕ
+    pages = size_now / 65536
+    short : length (under 1 s) ≡ depth - 1
+    short = omega (shorter s e follows 1 omega)
+
+    either : (b : Bool) → ltb shape.most (pages + n) ≡ b
+        → Alike_in shape depth
+            (some (cond b (under 1 s ++ [ 4294967295 ], w) (under 1 s ++ [ pages ], with_memory w (w.memory ++ replicate (n * 65536) 0))))
+            (some (cond b (with e (depth - 1) 4294967295) (with (with_word e elf-ROOM (size_now + n * 65536)) (depth - 1) pages)))
+    either true is =
+        (omega (length-append (under 1 s) [ 4294967295 ], short),
+          pushed (under 1 s) e (dropped s e follows 1 omega) 4294967295 (depth - 1) short,
+          shows_with shape w e (depth - 1) 4294967295 omega shows)
+    either false is =
+        let enough : pages + n ≤ shape.most = grind_qf only is in
+        let after = size_now + n * 65536 in
+        let e' = with_word e elf-ROOM after in
+        let fits : after ≤ shape.most * 65536 = omega (enough, shows.whole) in
+        let many : length (w.memory ++ replicate (n * 65536) 0) ≡ after =
+          omega (length-append w.memory (replicate (n * 65536) 0), many_zeros (n * 65536)) in
+        let still = λ (a : ℕ) (low : a < elf-ROOM). far_apart e elf-ROOM after a (inl low) in
+        (omega (length-append (under 1 s) [ pages ], short),
+          pushed (under 1 s) e' (follows_far (under 1 s) e _ (omega (short, low)) (dropped s e follows 1 omega)) pages (depth - 1) short,
+          shows_with shape (with_memory w (w.memory ++ replicate (n * 65536) 0)) e' (depth - 1) pages omega (record {
+            count = shows.count; limit = shows.limit; few = shows.few; room = shows.room;
+            whole = rw many (omega (shows.whole));
+            inside = rw many fits;
+            size_is = word_there e elf-ROOM after ∙ rw many (omega (fits, shows.room));
+            bytes = λ k below. by_order k size_now
+              (λ old. get_or-append w.memory _ 0 k old ∙ shows.bytes k old ∙ sym (still k (omega (old, shows.inside, shows.room))))
+              λ new.
+                let under_room : k < elf-ROOM = omega (rw many at below, fits, shows.room) in
+                get_or-append_right w.memory _ 0 k new ∙ zeros (n * 65536) (k - size_now)
+                ∙ sym (still k under_room ∙ shows.blank k new under_room);
+            blank = λ k past below. still k below ∙ shows.blank k (omega (many, past)) below;
+            values = λ k below. shows.values k below ∙ sym (word_apart e elf-ROOM after (global_at k) (inr omega));
+          }))
+
+-- ---- Globals
+
+pub getting : (shape : Shape) (i : module-Ins) (depth : ℕ) → i.op ≡ 35 → i.a < shape.globals
+    → Simulates_in shape i depth (Op.Get depth i.a) (depth + 1)
+getting shape i depth is inside w s e long low follows shows =
+    rw (is, shows.values i.a (omega (shows.count, inside)))
+      (omega (length-append s [ word_at e (global_at i.a) ]), pushed s e follows _ depth long, shows_with shape w e depth _ omega shows)
+
+pub putting : (shape : Shape) (i : module-Ins) (depth : ℕ) → i.op ≡ 36 → i.a < shape.globals → 1 ≤ depth
+    → Simulates_in shape i depth (Op.Put i.a (depth - 1)) (depth - 1)
+putting shape i depth is inside some_there w s e long low follows shows =
+    let v = e (depth - 1) in
+    let at = global_at i.a in
+    let e' = with_word e at v in
+    let r = v % 18446744073709551616 in
+    let many = length-set w.globals i.a r in
+    let here : i.a < length w.globals = omega (shows.count, inside) in
+    let still = λ (a : ℕ) (low : a < elf-ROOM + 8). far_apart e at v a (inl omega) in
+    rw (is, topmost s e follows 0 (depth - 1) omega)
+      (omega (shorter s e follows 1 omega), follows_far (under 1 s) e _ (omega (shorter s e follows 1 omega)) (dropped s e follows 1 omega),
+        record {
+          count = many ∙ shows.count; limit = shows.limit; few = shows.few; room = shows.room; whole = shows.whole; inside = shows.inside;
+          size_is = word_apart e at v elf-ROOM (inl omega) ∙ shows.size_is;
+          bytes = λ k below. shows.bytes k below ∙ sym (still k (omega (below, shows.inside, shows.room)));
+          blank = λ k past below. still k omega ∙ shows.blank k past below;
+          values = λ k below. by_equality k i.a
+            (λ same. rw same (get_or-set_same w.globals i.a r 0 here ∙ sym (word_there e at v)))
+            λ differs.
+              get_or-set-ne w.globals i.a k r 0 (λ same. differs (sym same)) ∙ shows.values k (omega (many, below))
+              ∙ sym (word_apart e at v (global_at k) (apart k differs));
+        })
+  where
+    apart : (k : ℕ) → k ≢ i.a → (global_at k + 8 ≤ global_at i.a) ⊎ (global_at i.a + 8 ≤ global_at k)
+    apart k differs = by_order k i.a (λ less. inl omega) (λ more. inr (past more))
+      where
+        past : i.a ≤ k → global_at i.a + 8 ≤ global_at k
+        past more = by_order i.a k (λ less. omega) (λ least. absurd (differs omega))

@@ -8,7 +8,7 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
 from Rattle.parts.specs.Spells use bytes_of
 from Rattle.wasmc.crate.proofs.Lists use appended, drop_at
 use Rattle.wasmc.crate.needs {𝓁} as needs
-from Rattle.wasmc.specs.Assembled use Adds, Spells, check, skip
+from Rattle.wasmc.specs.Assembled use Adds, Spells, check, skip, skip_if
 from Rattle.wasmc.specs.Pieces use wide
 from Rattle.wasmc.types use pieces-Piece as Piece
 from Rattle.x64.types use Inst
@@ -51,6 +51,15 @@ assemble-add_check-returns it _ =
     (stop, it.exit-stop.ensures.runs, omega only it.exit-stop.ensures.size, (fit₁, real₁, (fit₂, real₂,
       last ∙ rw (it.deref.ensures.value, second, first, append-nil, append-nil) refl)))
 
+pub assemble-add_guard-returns : needs.assemble-add_guard-returns-goal
+assemble-add_guard-returns it _ =
+    let stop = it.exit-stop.result in
+    let (fit₁, real₁, first) = it.add.ensures.value it.if-not-add.is in
+    let (fit₂, real₂, second) = rw it.len.ensures.value at (it.add-2.ensures.value it.if-not-add-2.is) in
+    let last = appended it.extend_from_slice.ensures.value in
+    (stop, it.exit-stop.ensures.runs, omega only it.exit-stop.ensures.size, (fit₁, real₁, (fit₂, real₂,
+      last ∙ rw (it.deref.ensures.value, second, first, append-nil, append-nil) refl)))
+
 pub assemble-assemble-loop-next-preserved : needs.assemble-assemble-loop-next-preserved-goal
 assemble-assemble-loop-next-preserved it =
     let (inside, all) = it.loop-next.invariant in
@@ -61,12 +70,19 @@ assemble-assemble-loop-next-preserved it =
             let (fit, real, added) = way.add.ensures.value way.if-not-add.is in
             rw (way.code-is, added, append-nil, append_assoc)
               (all _ (rw (next, way.in-Do.is) (later, refl, fit, real, spells)))
-        | inr way ↦
+        | inr (inl way) ↦
             let (out, exits, short, (fit₁, real₁, (fit₂, real₂, added))) =
               way.add_check.ensures.value way.if-not-add_check.is in
             rw (way.code-is, added, append_assoc, append_assoc, append_assoc)
               (all (bytes_of (check way.in-NonZero.s) ++ (bytes_of (skip (length out)) ++ (out ++ later)))
                 (rw (next, way.in-NonZero.is)
+                (out, later, simp append_assoc, exits, short, (fit₁, real₁), (fit₂, real₂), spells)))
+        | inr (inr way) ↦
+            let (out, exits, short, (fit₁, real₁, (fit₂, real₂, added))) =
+              way.add_guard.ensures.value way.if-not-add_guard.is in
+            rw (way.code-is, added, append_assoc, append_assoc, append_assoc)
+              (all (bytes_of way.in-Guard.inst ++ (bytes_of (skip_if way.in-Guard.cond (length out)) ++ (out ++ later)))
+                (rw (next, way.in-Guard.is)
                 (out, later, simp append_assoc, exits, short, (fit₁, real₁), (fit₂, real₂), spells)))
       ])
 

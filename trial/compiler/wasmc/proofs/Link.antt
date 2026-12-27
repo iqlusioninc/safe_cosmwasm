@@ -15,11 +15,12 @@ from Rattle.wasmc.crate.proofs.Machine use Always, Printed, file_ends
 from Rattle.wasmc.crate.proofs.Machine.Rules use Ends, EndsWith, Finishes, Runs, chain, triple
 from Rattle.wasmc.specs.Elf use Fits, Parses
 from Rattle.wasmc.specs.Machine use
-    Process, Registers, Setting, U64, is_negative, rax, value
+    Begins, IsAt, State, Process, Registers, Setting, U64, is_negative, rax, value
 from Rattle.wasmc.specs.Numbers use line
 from Rattle.wasmc.specs.Process use ExitStatus, Trace, Wrote, exited
 from Rattle.wasmc.types use elf-HEADERS
-from Rules use ends, exits, gives_up, loops, skips, starts, stops
+from Rules use exits, loops, skips, stops
+from WasmThread.Proofs.Reaches use then, total
 from X86.State.Control use Flags
 from native.List use length, length-append
 from std.Bool use true
@@ -56,9 +57,8 @@ link-repeat_until_zero-returns-clause-runs ghosts it =
             (suc (ghosts.measure start)) start omega holds)
 
 linked : (whole code : List ℕ) (post : Trace → ExitStatus → Type 0)
-    → ((x : Setting) → EndsWith x code
-        → elf-HEADERS + length code ≤ length x.file
-        → (g : Registers) (f : Flags) → Runs x (Ends x post) code g f [] [])
+    → ((x : Setting) → elf-HEADERS + length code ≤ length x.file
+        → (g : Registers) (start : Process) → Begins x start code g → Ends x post start)
     → (head : List ℕ) × (stack : ℕ) × (whole ≡ head ++ code)
       × (length head ≡ elf-HEADERS)
       × Fits (length whole) stack
@@ -68,70 +68,56 @@ linked whole code post runs (head, stack, is, sized, fits, parses) =
     subst (λ it. Always it post) (sym is)
       (file_ends head code stack post sized (subst (λ it. Fits (length it) stack) is fits)
         (subst (λ it. Parses it stack) is parses)
-        λ x whole start g.
-          ends x post code g
-            (runs x (head, whole) (omega only (ap length whole, length-append head code, sized)) g)
-            start)
+        λ x whole start g. runs x (omega only (ap length whole, length-append head code, sized)) g start)
 
 -- What the program is made of.
 mod _ (it : link-link-at-returns-clause-prints) where
-  abbrev start : List ℕ
-  start = it.assemble-code.result
-
   abbrev body : List ℕ
   body = it.args.body.now
 
   abbrev tail : List ℕ
   tail = it.print.result ++ it.exit.result
 
-  parts : it.deref-3.result.now ≡ start ++ (body ++ tail)
+  parts : it.deref-3.result.now ≡ body ++ tail
   parts =
       rw (it.deref-3.ensures.value, appended it.extend_from_slice-3.ensures.value,
           appended it.extend_from_slice-2.ensures.value,
           appended it.extend_from_slice.ensures.value, it.deref-2.ensures.value,
-          it.deref.ensures.value)
-        (simp append_assoc)
+          it.deref.ensures.value, it.new-code.ensures.value)
+        (append_assoc body it.print.result it.exit.result)
 
-  size : length it.deref-3.result.now
-      ≡ length start + length body + length it.print.result + length it.exit.result
+  size : length it.deref-3.result.now ≡ length body + length it.print.result + length it.exit.result
   size = rw parts (simp length-append omega)
 
 pub link-link-returns-clause-prints : needs.link-link-returns-clause-prints-goal
+unfolding Runs
 link-link-returns-clause-prints it value computes =
-    let whole = parts it in
-    let total = size it in
-    linked it.elf.result it.deref-3.result.now (Printed (line value))
-      (λ x top room.
-        rw whole
-          let Goal : Process → Type 0 = Ends x (Printed (line value)) in
-            starts x Goal (start it) (body it ++ tail it) it.assemble-code.ensures.value (rw whole at top)
-              λ s empty silent.
-                chain (λ before. before.stack ≡ []) (body it) (length (body it))
-                  (λ before after.
-                    (rax after ≡ value)
-                    × (after.stack ≡ before.stack)
-                    × (after.trace ≡ before.trace))
-                  computes x Goal (tail it) s empty (omega only (ap length empty, room, total))
-                  λ s₁ (got, kept, quiet).
-                    chain (λ before. (before.stack ≡ []) × (before.trace ≡ [])) it.print.result 21
-                      (λ before after. Wrote (line (rax before)) after.trace) it.print.ensures.runs
-                      x Goal it.exit.result s₁ (kept ∙ empty, quiet ∙ silent)
-                      (omega only (ap length (kept ∙ empty), room))
-                      λ s₂ wrote.
-                        subst (λ code. Finishes x Goal code s₂) (append-nil it.exit.result)
-                          (stops x (Printed (line value)) _ 0 it.exit.ensures.runs s₂
-                            (rw (← got) wrote, refl)))
+    let total_size = size it in
+    let post = Printed (line value) in
+    linked it.elf.result it.deref-3.result.now post
+      (λ x room g start begins.
+        let begins : Begins x start (body it ++ tail it) g = subst (λ code. Begins x start code g) (parts it) begins in
+        let Goal : Process → Type 0 = Ends x post in
+        total _ _ start Goal post
+          (then _ _ start
+            (λ end. (after : State) × IsAt x end (tail it) after.registers after.stack after.trace
+              × (rax after ≡ value) × (after.stack ≡ []) × (after.trace ≡ []))
+            Goal (computes x (tail it) g start begins (omega only (room, total_size)))
+            λ end (s₁, there, got, empty, silent).
+              chain (λ before. (before.stack ≡ []) × (before.trace ≡ [])) it.print.result 21
+                (λ before after. Wrote (line (rax before)) after.trace) it.print.ensures.runs
+                x Goal it.exit.result s₁ (empty, silent)
+                (omega only (ap length empty, room))
+                (λ s₂ wrote.
+                  subst (λ code. Finishes x Goal code s₂) (append-nil it.exit.result)
+                    (stops x post _ 0 it.exit.ensures.runs s₂ (rw (← got) wrote, refl)))
+                (there.earlier, there.ends_file) _ end there refl)
+          λ _ it. it)
       it.elf.ensures.value
 
 pub link-link-returns-clause-fails : needs.link-link-returns-clause-fails-goal
 link-link-returns-clause-fails it status fails =
-    let whole = parts it in
-    let total = size it in
-    let post : Trace → ExitStatus → Type 0 = λ trace ended. (trace ≡ []) × (ended ≡ exited status) in
-    linked it.elf.result it.deref-3.result.now post
-      (λ x top room.
-        rw whole
-          (starts x (Ends x post) (start it) (body it ++ tail it) it.assemble-code.ensures.value (rw whole at top)
-            λ s empty silent.
-              gives_up x post (body it) (tail it) status fails s empty (omega only (room, total)) (silent, refl)))
+    linked it.elf.result it.deref-3.result.now (λ trace ended. (trace ≡ []) × (ended ≡ exited status))
+      (λ x room g start begins.
+        fails x (tail it) g start (subst (λ code. Begins x start code g) (parts it) begins) (omega only (room, size it)))
       it.elf.ensures.value

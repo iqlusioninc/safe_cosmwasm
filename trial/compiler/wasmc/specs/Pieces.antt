@@ -3,14 +3,17 @@
 
 -- The machine code of each operation on slots, and what this compiler's calculations give.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.machine.types use Reg, Scale, Size, Width
 use Rattle.wasm.specs.Numerics as N
 from Rattle.wasmc.types use
-    pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Piece as Piece, pieces-Side as Side, pieces-Test as Test, slots-Op as Op
+    elf-ROOM, elf-SPACE, elf-STACK_TOP, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Fetch as Fetch, pieces-Piece as Piece, pieces-Side as Side, pieces-Test as Test, slots-Op as Op
 from Rattle.x64.types use
     AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from Rattle.wasm.specs.Access use loaded, size
+from Rattle.wasmc.specs.Slots use global_at
+from std.Logic use ◌⊎◌
 from RattleIntegers.Integer use neg_ℤ, pos
 
 -- ---- Where a slot is
@@ -19,17 +22,21 @@ abbrev pub reg : ℕ → Reg
 reg n = record { n = n }
 
 abbrev pub in_memory : ℕ → Mem
-in_memory slot = Mem.Base (reg 4) (neg_ℤ (pos (8 * (slot - 11))))
+in_memory slot = Mem.Base (reg 4) (neg_ℤ (pos (8 * (slot - 10))))
 
 abbrev pub place : ℕ → Rm
 place slot =
-    cond (eqb slot 0) (Rm.Reg (reg 3)) (cond (ltb slot 12) (Rm.Reg (reg (slot + 4))) (Rm.Mem (in_memory slot)))
+    cond (eqb slot 0) (Rm.Reg (reg 3)) (cond (ltb slot 11) (Rm.Reg (reg (slot + 4))) (Rm.Mem (in_memory slot)))
 
 abbrev pub act : Does → Piece
 act op = Piece.Do (Inst.Op Coding.Plain op)
 
 abbrev pub load : Reg → ℕ → Piece
 load r slot = act (Does.Mov Size.S64 r (place slot))
+
+-- Puts the stack pointer where the stack ends, and the base of the memory there too.
+abbrev pub start : List Piece
+start = [ act (Does.Const (reg 4) elf-STACK_TOP), act (Does.Const (reg 15) elf-STACK_TOP) ]
 
 abbrev pub keep : ℕ → Piece
 keep slot = act (elim (place slot) [
@@ -203,6 +210,98 @@ calculating Calc.Rem s = dividing s ++ [ act (Does.Mov Size.S64 (reg 0) (Rm.Reg 
 calculating Calc.DivSigned s = dividing_signed s
 calculating Calc.RemSigned s = remaining_signed s
 
+-- ---- The memory and the globals. `r15` has where the memory begins.
+
+abbrev pub above : (at : ℕ) → Mem
+above at = Mem.Base (reg 15) (pos at)
+
+abbrev pub reached_mem : (offset : ℕ) → Mem
+reached_mem offset = Mem.Indexed (reg 15) (reg 0) Scale.X1 (pos offset)
+
+abbrev pub address : Piece
+address = act (Does.Mov Size.S32 (reg 0) rcx)
+
+abbrev pub ending : (offset n : ℕ) → Piece
+ending offset n = act (Does.Lea Size.S64 (reg 1) (Mem.Base (reg 0) (pos (offset + n))))
+
+abbrev pub guard : Piece
+guard = Piece.Guard (Inst.Op Coding.Plain (Does.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem (above elf-ROOM)))) Cond.Be
+
+-- `rax` has the address in this slot, and `n` bytes from `offset` past it are inside the memory.
+abbrev pub reaching : (from offset n : ℕ) → List Piece
+reaching from offset n = [ load (reg 1) from, address, ending offset n, guard ]
+
+abbrev pub narrow_bytes : Narrow → ℕ
+narrow_bytes Narrow.N8 = 1
+narrow_bytes Narrow.N16 = 2
+
+abbrev pub moved : Fetch → ℕ
+moved (Fetch.Plain Size.S32) = 4
+moved (Fetch.Plain Size.S64) = 8
+moved (Fetch.Zeros n) = narrow_bytes n
+moved (Fetch.Signs n s) = narrow_bytes n
+moved Fetch.SignLow = 4
+
+-- What it makes of the number that the bytes say
+abbrev pub fetched : Fetch → ℕ → ℕ
+fetched (Fetch.Plain s) a = a
+fetched (Fetch.Zeros n) a = a
+fetched (Fetch.Signs n s) a = changed (Change.Sign n s) a
+fetched Fetch.SignLow a = changed Change.SignLow a
+
+abbrev pub fetching : Fetch → Mem → Piece
+fetching (Fetch.Plain s) m = act (Does.Mov s (reg 0) (Rm.Mem m))
+fetching (Fetch.Zeros n) m = act (Does.Movzx n (reg 0) (Rm.Mem m))
+fetching (Fetch.Signs n s) m = act (Does.Movsx n s (reg 0) (Rm.Mem m))
+fetching Fetch.SignLow m = act (Does.Movsxd (reg 0) (Rm.Mem m))
+
+abbrev pub loading : Fetch → (to from offset : ℕ) → List Piece
+loading how to from offset =
+    [ load (reg 1) from, address, ending offset (moved how), guard, fetching how (reached_mem offset), keep to ]
+
+abbrev pub bytes_in : Width → ℕ
+bytes_in Width.W8 = 1
+bytes_in Width.W16 = 2
+bytes_in Width.W32 = 4
+bytes_in Width.W64 = 8
+
+abbrev pub storing : Width → (at from offset : ℕ) → List Piece
+storing w at from offset =
+    [ load (reg 1) at, address, ending offset (bytes_in w), guard, load (reg 1) from,
+      act (Does.Store w (reached_mem offset) (reg 1)) ]
+
+abbrev pub load_above : Reg → (at : ℕ) → Piece
+load_above r at = act (Does.Mov Size.S64 r (Rm.Mem (above at)))
+
+abbrev pub keep_above : (at : ℕ) → Piece
+keep_above at = act (Does.Store Width.W64 (above at) (reg 0))
+
+abbrev pub sizing : (to : ℕ) → List Piece
+sizing to = [ load_above (reg 0) elf-ROOM, act (Does.Shift ShiftOp.Shr Size.S64 rax 16), keep to ]
+
+abbrev pub growing : (to from most : ℕ) → List Piece
+growing to from most =
+    [ load (reg 1) from, address, act (Does.Shift ShiftOp.Shl Size.S64 rax 16), load_above (reg 1) elf-ROOM,
+      act (Does.Alu AluOp.Add Width.W64 (reg 0) rcx), act (Does.Mov Size.S64 (reg 2) rcx),
+      act (Does.Shift ShiftOp.Shr Size.S64 rdx 16), act (Does.AluImm AluOp.Cmp rax (Imm.I64 (pos ((most + 1) * 65536)))),
+      act (Does.Cmov Cond.Ae Size.S64 (reg 0) rcx), act (Does.Const (reg 1) 4294967295),
+      act (Does.Cmov Cond.Ae Size.S64 (reg 2) rcx), keep_above elf-ROOM, act (Does.Mov Size.S64 (reg 0) rdx), keep to ]
+
+abbrev pub getting : (to global : ℕ) → List Piece
+getting to global = [ load_above (reg 0) (global_at global), keep to ]
+
+abbrev pub putting : (global from : ℕ) → List Piece
+putting global from = [ load (reg 0) from, keep_above (global_at global) ]
+
+-- The memory's size has to stay a number of pages that there is room for.
+abbrev pub Has_room : (at v : ℕ) → Type 0
+Has_room at v =
+    (at + 8 ≤ elf-SPACE)
+    × ((at + 8 ≤ elf-ROOM) ⊎ (elf-ROOM + 8 ≤ at) ⊎ ((at ≡ elf-ROOM) × (v ≤ elf-ROOM) × (v % 65536 ≡ 0)))
+
+abbrev pub setting_word : (at v : ℕ) → List Piece
+setting_word at v = [ act (Does.Const (reg 0) v), keep_above at ]
+
 -- This is code for the operation, on the first `limit` slots.
 abbrev pub Codes : (limit : ℕ) → Op → List Piece → Type 0
 Codes limit Op.Keep ps = ps ≡ []
@@ -220,6 +319,18 @@ Codes limit (Op.Select to a b c) ps =
     (to < limit) × (a < limit) × (b < limit) × (c < limit)
     × (ps ≡ [ load (reg 0) a, load (reg 2) b, load (reg 1) c, act (Does.Test Width.W32 rcx (reg 1)),
               act (Does.Cmov Cond.E Size.S64 (reg 0) (Rm.Reg (reg 2))), keep to ])
+Codes limit (Op.Load op to from offset) ps =
+    (to < limit) × (from < limit) × (offset < 2147483584)
+    × (how : Fetch) × (size op ≡ moved how) × ((a : ℕ) → a < 256 ^ moved how → loaded op a ≡ fetched how a)
+    × (ps ≡ loading how to from offset)
+Codes limit (Op.Store op at from offset) ps =
+    (at < limit) × (from < limit) × (offset < 2147483584)
+    × (w : Width) × (size op ≡ bytes_in w) × (ps ≡ storing w at from offset)
+Codes limit (Op.Size to) ps = (to < limit) × (ps ≡ sizing to)
+Codes limit (Op.Grow to from most) ps = (to < limit) × (from < limit) × (most ≤ 512) × (ps ≡ growing to from most)
+Codes limit (Op.Get to global) ps = (to < limit) × (global < 8191) × (ps ≡ getting to global)
+Codes limit (Op.Put global from) ps = (from < limit) × (global < 8191) × (ps ≡ putting global from)
+Codes limit (Op.Word at v) ps = (v < 2 ^ 64) × Has_room at v × (ps ≡ setting_word at v)
 
 -- Code for one operation after another.
 abbrev pub CodesAll : (limit : ℕ) → List Op → List Piece → Type 0

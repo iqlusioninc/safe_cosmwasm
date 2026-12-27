@@ -7,8 +7,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.wasm.specs.Blocks use open_at, outward
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.specs.Flow use End, Label, label
-from Rattle.wasmc.specs.Slots use Simulates, Slots, does, with
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op
+from Rattle.wasmc.specs.Slots use Slots, does, with
+from Rattle.wasmc.specs.World use Simulates_in
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌∷◌, ◌≡◌, ◌≢◌
 from native.List use get_elem?, length
 from std.Logic use ◌⊎◌
@@ -111,9 +112,11 @@ abbrev pub named : ℕ → Bool
 named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (cond (eqb op 14) true (eqb op 15)))))
 
 -- The line for the instruction i at p, where the frame has d numbers.
-pub record Live (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
+pub record Live (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
+  -- So every number has a slot below the memory's.
+  pub low : d < 1000000
   pub plain : named i.op ≡ false
-      → (op : Op) × (next : ℕ) × (it ≡ Step.Plain op) × Simulates i d op next × Deep depths (p + 1) next
+      → (op : Op) × (next : ℕ) × (it ≡ Step.Plain op) × Simulates_in shape i d op next × Deep depths (p + 1) next
   pub traps : i.op ≡ 0 → it ≡ Step.Trap
   pub opens : (i.op ≡ 2) ⊎ (i.op ≡ 3) → (it ≡ Step.Plain Op.Keep) × (i.a ≤ d) × Deep depths (p + 1) d
   pub if : i.op ≡ 4
@@ -137,13 +140,13 @@ pub record Live (targets : List ℕ) (code : List module-Ins) (depths : List ℕ
         × Named code depths (open_at code p) targets (i.x + i.a) (d - 1) other
   pub returns : i.op ≡ 15 → (1 ≤ d) × (it ≡ Step.Return (d - 1))
 
-abbrev pub Fits : (targets : List ℕ) → List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
-Fits targets code depths p i l =
-    (l.cost ≡ i.cost) × ((d : ℕ) → get_elem? depths p ≡ Some (d + 1) → Live targets code depths p i d l.step)
+abbrev pub Fits : Shape → (targets : List ℕ) → List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
+Fits shape targets code depths p i l =
+    (l.cost ≡ i.cost) × ((d : ℕ) → get_elem? depths p ≡ Some (d + 1) → Live shape targets code depths p i d l.step)
 
 -- Every instruction so far has its line.
-abbrev pub Lined : (targets : List ℕ) (n : ℕ) → List module-Ins → (depths : List ℕ) → List Line → Type 0
-Lined targets n code depths lines =
+abbrev pub Lined : Shape → (targets : List ℕ) (n : ℕ) → List module-Ins → (depths : List ℕ) → List Line → Type 0
+Lined shape targets n code depths lines =
     (length lines ≡ n)
     × ((p : ℕ) (i : module-Ins) → p < n → get_elem? code p ≡ Some i
-      → (l : Line) × (get_elem? lines p ≡ Some l) × Fits targets code depths p i l)
+      → (l : Line) × (get_elem? lines p ≡ Some l) × Fits shape targets code depths p i l)

@@ -3,15 +3,16 @@
 
 -- Slots in registers and on the stack, and the moves between them and the scratch registers.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.machine.types use Reg, Size, Width
 from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Far use far_with
 from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
 from Rattle.wasmc.crate.proofs.Machine.Running use Does
 from Rattle.wasmc.specs.Machine use layout
 from Rattle.wasmc.specs.Pieces use in_memory, place, reg
-from Rattle.wasmc.specs.Slots use Slots, with
-from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with, with_far
+from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-SPACE, elf-STACK_TOP, elf-TOP
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Flags use Flags
 from Rattle.x64.specs.Meaning use meaning
@@ -22,7 +23,7 @@ from RattleLemmas.Instructions use perform
 from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes, update
 from RattleLemmas.Processor use IsWellFormed, set_flags, set_gpr, set_mem
 from RattleLemmas.Proofs.Memory use
-    allowed_of_each, load_bytes-lt, load_bytes-store_bytes, load_bytes-store_bytes_apart, store_bytes-lt, update-lt,
+    allowed_of_each, load_bytes-lt, load_bytes_alike, store_bytes_inside, load_bytes-store_bytes, load_bytes-store_bytes_apart, store_bytes-lt, store_bytes_outside, update-lt,
     update_other, update_same
 from RattleLemmas.Proofs.Tests use Passes_of_true, by_equality, by_order, true_of_Passes
 from RattleLemmas.Widths use of_ℤ, w64
@@ -33,31 +34,41 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- The stack word of a slot past the registers.
 abbrev pub spot : ℕ → ℕ
-spot k = elf-STACK_TOP - 8 * (k - 11)
+spot k = elf-STACK_TOP - 8 * (k - 10)
 
 unfoldable pub held : Core → ℕ → ℕ
 held c k =
-    cond (eqb k 0) (c.gpr 3) (cond (ltb k 12) (c.gpr (k + 4)) (load_bytes c.mem 8 (spot k)))
+    cond (eqb k 0) (c.gpr 3) (cond (ltb k 11) (c.gpr (k + 4)) (load_bytes c.mem 8 (spot k)))
+
+-- The memory's size is a number of pages that there is room for.
+abbrev pub Sized : (memory : ℕ → ℕ) → Type 0
+Sized memory =
+    (load_bytes memory 8 (elf-STACK_TOP + elf-ROOM) ≤ elf-ROOM)
+    × (load_bytes memory 8 (elf-STACK_TOP + elf-ROOM) % 65536 ≡ 0)
 
 -- The core has these slots, the first `limit` of them, in a program of `size` bytes.
 pub record Holds (limit size : ℕ) (e : Slots) (c : Core) : Type 0 where
   pub formed : IsWellFormed c
   pub top : AtTop c
   pub perm : c.perm ≡ layout size
+  -- Where the memory begins, which is where the stack ends, and what is there
+  pub base : c.gpr 15 ≡ elf-STACK_TOP
+  pub above : (a : ℕ) → c.mem (elf-STACK_TOP + a) ≡ far e a
+  pub sized : Sized c.mem
   pub values : (k : ℕ) → k < limit → held c k ≡ e k
 
 -- ---- Which place a slot has
 
 data Kind (k : ℕ) : Type 0 where
   first : k ≡ 0 → Kind k
-  register : eqb k 0 ≡ false → ltb k 12 ≡ true → 1 ≤ k → k < 12 → Kind k
-  memory : eqb k 0 ≡ false → ltb k 12 ≡ false → 12 ≤ k → Kind k
+  register : eqb k 0 ≡ false → ltb k 11 ≡ true → 1 ≤ k → k < 11 → Kind k
+  memory : eqb k 0 ≡ false → ltb k 11 ≡ false → 11 ≤ k → Kind k
 
 kind : (k : ℕ) → Kind k
 kind k =
     by_equality k 0 first λ differs.
       let other : eqb k 0 ≡ false = grind_qf only differs in
-      by_order k 12
+      by_order k 11
         (λ low. register other (grind_qf only low) omega low)
         λ high. memory other (grind_qf only high) high
 
@@ -68,16 +79,16 @@ below a zero some_there inside small = absurd omega
 below a (suc n) some_there inside small = omega
 
 mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP) where
-  spot_is : (c : Core) (k : ℕ) → AtTop c → 12 ≤ k → k < limit → address c.gpr (in_memory k) ≡ spot k
-  spot_is c k top high inside = rw top (below elf-STACK_TOP (8 * (k - 11)) omega omega omega)
+  spot_is : (c : Core) (k : ℕ) → AtTop c → 11 ≤ k → k < limit → address c.gpr (in_memory k) ≡ spot k
+  spot_is c k top high inside = rw top (below elf-STACK_TOP (8 * (k - 10)) omega omega omega)
 
-  writable_there : (a : ℕ) → elf-STACK_TOP - 8 * size ≤ a → a < elf-STACK_TOP → layout size a ≡ Permission.writable
+  writable_there : (a : ℕ) → elf-STACK_TOP - 8 * size ≤ a → a < elf-TOP → layout size a ≡ Permission.writable
   unfolding layout
   writable_there a low high =
       let past : elf-BASE + size ≤ a = omega in grind_qf only (low, high, past)
 
   may : (test : Permission → Bool) → test Permission.writable ≡ true
-      → (k : ℕ) → 12 ≤ k → k < limit
+      → (k : ℕ) → 11 ≤ k → k < limit
       → allowed test (layout size) 8 (spot k) ≡ true
   may test good k high inside =
       true_of_Passes _ (allowed_of_each test (layout size) 8 (spot k) λ offset below.
@@ -146,6 +157,9 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
         formed = (update-lt c.gpr r v (2 ^ 64) general small, vectors, bytes);
         top = other 4 omega ∙ holds.top;
         perm = holds.perm;
+        base = other 15 omega ∙ holds.base;
+        above = holds.above;
+        sized = holds.sized;
         values = λ k inside. rw (other 3 omega) (elim (kind k) [
           | first is ↦ rw is (rw is at (holds.values k inside))
           | register a b some_there below ↦ rw (a, b, other (k + 4) omega) (rw (a, b) at (holds.values k inside))
@@ -156,7 +170,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
   pub flagged : (e : Slots) (c : Core) (f : Flags) → Holds limit size e c → Holds limit size e (set_flags c f)
   unfolding held
   flagged e c f holds =
-      record { formed = holds.formed; top = holds.top; perm = holds.perm; values = holds.values }
+      record { formed = holds.formed; top = holds.top; perm = holds.perm; base = holds.base; above = holds.above; sized = holds.sized; values = holds.values }
 
   -- ---- Writing a slot
 
@@ -183,19 +197,23 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
 
   pub in_register : (e : Slots) (c : Core) (k v : ℕ)
       → Holds limit size e c
-      → k < 12
+      → k < 11
       → v < 2 ^ 64
       → Holds limit size (with e k v) (set_gpr c (number k) v)
-  unfolding held number
+  unfolding held number far
   in_register e c k v holds low small =
       let (general, vectors, bytes) = holds.formed in
       let mine = update_same c.gpr (number k) v in
       let other = λ (n : ℕ) (differs : n ≢ number k). update_other c.gpr (number k) v n differs in
+      let not_base : 15 ≢ number k = grind_qf in
       let far : 4 ≢ number k = grind_qf in
       record {
         formed = (update-lt c.gpr (number k) v (2 ^ 64) general small, vectors, bytes);
         top = other 4 far ∙ holds.top;
         perm = holds.perm;
+        base = other 15 not_base ∙ holds.base;
+        above = λ a. holds.above a ∙ sym (with_other e k v (FAR + a) (λ same. omega));
+        sized = holds.sized;
         values = λ j inside. by_equality j k
           (λ same. rw same (here ∙ sym (with_same e k v)))
           λ differs. there j differs ∙ holds.values j inside ∙ sym (with_other e k v j differs);
@@ -218,16 +236,20 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
 
   in_memory_slot : (e : Slots) (c : Core) (k v : ℕ)
       → Holds limit size e c
-      → 12 ≤ k → k < limit
+      → 11 ≤ k → k < limit
       → v < 2 ^ 64
       → Holds limit size (with e k v) (set_mem c (store_bytes c.mem 8 (spot k) v))
-  unfolding held
+  unfolding held far
   in_memory_slot e c k v holds high inside small =
       let (general, vectors, bytes) = holds.formed in
       record {
         formed = (general, vectors, store_bytes-lt c.mem 8 (spot k) v bytes);
         top = holds.top;
         perm = holds.perm;
+        base = holds.base;
+        above = λ a. store_bytes_outside c.mem 8 (spot k) v (elf-STACK_TOP + a) (inr omega) ∙ holds.above a
+          ∙ sym (with_other e k v (FAR + a) (λ same. omega));
+        sized = rw (load_bytes-store_bytes_apart c.mem 8 (spot k) v 8 (elf-STACK_TOP + elf-ROOM) (inr omega)) holds.sized;
         values = λ j within. by_equality j k
           (λ same. rw same (here ∙ sym (with_same e k v)))
           λ differs. there j within differs ∙ holds.values j within ∙ sym (with_other e k v j differs);
@@ -253,7 +275,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
               (by_order j k (λ less. inr omega) (λ more. inl (apart omega high differs more))))
       ]
         where
-          apart : {i n : ℕ} → i ≤ 1000000 → 12 ≤ n → i ≢ n → n ≤ i → spot i + 8 ≤ spot n
+          apart : {i n : ℕ} → i ≤ 1000000 → 11 ≤ n → i ≢ n → n ≤ i → spot i + 8 ≤ spot n
           apart bound least differs more = omega
 
   -- What is in `rax` goes to a slot.
@@ -282,3 +304,77 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
               there (store_back (in_memory k) c (rw (there, holds.perm) (may can_write refl k high inside)))),
           in_memory_slot e c k (c.gpr 0) holds high inside (holds.formed.0 0))
   ]
+
+  -- ---- The bytes above the stack
+
+  pub writable_above : (test : Permission → Bool) → test Permission.writable ≡ true
+      → (n at : ℕ) → at + n ≤ elf-SPACE
+      → allowed test (layout size) n (elf-STACK_TOP + at) ≡ true
+  writable_above test good n at inside =
+      true_of_Passes _ (allowed_of_each test (layout size) n (elf-STACK_TOP + at) λ offset below.
+        Passes_of_true _ (ap test (writable_there (elf-STACK_TOP + at + offset) omega omega) ∙ good))
+
+  pub read_above : (e : Slots) (c : Core) → Holds limit size e c → (n at : ℕ)
+      → load_bytes c.mem n (elf-STACK_TOP + at) ≡ load_bytes (far e) n at
+  read_above e c holds n at = load_bytes_alike c.mem (far e) n (elf-STACK_TOP + at) at λ offset below.
+      let same : elf-STACK_TOP + at + offset ≡ elf-STACK_TOP + (at + offset) = omega in
+      ap c.mem same ∙ holds.above (at + offset)
+
+  pub far_bytes : (e : Slots) (c : Core) → Holds limit size e c → (a : ℕ) → far e a < 256
+  far_bytes e c holds a = subst (λ n. n < 256) (holds.above a) (holds.formed.2 (elf-STACK_TOP + a))
+
+  -- The bytes of `v` are written and the slots have those of `v'`, which are the same.
+  pub writes : (e : Slots) (c : Core) (n at v v' : ℕ)
+      → Holds limit size e c
+      → at + n ≤ elf-SPACE
+      → ((i : ℕ) → i < n → v / 256 ^ i % 256 ≡ v' / 256 ^ i % 256)
+      → Sized (store_bytes c.mem n (elf-STACK_TOP + at) v)
+      → Holds limit size (with_far e (store_bytes (far e) n at v')) (set_mem c (store_bytes c.mem n (elf-STACK_TOP + at) v))
+  unfolding held with_far
+  writes e c n at v v' holds inside digits sized =
+      let (general, vectors, bytes) = holds.formed in
+      record {
+        formed = (general, vectors, store_bytes-lt c.mem n (elf-STACK_TOP + at) v bytes);
+        top = holds.top;
+        perm = holds.perm;
+        base = holds.base;
+        above = λ a. over a ∙ sym (far_with e (store_bytes (far e) n at v') a);
+        sized = sized;
+        values = λ k within.
+          let near : ltb k FAR ≡ true = grind_qf only (few, within) in
+          rw near (elim (kind k) [
+            | first is ↦ rw is (rw is at (holds.values k within))
+            | register a b some_there below ↦ rw (a, b) (rw (a, b) at (holds.values k within))
+            | memory a b high ↦ rw (a, b)
+                (load_bytes-store_bytes_apart c.mem n (elf-STACK_TOP + at) v 8 (spot k) (inl omega)
+                  ∙ rw (a, b) at (holds.values k within))
+          ]);
+      }
+    where
+      over : (a : ℕ) → store_bytes c.mem n (elf-STACK_TOP + at) v (elf-STACK_TOP + a) ≡ store_bytes (far e) n at v' a
+      over a = by_order a at
+        (λ low. store_bytes_outside c.mem n (elf-STACK_TOP + at) v (elf-STACK_TOP + a) (inl omega) ∙ holds.above a
+          ∙ sym (store_bytes_outside (far e) n at v' a (inl low)))
+        λ from. by_order a (at + n)
+          (λ low.
+            let i = a - at in
+            let here : elf-STACK_TOP + a ≡ elf-STACK_TOP + at + i = omega in
+            let there : a ≡ at + i = omega in
+            ap (store_bytes c.mem n (elf-STACK_TOP + at) v) here
+            ∙ store_bytes_inside c.mem n (elf-STACK_TOP + at) v i omega ∙ digits i omega
+            ∙ sym (ap (store_bytes (far e) n at v') there ∙ store_bytes_inside (far e) n at v' i omega))
+          λ high. store_bytes_outside c.mem n (elf-STACK_TOP + at) v (elf-STACK_TOP + a) (inr omega) ∙ holds.above a
+            ∙ sym (store_bytes_outside (far e) n at v' a (inr high))
+
+  -- A write that leaves the size alone
+  pub still_sized : (e : Slots) (c : Core) (n at v : ℕ) → Holds limit size e c
+      → (at + n ≤ elf-ROOM) ⊎ (elf-ROOM + 8 ≤ at)
+      → Sized (store_bytes c.mem n (elf-STACK_TOP + at) v)
+  still_sized e c n at v holds apart =
+      rw (load_bytes-store_bytes_apart c.mem n (elf-STACK_TOP + at) v 8 (elf-STACK_TOP + elf-ROOM)
+          (elim apart [ inl low ↦ inr omega | inr high ↦ inl omega ]))
+        holds.sized
+
+  pub new_size : (c : Core) (v : ℕ) → v ≤ elf-ROOM → v % 65536 ≡ 0
+      → Sized (store_bytes c.mem 8 (elf-STACK_TOP + elf-ROOM) v)
+  new_size c v low whole = rw (load_bytes-store_bytes c.mem 8 (elf-STACK_TOP + elf-ROOM) v omega) (low, whole)

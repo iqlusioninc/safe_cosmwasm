@@ -1,0 +1,179 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that fills the slots, the memory and the globals before the function begins.
+from RattleGenerated.Prelude use ThisTarget
+mod Fill {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.wasm.specs.Access use slice
+from Rattle.wasmc.crate.proofs.Lists use drop_at
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll
+from Rattle.wasmc.specs.Slots use global_at, setting
+from Rattle.wasmc.specs.Starts use filling, listing, starting
+from Rattle.wasmc.types use elf-ROOM, pieces-Piece as Piece, slots-Op as Op
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb
+from native.List use drop, drop_of_length-le, get_elem?, get_or, length, length-drop, length-take, take
+from native.Nat use mod-eq_of_lt, mod-lt, pow-add
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+-- What a loop has read so far fits in as many bytes.
+joined : (v b k : ℕ) → v < 2 ^ (8 * k) → b < 256 → k < 8 → (v * 256 % 2 ^ 64 + b) % 2 ^ 64 ≡ b + 256 * v
+joined v b k small byte short =
+    let room : 2 ^ (8 * k) ≤ 2 ^ 56 = two-pow-le-two-pow (8 * k) 56 (omega) in
+    let up : v * 256 % 2 ^ 64 ≡ v * 256 = mod-eq_of_lt (omega (small, room)) in
+    ap (λ n. (n + b) % 2 ^ 64) up ∙ mod-eq_of_lt (omega (small, room, byte)) ∙ omega
+
+bounded : (bytes : List ℕ) → ((i b : ℕ) → get_elem? bytes i ≡ some b → b < 256) → of_little_endian bytes < 2 ^ (8 * length bytes)
+bounded [] each = omega
+bounded (b ∷ rest) each =
+    let below = bounded rest (λ i b is. each (suc i) b is) in
+    let first : b < 256 = each 0 b refl in
+    let up : 2 ^ (8 * suc (length rest)) ≡ 256 * 2 ^ (8 * length rest) =
+        ap (λ n. 2 ^ n) (omega) ∙ pow-add 2 8 (8 * length rest) in
+    subst (λ n. b + 256 * of_little_endian rest < n) (sym up) (omega (below, first))
+
+below_drop : (xs : List ℕ) (j : ℕ) → ((k b : ℕ) → get_elem? xs k ≡ some b → b < 256)
+    → (k b : ℕ) → get_elem? (drop j xs) k ≡ some b → b < 256
+below_drop xs zero each = each
+below_drop [] (suc j) each = each
+below_drop (x ∷ xs) (suc j) each = below_drop xs j (λ k b is. each (suc k) b is)
+
+number_step : (xs : List ℕ) (v i b : ℕ) → length xs ≤ 8 → suc i ≤ length xs
+    → ((k b : ℕ) → get_elem? xs k ≡ some b → b < 256) → get_elem? xs i ≡ some b
+    → v ≡ of_little_endian (drop (suc i) xs)
+    → (v * 256 % 2 ^ 64 + b) % 2 ^ 64 ≡ of_little_endian (drop i xs)
+number_step xs v i b most in_it each found so_far =
+    let rest = drop (suc i) xs in
+    let below = bounded rest (below_drop xs (suc i) each) in
+    let short : length rest ≡ length xs - suc i = length-drop (suc i) xs in
+    joined v b (length rest) (subst (λ v. v < 2 ^ (8 * length rest)) (sym so_far) below) (each i b found) (omega (short, most, in_it))
+    ∙ ap (λ v. b + 256 * v) so_far ∙ ap of_little_endian (sym (drop_at xs i (suc i) b found omega))
+
+pub body-number-loop-i-preserved : needs.body-number-loop-i-preserved-goal
+body-number-loop-i-preserved known =
+    let xs = known.args.bytes.now in
+    let i = known.i.result in
+    let inv = known.loop-i.invariant in
+    let next : known.loop-i.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+    let step = number_step xs known.loop-i.v i known.element-bytes.value known.requires (omega (inv.0, next))
+        known.ranges.bytes-items known.element-bytes.is (inv.1 ∙ ap (λ n. of_little_endian (drop n xs)) next) in
+    (omega (inv.0, next), grind_qf (step, known.wrapping_mul.ensures.value, known.wrapping_add-v.ensures.value))
+
+
+-- Code for some operations and then for others
+all_then : (limit : ℕ) (first second : List Op) (ps qs : List Piece) → CodesAll limit first ps → CodesAll limit second qs
+    → CodesAll limit (first ++ second) (ps ++ qs)
+all_then limit [] second ps qs is more = rw is more
+all_then limit (op ∷ first) second ps qs (one, after, is, codes, rest) more =
+    (one, after ++ qs, ap (◌++ qs) is ∙ append_assoc one after qs, codes, all_then limit first second after qs rest more)
+
+alone : (limit : ℕ) (op : Op) (ps : List Piece) → Codes limit op ps → CodesAll limit [ op ] ps
+alone limit op ps codes = (ps, [], sym (append-nil ps), codes, refl)
+
+pub body-fill_slots-loop-k-preserved : needs.body-fill_slots-loop-k-preserved-goal
+body-fill_slots-loop-k-preserved it =
+    let (inside, all) = it.loop-k.invariant in
+    let next = drop_at _ _ _ _ it.element-all.is it.k.is in
+    let (ps, added, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let after : suc it.loop-k.k ≡ it.k.result = omega it.k.is in
+    (omega (it.k.is, it.loop-k-test.is, it.len.ensures.value), λ later rest.
+      let rest' = subst (λ n. CodesAll it.args.limit (setting n (drop it.k.result it.args.all.now)) later) (sym after) rest in
+      rw (added, append_assoc) (all _ (rw next (ps, later, refl, codes, rest'))))
+
+pub body-fill_slots-returns : needs.body-fill_slots-returns-goal
+body-fill_slots-returns it is =
+    let (_, all) = it.loop-k.invariant in
+    let past : length it.args.all.now ≤ it.loop-k.k = omega (it.loop-k-test.is, it.len.ensures.value) in
+    let over : drop it.loop-k.k it.args.all.now ≡ [] = drop_of_length-le it.args.all.now past in
+    let (ps, added, codes) = all [] (rw over refl) in
+    (ps, it.end-pieces ∙ sym (append-nil _) ∙ added, codes)
+
+pub body-fill_memory-loop-k-init : needs.body-fill_memory-loop-k-init-goal
+body-fill_memory-loop-k-init it = (omega, [], sym (append-nil _), refl)
+
+pub body-fill_memory-loop-k-preserved : needs.body-fill_memory-loop-k-preserved-goal
+body-fill_memory-loop-k-preserved it =
+    let (inside, ps, so_far, codes) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    let v_is : it.number-value.result ≡ v = it.number-value.ensures.value ∙ ap of_little_endian it.index.ensures.value in
+    let after : (qs : List Piece) × (it.not-then-value-ne0.pieces ≡ it.args.pieces.old ++ qs)
+        × CodesAll it.args.limit (filling it.args.memory.now (suc it.loop-k.k)) qs =
+      elim it.not-then-value-ne0.branch [
+        | inl way ↦
+            let zeroed : eqb v 0 ≡ true = let is : v ≡ 0 = sym v_is ∙ way.if-value-ne0.is in rw is refl in
+            (ps, way.pieces-is ∙ so_far, rw (zeroed, append-nil) codes)
+        | inr way ↦
+            let some_there : eqb v 0 ≡ false = (let differs : v ≢ 0 = λ is. way.if-value-ne0.is (v_is ∙ is) in grind_qf only differs) in
+            let (qs, added, more) = way.generate.ensures.value way.if-not-generate.is in
+            (ps ++ qs, way.pieces-is ∙ added ∙ ap (◌++ qs) so_far ∙ append_assoc it.args.pieces.old ps qs,
+              rw some_there (all_then it.args.limit (filling it.args.memory.now it.loop-k.k) [ Op.Word (8 * it.loop-k.k) v ] ps qs codes
+                (alone it.args.limit (Op.Word (8 * it.loop-k.k) v) qs (subst (λ n. Codes it.args.limit (Op.Word (8 * it.loop-k.k) n) qs) v_is more))))
+      ] in
+    (omega (it.k.is, it.loop-k-test.is, it.len.ensures.value), after.0, after.1, rw next after.2)
+  where
+    v : ℕ
+    v = of_little_endian (slice it.args.memory.now (8 * it.loop-k.k) 8)
+
+pub body-fill_memory-returns : needs.body-fill_memory-returns-goal
+body-fill_memory-returns it is =
+    let (inside, ps, so_far, codes) = it.loop-k.invariant in
+    let done : it.loop-k.k ≡ length it.args.memory.now / 8 = omega (inside, it.loop-k-test.is, it.len.ensures.value) in
+    (ps, it.end-pieces ∙ so_far, rw done at codes)
+
+pub body-fill_globals-loop-k-init : needs.body-fill_globals-loop-k-init-goal
+body-fill_globals-loop-k-init it = (omega, [], sym (append-nil _), refl)
+
+got : (list : List ℕ) (k v : ℕ) → get_elem? list k ≡ some v → get_or list k 0 ≡ v
+got [] k v is = absurd cc
+got (x ∷ list) zero v is = same is
+got (x ∷ list) (suc k) v is = got list k v is
+
+pub body-fill_globals-loop-k-preserved : needs.body-fill_globals-loop-k-preserved-goal
+body-fill_globals-loop-k-preserved it =
+    let (inside, ps, so_far, codes) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    let (qs, added, more) = it.generate.ensures.value it.if-not-generate.is in
+    let at_is : it.at.result ≡ global_at it.loop-k.k = omega (it.at.is) in
+    let v_is : it.element-globals.value ≡ get_or it.args.globals.now it.loop-k.k 0 = sym (got it.args.globals.now it.loop-k.k it.element-globals.value it.element-globals.is) in
+    (omega (it.k.is, it.loop-k-test.is, it.len.ensures.value),
+      ps ++ qs, added ∙ ap (◌++ qs) so_far ∙ append_assoc it.args.pieces.old ps qs,
+      rw next (
+        all_then it.args.limit (listing it.args.globals.now it.loop-k.k) _ ps qs codes
+          (alone it.args.limit (Op.Word (global_at it.loop-k.k) (get_or it.args.globals.now it.loop-k.k 0)) qs (subst (λ n. Codes it.args.limit (Op.Word (global_at it.loop-k.k) n) qs) v_is
+            (subst (λ a. Codes it.args.limit (Op.Word a it.element-globals.value) qs) at_is more)))))
+
+pub body-fill_globals-returns : needs.body-fill_globals-returns-goal
+body-fill_globals-returns it is =
+    let (inside, ps, so_far, codes) = it.loop-k.invariant in
+    let done : it.loop-k.k ≡ length it.args.globals.now = omega (inside, it.loop-k-test.is, it.len.ensures.value) in
+    (ps, it.end-pieces ∙ so_far, rw done at codes)
+
+pub body-fill-returns : needs.body-fill-returns-goal
+body-fill-returns it ps is =
+    let limit = it.args.limit in
+    let all = it.args.all.now in
+    let memory = it.args.memory.now in
+    let globals = it.args.globals.now in
+    let (one, one_is, slots) = it.fill_slots.ensures.value it.if-not-fill_slots.is in
+    let (two, two_is, words) = it.fill_memory.ensures.value it.if-not-fill_memory.is in
+    let (three, three_is, size) = it.generate.ensures.value it.if-not-generate.is in
+    let (four, four_is, values) = it.fill_globals.ensures.value it.if-not-fill_globals.is in
+    let sized : Codes limit (Op.Word elf-ROOM (length memory)) three = subst (λ n. Codes limit (Op.Word elf-ROOM n) three) it.len.ensures.value size in
+    let first = all_then limit (setting 0 all) (filling memory (length memory / 8)) one two slots words in
+    let second = all_then limit (setting 0 all ++ filling memory (length memory / 8)) [ Op.Word elf-ROOM (length memory) ] (one ++ two) three
+      first (alone limit (Op.Word elf-ROOM (length memory)) three sized) in
+    let third = all_then limit ((setting 0 all ++ filling memory (length memory / 8)) ++ [ Op.Word elf-ROOM (length memory) ])
+      (listing globals (length globals)) ((one ++ two) ++ three) four second values in
+    let pieces_are : it.borrow-fill_globals.new ≡ ((one ++ two) ++ three) ++ four =
+      four_is ∙ rw (three_is, two_is, one_is, it.new-pieces.ensures.value) refl in
+    subst (CodesAll limit (starting all memory globals)) (sym pieces_are ∙ same is) third

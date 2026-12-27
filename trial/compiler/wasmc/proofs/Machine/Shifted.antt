@@ -3,9 +3,11 @@
 
 -- What the pieces of a line do to a core that has the gas in slot 0 and the body's slots after it.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.machine.types use Size, Width
+from Rattle.wasm.specs.Access use loaded, size
 from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasmc.crate.proofs.Far use far_is, far_kept, near_with
 from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
 from Rattle.wasmc.crate.proofs.Machine.Calculations use zero_answer, zero_test
 from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
@@ -14,8 +16,8 @@ from Rattle.wasmc.crate.proofs.Machine.Places use Holds, flagged, held, in_regis
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
 from Rattle.wasmc.specs.Emitted use comparing, giving, pay, testing, up
 from Rattle.wasmc.specs.Pieces use Codes, act, cut, load, rcx, reg
-from Rattle.wasmc.specs.Slots use Slots, does, with
-from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
+from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, global_at, reached, with, with_far, word_at
+from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
 from Rattle.x64.specs.Exec use exec
 from Rattle.x64.specs.Flags use Flags, holds
 from Rattle.x64.specs.Meaning use meaning
@@ -26,7 +28,7 @@ from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_cut, sub_is
 from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
 from RattleIntegers.Integer use pos
 from RattleLemmas.Instructions use perform
-from RattleLemmas.Memory use update
+from RattleLemmas.Memory use load_bytes, store_bytes, update
 from RattleLemmas.Processor use set_flags, set_gpr
 from RattleLemmas.Proofs.Memory use update_other, update_same
 from RattleLemmas.Proofs.Tests use by_equality
@@ -39,39 +41,86 @@ from std.Logic use ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- f is e with the gas before it.
+-- f is e with the gas before it, as far as the frame goes. The bytes above the stack are where they were.
 pub record Over (f : Slots) (gas : ℕ) (e : Slots) : Type 0 where
   pub first : f 0 ≡ gas
-  pub others : (k : ℕ) → f (k + 1) ≡ e k
+  pub others : (k : ℕ) → k + 1 < FAR → f (k + 1) ≡ e k
+  pub beyond : far f ≡ far e
 
 abbrev OverAll : Option Slots → (gas : ℕ) → Option Slots → Type 0
 OverAll (some f) gas (some e) = Over f gas e
 OverAll none gas none = Unit {0}
 OverAll _ gas _ = ⊥
 
-over_with : (f : Slots) (gas : ℕ) (e : Slots) (to v : ℕ) → Over f gas e → Over (with f (to + 1) v) gas (with e to v)
-over_with f gas e to v over = record {
+pub over_with : (f : Slots) (gas : ℕ) (e : Slots) (to v : ℕ) → to + 1 < FAR → Over f gas e → Over (with f (to + 1) v) gas (with e to v)
+over_with f gas e to v near over = record {
   first = with_other f (to + 1) v 0 (λ same. omega) ∙ over.first;
-  others = λ k. by_equality k to
+  others = λ k below. by_equality k to
     (λ same. rw same (with_same f (to + 1) v ∙ sym (with_same e to v)))
-    λ differs. with_other f (to + 1) v (k + 1) (λ same. differs omega) ∙ over.others k ∙ sym (with_other e to v k differs);
+    λ differs. with_other f (to + 1) v (k + 1) (λ same. differs omega) ∙ over.others k below ∙ sym (with_other e to v k differs);
+  beyond = far_kept f (to + 1) v near ∙ over.beyond ∙ sym (far_kept e to v omega);
 }
 
-over_given : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (it : Option ℕ) → Over f gas e
-    → OverAll (elim it [ some r ↦ some (with f (to + 1) r) | none ↦ none ]) gas (elim it [ some r ↦ some (with e to r) | none ↦ none ])
-over_given f gas e to none over = tt
-over_given f gas e to (some r) over = over_with f gas e to r over
+pub over_far : (f : Slots) (gas : ℕ) (e : Slots) (bytes : ℕ → ℕ) → Over f gas e → Over (with_far f bytes) gas (with_far e bytes)
+over_far f gas e bytes over = record {
+  first = near_with f bytes 0 omega ∙ over.first;
+  others = λ k below. near_with f bytes (k + 1) below ∙ over.others k below ∙ sym (near_with e bytes k omega);
+  beyond = far_is f bytes ∙ sym (far_is e bytes);
+}
 
-over_does : (op : Op) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e → OverAll (does (up op) f) gas (does op e)
-over_does Op.Keep f gas e over = over
-over_does (Op.Const to v) f gas e over = over_with f gas e to v over
-over_does (Op.Move to from) f gas e over = rw (over.others from) (over_with f gas e to (e from) over)
-over_does (Op.Un op to from) f gas e over = rw (over.others from) (over_given f gas e to (unop op (e from)) over)
-over_does (Op.Bin op to a b) f gas e over =
-    rw (over.others a, over.others b) (over_given f gas e to (binop op (e a) (e b)) over)
-over_does (Op.Select to a b c) f gas e over =
-    rw (over.others a, over.others b, over.others c)
-      (over_with f gas e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)) over)
+over_given : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (it : Option ℕ) → to + 1 < FAR → Over f gas e
+    → OverAll (elim it [ some r ↦ some (with f (to + 1) r) | none ↦ none ]) gas (elim it [ some r ↦ some (with e to r) | none ↦ none ])
+over_given f gas e to none near over = tt
+over_given f gas e to (some r) near over = over_with f gas e to r near over
+
+over_unless : (b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e → OverAll (cond b none (some f)) gas (cond b none (some e))
+over_unless true f gas e over = tt
+over_unless false f gas e over = over
+
+over_either : (b : Bool) (f f' : Slots) (gas : ℕ) (e e' : Slots) → Over f gas e → Over f' gas e' → Over (cond b f f') gas (cond b e e')
+over_either true f f' gas e e' first second = first
+over_either false f f' gas e e' first second = second
+
+over_does : (limit : ℕ) → limit ≤ 1000000 → (op : Op) (ps : List Piece) (f : Slots) (gas : ℕ) (e : Slots)
+    → Codes limit (up op) ps → Over f gas e → OverAll (does (up op) f) gas (does op e)
+over_does limit few Op.Keep ps f gas e codes over = over
+over_does limit few (Op.Const to v) ps f gas e (near, _, _) over = over_with f gas e to v omega over
+over_does limit few (Op.Move to from) ps f gas e (near, near_from, _) over =
+    rw (over.others from omega) (over_with f gas e to (e from) omega over)
+over_does limit few (Op.Un op to from) ps f gas e (near, near_from, _, _, _) over =
+    rw (over.others from omega) (over_given f gas e to (unop op (e from)) omega over)
+over_does limit few (Op.Bin op to a b) ps f gas e (near, near_a, near_b, _, _, _, _) over =
+    rw (over.others a omega, over.others b omega) (over_given f gas e to (binop op (e a) (e b)) omega over)
+over_does limit few (Op.Select to a b c) ps f gas e (near, near_a, near_b, near_c, _) over =
+    rw (over.others a omega, over.others b omega, over.others c omega)
+      (over_with f gas e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)) omega over)
+over_does limit few (Op.Load op to from offset) ps f gas e (near, near_from, _, _, _, _, _) over =
+    let p = reached e from offset in
+    rw (over.others from omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (p + size op)) _ gas _
+        (over_with f gas e to (loaded op (load_bytes (far e) (size op) p)) omega over))
+over_does limit few (Op.Store op at from offset) ps f gas e (near, near_from, _, _, _, _) over =
+    let p = reached e at offset in
+    rw (over.others at omega, over.others from omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (p + size op)) _ gas _
+        (over_far f gas e (store_bytes (far e) (size op) p (e from)) over))
+over_does limit few (Op.Size to) ps f gas e (near, _) over =
+    rw over.beyond (over_with f gas e to (word_at e elf-ROOM / 65536) omega over)
+over_does limit few (Op.Grow to from most) ps f gas e (near, near_from, _, _) over =
+    let S = word_at e elf-ROOM in
+    let P = e from % 4294967296 in
+    let bytes = store_bytes (far e) 8 elf-ROOM (S + P * 65536) in
+    rw (over.others from omega, over.beyond)
+      (over_either (ltb most (S / 65536 + P)) _ _ gas _ _
+        (over_with f gas e to 4294967295 omega over)
+        (over_with (with_far f bytes) gas (with_far e bytes) to (S / 65536) omega (over_far f gas e bytes over)))
+over_does limit few (Op.Get to global) ps f gas e (near, _, _) over =
+    rw over.beyond (over_with f gas e to (word_at e (global_at global)) omega over)
+over_does limit few (Op.Put global from) ps f gas e (near, _, _) over =
+    rw (over.others from omega, over.beyond)
+      (over_far f gas e (store_bytes (far e) 8 (global_at global) (e from)) over)
+over_does limit few (Op.Word at v) ps f gas e codes over =
+    rw over.beyond (over_far f gas e (store_bytes (far e) 8 at v) over)
 
 mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP) where
   -- The core has this gas and these slots.
@@ -88,7 +137,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
       → Codes limit (up op) ps → Has gas e c → Then ps c gas (does op e)
   operates op ps gas e c codes has =
       pair (does (up op) has.slots) (does op e) (one limit size few room fits (up op) ps has.slots c codes has.holds)
-        (over_does op has.slots gas e has.over)
+        (over_does limit few op ps has.slots gas e codes has.over)
     where
       pair : (a b : Option Slots) → Leaves limit size few room fits ps c a → OverAll a gas b → Then ps c gas b
       pair none none leaves over = leaves
@@ -111,7 +160,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
           (_, zero_test c₁ Size.S32 1, refl),
         record { slots = f; holds = flagged limit size few room fits f c₁ flags held₁; over = has.over },
         holds_is Cond.E flags ∙ zero_answer Size.S32 1 c₁ (rw one_is small)
-          ∙ ap (λ n. some (eqb (n % 4294967296) 0)) (one_is ∙ has.over.others at))
+          ∙ ap (λ n. some (eqb (n % 4294967296) 0)) (one_is ∙ has.over.others at omega))
 
   -- The slot is in `rcx`.
   pub reads : (at gas : ℕ) (e : Slots) (c : Core) → at + 1 < limit → Has gas e c
@@ -120,7 +169,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
       let f = has.slots in
       let (acts, held₁, small) = fetch limit size few room fits 1 (at + 1) f c has.holds omega inside in
       (set_gpr c 1 (f (at + 1)), acts, record { slots = f; holds = held₁; over = has.over },
-        update_same c.gpr 1 (f (at + 1)) ∙ has.over.others at)
+        update_same c.gpr 1 (f (at + 1)) ∙ has.over.others at omega)
 
   -- After the comparison, `Ne` holds if the low half of `rcx` isn't k.
   pub compared : (k v gas : ℕ) (e : Slots) (c : Core) → k < 4294967296 → Has gas e c → c.gpr 1 ≡ v
@@ -161,7 +210,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
 
       which : (left : Bool) → has.slots (cond left 0 (from + 1)) ≡ cond left gas (e from)
       which true = has.over.first
-      which false = has.over.others from
+      which false = has.over.others from omega
 
   pub pays : (cost gas : ℕ) (e : Slots) (c : Core) → cost < 2147483648 → 1 ≤ limit → Has gas e c
       → (d : Core) × Acts [ pay cost ] c (some d) × AtTop d
@@ -191,6 +240,7 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
               (flagged limit size few room fits has.slots c flags has.holds) omega (rw v_is omega);
             over = record {
               first = with_same has.slots 0 v ∙ v_is;
-              others = λ k. with_other has.slots 0 v (k + 1) (λ same. omega) ∙ has.over.others k;
+              others = λ k below. with_other has.slots 0 v (k + 1) (λ same. omega) ∙ has.over.others k below;
+              beyond = far_kept has.slots 0 v omega ∙ has.over.beyond;
             };
           })

@@ -1,0 +1,103 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler and the interpreter are proved against the same rules, also for the memory and the globals. `Loads`,
+-- `Stores`, `Wholes` and `Globals` are what the interpreter's theorems say of these instructions, and `step_in` is what
+-- the compiler's say. The interpreter may stop besides, when its stack is full or its fuel is gone, and it need not grow
+-- the memory.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Access use Globals, Loads, Or_stops, Stores, Wholes, size
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Agrees use ends, ends_two, found
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World, is_load, is_store, step_in
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, ltb
+from native.List use get_or, length, set
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+so : {P Q : Type 0} (result : Result ⊤ ℕ) → (P → Q) → Or_stops result P → Or_stops result Q
+so (Ok _) f it = f it
+so (Err code) f it = it
+
+chosen : {A Q : Type 0} (P : A → Type 0) (b : Bool) (r : A) → (b ≡ true → Q) → (b ≡ false → P r)
+    → elim (cond b none (some r)) [ some x ↦ P x | none ↦ Q ]
+chosen P true r out inside = out refl
+chosen P false r out inside = inside refl
+
+either : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → (b ≡ true → P x) → (b ≡ false → P y) → P (cond b x y)
+either P true x y first second = first refl
+either P false x y first second = second refl
+
+pub loads : (i : module-Ins) (w : World) (s after : List ℕ) (result : Result ⊤ ℕ)
+    → Loads i w.memory s after result → is_load i.op ≡ true → 1 ≤ length s
+    → elim (step_in i w s) [ some (s', w') ↦ Or_stops result (after ≡ s') × (w' ≡ w) | none ↦ result ≡ Err 4 ]
+loads i w s after result it is some_there =
+    rw is (chosen (λ (x : List ℕ × World). Or_stops result (after ≡ x.0) × (x.1 ≡ w)) (ltb (length w.memory) (top 0 s % 4294967296 + i.a + size i.op)) _
+      (λ past. it.outside (under 1 s) (top 0 s) (ends s some_there) (grind_qf only past))
+      (λ past. (it.inside (under 1 s) (top 0 s) (ends s some_there) (grind_qf only past), refl)))
+
+pub stores : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Stores i w.memory memory' s after result → is_store i.op ≡ true → 2 ≤ length s
+    → elim (step_in i w s) [
+        | some (s', w') ↦ Or_stops result (after ≡ s') × (memory' ≡ w'.memory) × (w'.globals ≡ w.globals)
+        | none ↦ (result ≡ Err 4) × (memory' ≡ w.memory)
+      ]
+stores i w memory' s after result it is enough =
+    let other : is_load i.op ≡ false = grind_qf only is in
+    rw (other, is) (chosen
+      (λ (x : List ℕ × World). Or_stops result (after ≡ x.0) × (memory' ≡ x.1.memory) × (x.1.globals ≡ w.globals))
+      (ltb (length w.memory) (top 1 s % 4294967296 + i.a + size i.op)) _
+      (λ past. it.outside (under 2 s) (top 1 s) (top 0 s) whole (grind_qf only past))
+      (λ past.
+        let (stops, new) = it.inside (under 2 s) (top 1 s) (top 0 s) whole (grind_qf only past) in (stops, new, refl)))
+  where
+    whole : s ≡ under 2 s ++ [ top 1 s ] ++ [ top 0 s ]
+    whole = ends_two s enough ∙ sym (append_assoc (under 2 s) [ top 1 s ] [ top 0 s ])
+
+pub sizes : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Wholes i w.memory memory' s after result → i.op ≡ 63
+    → elim (step_in i w s) [ some (s', w') ↦ Or_stops result (after ≡ s') × (memory' ≡ w.memory) × (w' ≡ w) | none ↦ ⊥ ]
+sizes i w memory' s after result it is = let (stops, kept) = it.size_is is in rw is (stops, kept, refl)
+
+-- The compiled code grows the memory whenever it stays within its most pages.
+pub grows : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Wholes i w.memory memory' s after result → i.op ≡ 64 → 1 ≤ length s
+    → elim (step_in i w s) [
+        | some (s', w') ↦ Or_stops result (
+            ((after ≡ s') × (memory' ≡ w'.memory)) ⊎ ((after ≡ under 1 s ++ [ 4294967295 ]) × (memory' ≡ w.memory))
+            ⊎ (w.most < length w.memory / 65536 + top 0 s % 4294967296))
+        | none ↦ ⊥
+      ]
+grows i w memory' s after result it is some_there =
+    let grown = it.grow (under 1 s) (top 0 s) is (ends s some_there) in
+    rw is (either
+      (λ (x : List ℕ × World). Or_stops result (
+        ((after ≡ x.0) × (memory' ≡ x.1.memory)) ⊎ ((after ≡ under 1 s ++ [ 4294967295 ]) × (memory' ≡ w.memory))
+        ⊎ (w.most < length w.memory / 65536 + top 0 s % 4294967296)))
+      (ltb w.most (length w.memory / 65536 + top 0 s % 4294967296)) _ _
+      (λ past. so result (λ _. inr (inr (grind_qf only past))) grown)
+      (λ past. so result (λ way. elim way [ inl done ↦ inl done | inr failed ↦ inr (inl failed) ]) grown))
+
+pub gets : (i : module-Ins) (w : World) (globals' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Globals i w.globals globals' s after result → i.op ≡ 35 → i.a < length w.globals
+    → elim (step_in i w s) [ some (s', w') ↦ Or_stops result (after ≡ s') × (globals' ≡ w.globals) × (w' ≡ w) | none ↦ ⊥ ]
+gets i w globals' s after result it is inside =
+    let (stops, kept) = it.get (get_or w.globals i.a 0) is (found w.globals i.a inside) in rw is (stops, kept, refl)
+
+pub puts : (i : module-Ins) (w : World) (globals' s after : List ℕ) (result : Result ⊤ ℕ)
+    → Globals i w.globals globals' s after result → i.op ≡ 36 → i.a < length w.globals → 1 ≤ length s
+    → top 0 s < 18446744073709551616
+    → elim (step_in i w s) [
+        | some (s', w') ↦ Or_stops result ((after ≡ s') × (globals' ≡ w'.globals)) × (w'.memory ≡ w.memory)
+        | none ↦ ⊥
+      ]
+puts i w globals' s after result it is inside some_there small =
+    let same : top 0 s % 18446744073709551616 ≡ top 0 s = mod-eq_of_lt small in
+    rw (is, same) (it.put (under 1 s) (top 0 s) is inside (ends s some_there), refl)

@@ -8,9 +8,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.wasmc.crate.proofs.Lists use get_of_list
 from Rattle.wasmc.crate.proofs.Machine.Memory use found_inside
 from Rattle.wasmc.specs.Elf use Fits, Parses, image
-from Rattle.wasmc.specs.Machine use Code, HasFile, IsAt, Process, Registers, Setting, layout
+from Rattle.wasmc.specs.Machine use Begins, Blank, Code, HasFile, IsAt, Process, Registers, Setting, layout
 from Rattle.wasmc.specs.Process use Passes, Ready, as_bytes, file, writes_succeed
-from Rattle.wasmc.types use elf-BASE, elf-HEADERS, elf-STACK_TOP
+from Rattle.wasmc.types use elf-BASE, elf-HEADERS, elf-SPACE, elf-STACK_TOP, elf-TOP
 from RattleLemmas.Memory use Permission, can_read
 from WasmThread.Proofs.Loading use Grants, starts_ready
 use X86.Base.Bits
@@ -48,7 +48,7 @@ code_segment size = record {
 
 abbrev stack_segment : (size : ℕ) → Segment
 stack_segment size = record {
-  addr = elf-STACK_TOP - size;
+  addr = elf-TOP - size;
   memSize = size;
   offset = 0;
   fileSize = 0;
@@ -76,7 +76,7 @@ mod _ (size stack : ℕ) where
       → ((elf-BASE ≤ address × address < elf-BASE + size)
           × (layout size address ≡ Permission.executable)
           × (segment_of address ≡ code_segment size))
-        ⊎ ((elf-STACK_TOP - 8 * size ≤ address × address < elf-STACK_TOP)
+        ⊎ ((elf-STACK_TOP - 8 * size ≤ address × address < elf-TOP)
             × (layout size address ≡ Permission.writable)
             × (segment_of address ≡ stack_segment stack))
   unfolding layout segment_of
@@ -136,6 +136,18 @@ has_file whole stack index byte found =
     rw (code_byte _ stack _ index (found_inside whole index byte found), get_of_list)
       (getD-as_bytes whole index byte found)
 
+blank : (whole : Code) (stack : ℕ)
+    → Fits (length whole) stack
+    → Blank
+        (λ address.
+          Bits.toNat
+            (Elf.Segment-byte (segment_of (length whole) stack address) (file whole) address))
+unfolding segment_of Elf.Segment-byte BitVec.toNat BitVec.ofNat
+blank whole stack fits a inside =
+    let above : elf-BASE + length whole ≤ elf-STACK_TOP + a = omega fits in
+    let there : ltb (elf-STACK_TOP + a) (elf-BASE + length whole) ≡ false = grind_qf only above in
+    rw there refl
+
 -- ---- The start
 
 pub loads : (whole : Code) (stack : ℕ) (launch : Launch)
@@ -152,7 +164,7 @@ pub starts_at_code :
     → Parses (head ++ code) stack
     → Ready host launch
     → Start host writes_succeed (file (head ++ code)) launch start
-    → (x : Setting) × (registers : Registers) × IsAt x start code registers [] []
+    → (x : Setting) × (registers : Registers) × Begins x start code registers
       × (x.file ≡ head ++ code)
       × (x.setup.config ≡ host.config)
 unfolding image
@@ -173,6 +185,7 @@ starts_at_code head code stack sized fits parses ready started =
     },
       user.gpr,
       record {
+       at = record {
         user = user;
         memory = _;
         is_ready = is_ready;
@@ -184,5 +197,7 @@ starts_at_code head code stack sized fits parses ready started =
         has_stack = tt;
         stack_fits = omega;
         traced = started.trace;
+       };
+       blank = blank (head ++ code) stack fits;
       },
       refl, config)

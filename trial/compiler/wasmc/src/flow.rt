@@ -7,7 +7,7 @@
 //! `depths` works out how many numbers the frame has at each instruction, and nothing is claimed of that. `lines` then checks
 //! each instruction by itself: the depth of every place that comes after it has to be the one that it leaves.
 
-use crate::slots::{Op, one};
+use crate::slots::{Op, Shape, one};
 use wasm::module::Ins;
 
 ghost { from Rattle.wasm.specs.Blocks use open_at, outward };
@@ -60,6 +60,9 @@ const RETURN: u8 = 15;
 /// 0 where the code can't get, and one more than the depth elsewhere.
 const DEAD: usize = 0;
 
+/// No frame can have so many numbers.
+const MOST_DEPTH: usize = 1_000_000;
+
 #[derive(Clone, Copy)]
 struct Open {
     height: usize,
@@ -69,7 +72,7 @@ struct Open {
 }
 
 /// Nothing is claimed of these numbers.
-pub fn depths(code: &[Ins], count: usize) -> Vec<usize>
+pub fn depths(code: &[Ins], count: usize, shape: Shape) -> Vec<usize>
     ensures { length result ≡ length code.now }
 {
     let mut out = Vec::new();
@@ -101,7 +104,7 @@ pub fn depths(code: &[Ins], count: usize) -> Vec<usize>
         } else if i.op == BR_IF {
             now = now.saturating_sub(1);
         } else if now != DEAD {
-            now = match if now > count { one(i, count, now - 1) } else { None } {
+            now = match if now > count { one(i, count, now - 1, shape) } else { None } {
                 Some((_, next)) => next.saturating_add(1),
                 None => DEAD,
             };
@@ -194,11 +197,11 @@ fn table(code: &[Ins], depths: &[usize], open: &[usize], targets: &[u32], first:
 }
 
 /// The step for the instruction `i` at `pc`, where so many blocks are open.
-fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[usize], pc: usize, i: Ins) -> Option<Step>
+fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[usize], pc: usize, i: Ins, shape: Shape) -> Option<Step>
     requires { pc < length code.now }
     ensures {
         (d : _) (it : _) → open.now ≡ outward (open_at code.now pc) → result ≡ Option.some it
-        → get_elem? depths.now pc ≡ Some (d + 1) → Live targets.now code.now depths.now pc i d it
+        → get_elem? depths.now pc ≡ Some (d + 1) → Live shape targets.now code.now depths.now pc i d it
     }
 {
     if pc >= depths.len() {
@@ -208,6 +211,9 @@ fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[u
         return Some(Step::Dead);
     }
     let d = depths[pc] - 1;
+    if d >= MOST_DEPTH {
+        return None;
+    }
     let a = i.a as usize;
     if i.op == UNREACHABLE {
         return Some(Step::Trap);
@@ -237,7 +243,7 @@ fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[u
         if d < count {
             return None;
         }
-        let Some((op, next)) = one(i, count, d) else {
+        let Some((op, next)) = one(i, count, d, shape) else {
             return None
         };
         return if is_deep(depths, pc + 1, next) { Some(Step::Plain { op }) } else { None };
@@ -271,15 +277,15 @@ fn step(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], open: &[u
 }
 
 /// The lines of a body, or nothing if it has an instruction that isn't supported.
-pub fn lines(code: &[Ins], targets: &[u32], count: usize, depths: &[usize]) -> Option<Vec<Line>>
-    ensures { (it : _) → result ≡ Option.some it → Lined targets.now (length code.now) code.now depths.now it }
+pub fn lines(code: &[Ins], targets: &[u32], count: usize, depths: &[usize], shape: Shape) -> Option<Vec<Line>>
+    ensures { (it : _) → result ≡ Option.some it → Lined shape targets.now (length code.now) code.now depths.now it }
 {
     let mut out = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut pc = 0;
     while pc < code.len() {
         let i = code[pc];
-        let Some(step) = step(code, targets, count, depths, &open, pc, i) else {
+        let Some(step) = step(code, targets, count, depths, &open, pc, i, shape) else {
             return None
         };
         out.push(Line { cost: i.cost, step });

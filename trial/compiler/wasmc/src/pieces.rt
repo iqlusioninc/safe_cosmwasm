@@ -4,13 +4,17 @@
 //! Machine code for operations on slots. Each loads what it needs into `rax`, `rcx` and `rdx`, works there, and puts
 //! the result in its slot.
 
+use crate::elf::{ROOM, SPACE, STACK_TOP};
 use crate::slots::Op;
 use machine::{Reg, Scale, Size, Width};
 use x64::{AluOp, Coding, Cond, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp};
 
 ghost { use Rattle.wasmc.specs.Pieces as model };
 ghost { use Rattle.wasmc.specs.Emitted as emitted };
+ghost { use Rattle.wasmc.specs.Slots as slots };
+ghost { use Rattle.wasmc.types as types };
 ghost { from Rattle.wasm.specs.Numerics use binop, unop };
+ghost { from Rattle.wasm.specs.Access use loaded, size };
 
 /// What compiled code is made of.
 #[derive(Clone, Copy)]
@@ -18,6 +22,8 @@ pub enum Piece {
     Do { inst: Inst },
     /// The program ends with the trap's status if `rcx` is zero.
     NonZero { s: Size },
+    /// It runs the instruction, and the program ends with the trap's status unless the condition holds then.
+    Guard { inst: Inst, cond: Cond },
 }
 
 #[derive(Clone, Copy)]
@@ -69,17 +75,37 @@ pub enum Change {
     Ones { s: Size },
 }
 
+/// How a load gets its bytes
+#[derive(Clone, Copy)]
+pub enum Fetch {
+    Plain { s: Size },
+    Zeros { from: Narrow },
+    Signs { from: Narrow, s: Size },
+    SignLow,
+}
+
 #[derive(Clone, Copy)]
 pub enum Side {
     High,
     Low,
 }
 
+/// Where the WebAssembly's memory begins
+const BASE: Reg = Reg { n: 15 };
+
 /// Slots past these are in memory.
-const HELD: usize = 12;
+const HELD: usize = 11;
 
 /// Slots past this are refused, so that each displacement fits.
 pub const MOST_SLOTS: usize = 1_000_000;
+
+/// Offsets from here on are refused, for the same reason.
+const MOST_OFFSET: u32 = 0x7fff_ffc0;
+
+/// So many globals have room after the memory's size.
+const MOST_GLOBALS: usize = 8191;
+
+const MOST_PAGES: u32 = 512;
 
 fn place(slot: usize) -> Rm
     requires { slot < 1000000 }
@@ -90,7 +116,7 @@ fn place(slot: usize) -> Rm
     } else if slot < HELD {
         Rm::Reg { reg: Reg { n: slot as u32 + 4 } }
     } else {
-        Rm::Mem { mem: Mem::Base { base: RSP, disp: -(8 * (slot as i32 - 11)) } }
+        Rm::Mem { mem: Mem::Base { base: RSP, disp: -(8 * (slot as i32 - 10)) } }
     }
 }
 
@@ -105,6 +131,13 @@ pub fn load(reg: Reg, slot: usize) -> Piece
     ensures { result ≡ model.load reg slot }
 {
     act(Does::Mov { s: Size::S64, dst: reg, src: place(slot) })
+}
+
+/// Puts the stack pointer where the stack ends, and the base of the memory there too.
+pub fn start() -> Vec<Piece>
+    ensures { result ≡ model.start }
+{
+    vec![act(Does::Const { dst: RSP, value: STACK_TOP }), act(Does::Const { dst: BASE, value: STACK_TOP })]
 }
 
 /// Takes the gas from slot 0. The flags have a borrow if there is less.
@@ -193,7 +226,279 @@ pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
             out.push(keep(to));
             true
         }
+        Op::Load { op, to, from, offset } => {
+            if to >= limit || from >= limit || offset >= MOST_OFFSET {
+                return false;
+            }
+            let Some(how) = fetch(op) else {
+                return false
+            };
+            out.extend_from_slice(&loading(how, to, from, offset));
+            true
+        }
+        Op::Store { op, at, from, offset } => {
+            if at >= limit || from >= limit || offset >= MOST_OFFSET {
+                return false;
+            }
+            let Some(w) = width(op) else {
+                return false
+            };
+            out.extend_from_slice(&storing(w, at, from, offset));
+            true
+        }
+        Op::Size { to } => {
+            if to >= limit {
+                return false;
+            }
+            out.extend_from_slice(&sizing(to));
+            true
+        }
+        Op::Grow { to, from, most } => {
+            if to >= limit || from >= limit || most > MOST_PAGES {
+                return false;
+            }
+            out.extend_from_slice(&growing(to, from, most));
+            true
+        }
+        Op::Get { to, global } => {
+            if to >= limit || global >= MOST_GLOBALS {
+                return false;
+            }
+            out.extend_from_slice(&getting(to, global));
+            true
+        }
+        Op::Put { global, from } => {
+            if from >= limit || global >= MOST_GLOBALS {
+                return false;
+            }
+            out.extend_from_slice(&putting(global, from));
+            true
+        }
+        Op::Word { at, value } => {
+            if !has_room(at, value) {
+                return false;
+            }
+            out.extend_from_slice(&setting_word(at, value));
+            true
+        }
     }
+}
+
+/// The bytes above the stack from this one on
+fn above(at: u64) -> Mem
+    requires { at < 2147483648 }
+    ensures { result ≡ model.above at }
+{
+    Mem::Base { base: BASE, disp: at as i32 }
+}
+
+/// Where a load or store begins whose address is in `rax`
+fn reached(offset: u32) -> Mem
+    requires { offset < 2147483648 }
+    ensures { result ≡ model.reached_mem offset }
+{
+    Mem::Indexed { base: BASE, index: RAX, scale: Scale::X1, disp: offset as i32 }
+}
+
+/// Adds up where the access of `n` bytes ends. The address has 32 bits, so nothing wraps around.
+fn ending(offset: u32, n: u32) -> Piece
+    requires { offset + n < 2147483648 }
+    ensures { result ≡ model.ending offset n }
+{
+    act(Does::Lea { s: Size::S64, dst: RCX, src: Mem::Base { base: RAX, disp: (offset + n) as i32 } })
+}
+
+/// It traps if that is past the memory's end.
+fn guard() -> Piece
+    ensures { result ≡ model.guard }
+{
+    let op = Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RCX, src: Rm::Mem { mem: above(ROOM) } };
+    Piece::Guard { inst: Inst::Op { coding: Coding::Plain, op }, cond: Cond::Be }
+}
+
+fn moved(how: Fetch) -> u32
+    ensures { (result ≡ model.moved how) × (result ≤ 8) }
+{
+    match how {
+        Fetch::Plain { s: Size::S32 } => 4,
+        Fetch::Plain { s: Size::S64 } => 8,
+        Fetch::Zeros { from: Narrow::N8 } => 1,
+        Fetch::Zeros { from: Narrow::N16 } => 2,
+        Fetch::Signs { from: Narrow::N8, s } => 1,
+        Fetch::Signs { from: Narrow::N16, s } => 2,
+        Fetch::SignLow => 4,
+    }
+}
+
+fn fetching(how: Fetch, mem: Mem) -> Piece
+    ensures { result ≡ model.fetching how mem }
+{
+    let src = Rm::Mem { mem };
+    act(match how {
+        Fetch::Plain { s } => Does::Mov { s, dst: RAX, src },
+        Fetch::Zeros { from } => Does::Movzx { from, dst: RAX, src },
+        Fetch::Signs { from, s } => Does::Movsx { from, to: s, dst: RAX, src },
+        Fetch::SignLow => Does::Movsxd { dst: RAX, src },
+    })
+}
+
+/// The low half of the address goes to `rax`.
+fn address() -> Piece
+    ensures { result ≡ model.address }
+{
+    act(Does::Mov { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } })
+}
+
+fn loading(how: Fetch, to: usize, from: usize, offset: u32) -> Vec<Piece>
+    requires { (to < 1000000) × (from < 1000000) × (offset < 2147483584) }
+    ensures { result ≡ model.loading how to from offset }
+{
+    let n = moved(how);
+    vec![load(RCX, from), address(), ending(offset, n), guard(), fetching(how, reached(offset)), keep(to)]
+}
+
+fn bytes_in(w: Width) -> u32
+    ensures { (result ≡ model.bytes_in w) × (result ≤ 8) }
+{
+    match w {
+        Width::W8 => 1,
+        Width::W16 => 2,
+        Width::W32 => 4,
+        Width::W64 => 8,
+    }
+}
+
+fn storing(w: Width, at: usize, from: usize, offset: u32) -> Vec<Piece>
+    requires { (at < 1000000) × (from < 1000000) × (offset < 2147483584) }
+    ensures { result ≡ model.storing w at from offset }
+{
+    let n = bytes_in(w);
+    let store = act(Does::Store { w, dst: reached(offset), src: RCX });
+    vec![load(RCX, at), address(), ending(offset, n), guard(), load(RCX, from), store]
+}
+
+fn load_above(reg: Reg, at: u64) -> Piece
+    requires { at < 2147483648 }
+    ensures { result ≡ model.load_above reg at }
+{
+    act(Does::Mov { s: Size::S64, dst: reg, src: Rm::Mem { mem: above(at) } })
+}
+
+fn keep_above(at: u64) -> Piece
+    requires { at < 2147483648 }
+    ensures { result ≡ model.keep_above at }
+{
+    act(Does::Store { w: Width::W64, dst: above(at), src: RAX })
+}
+
+fn sizing(to: usize) -> Vec<Piece>
+    requires { to < 1000000 }
+    ensures { result ≡ model.sizing to }
+{
+    let halve = act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 16 });
+    vec![load_above(RAX, ROOM), halve, keep(to)]
+}
+
+/// `rax` gets the new size and `rdx` the old one in pages. If the new one is too large, `rax` gets the old one instead
+/// and `rdx` the number for a failure.
+fn growing(to: usize, from: usize, most: u32) -> Vec<Piece>
+    requires { (to < 1000000) × (from < 1000000) × (most ≤ 512) }
+    ensures { result ≡ model.growing to from most }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    let past = Imm::I64 { value: ((most + 1) * 65536) as i32 };
+    vec![
+        load(RCX, from),
+        address(),
+        act(Does::Shift { op: ShiftOp::Shl, s: Size::S64, dst: rax, count: 16 }),
+        load_above(RCX, ROOM),
+        act(Does::Alu { op: AluOp::Add, w: Width::W64, dst: RAX, src: rcx }),
+        act(Does::Mov { s: Size::S64, dst: RDX, src: rcx }),
+        act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rdx, count: 16 }),
+        act(Does::AluImm { op: AluOp::Cmp, dst: rax, imm: past }),
+        act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RAX, src: rcx }),
+        act(Does::Const { dst: RCX, value: 0xffff_ffff }),
+        act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RDX, src: rcx }),
+        keep_above(ROOM),
+        act(Does::Mov { s: Size::S64, dst: RAX, src: rdx }),
+        keep(to),
+    ]
+}
+
+fn global_at(global: usize) -> u64
+    requires { global < 8191 }
+    ensures { result ≡ slots.global_at global }
+{
+    ROOM + 8 * (global as u64 + 1)
+}
+
+fn getting(to: usize, global: usize) -> Vec<Piece>
+    requires { (to < 1000000) × (global < 8191) }
+    ensures { result ≡ model.getting to global }
+{
+    vec![load_above(RAX, global_at(global)), keep(to)]
+}
+
+fn putting(global: usize, from: usize) -> Vec<Piece>
+    requires { (from < 1000000) × (global < 8191) }
+    ensures { result ≡ model.putting global from }
+{
+    vec![load(RAX, from), keep_above(global_at(global))]
+}
+
+/// The size has to stay a number of pages that there is room for.
+fn has_room(at: usize, value: u64) -> bool
+    ensures { result ≡ true → model.Has_room at value }
+{
+    let at = at as u64;
+    if at >= ROOM + 8 {
+        at <= SPACE - 8
+    } else if at == ROOM {
+        value <= ROOM && value % 65536 == 0
+    } else {
+        at <= ROOM - 8
+    }
+}
+
+fn setting_word(at: usize, value: u64) -> Vec<Piece>
+    requires { at + 8 ≤ types.elf-SPACE }
+    ensures { result ≡ model.setting_word at value }
+{
+    vec![act(Does::Const { dst: RAX, value }), keep_above(at as u64)]
+}
+
+fn fetch(op: u8) -> Option<Fetch>
+    ensures {
+        (how : _) → result ≡ Option.some how
+        → (size op ≡ model.moved how) × ((a : ℕ) → a < 256 ^ model.moved how → loaded op a ≡ model.fetched how a)
+    }
+{
+    Some(match op {
+        40 | 42 | 53 => Fetch::Plain { s: Size::S32 },
+        41 | 43 => Fetch::Plain { s: Size::S64 },
+        44 => Fetch::Signs { from: Narrow::N8, s: Size::S32 },
+        45 | 49 => Fetch::Zeros { from: Narrow::N8 },
+        46 => Fetch::Signs { from: Narrow::N16, s: Size::S32 },
+        47 | 51 => Fetch::Zeros { from: Narrow::N16 },
+        48 => Fetch::Signs { from: Narrow::N8, s: Size::S64 },
+        50 => Fetch::Signs { from: Narrow::N16, s: Size::S64 },
+        52 => Fetch::SignLow,
+        _ => return None,
+    })
+}
+
+fn width(op: u8) -> Option<Width>
+    ensures { (w : _) → result ≡ Option.some w → size op ≡ model.bytes_in w }
+{
+    Some(match op {
+        54 | 56 | 62 => Width::W32,
+        55 | 57 => Width::W64,
+        58 | 60 => Width::W8,
+        59 | 61 => Width::W16,
+        _ => return None,
+    })
 }
 
 fn change(op: u8) -> Option<Change>

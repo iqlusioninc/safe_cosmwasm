@@ -2,11 +2,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- How a function's body runs, with its blocks, branches and gas: one instruction at a time, after the rules that
--- the interpreter follows. The numbers of plain instructions are in `Straight`.
+-- the interpreter follows. The plain instructions are in `Straight` and `World`.
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.wasm.types use module-Ins
-from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World, step_in
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌++◌, ◌∷◌, ◌≡◌
 from native.List use drop, get_elem?, length, take
 
@@ -17,10 +18,11 @@ pub record Label : Type 0 where
   pub arity : ℕ
   pub again : Bool
 
--- The place in the code, the frame, the labels of the open blocks with the innermost first, and the gas that is left.
+-- The place in the code, the frame, the memory and globals, the labels of the open blocks with the innermost first, and the gas that is left.
 pub record At : Type 0 where
   pub pc : ℕ
   pub s : List ℕ
+  pub w : World
   pub labels : List Label
   pub gas : ℕ
 
@@ -44,12 +46,13 @@ label i n = record {
   again = eqb i.op 3;
 }
 
-abbrev pub branch : (depth : ℕ) (s : List ℕ) (labels : List Label) (gas : ℕ) → Next
-branch depth s labels gas = elim (drop depth labels) [
+abbrev pub branch : (depth : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) → Next
+branch depth s w labels gas = elim (drop depth labels) [
   | [] ↦ Next.Ends (End.Gives (top 0 s) gas)
   | l ∷ outer ↦ Next.Goes (record {
       pc = l.cont;
       s = take l.height s ++ drop (length s - l.arity) s;
+      w = w;
       labels = cond l.again (l ∷ outer) outer;
       gas = gas;
     })
@@ -57,9 +60,9 @@ branch depth s labels gas = elim (drop depth labels) [
 
 -- The instruction i at pc, when its gas has been paid. `targets` has the depths of all the function's `br_table`s: those
 -- of this one from i.x on, i.a of them, and then its default.
-abbrev pub acts : (targets : List ℕ) → module-Ins → (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : ℕ) → Next
-acts targets i pc s labels gas =
-    let go : ℕ → List ℕ → List Label → Next = λ pc s labels. Next.Goes (record { pc = pc; s = s; labels = labels; gas = gas }) in
+abbrev pub acts : (targets : List ℕ) → module-Ins → (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) → Next
+acts targets i pc s w labels gas =
+    let go : ℕ → List ℕ → List Label → Next = λ pc s labels. Next.Goes (record { pc = pc; s = s; w = w; labels = labels; gas = gas }) in
     let below = under 1 s in
     let zeroed = eqb (top 0 s % 4294967296) 0 in
     cond (eqb i.op 0) (Next.Ends End.Trapped) (
@@ -71,21 +74,21 @@ acts targets i pc s labels gas =
           (go (pc + 1) below (label i (length below) ∷ labels))) (
     cond (eqb i.op 5) (go (i.x + 1) s (drop 1 labels)) (
     cond (eqb i.op 11) (elim labels [ [] ↦ Next.Ends (End.Gives (top 0 s) gas) | _ ∷ outer ↦ go (pc + 1) s outer ]) (
-    cond (eqb i.op 12) (branch i.a s labels gas) (
-    cond (eqb i.op 13) (cond zeroed (go (pc + 1) below labels) (branch i.a below labels gas)) (
+    cond (eqb i.op 12) (branch i.a s w labels gas) (
+    cond (eqb i.op 13) (cond zeroed (go (pc + 1) below labels) (branch i.a below w labels gas)) (
     cond (eqb i.op 14) (
         elim (get_elem? targets (i.x + min (top 0 s % 4294967296) i.a)) [
-          | Some depth ↦ branch depth below labels gas
+          | Some depth ↦ branch depth below w labels gas
           | None ↦ Next.Ends End.Trapped
         ]) (
     cond (eqb i.op 15) (Next.Ends (End.Gives (top 0 s) gas)) (
-    elim (step i s) [ Some after ↦ go (pc + 1) after labels | None ↦ Next.Ends End.Trapped ]))))))))))
+    elim (step_in i w s) [ Some (s, w) ↦ Next.Goes (record { pc = pc + 1; s = s; w = w; labels = labels; gas = gas }) | None ↦ Next.Ends End.Trapped ]))))))))))
 
 -- Its price first. Nothing runs past the code's end.
 abbrev pub move : (targets : List ℕ) → List module-Ins → At → Next
 move targets code m = elim (get_elem? code m.pc) [
   | None ↦ Next.Ends End.Trapped
-  | Some i ↦ cond (ltb m.gas i.cost) (Next.Ends End.Spent) (acts targets i m.pc m.s m.labels (m.gas - i.cost))
+  | Some i ↦ cond (ltb m.gas i.cost) (Next.Ends End.Spent) (acts targets i m.pc m.s m.w m.labels (m.gas - i.cost))
 ]
 
 -- What n steps come to, or `None` if they aren't enough.
@@ -93,9 +96,9 @@ abbrev pub run : (targets : List ℕ) (n : ℕ) → List module-Ins → At → O
 run targets zero code m = None
 run targets (suc n) code m = elim (move targets code m) [ Next.Goes after ↦ run targets n code after | Next.Ends e ↦ Some e ]
 
-abbrev pub begin : (frame : List ℕ) (gas : ℕ) → At
-begin frame gas = record { pc = 0; s = frame; labels = []; gas = gas }
+abbrev pub begin : (frame : List ℕ) (w : World) (gas : ℕ) → At
+begin frame w gas = record { pc = 0; s = frame; w = w; labels = []; gas = gas }
 
 -- The body gives this in the end.
-abbrev pub Comes_to : (targets : List ℕ) → List module-Ins → (frame : List ℕ) (gas : ℕ) → End → Type 0
-Comes_to targets code frame gas e = (n : ℕ) × (run targets n code (begin frame gas) ≡ Some e)
+abbrev pub Comes_to : (targets : List ℕ) → List module-Ins → (frame : List ℕ) (w : World) (gas : ℕ) → End → Type 0
+Comes_to targets code frame w gas e = (n : ℕ) × (run targets n code (begin frame w gas) ≡ Some e)

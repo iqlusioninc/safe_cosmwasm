@@ -12,7 +12,7 @@ from Rattle.wasmc.crate.proofs.Ends use next_open
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasmc.specs.Flow use Label, label
 from Rattle.wasmc.specs.Lines use AllNamed, Carries, Deep, Exits, Fits, Home, Lined, Live, Named, Out, named
-from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape
 from RattleLemmas.Proofs.Tests use by_order
 from native.List use get_elem?, length, length-append
 from native.Bool use eqb
@@ -67,12 +67,14 @@ flow-exit-returns it blocks e «open» is =
     carries = grind_qf
 
 -- What is left to say of a line that branches.
-branches : (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
+branches : (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
+    → d < 1000000
     → i.op ≡ 12
     → (Home code p i.a × (1 ≤ d) × (it ≡ Step.Return (d - 1)))
       ⊎ ((to : ℕ) × (carry : Carry) × (it ≡ Step.Goto to carry) × Out code depths (open_at code p) i.a d to carry)
-    → Live targets code depths p i d it
-branches targets code depths p i d it op way = record {
+    → Live shape targets code depths p i d it
+branches shape targets code depths p i d it low op way = record {
+  low = low;
   plain = λ is. absurd (not_named (rw op at is));
   traps = λ is. absurd (omega (op, is));
   opens = λ is. absurd (elim is [ inl is ↦ omega (op, is) | inr is ↦ omega (op, is) ]);
@@ -88,14 +90,16 @@ branches targets code depths p i d it op way = record {
     not_named : true ≡ false → ⊥
     not_named e = cc
 
-branches_if : (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
+branches_if : (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step)
+    → d < 1000000
     → i.op ≡ 13
     → Deep depths (p + 1) (d - 1)
         × ((Home code p i.a × (2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
           ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
              × Out code depths (open_at code p) i.a (d - 1) to carry))
-    → Live targets code depths p i d it
-branches_if targets code depths p i d it op way = record {
+    → Live shape targets code depths p i d it
+branches_if shape targets code depths p i d it low op way = record {
+  low = low;
   plain = λ is. absurd (not_named (rw op at is));
   traps = λ is. absurd (omega (op, is));
   opens = λ is. absurd (elim is [ inl is ↦ omega (op, is) | inr is ↦ omega (op, is) ]);
@@ -122,7 +126,7 @@ flow-step-returns-then-op-eq12 it d s «open» is deep =
     let D = it.args.depths.now in
     let blocks = open_at Code it.args.pc in
     let exits = it.exit.ensures.value blocks _ «open» it.in_ok-exit.is in
-    branches it.args.targets.now Code D it.args.pc it.args.i d s it.if-op-eq12.is
+    branches it.args.shape it.args.targets.now Code D it.args.pc it.args.i d s omega it.if-op-eq12.is
       (elim it.match-exit.branch [
         | inl way ↦ elim way.if-d-eq0-in-Home.branch [
             | inl empty ↦ never (sym (way.value-is ∙ empty.value-is) ∙ is)
@@ -147,7 +151,7 @@ flow-step-returns-then-op-eq13 it d s «open» is deep =
     let exits = it.exit-then-op-eq13.ensures.value blocks _ «open» it.in_ok-exit-2.is in
     let next : Deep D (it.args.pc + 1) (d - 1) =
       rw depth at (it.is_deep-then-op-eq13.ensures.value it.if-not-is_deep-then-op-eq13.is) in
-    branches_if it.args.targets.now Code D it.args.pc it.args.i d s it.if-op-eq13.is
+    branches_if it.args.shape it.args.targets.now Code D it.args.pc it.args.i d s omega it.if-op-eq13.is
         (next, elim it.match-exit-then-op-eq13.branch [
           | inl way ↦ elim way.if-d-ge2.branch [
               | inl big ↦
@@ -195,12 +199,12 @@ flow-table-loop-k-preserved it =
 
 -- ---- One more line
 
-more_lines : (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (out : List Line) (n : ℕ) (i : module-Ins) (l : Line)
+more_lines : (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (out : List Line) (n : ℕ) (i : module-Ins) (l : Line)
     → get_elem? code n ≡ some i
-    → Fits targets code depths n i l
-    → Lined targets n code depths out
-    → Lined targets (suc n) code depths (out ++ [ l ])
-more_lines targets code depths out n i l here fits (long, all) =
+    → Fits shape targets code depths n i l
+    → Lined shape targets n code depths out
+    → Lined shape targets (suc n) code depths (out ++ [ l ])
+more_lines shape targets code depths out n i l here fits (long, all) =
     (omega (length-append out [ l ], long), λ p j below there.
       by_order p n
         (λ before. let (k, found, right) = all p j before there in
@@ -222,7 +226,7 @@ flow-lines-loop-pc-preserved it =
     (omega (next, it.loop-pc-test.is, it.len.ensures.value),
       rw it.pc.is (stacks now),
       rw (next, it.push.ensures.value)
-        (more_lines it.args.targets.now code it.args.depths.now it.loop-pc.out pc i _ it.element-code.is
+        (more_lines it.args.shape it.args.targets.now code it.args.depths.now it.loop-pc.out pc i _ it.element-code.is
           (refl, λ d deep. it.step-step.ensures.value d _ (it.deref.ensures.value ∙ blocks) it.in-Some.is deep) lined))
   where
     code : List module-Ins

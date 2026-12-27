@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.wasmc.specs.Process use Passes, Trace, exited, writes_succeed
-from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP
+from Rattle.wasmc.types use elf-BASE, elf-SPACE, elf-STACK_TOP, elf-TOP
 from RattleLemmas.Memory use Permission, load_bytes
 from WasmThread.Setup use IsInherited, Setup, linux
 pub from WasmThread.Setup use Process
@@ -35,11 +35,11 @@ Code = List ℕ
 abbrev pub Registers : Type 0
 Registers = Table Gpr U64
 
--- The file, and a stack with a word for each of its bytes.
+-- The file, a stack with a word for each of its bytes, and above it the room for memory.
 unfoldable pub layout : (file_size address : ℕ) → Permission
 layout size address =
     cond (leb elf-BASE address && ltb address (elf-BASE + size)) Permission.executable (
-      cond (leb (elf-STACK_TOP - 8 * size) address && ltb address elf-STACK_TOP) Permission.writable
+      cond (leb (elf-STACK_TOP - 8 * size) address && ltb address elf-TOP) Permission.writable
         Permission.unmapped)
 
 -- What is fixed during a run.
@@ -139,20 +139,31 @@ Exits code status =
     → Total x86Isa x.setup.config linux writes_succeed start
         λ _ trace ended. (trace ≡ before.trace) × (ended ≡ exited status)
 
--- From an empty stack, the code leaves the value in `rax` and the stack empty, and makes no system call. It needs at
+-- Nothing is in the room for memory.
+abbrev pub Blank : (memory : ℕ → ℕ) → Type 0
+Blank memory = (a : ℕ) → a < elf-SPACE → memory (elf-STACK_TOP + a) ≡ 0
+
+-- Linux has just started the program.
+pub record Begins (x : Setting) (process : Process) (code : Code) (registers : Registers) : Type 0 where
+  pub at : IsAt x process code registers [] []
+  pub blank : Blank at.memory
+
+-- From the program's start, the code leaves the value in `rax` and the stack empty, and makes no system call. It needs at
 -- most a word of stack for each of its bytes.
 abbrev pub Computes : Code → U64 → Type 0
 Computes code value =
-    Triple (λ before. before.stack ≡ []) code (length code)
-      λ before after.
-        (rax after ≡ value) × (after.stack ≡ before.stack) × (after.trace ≡ before.trace)
+    (x : Setting) (rest : Code) (registers : Registers) (start : Process)
+    → Begins x start (code ++ rest) registers
+    → length code ≤ length x.file
+    → Reaches x.setup.config writes_succeed start λ end.
+      (after : State) × IsAt x end rest after.registers after.stack after.trace
+      × (rax after ≡ value) × (after.stack ≡ []) × (after.trace ≡ [])
 
--- From an empty stack, the code ends the process instead, and prints nothing.
+-- From the program's start, the code ends the process instead, and prints nothing.
 abbrev pub Fails : Code → (status : ℕ) → Type 0
 Fails code status =
-    (x : Setting) (rest : Code) (before : State) (start : Process)
-    → IsAt x start (code ++ rest) before.registers before.stack before.trace
-    → before.stack ≡ []
+    (x : Setting) (rest : Code) (registers : Registers) (start : Process)
+    → Begins x start (code ++ rest) registers
     → length code ≤ length x.file
     → Total x86Isa x.setup.config linux writes_succeed start
-        λ _ trace ended. (trace ≡ before.trace) × (ended ≡ exited status)
+        λ _ trace ended. (trace ≡ []) × (ended ≡ exited status)

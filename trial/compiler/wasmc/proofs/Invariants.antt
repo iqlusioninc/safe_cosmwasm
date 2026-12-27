@@ -4,7 +4,7 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.wasmc.crate.given {𝓁} as given
 from Rattle.core.specs.Numbers.Decimal use of_natural
 from Rattle.wasm.specs.Blocks use open_at, outward
@@ -17,6 +17,8 @@ from Rattle.wasmc.specs.Assembled use Spells
 from Rattle.wasmc.specs.Pieces use CodesAll, one_bit, repeated
 from Rattle.wasmc.specs.Emitted use LineIn, Next, Part, Tabled, Written
 from Rattle.wasmc.specs.Slots use setting
+from Rattle.wasmc.specs.Starts use filling, listing
+from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.wasmc.types use flow-Line as Line
 from native.List use drop, get_elem?, length
 from std.Bool use cond, false
@@ -117,13 +119,35 @@ pieces-push_bits = record {
   loop-k-measure = λ now. now.args.count - now.k;
 }
 
-abbrev pub body-fill : given.body-fill-given
-body-fill = record {
+abbrev pub body-fill_slots : given.body-fill_slots-given
+body-fill_slots = record {
   loop-k = λ now.
       (now.k ≤ length now.args.all.now)
       × ((later : _) → CodesAll now.args.limit (setting now.k (drop now.k now.args.all.now)) later
-        → CodesAll now.args.limit (setting 0 now.args.all.now) (now.pieces ++ later));
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (setting 0 now.args.all.now) ps);
   loop-k-measure = λ now. length now.args.all - now.k;
+}
+
+abbrev pub body-fill_memory : given.body-fill_memory-given
+body-fill_memory = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.memory.now / 8)
+      × (ps : _) × (now.pieces.old ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (filling now.args.memory.now now.k) ps;
+  loop-k-measure = λ now. length now.args.memory / 8 - now.k;
+}
+
+abbrev pub body-fill_globals : given.body-fill_globals-given
+body-fill_globals = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.globals.now)
+      × (ps : _) × (now.pieces.old ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (listing now.args.globals.now now.k) ps;
+  loop-k-measure = λ now. length now.args.globals - now.k;
+}
+
+abbrev pub body-number : given.body-number-given
+body-number = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.v ≡ of_little_endian (drop now.i now.bytes.now));
+  loop-i-measure = λ now. now.i;
 }
 
 abbrev pub body-most : given.body-most-given
@@ -205,6 +229,6 @@ flow-lines = record {
   loop-pc = λ now.
       (now.pc ≤ length now.args.code.now)
       × (now.open ≡ outward (open_at now.args.code.now now.pc))
-      × Lined now.args.targets.now now.pc now.args.code.now now.args.depths.now now.out;
+      × Lined now.args.shape now.args.targets.now now.pc now.args.code.now now.args.depths.now now.out;
   loop-pc-measure = λ now. length now.args.code - now.pc;
 }

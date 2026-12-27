@@ -1,5 +1,5 @@
-"""compiled.py COMPILER INTERPRETER DIR [COUNT [SEED]]: compiles random functions with blocks, loops and branches, runs
-the programs, and compares them with the interpreter: the result or trap, the gas left, and what happens with less gas.
+"""compiled.py COMPILER INTERPRETER DIR [COUNT [SEED]]: compiles random functions with blocks, loops, branches, a memory
+and globals, runs the programs, and compares them with the interpreter: the result or trap, the gas left, and what happens with less gas.
 Then it compares with the results that WebAssembly's test suite expects (i32.wast, i64.wast and conversions.wast in DIR).
 Run it in the jail, which must see DIR. DIR also needs wasmjob.py."""
 import sys, os, re, random, subprocess, collections, concurrent.futures as cf
@@ -7,6 +7,7 @@ sys.path.insert(1, os.path.dirname(os.path.abspath(__file__)))
 import sequences
 GAS = 10 ** 8
 TABLES = 0
+USES = collections.Counter()
 I32, I64 = 0x7f, 0x7e
 def u(n):
     out = b''
@@ -20,11 +21,11 @@ def s(n):
         out += bytes([b | (0 if done else 128)])
         if done: return out
 sec = lambda i, b: bytes([i]) + u(len(b)) + b
-def module(params, results, local, code):
+def module(params, results, local, code, memory=b''):
     ty = b'\x60' + u(len(params)) + bytes(params) + u(len(results)) + bytes(results)
     runs = u(len(local)) + b''.join(b'\x01' + bytes([t]) for t in local)
     body = runs + code + b'\x0b'
-    return b'\0asm\1\0\0\0' + sec(1, b'\1' + ty) + sec(3, b'\1\0') + sec(7, b'\1\1f\0\0') + sec(10, b'\1' + u(len(body)) + body)
+    return b'\0asm\1\0\0\0' + sec(1, b'\1' + ty) + sec(3, b'\1\0') + memory + sec(7, b'\1\1f\0\0') + sec(10, b'\1' + u(len(body)) + body)
 signed = lambda n, w: n - (n >> (w - 1) << w)
 const = lambda t, v: b'\x41' + s(signed(v, 32)) if t == I32 else b'\x42' + s(signed(v, 64))
 ALU = lambda base: [base + k for k in range(15)]
@@ -33,19 +34,34 @@ EDGE = [0, 1, 2, 31, 32, 33, 63, 64, 127, 128, 255, 256, 32767, 32768, 65535, 2*
 def value(t):
     v = rnd.choice(EDGE) if rnd.random() < .6 else rnd.getrandbits(rnd.choice((8, 32, 64)))
     return v % 2 ** (32 if t == I32 else 64)
-def wrapped(params, result, local, code):
+class Store:
+    """The memory and the globals of a random module: pages, most pages or None, pieces of data, and (type, value) of each global."""
+    def __init__(self, pages=1, most=None, data=(), globals=()): self.pages, self.most, self.data, self.globals = pages, most, data, globals
+    def before(self):
+        out = sec(5, b'\1' + (b'\0' + u(self.pages) if self.most is None else b'\1' + u(self.pages) + u(self.most)))
+        return out + (sec(6, u(len(self.globals)) + b''.join(bytes([t, 1]) + const(t, v) + b'\x0b' for t, v in self.globals)) if self.globals else b'')
+    def after(self):
+        return sec(11, u(len(self.data)) + b''.join(b'\0' + const(I32, at) + b'\x0b' + u(len(b)) + b for at, b in self.data)) if self.data else b''
+def store():
+    pages = rnd.choice((1, 1, 2)); most = rnd.choice((pages, 3, 4)); near = lambda n: max(0, min(pages * 65536 - n, rnd.choice((rnd.randrange(72), pages * 65536 - n - rnd.randrange(9), 65536 - rnd.randrange(16)))))
+    data = []
+    for _ in range(rnd.choice((0, 1, 3))): b = rnd.randbytes(rnd.choice((1, 7, 8, 9, 40))); data.append((near(len(b)), b))
+    return Store(pages, most, data, [(t, value(t)) for t in (rnd.choice((I32, I64)) for _ in range(rnd.choice((0, 1, 4))))])
+LOADS = {I32: {0x28: 4, 0x2c: 1, 0x2d: 1, 0x2e: 2, 0x2f: 2}, I64: {0x29: 8, 0x30: 1, 0x31: 1, 0x32: 2, 0x33: 2, 0x34: 4, 0x35: 4}}
+STORES = {I32: {0x36: 4, 0x3a: 1, 0x3b: 2}, I64: {0x37: 8, 0x3c: 1, 0x3d: 2, 0x3e: 4}}
+def wrapped(params, result, local, code, store=Store()):
     """The function f, and an entry point `run` that calls it with the arguments, whose gas the interpreter tells."""
     ty = lambda p, r: b'\x60' + u(len(p)) + bytes(p) + u(len(r)) + bytes(r)
     runs = u(len(local)) + b''.join(b'\x01' + bytes([t]) for t in local)
     f = runs + code + b'\x0b'
     def whole(args):
-        run = b'\0' + b''.join(const(t, v) for t, v in args) + b'\x10\0\x1a\x41\0\x0b'
-        return (b'\0asm\1\0\0\0' + sec(1, b'\2' + ty(params, [result]) + ty([], [I32])) + sec(3, b'\2\0\1') + sec(5, b'\1\0\1')
-            + sec(7, b'\2\1f\0\0\3run\0\1') + sec(10, b'\2' + u(len(f)) + f + u(len(run)) + run))
+        run = b'\0' + b''.join(const(t, v) for t, v in args) + b'\x10\0\x1a' + b'\x41\0\x42\0\x37\0\0' + b'\x41\0\x42\0\x37\0\x08' + b'\x41\0\x0b'
+        return (b'\0asm\1\0\0\0' + sec(1, b'\2' + ty(params, [result]) + ty([], [I32])) + sec(3, b'\2\0\1') + store.before()
+            + sec(7, b'\2\1f\0\0\3run\0\1') + sec(10, b'\2' + u(len(f)) + f + u(len(run)) + run) + store.after())
     return whole
 class Body:
     """Random valid code. Loops may well run until the gas ends."""
-    def __init__(self, params, local): self.names = params + local; self.out = b''; self.tables = 0; self.left = rnd.choice((3, 12, 40, 150))
+    def __init__(self, params, local, store): self.names = params + local; self.store = store; self.uses = collections.Counter(); self.out = b''; self.tables = 0; self.left = rnd.choice((3, 12, 40, 150))
     def plain(self, stack):
         names = self.names; out = b''; k = rnd.random(); top = stack[-1:]; two = stack[-2:]
         if len(two) == 2 and two[0] == two[1] and k < .5:
@@ -70,13 +86,46 @@ class Body:
         if t in self.names and rnd.random() < .7: self.out += b'\x20' + u(rnd.choice([i for i, n in enumerate(self.names) if n == t]))
         else: self.out += const(t, value(t))
         stack.append(t)
+    def address(self, size):
+        """Code for an address, and the offset for the instruction. It is mostly inside the memory, and often at its edges."""
+        end = self.store.pages * 65536; k = rnd.random(); same = [i for i, t in enumerate(self.names) if t == I32]
+        if k < .02: return const(I32, rnd.choice((end - size + 1, end, 2 ** 31, 2 ** 32 - 1, end + 65536))), rnd.choice((0, 0, 1, 2 ** 32 - 1))
+        if k < .03: return const(I32, rnd.randrange(9)), rnd.choice((end - size + 1, end, 2 ** 31, 2 ** 32 - 1))
+        if k < .5 and same: return b'\x20' + u(rnd.choice(same)) + const(I32, 63) + b'\x71', rnd.choice((0, 1, 8, 65500, end - 63 - size))
+        at = rnd.choice((rnd.randrange(72), end - size - rnd.randrange(9), 65536 - size - rnd.randrange(3))); off = rnd.choice((0, at, rnd.randrange(at + 1)))
+        return const(I32, at - off), off
+    def memory(self, stack):
+        k = rnd.random(); t = rnd.choice((I32, I64)); G = self.store.globals
+        if k < .4:
+            op, size = rnd.choice(list(LOADS[t].items())); code, off = self.address(size)
+            self.out += code + bytes([op, 0]) + u(off); stack.append(t); self.uses['load'] += 1
+        elif k < .75:
+            op, size = rnd.choice(list(STORES[t].items())); code, off = self.address(size); self.out += code
+            if t in self.names and rnd.random() < .7: self.out += b'\x20' + u(rnd.choice([i for i, n in enumerate(self.names) if n == t]))
+            else: self.out += const(t, value(t))
+            self.out += bytes([op, 0]) + u(off); self.uses['store'] += 1
+        elif k < .8: self.out += b'\x3f\0'; stack.append(I32); self.uses['size'] += 1
+        elif k < .84: self.out += const(I32, rnd.choice((0, 1, 1, 2, 3, 65535, 65536, 2 ** 31, 2 ** 32 - 1))) + b'\x40\0'; stack.append(I32); self.uses['grow'] += 1
+        elif G:
+            n = rnd.randrange(len(G)); self.uses['global'] += 1
+            if stack and stack[-1] == G[n][0] and rnd.random() < .6: stack.pop(); self.out += b'\x24' + u(n)
+            else: self.out += b'\x23' + u(n); stack.append(G[n][0])
+    def told(self, result):
+        """After the result: mixes what the memory and the globals have now into it."""
+        wide = b'' if result == I64 else b'\xa7'; mix = b'\x85' if result == I64 else b'\x73'; end = self.store.pages * 65536
+        for at in range(0, 72, 8): self.out += const(I32, at) + b'\x29\0\0' + const(I64, 2 * at + 3) + b'\x7e' + wide + mix
+        for at in (65528, end - 8, end - 16): self.out += const(I32, at) + b'\x29\0\0' + wide + mix
+        self.out += b'\x3f\0' + (b'\xad' if result == I64 else b'') + mix
+        for n, (t, _) in enumerate(self.store.globals):
+            self.out += b'\x23' + u(n) + (b'' if t == result else b'\xad' if result == I64 else b'\xa7') + mix
     def seq(self, result, labels):
         """Code from an empty stack that leaves `result` (a type or None), inside blocks whose branches take `labels`."""
         stack = []
         for _ in range(rnd.choice((1, 4, 12, 40))):
             if self.left <= 0: break
             self.left -= 1; k = rnd.random()
-            if k < .72: self.plain(stack)
+            if k < .22: self.memory(stack)
+            elif k < .72: self.plain(stack)
             elif k < .86 and len(labels) < 9:
                 kind = rnd.choice((2, 3, 4, 4)); r = rnd.choice((None, None, I32, I64)); ty = bytes([r or 0x40])
                 counted = kind == 3 and rnd.random() < .8 and I32 in self.names
@@ -125,8 +174,9 @@ class Body:
             self.out += b'\x1a'; stack.pop(); self.need(stack, result)
 def program():
     params = [rnd.choice((I32, I64)) for _ in range(rnd.randrange(5))]; local = [rnd.choice((I32, I64)) for _ in range(rnd.choice((0, 1, 3, 14)))]
-    body = Body(params, local); r = rnd.choice((I32, I64)); body.seq(r, [r]); global TABLES; TABLES += body.tables
-    return wrapped(params, r, local, body.out), [(t, value(t)) for t in params], r
+    kept = store(); body = Body(params, local, kept); r = rnd.choice((I32, I64)); body.seq(r, [r]); global TABLES; TABLES += body.tables; USES.update(body.uses)
+    if rnd.random() < .8: body.told(r)
+    return wrapped(params, r, local, body.out, kept), [(t, value(t)) for t in params], r
 def compiled(k, m, args, gas=GAS, left=False):
     head = b'f %d %d' % (gas, left) + b''.join(b' %d' % v for _, v in args) + b'\n'
     p = subprocess.run([compiler], input=head + m, capture_output=True, timeout=60)
@@ -142,10 +192,10 @@ def interpreted(m, args):
     got = re.match(r'ok i(32|64):(-?\d+)$', line)
     return str(int(got[2]) % 2 ** int(got[1])) if got else 'interpreter: ' + line
 def entered(m, gas):
-    """How `run` ends in the interpreter with this gas, and the gas left. It gives no region, so it is always refused after f."""
+    """How `run` ends in the interpreter with this gas, and the gas left. After f it gives a region of zeros, which the host always refuses."""
     p = subprocess.run([interpreter], input=sequences.jobs(m, [sequences.call('run', [], 2 ** 62, gas)], {}, priced=True), capture_output=True, timeout=60)
     lines = p.stdout.decode().split('\n'); assert lines[0] == 'module: ok' and lines[2].startswith('gas '), lines
-    return {'trap: out of gas': 'spent', 'trap: refused by the host': 'done', 'trap: out of bounds memory access': 'done'}.get(lines[1], lines[1]), int(lines[2][4:])
+    return {'trap: out of gas': 'spent', 'trap: refused by the host': 'done'}.get(lines[1], lines[1]), int(lines[2][4:])
 around = {}
 def outside(params):
     """The gas that `run` takes before f and after it, by the number of arguments: from a function that is just a constant."""
@@ -158,7 +208,7 @@ def outside(params):
             mid = (low + high) // 2
             if entered(broken, mid)[0] == 'spent': low = mid
             else: high = mid
-        least, most = 0, GAS
+        least, most = -1, GAS  # It may trap before it has to pay anything.
         while most - least > 1:
             mid = (least + most) // 2
             if compiled(f'c{n}', broken, args, mid) == 'spent': least = mid
@@ -185,7 +235,7 @@ def main():
             differs('all of the gas', compiled(k, m, args, spent, True), '0')
             if spent: differs('1 less', compiled(k, m, args, spent - 1), 'spent')
         else: differs('end', got, end if end in ('spent', 'done') else 'trap')
-        for part in parts:
+        for part in [0.0] + parts:
             some = int(part * (min(spent, GAS) if kind == 'value' else rnd_gas(part)))
             if kind == 'value' and some >= spent: continue
             e = entered(m, before + some)[0]; differs(f'with {some}', compiled(k, m, args, some), e if e in ('spent', 'done') else 'trap')
@@ -198,7 +248,7 @@ def main():
                 bad += 1
                 if bad < 6: print('DIFFERS', k, said, args, m.hex())
     print('gas of the call before and after:', around)
-    print('br_tables in them:', TABLES)
+    print('br_tables in them:', TABLES, 'and', dict(USES))
     print('random programs:', dict(tally), 'differing:', bad)
     num = lambda v, n: int(v.replace('_', ''), 0) % 2 ** n
     line = re.compile(r'\(assert_(return|trap)\s+\(invoke "([\w.]+)"((?:\s+\(i(?:32|64)\.const [^)]*\))+)\)\s*(?:\(i(32|64)\.const ([^)]*)\)|"([^"]*)")\)')

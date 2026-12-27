@@ -1,7 +1,8 @@
 # wasmc: a small proved compiler
 
 `wasmc` compiles one WebAssembly function, with its arguments and an amount of gas, to a Linux program for x86-64 that
-prints its result. So far it takes integer code with blocks, loops and branches. It is a step to running contracts as
+prints its result. So far it takes integer code with blocks, loops, branches, a memory
+and globals. It is a step to running contracts as
 machine code instead of interpreting them, held to the same rules as the interpreter.
 
     (echo "NAME GAS 0 1 2"; cat module.wasm) | wasmc > program && chmod +x program && ./program
@@ -12,7 +13,7 @@ program that runs out of gas, which exits with 3.
 
 ## What is proved
 
-If `wasmc` compiles a function, then whatever the function's code, the arguments and the gas are, the code comes to
+If `wasmc` compiles a function, then whatever the function's code, the arguments, the memory and globals it begins with, and the gas are, the code comes to
 an end as `specs/Flow.antt` defines it, and the program that `wasmc` writes
 
 - prints the number that the code leaves, or if asked the gas that is left then, and exits with 0, or
@@ -29,17 +30,24 @@ These are the interpreter's rules:
   `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
 - `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
+- `specs/World.antt` says what loads, stores, `memory.size`, `memory.grow` and globals do. `proofs/Remembers.antt` proves that it is
+  what the interpreter's theorems say, from its `specs/Access.antt`. WebAssembly lets any `memory.grow` fail. The compiled code grows
+  the memory whenever it stays within its most pages.
 - The prices are those that the decoder gives, which are proved to follow the runtime's `specs/Gas.antt`. The price of each
   instruction is paid before it runs. In code with these prices every loop costs gas, so all code ends.
 
-Both are proved for the outermost function, whose locals are at the bottom of the stack, and for one instruction at a
+These are proved for the outermost function, whose locals are at the bottom of the stack, and for one instruction at a
 time. There is no theorem that joins them to one about a whole run of the interpreter.
 
-**Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the number of
-locals right. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
+The interpreter also limits its own work with a second counter, its fuel, which `memory.grow` and accesses to many pages use up.
+Compiled code has no fuel: only gas ends it.
 
-**Not done:** branches that carry more than one number, for which it refuses the function, and floats, calls, memory and
-globals. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
+**Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments, the number of locals and the
+memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
+
+**Not done:** branches that carry more than one number, for which it refuses the function, and floats, calls, `memory.copy`
+and `memory.fill`. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
+are fewer than 8,191 globals. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
 `specs/Flow.antt` says.
 
 ## How it works
@@ -47,9 +55,14 @@ globals. The runtime doesn't check types, and neither does this: for an invalid 
 `slots.rt` gives every local and every place on the operand stack a fixed slot. `flow.rt` makes one line for each
 instruction: its price, what it does to the slots, and which line comes next. A block's height is the same whenever the code
 gets there, so labels need no code. `pieces.rt` makes instructions for one operation at a time: load the slots into
-scratch registers, compute, store. The first 12 slots are registers, and the others are words below the stack pointer. The
+scratch registers, compute, store. The first 11 slots are registers, and the others are words below the stack pointer. The
 first slot of all has the gas. `emit.rt` puts the lines one after another with the jumps, `assemble.rt` encodes them with Rattle's own encoder, and
 `link.rt` adds the code that prints and makes the ELF file. There is no other optimization.
+
+The memory lies above the stack, with room for 512 pages, then its size and the globals. `r15` has where it begins. Before a load or
+store the code compares the end of the access with the size. The program first writes the module's data and globals there,
+a word at a time (`specs/Starts.antt`), and `proofs/Started.antt` proves that this leaves the module's memory and globals. An offset past every
+memory always traps, so any such offset is made the same one.
 
 `br_table` compares its index with each number in turn. The theorem assumes a processor without `lzcnt`, `tzcnt` and `popcnt`, so
 `clz` and `ctz` halve the number in steps, and `popcnt` adds up the bits one at a time, which is slow.
@@ -59,15 +72,15 @@ then check it line by line.
 
 ## Speed
 
-`../tools/speed.py` runs three functions on one core of an Intel Xeon Gold 6334 CPU @ 3.60GHz: argon2's mixing of 16 words, 40
-times over, in a straight line and in a loop, and a small loop with a branch in it, 1,000 times around. It counts the code
-alone, without starting a process:
+`../tools/speed.py` runs four functions on one core of an Intel Xeon Gold 6334 CPU @ 3.60GHz: argon2's mixing of 16 words, 40
+times over, in a straight line and in a loop; the same mixing 8 times with its words loaded from memory and stored back; and a small loop
+with a branch in it, 1,000 times around. It counts the code alone, without starting a process:
 
-| one call, and against singlepass | straight line | mixing in a loop | small loop |
-|---|---|---|---|
-| Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.79 us | 1.81 us |
-| `wasmc`, with gas | 12.24 us, 4.1 times | 12.26 us, 4.4 times | 3.22 us, 1.8 times |
-| the interpreter | 102 us, 34 times | 133 us, 48 times | 130 us, 72 times |
+| one call, and against singlepass | straight line | mixing in a loop | mixing in memory | small loop |
+|---|---|---|---|---|
+| Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.78 us | 1.03 us | 1.78 us |
+| `wasmc`, with gas | 12.43 us, 4.2 times | 12.42 us, 4.5 times | 2.76 us, 2.7 times | 3.21 us, 1.8 times |
+| the interpreter | 101 us, 34 times | 103 us, 37 times | 26.3 us, 26 times | 83.3 us, 47 times |
 
 Singlepass keeps operands in registers and puts constants into the instructions. `wasmc` moves every operand through
 its slot, and in the mixing most slots are in memory.
@@ -80,4 +93,5 @@ its slot, and in the mixing most slots are in memory.
 
 - `../tools/compiled.py` compares random compiled programs with the interpreter: the result, the gas left, and where they
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
-- `../tools/compiler_bugs.py` puts 81 bugs into the compiler one at a time. The proof has to refuse each.
+- `../tools/official.py` runs its tests for the memory, as far as they call functions that `wasmc` takes.
+- `../tools/compiler_bugs.py` puts 108 bugs into the compiler one at a time. The proof has to refuse each.

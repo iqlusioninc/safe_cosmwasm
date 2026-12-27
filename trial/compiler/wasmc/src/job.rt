@@ -3,7 +3,8 @@
 
 //! What to compile.
 
-use crate::body::compile;
+use crate::body::{Begin, MOST_PAGES, compile};
+use wasm::exec::instantiate;
 use wasm::module;
 
 const MAX_MODULE: usize = 1 << 26;
@@ -35,6 +36,14 @@ pub fn build(input: &[u8]) -> Option<Vec<u8>> {
     let Ok(m) = module::decode(&input[at + 1..], MAX_MODULE) else {
         return None
     };
+    let most = match m.memory {
+        Some(l) => if l.has_max && l.max < MOST_PAGES { l.max } else { MOST_PAGES },
+        None => 0,
+    };
+    let Ok(inst) = instantiate(m, MOST_PAGES) else {
+        return None
+    };
+    let m = &inst.module;
     let index = m.find_export(name, 0)?;
     if index < m.imports.len() || index - m.imports.len() >= m.funcs.len() {
         return None;
@@ -52,5 +61,7 @@ pub fn build(input: &[u8]) -> Option<Vec<u8>> {
         frame.push(0);
         k += 1;
     }
-    compile(&f.code, &f.targets, &frame, gas, left)
+    let memory = inst.memory.read(0, 0, inst.memory.len())?;
+    let begin = Begin { frame: &frame, memory, globals: &inst.globals, most, gas };
+    compile(&f.code, &f.targets, begin, left)
 }

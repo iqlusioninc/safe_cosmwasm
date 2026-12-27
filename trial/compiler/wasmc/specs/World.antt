@@ -1,0 +1,94 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The memory and the globals, and what the instructions on them do. The rules are those that the interpreter follows:
+-- `Loads`, `Stores`, `Wholes` and `Globals` in the runtime's `Access`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.wasm.specs.Access use loaded, size, slice, with_mem
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Slots use FAR, Follows, Slots, does, far, global_at, word_at
+from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.types use elf-ROOM, slots-Op as Op, slots-Shape as Shape
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, ltb, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use get_or, length, replicate, set
+
+pub record World : Type 0 where
+  pub memory : List ℕ
+  pub globals : List ℕ
+  -- The most pages that the memory can have
+  pub most : ℕ
+
+abbrev pub is_load : ℕ → Bool
+is_load op = ltb 39 op && ltb op 54
+
+abbrev pub is_store : ℕ → Bool
+is_store op = ltb 53 op && ltb op 63
+
+abbrev pub with_memory : World → List ℕ → World
+with_memory w memory = record { memory = memory; globals = w.globals; most = w.most }
+
+abbrev pub loads : module-Ins → World → List ℕ → Option (List ℕ × World)
+loads i w s =
+    let p = top 0 s % 4294967296 + i.a in
+    cond (ltb (length w.memory) (p + size i.op)) None
+      (Some (under 1 s ++ [ loaded i.op (of_little_endian (slice w.memory p (size i.op))) ], w))
+
+abbrev pub stores : module-Ins → World → List ℕ → Option (List ℕ × World)
+stores i w s =
+    let p = top 1 s % 4294967296 + i.a in
+    cond (ltb (length w.memory) (p + size i.op)) None
+      (Some (under 2 s, with_memory w (with_mem w.memory p (little_endian (size i.op) (top 0 s)))))
+
+-- It grows wherever it may. The numbers that it gives are pages.
+abbrev pub grows : World → List ℕ → List ℕ × World
+grows w s =
+    let n = top 0 s % 4294967296 in
+    let pages = length w.memory / 65536 in
+    cond (ltb w.most (pages + n)) (under 1 s ++ [ 4294967295 ], w)
+      (under 1 s ++ [ pages ], with_memory w (w.memory ++ replicate (n * 65536) 0))
+
+-- A global holds 64 bits, like every number of the runtime.
+abbrev pub puts : module-Ins → World → List ℕ → List ℕ × World
+puts i w s =
+    (under 1 s, record { memory = w.memory; globals = set w.globals i.a (top 0 s % 18446744073709551616); most = w.most })
+
+-- One instruction that isn't a block, a branch or a call. `None` is a trap.
+abbrev pub step_in : module-Ins → World → List ℕ → Option (List ℕ × World)
+step_in i w s =
+    cond (is_load i.op) (loads i w s) (
+    cond (is_store i.op) (stores i w s) (
+    cond (eqb i.op 63) (Some (s ++ [ length w.memory / 65536 ], w)) (
+    cond (eqb i.op 64) (Some (grows w s)) (
+    cond (eqb i.op 35) (Some (s ++ [ get_or w.globals i.a 0 ], w)) (
+    cond (eqb i.op 36) (Some (puts i w s))
+      (elim (step i s) [ Some after ↦ Some (after, w) | None ↦ None ]))))))
+
+-- ---- How the slots show them
+
+pub record Shows (shape : Shape) (w : World) (e : Slots) : Type 0 where
+  pub count : length w.globals ≡ shape.globals
+  pub limit : w.most ≡ shape.most
+  pub few : shape.globals < 8191
+  pub room : shape.most ≤ 512
+  pub whole : length w.memory % 65536 ≡ 0
+  pub inside : length w.memory ≤ shape.most * 65536
+  pub size_is : word_at e elf-ROOM ≡ length w.memory
+  pub bytes : (k : ℕ) → k < length w.memory → get_or w.memory k 0 ≡ far e k
+  -- What the memory grows into is zeroed already.
+  pub blank : (k : ℕ) → length w.memory ≤ k → k < elf-ROOM → far e k ≡ 0
+  pub values : (k : ℕ) → k < length w.globals → get_or w.globals k 0 ≡ word_at e (global_at k)
+
+-- The operation does to the slots what the instruction does to a frame of `depth` numbers and to the world.
+abbrev pub Alike_in : (shape : Shape) (next : ℕ) → Option (List ℕ × World) → Option Slots → Type 0
+Alike_in shape next one other = elim one [
+  | Some (s, w) ↦ elim other [ Some e ↦ (length s ≡ next) × Follows s e × Shows shape w e | None ↦ ⊥ ]
+  | None ↦ other ≡ None
+]
+
+abbrev pub Simulates_in : Shape → module-Ins → (depth : ℕ) → Op → (next : ℕ) → Type 0
+Simulates_in shape i depth op next =
+    (w : World) (s : List ℕ) (e : Slots)
+    → length s ≡ depth → depth < 1000000 → Follows s e → Shows shape w e
+    → Alike_in shape next (step_in i w s) (does op e)

@@ -11,8 +11,17 @@ ghost { from Rattle.wasmc.specs.Assembler use bytes_of };
 ghost { from Rattle.wasmc.specs.Elf use Fits, Parses, flatMap };
 ghost { from Rattle.wasmc.specs.Process use as_bytes };
 
-/// The file has its own stack. It ends where Linux starts to place movable programs.
-pub const STACK_TOP: u64 = 0x5555_5555_4000;
+/// The file has its own stack, and above that room for the WebAssembly's memory. It ends where Linux starts to place
+/// movable programs.
+const TOP: u64 = 0x5555_5555_4000;
+
+/// The room for memory: 512 pages of 64 KiB
+pub const ROOM: u64 = 0x200_0000;
+
+/// The memory's room, and after it the memory's size and the globals, with eight bytes each
+pub const SPACE: u64 = ROOM + 0x1_0000;
+
+pub const STACK_TOP: u64 = TOP - SPACE;
 
 const BASE: u64 = 0x40_0000;
 const PAGE: u64 = 4096;
@@ -35,13 +44,13 @@ pub fn elf(code: &[u8]) -> Vec<u8>
         × Parses result stack
     }
 {
-    if code.len() as u64 > STACK_TOP {
+    if code.len() as u64 > TOP {
         out_of_memory();
     }
     let size = HEADERS + code.len() as u64;
-    // Whole pages, with room for one push for each byte of the file
-    let stack = (8 * size / PAGE + 1) * PAGE;
-    if BASE + size + stack > STACK_TOP {
+    // Whole pages, with room for one push for each byte of the file, and for the memory
+    let stack = ((8 * size + SPACE) / PAGE + 1) * PAGE;
+    if BASE + size + stack > TOP {
         out_of_memory();
     }
 
@@ -75,7 +84,7 @@ fn header(size: u64, stack: u64) -> Vec<u8>
     fields(
         &mut out,
         8,
-        &[0, STACK_TOP - stack, STACK_TOP - stack, 0, stack, PAGE],
+        &[0, TOP - stack, TOP - stack, 0, stack, PAGE],
     );
     out
 }

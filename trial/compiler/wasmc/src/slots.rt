@@ -4,9 +4,12 @@
 //! Straight-line WebAssembly as operations on numbered slots. The locals come first and the operands after them:
 //! the depth of the stack is known at each place in the code, so each value has a slot of its own.
 
+use crate::elf::ROOM;
 use wasm::module::Ins;
 
+ghost { from Rattle.wasmc.types use elf-ROOM as elf_ROOM };
 ghost { from Rattle.wasmc.specs.Slots use Simulates };
+ghost { from Rattle.wasmc.specs.World use Simulates_in };
 ghost { from Rattle.wasm.specs.Numerics use on_i32, on_i64, takes_one };
 
 /// The operations name WebAssembly's opcodes.
@@ -19,6 +22,27 @@ pub enum Op {
     Bin { op: u8, to: usize, a: usize, b: usize },
     /// a if c is not 0, or else b
     Select { to: usize, a: usize, b: usize, c: usize },
+    /// From the memory, `offset` past the address in `from`
+    Load { op: u8, to: usize, from: usize, offset: u32 },
+    Store { op: u8, at: usize, from: usize, offset: u32 },
+    /// The memory's size in pages
+    Size { to: usize },
+    /// It grows by so many pages, if it has at most `most` then.
+    Grow { to: usize, from: usize, most: u32 },
+    /// The global with this number
+    Get { to: usize, global: usize },
+    Put { global: usize, from: usize },
+    /// Eight bytes from `at` on, counted from where the memory begins
+    Word { at: usize, value: u64 },
+}
+
+/// What the module says of its globals and its memory
+#[derive(Clone, Copy)]
+pub struct Shape {
+    /// How many globals there are
+    pub globals: usize,
+    /// The most pages that the memory can have
+    pub most: u32,
 }
 
 const NOP: u8 = 1;
@@ -27,12 +51,16 @@ const SELECT: u8 = 27;
 const LOCAL_GET: u8 = 32;
 const LOCAL_SET: u8 = 33;
 const LOCAL_TEE: u8 = 34;
+const GLOBAL_GET: u8 = 35;
+const GLOBAL_SET: u8 = 36;
+const MEMORY_SIZE: u8 = 63;
+const MEMORY_GROW: u8 = 64;
 
 /// One instruction, where the frame has so many numbers, and how many it has afterwards.
-pub fn one(i: Ins, count: usize, depth: usize) -> Option<(Op, usize)>
+pub fn one(i: Ins, count: usize, depth: usize, shape: Shape) -> Option<(Op, usize)>
     requires { count ≤ depth }
     ensures fits { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → count ≤ next }
-    ensures same { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → i.op ≢ 11 → Simulates i depth op next }
+    ensures same { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → i.op ≢ 11 → Simulates_in shape i depth op next }
 {
     let have = depth - count;
     let a = i.a as usize;
@@ -46,6 +74,12 @@ pub fn one(i: Ins, count: usize, depth: usize) -> Option<(Op, usize)>
         LOCAL_GET if a < count && depth < usize::MAX => Some((Op::Move { to: depth, from: a }, depth + 1)),
         LOCAL_SET if a < count && have >= 1 => Some((Op::Move { to: a, from: depth - 1 }, depth - 1)),
         LOCAL_TEE if a < count && have >= 1 => Some((Op::Move { to: a, from: depth - 1 }, depth)),
+        GLOBAL_GET if a < shape.globals && depth < usize::MAX => Some((Op::Get { to: depth, global: a }, depth + 1)),
+        GLOBAL_SET if a < shape.globals && have >= 1 => Some((Op::Put { global: a, from: depth - 1 }, depth - 1)),
+        40..=53 if have >= 1 => Some((Op::Load { op: i.op, to: depth - 1, from: depth - 1, offset: capped(i.a) }, depth)),
+        54..=62 if have >= 2 => Some((Op::Store { op: i.op, at: depth - 2, from: depth - 1, offset: capped(i.a) }, depth - 2)),
+        MEMORY_SIZE if depth < usize::MAX => Some((Op::Size { to: depth }, depth + 1)),
+        MEMORY_GROW if have >= 1 => Some((Op::Grow { to: depth - 1, from: depth - 1, most: shape.most }, depth)),
         65..=68 if depth < usize::MAX => Some((Op::Const { to: depth, value: i.v }, depth + 1)),
         op => {
             if is_unary(op) {
@@ -61,6 +95,13 @@ pub fn one(i: Ins, count: usize, depth: usize) -> Option<(Op, usize)>
             }
         }
     }
+}
+
+/// An offset past every memory traps for each address, and so does the least such offset.
+fn capped(offset: u32) -> u32
+    ensures { (result ≡ offset) ⊎ ((elf_ROOM < offset) × (elf_ROOM < result)) }
+{
+    if offset as u64 > ROOM { (ROOM + 1) as u32 } else { offset }
 }
 
 fn is_unary(op: u8) -> bool

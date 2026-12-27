@@ -10,7 +10,7 @@ use x64::{Cond, Inst, RCX, Rel, Rm};
 use x64::{Coding, Op as Does};
 use x64_encode::{MAX_LENGTH, try_encode};
 
-ghost { from Rattle.wasmc.specs.Assembled use Adds, Spells, TrapStatus, check, skip };
+ghost { from Rattle.wasmc.specs.Assembled use Adds, Spells, TrapStatus, check, skip, skip_if };
 ghost { from Rattle.wasmc.specs.Machine use Exits };
 
 /// What a program exits with when its code traps. It prints nothing then.
@@ -30,6 +30,11 @@ pub fn assemble(pieces: &[Piece]) -> Option<Vec<u8>>
             }
             Piece::NonZero { s } => {
                 if !add_check(&mut code, s) {
+                    return None;
+                }
+            }
+            Piece::Guard { inst, cond } => {
+                if !add_guard(&mut code, inst, cond) {
                     return None;
                 }
             }
@@ -56,6 +61,25 @@ fn add_check(code: &mut Vec<u8>, s: Size) -> bool
         return false;
     }
     if !add(code, Inst::Jcc { cond: Cond::Ne, to: Rel::Short { by: stop.len() as i8 } }) {
+        return false;
+    }
+    code.extend_from_slice(&stop);
+    true
+}
+
+/// Adds the instruction, and a trap that it jumps over if the condition holds.
+fn add_guard(code: &mut Vec<u8>, inst: Inst, cond: Cond) -> bool
+    ensures {
+        result ≡ true
+        → (out : List ℕ) × Exits out TrapStatus × (length out < 128)
+          × Adds code.old [ inst, skip_if cond (length out) ] out code.new
+    }
+{
+    let stop = exit(TRAPPED);
+    if !add(code, inst) {
+        return false;
+    }
+    if !add(code, Inst::Jcc { cond, to: Rel::Short { by: stop.len() as i8 } }) {
         return false;
     }
     code.extend_from_slice(&stop);

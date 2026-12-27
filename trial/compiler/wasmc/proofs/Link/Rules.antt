@@ -10,10 +10,9 @@ from Rattle.wasmc.crate.proofs.Machine.Rules use Chains, Ends, EndsWith, Finishe
 use Rattle.wasmc.specs.Assembler as x86
 from Rattle.wasmc.specs.Assembler use Cond, Encodes, EncodesAll, Gpr
 from Rattle.wasmc.specs.Machine use
-    Code, Exits, Fails, IsAt, Process, Registers, Setting, State, U64, is_negative, pointer, slot,
+    Code, Exits, IsAt, Process, Registers, Setting, State, U64, is_negative, pointer, slot,
     unsigned, value
 from Rattle.wasmc.specs.Process use ExitStatus, Trace, exited
-from Rattle.wasmc.types use elf-STACK_TOP
 from RattleIntegers.Integer use neg_ℤ, pos, ◌+ℤ◌
 from WasmThread.Proofs.Reaches use here, total
 from X86.Arith.Scalar use Cond-holds
@@ -46,16 +45,6 @@ mod _ (x : Setting) (post : Trace → ExitStatus → Type 0) where
       here _ _ start (Ends x post)
         ((defined, λ t how path is. rw ((last t how path is).0, (last t how path is).1) fine), fair)
 
-  pub gives_up : (code rest : Code) (status : ℕ)
-      → Fails code status
-      → (s : State) → s.stack ≡ [] → length code ≤ length x.file
-      → post s.trace (exited status)
-      → Finishes x (Ends x post) (code ++ rest) s
-  gives_up code rest status fails s empty room fine _ _ start at _ =
-      let ((defined, last), fair) = fails x rest s start at empty room in
-      here _ _ start (Ends x post)
-        ((defined, λ t how path is. rw ((last t how path is).0, (last t how path is).1) fine), fair)
-
 mod _ where
   unfolding Table.get Table.set
 
@@ -67,23 +56,6 @@ mod _ where
         rw (is₁, is₂, is₃, none, append-nil, append_assoc, append_assoc)
           (Rules.mov_imm _ _ call
             λ _. Rules.mov_imm _ _ sets λ _. Rules.exit status traps refl refl)
-
-  pub starts : (p : Setting) (Goal : Process → Type 0) (start rest : Code)
-      → EncodesAll start [ x86.mov_imm Gpr.rsp elf-STACK_TOP ]
-      → EndsWith p (start ++ rest)
-      → ((s : State) → s.stack ≡ [] → s.trace ≡ [] → Finishes p Goal rest s)
-      → (g : Registers) (f : Flags) → Runs p Goal (start ++ rest) g f [] []
-  starts p Goal start rest (first, _, is, sets, none) top k g f =
-      rw (is, none, append-nil)
-        (Rules.mov_imm _ _ sets (
-          k
-            (record {
-              registers = Table.set g Gpr.rsp (slot elf-STACK_TOP);
-              stack = [];
-              trace = [];
-              at_top = unfold pointer in refl;
-            })
-            refl refl (later p start rest top)))
 
 pub skips : (r : Gpr) (check body : Code)
     → EncodesAll check [ x86.test r, x86.jump_if Cond.nonNegative (pos (length body)) ]

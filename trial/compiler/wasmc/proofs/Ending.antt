@@ -8,7 +8,8 @@ from Rattle.wasm.specs.Gas use Priced, control
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.crate.proofs.Follow use What, acts_plain, what
 from Rattle.wasmc.specs.Flow use At, Comes_to, End, Label, Next, acts, begin, branch, move, run
-from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World, step_in
 from native.Bool use eqb, ltb
 from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, true
@@ -22,8 +23,8 @@ abbrev Onward : (op pc gas : ℕ) → Next → Type 0
 Onward op pc gas (Next.Ends e) = Unit {0}
 Onward op pc gas (Next.Goes m) = (m.gas ≡ gas) × ((m.pc ≡ pc + 1) ⊎ (control op ≡ true))
 
-mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : List Label) (gas : ℕ) where
-  branches : (depth : ℕ) (t : List ℕ) → control i.op ≡ true → Onward i.op pc gas (branch depth t labels gas)
+mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) where
+  branches : (depth : ℕ) (t : List ℕ) → control i.op ≡ true → Onward i.op pc gas (branch depth t w labels gas)
   branches depth t costs = go (drop depth labels)
     where
       go : (outside : List Label) → Onward i.op pc gas (elim outside [
@@ -31,6 +32,7 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : 
           | l ∷ outer ↦ Next.Goes (record {
               pc = l.cont;
               s = native.List.take l.height t ++ drop (length t - l.arity) t;
+              w = w;
               labels = cond l.again (l ∷ outer) outer;
               gas = gas;
             })
@@ -38,7 +40,7 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : 
       go [] = tt
       go (l ∷ outer) = (refl, inr costs)
 
-  onward : Onward i.op pc gas (acts targets i pc s labels gas)
+  onward : Onward i.op pc gas (acts targets i pc s w labels gas)
   onward = elim (what i.op) [
     | What.unreachable is ↦ rw is tt
     | What.block is ↦ rw is (refl, inl refl)
@@ -50,40 +52,40 @@ mod _ (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (labels : 
     | What.br_if is ↦ rw is (either (eqb (top 0 s % 4294967296) 0) (rw is at (branches i.a (under 1 s) (rw is refl))))
     | What.br_table is ↦ rw is (tabled is (get_elem? targets (i.x + min (top 0 s % 4294967296) i.a)))
     | What.return is ↦ rw is tt
-    | What.plain is ↦ rw (acts_plain targets i pc s labels gas is) (goes_on (step i s))
+    | What.plain is ↦ rw (acts_plain targets i pc s w labels gas is) (goes_on (step_in i w s))
   ]
     where
       chooses : {l : Label} (zeroed past : Bool) → Onward 4 pc gas
           (cond zeroed
-            (cond past (Next.Goes (record { pc = i.v; s = under 1 s; labels = labels; gas = gas }))
-              (Next.Goes (record { pc = i.v; s = under 1 s; labels = l ∷ labels; gas = gas })))
-            (Next.Goes (record { pc = pc + 1; s = under 1 s; labels = l ∷ labels; gas = gas })))
+            (cond past (Next.Goes (record { pc = i.v; s = under 1 s; w = w; labels = labels; gas = gas }))
+              (Next.Goes (record { pc = i.v; s = under 1 s; w = w; labels = l ∷ labels; gas = gas })))
+            (Next.Goes (record { pc = pc + 1; s = under 1 s; w = w; labels = l ∷ labels; gas = gas })))
       chooses true true = (refl, inr refl)
       chooses true false = (refl, inr refl)
       chooses false _ = (refl, inr refl)
 
       closes : (labels : List Label) → Onward 11 pc gas (elim labels [
           | [] ↦ Next.Ends (End.Gives (top 0 s) gas)
-          | _ ∷ outer ↦ Next.Goes (record { pc = pc + 1; s = s; labels = outer; gas = gas })
+          | _ ∷ outer ↦ Next.Goes (record { pc = pc + 1; s = s; w = w; labels = outer; gas = gas })
         ])
       closes [] = tt
       closes (_ ∷ outer) = (refl, inr refl)
 
-      either : (zeroed : Bool) → Onward 13 pc gas (branch i.a (under 1 s) labels gas)
-          → Onward 13 pc gas (cond zeroed (Next.Goes (record { pc = pc + 1; s = under 1 s; labels = labels; gas = gas }))
-              (branch i.a (under 1 s) labels gas))
+      either : (zeroed : Bool) → Onward 13 pc gas (branch i.a (under 1 s) w labels gas)
+          → Onward 13 pc gas (cond zeroed (Next.Goes (record { pc = pc + 1; s = under 1 s; w = w; labels = labels; gas = gas }))
+              (branch i.a (under 1 s) w labels gas))
       either true out = (refl, inr refl)
       either false out = out
 
       tabled : i.op ≡ 14 → (it : Option ℕ) → Onward 14 pc gas (elim it [
-          | some depth ↦ branch depth (under 1 s) labels gas
+          | some depth ↦ branch depth (under 1 s) w labels gas
           | none ↦ Next.Ends End.Trapped
         ])
       tabled is none = tt
       tabled is (some depth) = rw is at (branches depth (under 1 s) (rw is refl))
 
-      goes_on : (it : Option (List ℕ)) → Onward i.op pc gas (elim it [
-          | some after ↦ Next.Goes (record { pc = pc + 1; s = after; labels = labels; gas = gas })
+      goes_on : (it : Option (List ℕ × World)) → Onward i.op pc gas (elim it [
+          | some (s, w) ↦ Next.Goes (record { pc = pc + 1; s = s; w = w; labels = labels; gas = gas })
           | none ↦ Next.Ends End.Trapped
         ])
       goes_on none = tt
@@ -115,9 +117,9 @@ mod _ (targets : List ℕ) (code : List module-Ins) (locals : ℕ) (priced : Pri
         where
           pays : (short : Bool) → ltb m.gas i.cost ≡ short → Told m
           pays true is = ended End.Spent (rw (here, is) refl)
-          pays false is = goes (acts targets i m.pc m.s m.labels (m.gas - i.cost)) refl (onward targets i m.pc m.s m.labels (m.gas - i.cost))
+          pays false is = goes (acts targets i m.pc m.s m.w m.labels (m.gas - i.cost)) refl (onward targets i m.pc m.s m.w m.labels (m.gas - i.cost))
             where
-              goes : (it : Next) → acts targets i m.pc m.s m.labels (m.gas - i.cost) ≡ it → Onward i.op m.pc (m.gas - i.cost) it → Told m
+              goes : (it : Next) → acts targets i m.pc m.s m.w m.labels (m.gas - i.cost) ≡ it → Onward i.op m.pc (m.gas - i.cost) it → Told m
               goes (Next.Ends e) acts_is on = ended e (rw (here, is) acts_is)
               goes (Next.Goes m') acts_is (gas, inl one) =
                   next m' (rw (here, is) acts_is) (inside code m.pc i here) one (omega (gas))
@@ -135,6 +137,6 @@ mod _ (targets : List ℕ) (code : List module-Ins) (locals : ℕ) (priced : Pri
   ending zero d m rich near (paid m' is less) = absurd omega
   ending (suc g) d m rich near (paid m' is less) = more m m' is (ending g (length code) m' omega omega (tells m'))
 
-  pub always_ends : (frame : List ℕ) (gas : ℕ) → (e : End) × Comes_to targets code frame gas e
-  always_ends frame gas =
-      let (e, n, is) = ending gas (length code) (begin frame gas) omega omega (tells (begin frame gas)) in (e, (n, is))
+  pub always_ends : (frame : List ℕ) (w : World) (gas : ℕ) → (e : End) × Comes_to targets code frame w gas e
+  always_ends frame w gas =
+      let (e, n, is) = ending gas (length code) (begin frame w gas) omega omega (tells (begin frame w gas)) in (e, (n, is))

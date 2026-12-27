@@ -8,20 +8,23 @@ from Rattle.machine.types use Reg, Size, Width
 use Rattle.wasm.specs.Numerics as N
 from Rattle.wasmc.crate.proofs.Machine.Calculations use
     Gives, calculates, changes, chooses, constant, zero_answer, zero_test
-from Rattle.wasmc.crate.proofs.Machine.Places use Holds, fits_word, flagged, keeps, loads, scratch
+from Rattle.wasm.specs.Access use loaded
+from Rattle.wasmc.crate.proofs.Machine.Above use Turns, grow_gives, load_gives, put_turns, set_turns, size_gives, store_turns, word_gives
+from Rattle.wasmc.crate.proofs.Machine.Places use Holds, far_bytes, fits_word, flagged, keeps, loads, scratch
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, acts_then, acts_trap
-from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, calculated, calculating, changed, changing, cut, load, keep, rcx, reg
-from Rattle.wasmc.specs.Slots use Slots, does, given, with
-from Rattle.wasmc.types use elf-BASE, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, calculated, calculating, changed, changing, bytes_in, cut, fetched, fetching, growing, keep, keep_above, load, load_above, loading, moved, rax, rcx, reached_mem, reaching, reg, storing
+from Rattle.wasmc.specs.Starts use after_all
+from Rattle.wasmc.specs.Slots use Slots, does, far, given, global_at, reached, with, with_far, word_at
+from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK_TOP, pieces-Piece as Piece, slots-Op as Op
 from Rattle.x64.specs.State use Core
 from Rattle.x64.specs.Values use alu_flags
-from Rattle.x64.types use AluOp, Cond, Op-Type as Inst, Rm
+from Rattle.x64.types use AluOp, Cond, Op-Type as Inst, Rm, ShiftOp
 from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
-from RattleLemmas.Memory use update
+from RattleLemmas.Memory use load_bytes, store_bytes, update
 from RattleLemmas.Processor use set_flags, set_gpr
-from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_other, update_same
 from RattleLemmas.Widths use w32
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -29,10 +32,11 @@ from std.Logic use inl, inr
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The slots after these operations, or none after a trap.
-abbrev pub after_all : List Op → Slots → Option Slots
-after_all [] e = some e
-after_all (op ∷ rest) e = elim (does op e) [ some after ↦ after_all rest after | none ↦ none ]
+
+
+either : (v : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond v x y < 2 ^ 64
+either true first second = first
+either false first second = second
 
 mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits : elf-BASE + 9 * size < elf-STACK_TOP) where
   -- Where the slots are after some code. Without any, it traps.
@@ -139,10 +143,45 @@ mod _ (limit size : ℕ) (few : limit ≤ 1000000) (room : limit ≤ size) (fits
           scratch limit size few room fits e c₄ 0 r (flagged limit size few room fits e c₃ f holds₃) omega
             (rw result (either v small_b small_a)),
           update_same c₄.gpr 0 r ∙ result))
+  one (Op.Load op to from offset) ps e c (near, near_from, low, how, size_is, same, is) holds =
+      let n = moved how in
+      let p = reached e from offset in
+      let L = load_bytes (far e) n p in
+      let value : loaded op L ≡ fetched how L =
+        same L (load_bytes-lt (far e) (far_bytes limit size few room fits e c holds) n p) in
+      rw (is, size_is, value) (split (ltb (word_at e elf-ROOM) (p + n)) (fetched how L)
+        (stores (reaching from offset n ++ [ fetching how (reached_mem offset) ]) to e c _ near
+          (load_gives limit size few room fits e how c from offset holds near_from low)))
     where
-      either : (v : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond v x y < 2 ^ 64
-      either true first second = first
-      either false first second = second
+      split : (b : Bool) (r : ℕ)
+          → Leaves (loading how to from offset) c (given e to (cond b none (some r)))
+          → Leaves (loading how to from offset) c (cond b none (some (with e to r)))
+      split true r leaves = leaves
+      split false r leaves = leaves
+  one (Op.Store op at from offset) ps e c (near, near_from, low, w, size_is, is) holds =
+      rw (is, size_is) (split (ltb (word_at e elf-ROOM) (reached e at offset + bytes_in w))
+        (with_far e (store_bytes (far e) (bytes_in w) (reached e at offset) (e from)))
+        (store_turns limit size few room fits e w c at from offset holds near near_from low))
+    where
+      split : (b : Bool) (e' : Slots)
+          → Turns limit size few room fits e (storing w at from offset) c (cond b none (some e'))
+          → Leaves (storing w at from offset) c (cond b none (some e'))
+      split true e' turns = turns
+      split false e' turns = turns
+  one (Op.Size to) ps e c (near, is) holds =
+      rw is (stores [ load_above (reg 0) elf-ROOM, act (Inst.Shift ShiftOp.Shr Size.S64 rax 16) ] to e c (some _) near
+        (size_gives limit size few room fits e c holds))
+  one (Op.Grow to from most) ps e c (near, near_from, few_pages, is) holds =
+      let (e', r, first, split, gives, same) = grow_gives limit size few room fits e c to from most holds near_from few_pages in
+      rw is (subst (λ after. Leaves (growing to from most) c (some after)) same
+        (subst (λ code. Leaves code c (some (with e' to r))) (sym split) (stores first to e' c (some r) near gives)))
+  one (Op.Get to global) ps e c (near, few_globals, is) holds =
+      rw is (stores [ load_above (reg 0) (global_at global) ] to e c (some _) near
+        (word_gives limit size few room fits e c (global_at global) holds omega))
+  one (Op.Put global from) ps e c (near, few_globals, is) holds =
+      rw is (put_turns limit size few room fits e c (global_at global) from holds near omega omega)
+  one (Op.Word at v) ps e c (small, has_room, is) holds =
+      rw is (set_turns limit size few room fits e c at v holds small has_room)
 
   -- ---- Many operations
 

@@ -1,6 +1,6 @@
 """speed.py WASMC INTERPRETER HARNESS DIR: how fast functions run when compiled by WASMC, in Wasmer's singlepass and in
 the interpreter: argon2's mixing of 16 words, 40 times over in a straight line and in a loop, the same with its
-words loaded from memory and stored back, and a small loop with a branch. WASMC's code is cut out
+words loaded from memory and stored back, a small loop with a branch, and a loop with floats. WASMC's code is cut out
 of the program that it writes and called in a loop here, so starting a process isn't counted. DIR needs wasmjob.py."""
 import ctypes, mmap, os, random, struct, subprocess, sys, time
 wasmc, interpreter, harness, work = sys.argv[1:]
@@ -25,11 +25,16 @@ at = get(16)
 words = (b'\x41\0' + put(16) + b'\x03\x40' + b''.join(at + b'\x29\3' + u(8 * k) + get(k) + b'\x85' + put(k) for k in range(16)) + round_
     + b''.join(at + get(k) + b'\x37\3' + u(1024 + 8 * k) for k in range(16))
     + at + b'\x41\x80\x01\x6a\x22\x10\x41\x80\x08\x49\x0d\0\x0b' + ends)
+# x = max(sqrt(x * 1.5 + 2) / 0.75, 1), 1,000 times, from a number below 65536
+real = lambda v: b'\x44' + struct.pack('<d', v)
+floats = (b'\x42\xe8\x07\x21\x01' + get(0) + b'\x42\xff\xff\x03\x83\xba' + put(2) + b'\x03\x40' + get(2) + real(1.5) + b'\xa2' + real(2) + b'\xa0\x9f' + real(0.75) + b'\xa3'
+    + real(1) + b'\xa5' + put(2) + get(1) + b'\x42\x01\x7d\x22\x01\x42\x00\x52\x0d\x00\x0b' + get(2) + b'\xbd')
 # In the small loop: 18 instructions, and 4 more every other time
 KINDS = [('straight line', [I64] * 16, [], round_ * 40 + ends, 40 * 8 * 4 * 20 + 31, b''),
     ('mixing in a loop', [I64] * 16, [I64], b'\x42\x28' + put(16) + b'\x03\x40' + round_ + get(16) + b'\x42\x01\x7d\x22\x10\x42\x00\x52\x0d\x00\x0b' + ends, 40 * (8 * 4 * 20 + 7) + 34, b''),
     ('mixing in memory', [I64] * 16, [I32], words, 8 * (16 * 8 + 8 * 4 * 20 + 7) + 34, sec(5, b'\1\0\1')),
-    ('small loop', [I64], [I64], small, 1000 * 20 + 4, b'')]
+    ('small loop', [I64], [I64], small, 1000 * 20 + 4, b''),
+    ('floats', [I64], [I64, 0x7c], floats, 1000 * 18 + 8, b'')]
 def measure(kind, params, local, code, instructions, memory):
   m = module(params, [I64], local, code, memory); path = f'{work}/speed.wasm'; open(path, 'wb').write(m)
   rnd = random.Random(5); args = [rnd.getrandbits(64) for _ in params]

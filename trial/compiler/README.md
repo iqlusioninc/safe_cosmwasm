@@ -135,15 +135,15 @@ then check it line by line.
 
 ## Speed
 
-`../tools/speed.py` runs four functions on one core of an Intel Xeon Gold 6334 CPU @ 3.60GHz: argon2's mixing of 16 words, 40
-times over, in a straight line and in a loop; the same mixing 8 times with its words loaded from memory and stored back; and a small loop
-with a branch in it, 1,000 times around. It counts the code alone, without starting a process:
+`../tools/speed.py` runs five functions on one core of an Intel Xeon Gold 6334 CPU @ 3.60GHz: argon2's mixing of 16 words, 40
+times over, in a straight line and in a loop; the same mixing 8 times with its words loaded from memory and stored back; a small loop
+with a branch in it, 1,000 times around; and a loop of 1,000 times five float operations, one of them `sqrt` and one a division. It counts the code alone, without starting a process:
 
-| one call, and against singlepass | straight line | mixing in a loop | mixing in memory | small loop |
-|---|---|---|---|---|
-| Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.78 us | 1.03 us | 1.78 us |
-| `wasmc`, with gas | 12.43 us, 4.2 times | 12.42 us, 4.5 times | 2.76 us, 2.7 times | 3.21 us, 1.8 times |
-| the interpreter | 101 us, 34 times | 103 us, 37 times | 26.3 us, 26 times | 83.3 us, 47 times |
+| one call, and against singlepass | straight line | mixing in a loop | mixing in memory | small loop | floats |
+|---|---|---|---|---|---|
+| Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.79 us | 1.03 us | 1.78 us | 15.5 to 15.9 us |
+| `wasmc`, with gas | 12.1 to 12.4 us, 4.1 times | 12.1 to 12.4 us, 4.4 times | 2.7 us, 2.6 times | 3.2 us, 1.8 times | 22.0 us, 1.4 times |
+| the interpreter | 98 to 148 us | 139 to 142 us | 27 to 38 us | 108 to 121 us | 87 to 129 us |
 
 `../tools/argon2.py` calls `execute` of CosmWasm's cyberpunk contract, for argon2 with a `mem_cost` of 256 and a `time_cost` of 20. The contract has
 327 functions, and it is compiled as it is, but for its imports. They are replaced by functions that trap, and this message calls none.
@@ -152,8 +152,8 @@ All three give the same reply. `wasmc` and the interpreter take the same gas, 39
 | one message | time | against singlepass |
 |---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 34 to 35 ms | |
-| `wasmc`, with gas and starting the process | 76 to 85 ms | 2.2 to 2.5 times |
-| the interpreter, with starting the process | 1,032 to 1,041 ms | 29 to 30 times |
+| `wasmc`, with gas and starting the process | 75 to 82 ms | 2.2 to 2.3 times |
+| the interpreter, with starting the process | 1,050 to 1,060 ms | 30 to 31 times |
 
 `wasmc` takes about 65 ms to compile it, to a program of 2.4 MB.
 

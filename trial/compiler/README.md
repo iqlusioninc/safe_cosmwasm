@@ -15,7 +15,7 @@ The arguments, here 1 and 2, and the result are the numbers' bits. The result is
 | 0 | it printed the number |
 | 2 | the code trapped |
 | 3 | the gas ran out |
-| 4 | the calls that were open needed more than 4,194,304 words of stack |
+| 4 | the calls that were open needed more than 4,215,304 words of stack |
 | 5 | the code called an imported function, or one that `wasmc` couldn't compile |
 
 ## What is proved
@@ -36,7 +36,7 @@ These are the interpreter's rules:
   `proofs/Agrees.antt` proves that one step of it is what the interpreter's theorems say of the same instruction.
 - `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
-- `specs/Module.antt` says how a call begins and returns. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
+- `specs/Module.antt` says how a call begins and returns, and what a call of the host does ([HOST.md](HOST.md)). No import is compiled yet, so the latter is in no program. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
   interpreter has its own limit of open calls, which is another one.
 - It also says which function an indirect call finds in the table, or that it traps. `proofs/Indirects.antt` proves that this is what the
   interpreter's theorems say. The table is the one that `instantiate` gives.

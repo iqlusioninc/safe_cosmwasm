@@ -4,35 +4,49 @@
 -- From the slots that the start-up code leaves, the lines of the main function do what the function does.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.wasmc.crate.proofs.Calling use Matches, ran, shows_as
+from Rattle.wasmc.crate.proofs.Calling use Comes, Matches, ran, shows_as
+from Rattle.wasmc.crate.proofs.Ending use Fair, Good, Price, Silent, always_ends, bound
 from Rattle.wasmc.crate.proofs.Far use far_is, near_with
 from Rattle.wasmc.crate.proofs.Machine.Shifted use Over
 from Rattle.wasmc.crate.proofs.Started use started
 from Rattle.wasmc.specs.Lines use Now
-from Rattle.wasmc.specs.Module use Comes_to, Finish, Func, Parts
-from Rattle.wasmc.specs.Ran use Ran
+from Rattle.wasmc.specs.Module use Finish, Func, Parts, Talk, run
+from Rattle.wasmc.specs.Flow use begin
+from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Ran use Out, Ran
 from Rattle.wasmc.specs.Slots use FAR, Follows, Slots, far, with_far
 from Rattle.wasmc.specs.Starts use after_all, starting
 from Rattle.wasmc.specs.Suits use Known, Suits, giving
 from Rattle.wasmc.specs.World use World
 from Rattle.wasmc.types use elf-ROOM, flow-Body as Body, slots-Shape as Shape
 from native.List use get_elem?, get_or, length
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
 from std.Option use Option, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-pub from_begin : (base : Shape) (all : Parts) (bodies : List (Option Body)) → Known base all bodies
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+-- Nothing was said yet, and the host sends nothing.
+abbrev pub silence : Talk
+silence = record { coming = []; log = [] }
+
+pub from_begin : (longest : ℕ) (base : Shape) (all : Parts) (bodies : List (Option Body)) → Known base all bodies
     → (g : Func) (b : Body) → Suits base g b
     → (frame memory globals : List ℕ) (most gas room : ℕ)
     → base.globals ≡ length globals → base.most ≡ most → length frame ≡ g.params + g.locals → length frame < 1000000
     → length globals < 8191 → most ≤ 512 → length memory % 65536 ≡ 0 → length memory ≤ most * 65536
     → ((k : ℕ) → get_or memory k 0 < 256) → ((k : ℕ) → get_or globals k 0 < 18446744073709551616)
-    → (end : Finish) → Comes_to all g room frame (record { memory = memory; globals = globals; most = most }) gas end
+    → Fair longest all.funcs → Silent all.funcs → Price g → length g.code ≤ longest
+    → (n : ℕ) → bound longest g room (begin frame (record { memory = memory; globals = globals; most = most }) gas) < n
+    → (end : Finish) → run all n g room (begin frame (record { memory = memory; globals = globals; most = most }) gas) silence ≡ some (end, silence)
     → (start : Slots) → ((a : ℕ) → a < elf-ROOM → far start a ≡ 0)
     → (f : Slots) × (e : Slots) × (after_all (starting (gas ∷ frame) memory globals) start ≡ some f) × Over f gas e
-      × (n : ℕ) × Ran bodies n b room (record { pc = 0; e = e; gas = gas }) [] (λ log o. (log ≡ []) × Matches base g.gives end o)
-from_begin base all bodies known g b suits frame memory globals most gas room count limit size few few_globals room_for whole fits bytes words
-    end (n, runs) start blank =
+      × (n : ℕ) × Ran bodies n b room (record { pc = 0; e = e; gas = gas }) [] (λ log o. (log ≡ []) × Matches base g.gives end o × (o ≢ Out.Broken))
+from_begin longest base all bodies known g b suits frame memory globals most gas room count limit size few few_globals room_for whole fits bytes words
+    fair silent price short n near end runs start blank =
     let w : World = record { memory = memory; globals = globals; most = most } in
     let (f, f_is, mine, shows) = started (gas ∷ frame) memory globals most start omega few_globals room_for whole fits bytes words blank in
     let e : Slots = with_far (λ k. f (k + 1)) (far f) in
@@ -44,8 +58,49 @@ from_begin base all bodies known g b suits frame memory globals most gas room co
         first = sym (mine 0 omega);
         others = λ k below. sym (near_with (λ k. f (k + 1)) (far f) k omega);
         beyond = sym same_far;
-      }, _, ran base all bodies known n g b suits room _ (record { pc = 0; e = e; gas = gas }) end (record {
+      }, _, ran base all bodies known longest fair n g b suits price short room (begin frame w gas) (record { pc = 0; e = e; gas = gas }) (record {
         at = refl; paid = refl; deep = rw size suits.starts; follows = follows;
         shows = shows_as base (giving base g.gives) w f e refl refl same_far (shows base count limit);
         labels = refl;
-      }) runs [] (λ log o. (log ≡ []) × Matches base g.gives end o) λ o is. (refl, is))
+      }) near [] (λ log o. (log ≡ []) × Matches base g.gives end o × (o ≢ Out.Broken)) (alone w runs, broken w))
+  where
+    -- Without a function of the host, nothing is heard or said, and it doesn't end for the host's sake.
+    ended : (w : World) (t : Talk) → Good (Silent all.funcs) (run all n g room (begin frame w gas) t) gas t
+    ended w t = always_ends all longest fair n g price short room (begin frame w gas) t near
+
+    no_break : (w : World) (t t' : Talk) → run all n g room (begin frame w gas) t ≡ some (Finish.Broken, t') → ⊥
+    no_break w t t' is =
+        let it = ended w t in
+        (it.quiet silent).1 (ap (λ p. p.0) (same (sym it.is ∙ is)))
+
+    broken : (w : World) (used : List (List ℕ)) (log' more : Log)
+        → run all n g room (begin frame w gas) (record { coming = used; log = [] }) ≡ some (Finish.Broken, record { coming = []; log = log' ++ more })
+        → (log' ≡ []) × Matches base g.gives end Out.Broken × (Out.Broken ≢ Out.Broken)
+    broken w used log' more is = absurd (no_break w _ _ is)
+
+    broken_end : (gives : Bool) (fin : Finish) → Matches base gives fin Out.Broken → fin ≡ Finish.Broken
+    broken_end gives (Finish.Gives r w gas) is = absurd is
+    broken_end gives Finish.Trapped is = absurd cc
+    broken_end gives Finish.Spent is = absurd cc
+    broken_end gives Finish.Deep is = absurd cc
+    broken_end gives Finish.Outside is = absurd cc
+    broken_end gives Finish.Broken is = refl
+
+    alone : (w : World) → run all n g room (begin frame w gas) silence ≡ some (end, silence) → (used : List (List ℕ)) (fin : Finish) (log' : Log) (o : Out) → Comes (run all n g room (begin frame w gas)) used [] fin log'
+        → Matches base g.gives fin o → (log' ≡ []) × Matches base g.gives end o × (o ≢ Out.Broken)
+    alone w runs used fin log' o comes is = (ap (λ t. t.log) same_talk, subst (λ e. Matches base g.gives e o) fin_is is, not_broken)
+      where
+        it : Good (Silent all.funcs) (run all n g room (begin frame w gas) (record { coming = used ++ []; log = [] })) gas (record { coming = used ++ []; log = [] })
+        it = ended w (record { coming = used ++ []; log = [] })
+        ends_so : ◌≡◌ {A = Finish × Talk} (it.end, it.talk) (fin, record { coming = []; log = log' })
+        ends_so = same (sym it.is ∙ comes [])
+        same_talk : ◌≡◌ {A = Talk} (record { coming = []; log = log' }) (record { coming = used ++ []; log = [] })
+        same_talk = ap (λ p. p.1) (sym ends_so) ∙ (it.quiet silent).0
+        nothing : used ++ [] ≡ []
+        nothing = ap (λ t. t.coming) (sym same_talk)
+        fin_is : fin ≡ end
+        fin_is = ap (λ p. p.0) (same (sym (comes []) ∙ ap (λ l. run all n g room (begin frame w gas) (record { coming = l; log = [] })) nothing ∙ runs))
+        not_broken : o ≢ Out.Broken
+        not_broken broken_is =
+            let fin_broken : fin ≡ Finish.Broken = broken_end g.gives fin (subst (Matches base g.gives fin) broken_is is) in
+            (it.quiet silent).1 (ap (λ p. p.0) ends_so ∙ fin_broken)

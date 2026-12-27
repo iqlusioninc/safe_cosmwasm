@@ -79,7 +79,8 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | A world in which the host may reply anything, or an error: `writes_succeed` in `wasmc/specs/Process.antt` | done, and the compiler proves with it |
 | What the two system calls do to the core that compiled code works on: `receive` and `send` in `wasmc/proofs/Machine/Talking.antt` | proved |
 | The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved, but no body has them yet, so it hasn't run |
-| Host calls in `specs/Module.antt`, with the host's messages | not started |
+| Host calls in the WebAssembly rules, with the host's messages: `answers` and `serves` in `wasmc/specs/Module.antt` | done. `wasmc/proofs/Hosted.antt` works out an example of each message by these rules |
+| The compiler's proof for any messages that come while the program runs: `Answers` in `wasmc/proofs/Calling.antt` | proved for all code but the imports, which aren't compiled yet |
 | That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | not started |
 | Bodies for the imports, with `allocate` | not started |
 | The host program | started |
@@ -89,6 +90,12 @@ error. The rules in `specs/Module.antt` get the host's messages as an argument, 
 program did what the rules say for those messages, and sent what the rules say. That the messages are those that a contract's host should send is
 a second theorem, about the host program by itself. No theorem will be about the two processes together: Rattle's model runs
 one process, with the rest of the world as an assumption. What is still assumed of the world is that it replies at all, without a signal.
+
+In the rules, the host's messages are a list with the bytes of each time that the program receives, and `run` takes them from it. When the list is at its end, the host is gone.
+The rules say what was said until then. If the program couldn't send all of that, what went is a beginning of it.
+
+Every run ends, whatever the host sends. `wasmc/proofs/Ending.antt` has a number of steps that is always enough, from the stack's room, the gas, and the length of the
+longest function.
 
 Two things follow for the code:
 
@@ -113,7 +120,7 @@ The body of an import will be made of lines like any other, and these are the ne
 - Six words lie in the frame's memory, never in registers, so a call can take them from there and put them there.
 - The kernel destroys three registers, and the arguments of a call need more. All of these but the gas, the stack pointer and the place of the memory are only
   for slots 0 to 9 of the body or for work inside a line. So after each call the code sets all ten of these slots to 0, and the rules say so. A body of an import keeps nothing there.
-- If fewer bytes went than were asked for, the program ends with 6, which no program does yet. Its trace then has one more call than what was said, and the rules allow just that.
+- If fewer bytes went than were asked for, the program ends with 6. Its trace then has one more call than what was said, and the rules allow just that.
 - The compiler makes this code only when it is told that the program has a host. The proof needs the socket and the right to receive only then.
 
 The interpreter also limits a host call by its fuel, which compiled code doesn't have. Contracts that check signatures need functions that the interpreter doesn't have either.

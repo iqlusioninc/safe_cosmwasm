@@ -79,6 +79,19 @@ A branch now goes on after the `loop` or `end` that it goes to, where the vendor
 WebAssembly's own tests (20,369, run with the vendored project's `tests/spec`) and 2,000 random modules against Wasmtime
 agree.
 
+## Comparing compiled contracts with the interpreter
+
+Compiled contracts can't call their host yet ([the design](compiler/HOST.md)). These tools are ready for when they can. A compiled contract plugs in at one
+place, the class `Compiled` in `tools/runners.py`, whose docstring says what it has to give.
+
+- `tools/survey.py WASMC INTERPRETER CONTRACT..` says for each contract what it imports, how many of its functions `wasmc` compiles, and why not the others.
+- `tools/contracts.py compare WORK INTERPRETER --second ...` runs the calls of `harness seq`, `drive` and `probe` in two runners, each from the same storage, and
+  compares the end, the reply, the storage, the gas and the requests to the chain. It runs some again with just their gas and with 1 less.
+  What the two can't agree on for a known reason is counted apart from mismatches.
+- `tools/contracts.py selftest WORK INTERPRETER` compares the interpreter with itself, and then with runners that are wrong on purpose in 18 ways.
+- `tools/contracts.py time WORK INTERPRETER --second ...` times each message in both.
+- `tools/rogue_host.py PROGRAM` is a host that sends short messages, bad addresses, too much gas, calls of functions that aren't there and requests without end, or goes away. It speaks the messages of `compiler/HOST.md`.
+
 ## What is proved
 
 **Proved**, for every contract:

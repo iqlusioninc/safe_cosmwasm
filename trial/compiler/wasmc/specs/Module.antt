@@ -4,12 +4,13 @@
 -- How a function runs that calls others. `Flow` has the rest of the instructions. A call runs the other function to its end
 -- first, and then this one goes on.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
-from Rattle.wasm.types use module-Ins, module-Module
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.wasm.specs.Machine use type_of
+from Rattle.wasm.types use module-FuncType, module-Ins, module-Module
 from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
-from Rattle.wasmc.specs.Straight use under
+from Rattle.wasmc.specs.Straight use top, under
 from Rattle.wasmc.specs.World use World
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌++◌, ◌∷◌, ◌≡◌
 from native.List use drop, get_elem?, length, replicate
 
 -- A function: its code, how many arguments it takes, its other locals, whether it gives a number, and the words that its
@@ -46,34 +47,74 @@ returned g r w gas m = record {
   pc = m.pc + 1; s = under g.params m.s ++ cond g.gives [ r ] []; w = w; labels = m.labels; gas = gas
 }
 
+-- An indirect call with a type goes through a small function that the compiler makes for the type. It takes the arguments and then the
+-- index, and its frame takes these words of the stack. `aims` has the function for each place of the table, or nothing for a place that is
+-- empty or has a function of another type.
+pub record Hand : Type 0 where
+  pub params : ℕ
+  pub gives : Bool
+  pub words : ℕ
+  pub aims : List (Option ℕ)
+
+-- The functions by their numbers, and the types of indirect calls by theirs. `None` is for what isn't compiled.
+pub record Parts : Type 0 where
+  pub funcs : List (Option Func)
+  pub hands : List (Option Hand)
+
+-- What is left after a call that came to `it`
+abbrev pub passed : (it : Option Finish) (back : ℕ → World → ℕ → Option Finish) → Option Finish
+passed it back = elim it [
+  | None ↦ None
+  | Some (Finish.Gives r w gas) ↦ back r w gas
+  | Some Finish.Trapped ↦ Some Finish.Trapped
+  | Some Finish.Spent ↦ Some Finish.Spent
+  | Some Finish.Deep ↦ Some Finish.Deep
+  | Some Finish.Outside ↦ Some Finish.Outside
+]
+
+-- Without the index, which is on top
+abbrev pub below : At → At
+below m = record { pc = m.pc; s = under 1 m.s; w = m.w; labels = m.labels; gas = m.gas }
+
 -- What n steps of f come to, and of all that it calls, or `None` if they aren't enough. The stack has `room` words for f's frame and
 -- those of the functions that it calls. Each call also takes a word to come back to.
-abbrev pub run : (funcs : List (Option Func)) (n : ℕ) → Func → (room : ℕ) → At → Option Finish
-run funcs zero f room m = None
-run funcs (suc n) f room m = elim (get_elem? f.code m.pc) [
+abbrev pub run : (all : Parts) (n : ℕ) → Func → (room : ℕ) → At → Option Finish
+run all zero f room m = None
+run all (suc n) f room m = elim (get_elem? f.code m.pc) [
   | None ↦ Some Finish.Trapped
   | Some i ↦ cond (ltb m.gas i.cost) (Some Finish.Spent) (cond (eqb i.op 16)
-      (elim (get_elem? funcs i.a) [
+      (elim (get_elem? all.funcs i.a) [
         | None ↦ Some Finish.Outside
         | Some None ↦ Some Finish.Outside
-        | Some (Some g) ↦ cond (ltb room (f.words + 1 + g.words)) (Some Finish.Deep) (
-            elim (run funcs n g (room - (f.words + 1)) (entering g m.s m.w (m.gas - i.cost))) [
-              | None ↦ None
-              | Some (Finish.Gives r w gas) ↦ run funcs n f room (returned g r w gas m)
-              | Some Finish.Trapped ↦ Some Finish.Trapped
-              | Some Finish.Spent ↦ Some Finish.Spent
-              | Some Finish.Deep ↦ Some Finish.Deep
-              | Some Finish.Outside ↦ Some Finish.Outside
+        | Some (Some g) ↦ cond (ltb room (f.words + 1 + g.words)) (Some Finish.Deep)
+            (passed (run all n g (room - (f.words + 1)) (entering g m.s m.w (m.gas - i.cost)))
+              (λ r w gas. run all n f room (returned g r w gas m)))
+      ])
+      (cond (eqb i.op 17)
+      (elim (get_elem? all.hands i.a) [
+        | None ↦ Some Finish.Outside
+        | Some None ↦ Some Finish.Outside
+        | Some (Some h) ↦ cond (ltb room (f.words + 1 + h.words)) (Some Finish.Deep)
+            (elim (get_elem? h.aims (top 0 m.s % 4294967296)) [
+              | None ↦ Some Finish.Trapped
+              | Some None ↦ Some Finish.Trapped
+              | Some (Some k) ↦ elim (get_elem? all.funcs k) [
+                  | None ↦ Some Finish.Outside
+                  | Some None ↦ Some Finish.Outside
+                  | Some (Some g) ↦ cond (ltb (room - (f.words + 1)) (h.words + 1 + g.words)) (Some Finish.Deep)
+                      (passed (run all n g (room - (f.words + 1) - (h.words + 1)) (entering g (under 1 m.s) m.w (m.gas - i.cost)))
+                        (λ r w gas. run all n f room (returned g r w gas (below m))))
+                ]
             ])
       ])
       (elim (acts f.targets i m.pc m.s m.w m.labels (m.gas - i.cost)) [
-        | Next.Goes after ↦ run funcs n f room after
+        | Next.Goes after ↦ run all n f room after
         | Next.Ends e ↦ Some (finish m.w e)
-      ]))
+      ])))
 ]
 
-abbrev pub Comes_to : (funcs : List (Option Func)) → Func → (room : ℕ) (frame : List ℕ) (w : World) (gas : ℕ) → Finish → Type 0
-Comes_to funcs f room frame w gas e = (n : ℕ) × (run funcs n f room (begin frame w gas) ≡ Some e)
+abbrev pub Comes_to : Parts → Func → (room : ℕ) (frame : List ℕ) (w : World) (gas : ℕ) → Finish → Type 0
+Comes_to all f room frame w gas e = (n : ℕ) × (run all n f room (begin frame w gas) ≡ Some e)
 
 -- ---- The functions of a module
 
@@ -93,3 +134,35 @@ func_of m k words = cond (ltb k (length m.imports)) None (elim (get_elem? m.func
 abbrev pub funcs_of : module-Module → (k : ℕ) (sizes : List (Option ℕ)) → List (Option Func)
 funcs_of m k [] = []
 funcs_of m k (size ∷ rest) = (elim size [ Some words ↦ func_of m k words | None ↦ None ]) ∷ funcs_of m (suc k) rest
+
+abbrev pub same_values : List ℕ → List ℕ → Bool
+same_values [] [] = true
+same_values [] (_ ∷ _) = false
+same_values (_ ∷ _) [] = false
+same_values (a ∷ s) (b ∷ t) = cond (eqb a b) (same_values s t) false
+
+-- Function f of the table, if it has the type `ty`. An empty place has the number 2 ^ 64 - 1.
+abbrev pub aim : module-Module → module-FuncType → (f : ℕ) → Option ℕ
+aim m ty f = cond (eqb f 18446744073709551615) None (elim (type_of m f) [
+  | None ↦ None
+  | Some t ↦ elim (get_elem? m.types t) [
+      | None ↦ None
+      | Some its ↦ cond (same_values its.params ty.params) (cond (same_values its.results ty.results) (Some f) None) None
+    ]
+])
+
+abbrev pub aims_of : module-Module → module-FuncType → (table : List ℕ) → List (Option ℕ)
+aims_of m ty [] = []
+aims_of m ty (f ∷ rest) = aim m ty f ∷ aims_of m ty rest
+
+abbrev pub hand_of : module-Module → (table : List ℕ) (t words : ℕ) → Option Hand
+hand_of m table t words = elim (get_elem? m.types t) [
+  | None ↦ None
+  | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (record {
+      params = length ty.params; gives = eqb (length ty.results) 1; words = words; aims = aims_of m ty table;
+    }))
+]
+
+abbrev pub hands_of : module-Module → (table : List ℕ) (t : ℕ) (sizes : List (Option ℕ)) → List (Option Hand)
+hands_of m table t [] = []
+hands_of m table t (size ∷ rest) = (elim size [ Some words ↦ hand_of m table t words | None ↦ None ]) ∷ hands_of m table (suc t) rest

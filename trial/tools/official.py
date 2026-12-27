@@ -4,7 +4,7 @@ earlier calls is left out: one where the interpreter, from a fresh module too, d
 SUITE and WASM-TOOLS are the test suite's folder and the program that reads its text. DIR needs wasmjob.py."""
 import sys, os, json, subprocess, tempfile, collections, concurrent.futures as cf
 import compiled as c
-NAMES = 'address align endianness memory memory_grow memory_size memory_redundancy memory_trap load store global data traps call fac forward func return block loop if br br_if br_table labels nop unreachable select local_get local_set local_tee stack unwind switch int_exprs int_literals left-to-right call_indirect'.split()
+NAMES = 'address align endianness memory memory_grow memory_size memory_redundancy memory_trap load store global data traps call call_indirect func_ptrs fac forward func return block loop if br br_if br_table labels nop unreachable select local_get local_set local_tee stack unwind switch int_exprs int_literals left-to-right'.split()
 def cases(suite, tools, names, out):
     for name in names:
         subprocess.run([tools, 'json-from-wast', f'{suite}/{name}.wast', '-o', f'{out}/{name}.json', '--wasm-dir', out], check=True, capture_output=True)

@@ -32,6 +32,8 @@ const MOST_GLOBALS: usize = 8191;
 #[derive(Clone, Copy)]
 pub struct Begin<'a> {
     pub args: &'a [u64],
+    /// The function at each place of the table, or `usize::MAX`
+    pub table: &'a [usize],
     pub memory: &'a [u8],
     pub globals: &'a [u64],
     /// The most pages that the memory can have
@@ -45,7 +47,7 @@ pub fn compile(m: &Module, main: usize, begin: Begin<'_>, left: bool) -> Option<
     requires { Sound m.now }
     ensures {
         (exe : _) → result ≡ Option.some exe
-        → Compiled m.now main begin.args.now (record { memory = begin.memory.now; globals = begin.globals.now; most = begin.most })
+        → Compiled m.now begin.table.now main begin.args.now (record { memory = begin.memory.now; globals = begin.globals.now; most = begin.most })
             begin.gas left exe
     }
 {
@@ -60,8 +62,8 @@ pub fn compile(m: &Module, main: usize, begin: Begin<'_>, left: bool) -> Option<
     if memory.len() % PAGE != 0 || memory.len() > most_pages as usize * PAGE {
         return None;
     }
-    let bodies = functions(m, globals.len(), most_pages)?;
-    if main >= bodies.len() {
+    let (bodies, count) = functions(m, begin.table, globals.len(), most_pages)?;
+    if main >= count || main >= bodies.len() {
         return None;
     }
     let Some(body) = &bodies[main] else {

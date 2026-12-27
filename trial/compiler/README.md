@@ -1,7 +1,7 @@
 # wasmc: a small proved compiler
 
 `wasmc` compiles a WebAssembly module, with one of its functions to run, the arguments and an amount of gas, to a Linux program for
-x86-64 that prints the result. So far it takes integer code with blocks, loops, branches, calls, a memory
+x86-64 that prints the result. So far it takes integer code with blocks, loops, branches, calls, also by a table, a memory
 and globals. It is a step to running contracts as
 machine code instead of interpreting them, held to the same rules as the interpreter.
 
@@ -25,7 +25,7 @@ one of the ends in this table, as `specs/Flow.antt` and `specs/Module.antt` defi
 exits as the table says. It prints the number that the function gives, or if asked the gas that is left then.
 
 This is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that there are sizes for the
-functions' frames, and which functions are compiled, for which all this holds. It doesn't say which sizes, or that a given function is
+functions' frames, and which functions and types of indirect calls are compiled, for which all this holds. It doesn't say which sizes, or that a given function is
 compiled: that shows when a program exits with 4 or 5. It is about the bytes of the program: how Linux loads them,
 how the processor decodes them, and what each instruction does, by Rattle's model of x86-64. The program could also be
 stopped from outside or fail to write its output, and then it exits with another status or by a signal.
@@ -38,6 +38,8 @@ These are the interpreter's rules:
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
 - `specs/Module.antt` says how a call begins and returns. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
   interpreter has its own limit of open calls, which is another one.
+- It also says which function an indirect call finds in the table, or that it traps. `proofs/Indirects.antt` proves that this is what the
+  interpreter's theorems say. The table is the one that `instantiate` gives.
 - `specs/World.antt` says what loads, stores, `memory.size`, `memory.grow` and globals do. `proofs/Remembers.antt` proves that it is
   what the interpreter's theorems say, from its `specs/Access.antt`. WebAssembly lets any `memory.grow` fail. The compiled code grows
   the memory whenever it stays within its most pages.
@@ -53,9 +55,10 @@ Compiled code has no fuel: only gas ends it.
 **Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** `call_indirect`, imported functions, functions with more results than one, branches that carry more than one number, floats, `memory.copy`
+**Not done:** imported functions, which are what a contract needs its host for, tables that change, functions with more results than one, branches that carry more than one number, floats, `memory.copy`
 and `memory.fill`. A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
-are fewer than 8,191 globals. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
+are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
+400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
 `specs/Flow.antt` says.
 
 ## How it works
@@ -68,6 +71,11 @@ first slot of all has the gas. `emit.rt` puts the lines one after another with t
 `link.rt` adds the code that prints and makes the ELF file. There is no other optimization.
 
 `functions.rt` compiles every function that it can. Leaving one out changes those that call it, so it starts again until none is left out.
+
+For every type that an indirect call uses it makes one more function, which takes the arguments and then the index. It is made of the
+same lines as the others: a `br_table` for the index, and for each place of the table a call and a return, or a trap. So the machine code
+needs nothing new for it, and an indirect call takes the frame of this function on the stack too. The type is compared when compiling.
+The index is compared with each place in turn.
 
 Before a call the code compares the stack pointer with what the two frames need. It saves the caller's registers that are in use, puts the arguments into the
 callee's first slots and zeros into its other locals, and calls it. The result comes back in a register. The gas stays in its register all the while.
@@ -95,6 +103,18 @@ with a branch in it, 1,000 times around. It counts the code alone, without start
 | `wasmc`, with gas | 12.43 us, 4.2 times | 12.42 us, 4.5 times | 2.76 us, 2.7 times | 3.21 us, 1.8 times |
 | the interpreter | 101 us, 34 times | 103 us, 37 times | 26.3 us, 26 times | 83.3 us, 47 times |
 
+`../tools/argon2.py` calls `execute` of CosmWasm's cyberpunk contract, for argon2 with a `mem_cost` of 256 and a `time_cost` of 20. The contract has
+327 functions, and it is compiled as it is, but for its imports. They are replaced by functions that trap, and this message calls none.
+All three give the same reply. `wasmc` and the interpreter take the same gas, 39,054,262,200.
+
+| one message | time | against singlepass |
+|---|---|---|
+| Wasmer 7.6.0's singlepass, without gas | 34 to 35 ms | |
+| `wasmc`, with gas and starting the process | 76 to 85 ms | 2.2 to 2.5 times |
+| the interpreter, with starting the process | 1,032 to 1,041 ms | 29 to 30 times |
+
+`wasmc` takes about 65 ms to compile it, to a program of 2.4 MB.
+
 Singlepass keeps operands in registers and puts constants into the instructions. `wasmc` moves every operand through
 its slot, and in the mixing most slots are in memory.
 
@@ -107,5 +127,6 @@ its slot, and in the mixing most slots are in memory.
 - `../tools/compiled.py` compares random compiled programs, some of which have several functions, with the interpreter: the result, the gas left, and where they
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
 - `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes.
-- `../tools/compiler_bugs.py` puts 140 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 155 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
+- `../tools/argon2.py` runs argon2 in a real contract, as below.

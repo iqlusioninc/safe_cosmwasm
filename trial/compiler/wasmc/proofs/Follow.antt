@@ -44,6 +44,7 @@ pub data What (op : ℕ) : Type 0 where
   br_table : op ≡ 14 → What op
   return : op ≡ 15 → What op
   call : op ≡ 16 → What op
+  indirect : op ≡ 17 → What op
   plain : named op ≡ false → What op
 
 pub what : (op : ℕ) → What op
@@ -51,10 +52,10 @@ what op =
     by_equality op 0 unreachable λ a. by_equality op 2 block λ b. by_equality op 3 loop λ c.
     by_equality op 4 if_ λ d. by_equality op 5 else_ λ e. by_equality op 11 end_ λ f.
     by_equality op 12 br λ g. by_equality op 13 br_if λ h. by_equality op 14 br_table λ j.
-    by_equality op 15 return λ i. by_equality op 16 call λ k. plain (rest a b c d e f g h j i k)
+    by_equality op 15 return λ i. by_equality op 16 call λ k. by_equality op 17 indirect λ l. plain (rest a b c d e f g h j i k l)
   where
-    rest : op ≢ 0 → op ≢ 2 → op ≢ 3 → op ≢ 4 → op ≢ 5 → op ≢ 11 → op ≢ 12 → op ≢ 13 → op ≢ 14 → op ≢ 15 → op ≢ 16 → named op ≡ false
-    rest a b c d e f g h j i k = grind_qf
+    rest : op ≢ 0 → op ≢ 2 → op ≢ 3 → op ≢ 4 → op ≢ 5 → op ≢ 11 → op ≢ 12 → op ≢ 13 → op ≢ 14 → op ≢ 15 → op ≢ 16 → op ≢ 17 → named op ≡ false
+    rest a b c d e f g h j i k l = grind_qf
 
 pub acts_plain : (targets : List ℕ) (i : module-Ins) (p : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) → named i.op ≡ false
     → acts targets i p s w labels gas ≡ elim (step_in i w s) [
@@ -250,8 +251,8 @@ mod _ (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : Li
         → branch levels t w (tags blocks) gas ≡ Next.Ends (End.Gives (top 0 t) gas)
     home t levels far = rw (drop_tags blocks levels ∙ ap tags (drop_of_length-le blocks far)) refl
 
-    pub one : (it : Step) → i.op ≢ 16 → Live shape targets code depths p i (length s) it → Agree (acts targets i p s w (tags blocks) gas) (steps it p e gas)
-    one it no_call live = elim (what i.op) [
+    pub one : (it : Step) → i.op ≢ 16 → i.op ≢ 17 → Live shape targets code depths p i (length s) it → Agree (acts targets i p s w (tags blocks) gas) (steps it p e gas)
+    one it no_call direct live = elim (what i.op) [
       | What.unreachable is ↦ rw (live.traps is) (rw is tt)
       | What.block is ↦ opening is (inl is) (ap opener is)
       | What.loop is ↦ opening is (inr is) (ap opener is)
@@ -275,6 +276,7 @@ mod _ (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : Li
           let (some_there, step_is) = live.returns is in
           rw step_is (rw is (refl, λ gives. topmost s e follows 0 (length s - 1) (omega (some_there gives))))
       | What.call is ↦ absurd (no_call is)
+      | What.indirect is ↦ absurd (direct is)
       | What.plain is ↦
           let (op, next, step_is, alike, deeper) = live.plain is in
           rw (step_is, acts_plain targets i p s w (tags blocks) gas is) (stepped is (step_in i w s) (does op e) next (alike w s e refl low follows shows) deeper)

@@ -4,17 +4,19 @@
 -- The bodies are those of the module's functions.
 from RattleGenerated.Prelude use ThisTarget
 mod Functions {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from Rattle.wasm.types use module-Module
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Machine use type_of
+from Rattle.wasm.types use module-FuncType, module-Module
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last
-from Rattle.wasmc.specs.Module use Func, func_of, funcs_of
-from Rattle.wasmc.specs.Suits use Known, Known_as, Made, Suits, Tried, sizes
-from Rattle.wasmc.types use flow-Body as Body, slots-Shape as Shape, slots-Sig as Sig
+from Rattle.wasmc.specs.Module use Func, Hand, aim, aims_of, func_of, funcs_of, hand_of, hands_of, same_values
+from Rattle.wasmc.specs.Suits use Filled, Handed_as, Known, Known_as, Lands, Made, Made_hand, Passes, Suits, Tried, Tried_hands, free, sizes
+from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
 from RattleLemmas.Proofs.Tests use by_order
 from native.List use get_elem?, length, length-append
-from std.Bool use false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, beq, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -50,7 +52,7 @@ functions-attempt-loop-k-preserved it =
     new : Option Body
     new = it.match-calls.it
     base : Shape
-    base = record { globals = it.args.globals; most = it.args.most; gives = false; calls = it.args.calls }
+    base = record { globals = it.args.globals; most = it.args.most; gives = false; calls = it.args.calls; hands = it.args.hands }
     newest : (b : Body) → new ≡ some b → Made it.args.m.now base it.loop-k.k b
     newest b is = elim it.match-calls.branch [
       | inl way ↦
@@ -71,26 +73,323 @@ funcs_at m (none ∷ rest) j zero k' is = refl
 funcs_at m (some b ∷ rest) j zero k' is = ap (λ k. some (func_of m k b.words)) (omega is)
 funcs_at m (it ∷ rest) j (suc k) k' is = funcs_at m rest (suc j) k k' (omega is)
 
-known : (m : module-Module) (base : Shape) (n : ℕ) (bodies : List (Option Body)) → Tried m base n bodies
-    → ((k : ℕ) (g : Sig) → get_elem? base.calls.now k ≡ some (some g) → (b : Body) × (get_elem? bodies k ≡ some (some b)))
-    → Known base (funcs_of m 0 (sizes bodies)) bodies
-known m base n bodies (long, all) settled k =
-    rw (funcs_at m bodies 0 k k omega) (which (get_elem? bodies k) refl)
+get_back : {A : Type 0} (s more : List A) (k : ℕ) → get_elem? (s ++ more) (length s + k) ≡ get_elem? more k
+get_back [] more k = ap (get_elem? more) omega
+get_back (x ∷ s) more k = let at : suc (length s) + k ≡ suc (length s + k) = omega in rw at (get_back s more k)
+
+pub past_all : {A : Type 0} (list : List A) (k : ℕ) → get_elem? list k ≡ none → length list ≤ k
+past_all [] k is = omega
+past_all (x ∷ list) zero is = absurd cc
+past_all (x ∷ list) (suc k) is = omega (past_all list k is)
+
+-- ---- The types of indirect calls
+
+equal_bools : (a b : Bool) → beq a b ≡ true → a ≡ b
+equal_bools true true is = refl
+equal_bools false false is = refl
+equal_bools true false is = absurd cc
+equal_bools false true is = absurd cc
+
+same_when : (a b : List ℕ) → a ≡ b → same_values a b ≡ true
+same_when [] b is = subst (λ b. same_values [] b ≡ true) is refl
+same_when (x ∷ a) b is = subst (λ b. same_values (x ∷ a) b ≡ true) is
+    (let one : eqb x x ≡ true = grind_qf in rw one (same_when a a refl))
+
+pub same_only : (a b : List ℕ) → same_values a b ≡ true → a ≡ b
+same_only [] [] is = refl
+same_only [] (y ∷ b) is = absurd cc
+same_only (x ∷ a) [] is = absurd cc
+same_only (x ∷ a) (y ∷ b) is = first (same_only a b) (eqb x y) refl is
   where
-    which : (it : Option (Option Body)) → get_elem? bodies k ≡ it
-        → Known_as base bodies k (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ])
-    which none is = λ g has. let (b, found) = settled k g has in never (sym is ∙ found)
-    which (some none) is = λ g has. let (b, found) = settled k g has in never (same (sym is ∙ found))
-    which (some (some b)) is =
-        let (f, is_f, suits, has) = all k b is in rw is_f (b, is, suits, has)
+    first : (same_values a b ≡ true → a ≡ b) → (it : Bool) → eqb x y ≡ it → cond it (same_values a b) false ≡ true → x ∷ a ≡ y ∷ b
+    first on true x_is is =
+        let x_y : x ≡ y = grind_qf only x_is in
+        ap (λ x. x ∷ a) x_y ∙ ap (y ∷◌) (on is)
+    first on false x_is is = absurd cc
+
+other_values : (a b : List ℕ) → a ≢ b → same_values a b ≡ false
+other_values a b differ = which (same_values a b) refl
+  where
+    which : (it : Bool) → same_values a b ≡ it → same_values a b ≡ false
+    which true is = absurd (differ (same_only a b is))
+    which false is = is
+
+pub functions-aim_at-returns-then-t-len : needs.functions-aim_at-returns-then-t-len-goal
+functions-aim_at-returns-then-t-len it =
+    let some_place : eqb it.args.f 18446744073709551615 ≡ false = grind_qf only it.if-f-eq18446744073709551615.is in
+    let of_it : type_of it.args.m.now it.args.f ≡ some it.in_ok-t.field-0 = sym it.type_of-t.ensures.value ∙ it.in_ok-t.is in
+    let past : get_elem? it.args.m.now.types it.in_ok-t.field-0 ≡ none = none_there it.args.m.now.types it.in_ok-t.field-0 (omega (it.if-t-len.is, it.len.ensures.value)) in
+    rw (some_place, of_it, past) refl
+  where
+    none_there : {A : Type 0} (list : List A) (k : ℕ) → length list ≤ k → get_elem? list k ≡ none
+    none_there [] k far = refl
+    none_there (x ∷ list) zero far = absurd omega
+    none_there (x ∷ list) (suc k) far = none_there list k omega
+
+pub functions-aim_at-returns : needs.functions-aim_at-returns-goal
+functions-aim_at-returns it =
+    let some_place : eqb it.args.f 18446744073709551615 ≡ false = grind_qf only it.if-f-eq18446744073709551615.is in
+    let of_it : type_of it.args.m.now it.args.f ≡ some it.in_ok-t.field-0 = sym it.type_of-t.ensures.value ∙ it.in_ok-t.is in
+    let its_there : get_elem? it.args.m.now.types it.in_ok-t.field-0 ≡ some its = rw it.deref-its.ensures.value at it.element-value.is in
+    rw (some_place, of_it, its_there) (elim it.after-if-same.branch [
+      | inl way ↦
+          let one : same_values its.params ty.params ≡ true =
+            same_when _ _ (sym it.deref.ensures.value ∙ it.same.ensures.yes way.if-same.is ∙ it.deref-2.ensures.value) in
+          let two : same_values its.results ty.results ≡ true =
+            same_when _ _ (sym way.deref-then-same.ensures.value ∙ way.same-then-same.ensures.yes way.if-same-then-same.is ∙ way.deref-then-same-2.ensures.value) in
+          rw (one, two) way.value-is
+      | inr way ↦ way.value-is ∙ elim way.not-then-same.branch [
+          | inl not ↦
+              let one : same_values its.params ty.params ≡ false =
+                other_values _ _ (λ is. it.same.ensures.no not.if-same.is (it.deref.ensures.value ∙ is ∙ sym it.deref-2.ensures.value)) in
+              rw one refl
+          | inr not ↦
+              let one : same_values its.params ty.params ≡ true =
+                same_when _ _ (sym it.deref.ensures.value ∙ it.same.ensures.yes not.if-same.is ∙ it.deref-2.ensures.value) in
+              let two : same_values its.results ty.results ≡ false =
+                other_values _ _ (λ is. not.same-then-same.ensures.no not.if-same-then-same.is
+                  (not.deref-then-same.ensures.value ∙ is ∙ sym not.deref-then-same-2.ensures.value)) in
+              rw (one, two) refl
+        ]
+    ])
+  where
+    its : module-FuncType
+    its = it.element-value.value
+    ty : module-FuncType
+    ty = it.args.ty.now
+
+pub functions-place-returns : needs.functions-place-returns-goal
+functions-place-returns it is =
+    (free it.match-to.value-field-0, free it.match-to.value-field-1,
+      it.push-2.ensures.value ∙ ap (λ l. l ++ [ free it.match-to.value-field-1 ]) it.push.ensures.value
+        ∙ append_assoc it.args.lines.old [ free it.match-to.value-field-0 ] [ free it.match-to.value-field-1 ],
+      λ base hand calls_are h_is. elim it.match-to.branch [
+        | inl way ↦ rw way.in-None.is (ap free way.value-field-0-is)
+        | inr way ↦ rw way.in-Some.is (elim way.match-callee.branch [
+            | inl out ↦
+                let none_there = rw out.in-None-callee.is at way.callee.ensures.value in
+                inr (rw calls_are none_there, ap free (way.value-field-0-is ∙ out.value-field-0-is))
+            | inr one ↦
+                let g = one.in-Some-callee.field-0 in
+                let some_there = rw one.in-Some-callee.is at way.callee.ensures.value in
+                let g_is : g ≡ it.args.h = equal_sigs g it.args.h one.if-params-params.is (equal_bools _ _ one.if-gives-gives.is) in
+                inl (g, rw calls_are some_there, g_is ∙ h_is, ap free (way.value-field-0-is ∙ one.value-field-0-is), ap free (way.value-field-1-is ∙ one.value-field-1-is))
+          ])
+      ])
+  where
+    equal_sigs : (a b : Sig) → a.params ≡ b.params → a.gives ≡ b.gives → a ≡ b
+    equal_sigs a b params gives =
+        ap (λ n. record { params = n; gives = a.gives }) params ∙ ap (λ g. record { params = b.params; gives = g }) gives
+
+pub functions-ways-loop-k-preserved : needs.functions-ways-loop-k-preserved-goal
+functions-ways-loop-k-preserved it =
+    let (inside, (long, all)) = it.loop-k.invariant in
+    let push = it.push.ensures.value in
+    (omega (it.k.is, it.loop-k-test.is), (omega (ap length push, length-append it.loop-k.out [ last ], long, it.k.is), λ k below. rw push (by_order k (length it.loop-k.out)
+      (λ before. get_front it.loop-k.out [ last ] k before ∙ all k (omega (before, long)))
+      λ past.
+        let at : k ≡ length it.loop-k.out = omega (past, below, it.k.is, long) in
+        let k_is : it.loop-k.k ≡ k = omega (at, long) in
+        rw (← at) at (get_last it.loop-k.out last) ∙ ap (λ k. some (Exit.To (2 * k + 1) Carry.Nothing)) k_is)))
+  where
+    last : Exit
+    last = Exit.To (2 * it.loop-k.k + 1) Carry.Nothing
+
+pub functions-hand-loop-k-preserved : needs.functions-hand-loop-k-preserved-goal
+functions-hand-loop-k-preserved it =
+    let (inside, (ws, rest, lines_are, ways_are, long, all)) = it.loop-k.invariant in
+    let (x, y, added, lands) = it.place.ensures.value it.if-not-place.is in
+    (omega (it.k.is, it.loop-k-test.is, it.len-6.ensures.value),
+      (ws, rest ++ [ x, y ], added ∙ ap (λ l. l ++ [ x, y ]) lines_are, ways_are,
+        omega (length-append rest [ x, y ], long, it.k.is),
+        λ base hand ty j f calls_are h_is typed below there. by_order j it.loop-k.k
+          (λ before.
+            let (a, b, a_there, b_there, lands) = all base hand ty j f calls_are h_is typed before there in
+            (a, b, get_front rest [ x, y ] (2 * j) (omega (before, long)) ∙ a_there,
+              get_front rest [ x, y ] (2 * j + 1) (omega (before, long)) ∙ b_there, lands))
+          λ past.
+            let at : j ≡ it.loop-k.k = omega (past, below, it.k.is) in
+            let first : 2 * j ≡ length rest + 0 = omega (at, long) in
+            let second : 2 * j + 1 ≡ length rest + 1 = omega (at, long) in
+            let f_is : it.element-table.value ≡ f = same (sym it.element-table.is ∙ sym (ap (get_elem? it.args.table.now) at) ∙ there) in
+            let ty_is : it.element-value.value ≡ ty = same (sym (rw it.deref-ty.ensures.value at it.element-value.is) ∙ typed) in
+            let aim_is : it.aim_at.result ≡ aim it.args.m.now ty f =
+              it.aim_at.ensures.value ∙ ap (λ ty. aim it.args.m.now ty it.element-table.value) ty_is ∙ ap (aim it.args.m.now ty) f_is in
+            (x, y, ap (get_elem? (rest ++ [ x, y ])) first ∙ get_back rest [ x, y ] 0,
+              ap (get_elem? (rest ++ [ x, y ])) second ∙ get_back rest [ x, y ] 1,
+              subst (Lands base hand x y) aim_is (lands base hand calls_are h_is))))
+
+aims_size : (m : module-Module) (ty : module-FuncType) (table : List ℕ) → length (aims_of m ty table) ≡ length table
+aims_size m ty [] = refl
+aims_size m ty (f ∷ table) = ap suc (aims_size m ty table)
+
+pub aims_at : (m : module-Module) (ty : module-FuncType) (table : List ℕ) (k : ℕ) (it : Option ℕ) → get_elem? (aims_of m ty table) k ≡ some it
+    → (f : ℕ) × (get_elem? table k ≡ some f) × (it ≡ aim m ty f)
+aims_at m ty [] k it is = absurd cc
+aims_at m ty (f ∷ table) zero it is = (f, refl, sym (same is))
+aims_at m ty (f ∷ table) (suc k) it is = aims_at m ty table k it is
+
+pub functions-hand-returns : needs.functions-hand-returns-goal
+functions-hand-returns it b is base calls_are =
+    subst (λ b. (h : Hand) × (hand_of m table it.args.t b.words ≡ some h) × Passes base h b × (it.args.h ≡ record { params = h.params; gives = h.gives })) (same is)
+      (made, made_is, passes, h_is)
+  where
+    m : module-Module
+    m = it.args.m.now
+    table : List ℕ
+    table = it.args.table.now
+    ty : module-FuncType
+    ty = it.element-value.value
+    typed : get_elem? m.types it.args.t ≡ some ty
+    typed = rw it.deref-ty.ensures.value at it.element-value.is
+    made : Hand
+    made = record { params = length ty.params; gives = eqb (length ty.results) 1; words = it.if-limit-gt10.words; aims = aims_of m ty table }
+    made_is : hand_of m table it.args.t it.if-limit-gt10.words ≡ some made
+    made_is =
+        let few : ltb 1 (length ty.results) ≡ false = grind_qf only (it.if-len-gt1.is, it.len-3.ensures.value) in
+        rw (typed, few) refl
+    params_are : it.args.h.params ≡ length ty.params
+    params_are = omega (it.if-params-params.is, it.len-params.ensures.value)
+    gives_are : it.args.h.gives ≡ eqb (length ty.results) 1
+    gives_are = sym (equal_bools _ _ it.if-gives-gives.is) ∙ it.gives.is ∙ ap (λ n. eqb n 1) it.len-2.ensures.value
+    h_is : it.args.h ≡ record { params = made.params; gives = made.gives }
+    h_is = ap (λ n. record { params = n; gives = it.args.h.gives }) params_are ∙ ap (λ g. record { params = made.params; gives = g }) gives_are
+    trap : Line
+    trap = free Step.Trap
+    n : ℕ
+    n = length table
+    done : it.loop-k.k ≡ n
+    done = omega (it.loop-k.invariant.0, it.loop-k-test.is, it.len-6.ensures.value)
+
+    passes : Passes base made (record {
+      lines = it.borrow-push-2.new; params = it.len-params.result + 1; locals = 0; gives = it.gives.result; limit = it.limit.result; words = it.if-limit-gt10.words;
+    })
+    passes = made_of it.loop-k.invariant.1
+      where
+        made_of : Filled m table it.args.t it.args.h it.args.calls.now it.loop-k.k it.loop-k.lines → Passes base made (record {
+          lines = it.borrow-push-2.new; params = it.len-params.result + 1; locals = 0; gives = it.gives.result; limit = it.limit.result; words = it.if-limit-gt10.words;
+        })
+        made_of (ws, rest, lines_are, (many, at_each), long, all) = record {
+          params = omega it.len-params.ensures.value; locals = refl;
+          gives = it.gives.is ∙ ap (λ n. eqb n 1) it.len-2.ensures.value; words = refl;
+          ways = ws; other = 2 * n + 1;
+          first = rw whole (ap (λ p. some (free (Step.Table p 0 ws (Exit.To (2 * n + 1) Carry.Nothing)))) params_are);
+          past = aims_size m ty table ∙ sym many;
+          other_traps = rw whole (ap (get_elem? (head ∷ rest ++ [ trap ])) last_is ∙ get_last rest trap);
+          each = λ k to there.
+            let (f, f_there, to_is) = aims_at m ty table k to there in
+            let below : k < n = index_below table k f f_there in
+            let (x, y, x_there, y_there, lands) = all base made ty k f (ap (λ c. c.now) calls_are) h_is typed (omega (below, done)) f_there in
+            let one : 2 * k + 1 ≡ suc (2 * k) = omega in
+            let two : 2 * k + 2 ≡ suc (2 * k + 1) = omega in
+            (x, y, at_each k below,
+              rw whole (ap (get_elem? (head ∷ rest ++ [ trap ])) one ∙ get_front rest [ trap ] (2 * k) (omega (below, long, done)) ∙ x_there),
+              rw whole (ap (get_elem? (head ∷ rest ++ [ trap ])) two ∙ get_front rest [ trap ] (2 * k + 1) (omega (below, long, done)) ∙ y_there),
+              subst (Lands base made x y) (sym to_is) lands);
+        }
+          where
+            head : Line
+            head = free (Step.Table it.args.h.params 0 ws (Exit.To (2 * n + 1) Carry.Nothing))
+            whole : it.borrow-push-2.new ≡ head ∷ rest ++ [ trap ]
+            whole = it.push-2.ensures.value ∙ ap (λ l. l ++ [ trap ]) lines_are
+            last_is : 2 * n + 1 ≡ suc (length rest)
+            last_is = omega (long, done)
+            index_below : (list : List ℕ) (k f : ℕ) → get_elem? list k ≡ some f → k < length list
+            index_below [] k f is = absurd cc
+            index_below (x ∷ list) zero f is = omega
+            index_below (x ∷ list) (suc k) f is = omega (index_below list k f is)
+
+pub functions-attempt_hands-loop-t-init : needs.functions-attempt_hands-loop-t-init-goal
+functions-attempt_hands-loop-t-init it =
+    (omega, λ base calls_are hands_are. ([], sym (append-nil it.args.out.old), (refl, λ t b there. absurd cc)))
+
+pub functions-attempt_hands-loop-t-preserved : needs.functions-attempt_hands-loop-t-preserved-goal
+functions-attempt_hands-loop-t-preserved it =
+    let (inside, so_far) = it.loop-t.invariant in
+    (omega (it.t.is, it.loop-t-test.is, it.len.ensures.value), λ base calls_are hands_are.
+      let (more, added, (long, all)) = so_far base calls_are hands_are in
+      (more ++ [ new ], it.push.ensures.value ∙ ap (λ l. l ++ [ new ]) added ∙ append_assoc it.args.out.old more [ new ],
+        (omega (it.t.is, length-append more [ new ], long),
+          λ t b found. by_order t (length more)
+            (λ before. all t b (sym (get_front more [ new ] t before) ∙ found))
+            λ past.
+              let below = there _ t (some b) found in
+              let last : t ≡ length more = omega (past, below, length-append more [ new ]) in
+              let at_t : t ≡ it.loop-t.t = omega (last, long) in
+              let is_b : new ≡ some b = same (sym (get_last more new) ∙ rw last at found) in
+              subst (λ t. Made_hand it.args.m.now it.args.table.now base t b) (sym at_t) (newest base calls_are hands_are b is_b))))
+  where
+    new : Option Body
+    new = it.match-hands.it
+    newest : (base : Shape) → base.calls ≡ it.args.calls → base.hands ≡ it.args.hands → (b : Body) → new ≡ some b
+        → Made_hand it.args.m.now it.args.table.now base it.loop-t.t b
+    newest base calls_are hands_are b is = elim it.match-hands.branch [
+      | inl way ↦
+          let (h, is_h, passes, sig_is) = way.hand-it.ensures.value b (sym way.it-is ∙ is) base calls_are in
+          (h, is_h, passes, ap (λ l. get_elem? l.now it.loop-t.t) hands_are ∙ it.element-hands.is ∙ ap some (way.in-Some.is ∙ ap some sig_is))
+      | inr way ↦ never (sym way.it-is ∙ is)
+    ]
+
+hands_at : (m : module-Module) (table : List ℕ) (bodies : List (Option Body)) (j t : ℕ) → (t' : ℕ) → t' ≡ j + t
+    → get_elem? (hands_of m table j (sizes bodies)) t
+      ≡ elim (get_elem? bodies t) [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t' b.words) ]
+hands_at m table [] j t t' is = refl
+hands_at m table (none ∷ rest) j zero t' is = refl
+hands_at m table (some b ∷ rest) j zero t' is = ap (λ t. some (hand_of m table t b.words)) (omega is)
+hands_at m table (it ∷ rest) j (suc t) t' is = hands_at m table rest (suc j) t t' (omega is)
+
+known : (m : module-Module) (table : List ℕ) (base : Shape) (fs hs : List (Option Body))
+    → Tried m base (length base.calls.now) fs → Tried_hands m table base (length base.hands.now) hs
+    → ((k : ℕ) (g : Sig) → get_elem? base.calls.now k ≡ some (some g) → (b : Body) × (get_elem? (fs ++ hs) (0 + k) ≡ some (some b)))
+    → ((t : ℕ) (g : Sig) → get_elem? base.hands.now t ≡ some (some g) → (b : Body) × (get_elem? (fs ++ hs) (length base.calls.now + t) ≡ some (some b)))
+    → Known base (record { funcs = funcs_of m 0 (sizes fs); hands = hands_of m table 0 (sizes hs) }) (fs ++ hs)
+known m table base fs hs (long, all) (long', all') settled settled' = record {
+    direct = λ k. rw (funcs_at m fs 0 k k omega) (which k (get_elem? fs k) refl);
+    indirect = λ t. rw (hands_at m table hs 0 t t omega) (which' t (get_elem? hs t) refl);
+  }
+  where
+    in_front : (k : ℕ) (g : Sig) → get_elem? base.calls.now k ≡ some (some g) → (b : Body) × (get_elem? fs k ≡ some (some b))
+    in_front k g has =
+        let (b, found) = settled k g has in
+        let zero_more : 0 + k ≡ k = omega in
+        (b, sym (get_front fs hs k (omega (there base.calls.now k (some g) has, long))) ∙ rw zero_more at found)
+    in_back : (t : ℕ) (g : Sig) → get_elem? base.hands.now t ≡ some (some g) → (b : Body) × (get_elem? hs t ≡ some (some b))
+    in_back t g has = let (b, found) = settled' t g has in (b, sym (get_back fs hs t) ∙ rw (← long) at found)
+
+    which : (k : ℕ) (it : Option (Option Body)) → get_elem? fs k ≡ it
+        → Known_as base (fs ++ hs) k (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ])
+    which k none is = λ g has. let (b, found) = in_front k g has in never (sym is ∙ found)
+    which k (some none) is = λ g has. let (b, found) = in_front k g has in never (same (sym is ∙ found))
+    which k (some (some b)) is =
+        let (f, is_f, suits, has) = all k b is in rw is_f (b, get_front fs hs k (there fs k (some b) is) ∙ is, suits, has)
+
+    which' : (t : ℕ) (it : Option (Option Body)) → get_elem? hs t ≡ it
+        → Handed_as base (fs ++ hs) t (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t b.words) ])
+    which' t none is = λ g has. let (b, found) = in_back t g has in never (sym is ∙ found)
+    which' t (some none) is = λ g has. let (b, found) = in_back t g has in never (same (sym is ∙ found))
+    which' t (some (some b)) is =
+        let (h, is_h, passes, has) = all' t b is in rw is_h (b, rw (← long) (get_back fs hs t ∙ is), passes, has)
 
 pub functions-functions-returns-then-settled : needs.functions-functions-returns-then-settled-goal
-functions-functions-returns-then-settled it bodies is =
-    let base : Shape = record { globals = it.args.globals; most = it.args.most; gives = false; calls = it.deref.result } in
-    let calls_are : it.deref-2.result.now ≡ it.deref.result.now = it.deref-2.ensures.value ∙ sym it.deref.ensures.value in
-    let bodies_are : it.deref-3.result.now ≡ it.attempt-bodies.result = it.deref-3.ensures.value in
-    subst (λ bodies. (base : Shape) × (base.globals ≡ it.args.globals) × (base.most ≡ it.args.most)
-        × Known base (funcs_of it.args.m.now 0 (sizes bodies)) bodies × Tried it.args.m.now base (length bodies) bodies) (same is)
-      (base, refl, refl, known it.args.m.now base (length it.deref.result.now) it.attempt-bodies.result it.attempt-bodies.ensures.value
-        (rw (calls_are, bodies_are) at (it.settled.ensures.value it.if-settled.is)),
-        (refl, it.attempt-bodies.ensures.value.1))
+functions-functions-returns-then-settled it bodies count is =
+    let calls = it.deref.result in
+    let hands = it.deref-2.result in
+    let base : Shape = record { globals = it.args.globals; most = it.args.most; gives = false; calls = calls; hands = hands } in
+    let calls_3 : calls.now ≡ it.deref-3.result.now = it.deref.ensures.value ∙ sym it.deref-3.ensures.value in
+    let hands_4 : hands.now ≡ it.deref-4.result.now = it.deref-2.ensures.value ∙ sym it.deref-4.ensures.value in
+    let calls_5 : it.deref-5.result.now ≡ calls.now = it.deref-5.ensures.value ∙ sym it.deref.ensures.value in
+    let hands_5 : it.deref-then-settled.result.now ≡ hands.now = it.deref-then-settled.ensures.value ∙ sym it.deref-2.ensures.value in
+    let count_is : it.len-then-settled.result ≡ length calls.now = it.len-then-settled.ensures.value ∙ ap length (sym it.deref.ensures.value) in
+    let count_too : it.len-then-settled-2.result ≡ length calls.now = it.len-then-settled-2.ensures.value ∙ ap length (sym it.deref.ensures.value) in
+    let fs = it.attempt-bodies.result in
+    let tried : Tried it.args.m.now base (length calls.now) fs = it.attempt-bodies.ensures.value in
+    let (hs, added, tried') = it.attempt_hands.ensures.value base (ap (λ l. record { now = l }) calls_3) (ap (λ l. record { now = l }) hands_4) in
+    let bodies_6 : it.deref-6.result.now ≡ fs ++ hs = it.deref-6.ensures.value ∙ added in
+    let bodies_7 : it.deref-then-settled-2.result.now ≡ fs ++ hs = it.deref-then-settled-2.ensures.value ∙ added in
+    let known_ = known it.args.m.now it.args.table.now base fs hs tried
+      (subst (λ n. Tried_hands it.args.m.now it.args.table.now base n hs) (ap length (sym hands_4)) tried')
+      (rw (calls_5, bodies_6) at (it.settled.ensures.value it.if-settled.is))
+      (rw (hands_5, bodies_7, count_is) at (it.settled-then-settled.ensures.value it.if-settled-then-settled.is)) in
+    let bodies_are : bodies ≡ fs ++ hs = sym (ap (λ p. p.0) (same is)) ∙ added in
+    let count_are : count ≡ length fs = sym (ap (λ p. p.1) (same is)) ∙ count_too ∙ sym tried.0 in
+    (fs, hs, base, bodies_are, count_are, refl, refl, rw bodies_are known_, (refl, tried.1))

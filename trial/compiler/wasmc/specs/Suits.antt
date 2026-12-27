@@ -3,19 +3,20 @@
 
 -- When the bodies that were compiled are those of a module's functions.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
 from Rattle.wasm.specs.Blocks use Whole
 from Rattle.wasm.specs.Gas use Priced
-from Rattle.wasm.types use module-Func, module-Module
+from Rattle.wasm.types use module-Func, module-FuncType, module-Module
 from Rattle.wasmc.specs.Lines use Deep, Lined
-from Rattle.wasmc.specs.Module use Func, func_of
-from Rattle.wasmc.types use flow-Body as Body, slots-Shape as Shape, slots-Sig as Sig
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌∷◌, ◌≡◌, ◌≢◌
+from Rattle.wasmc.specs.Module use Func, Hand, Parts, aim, func_of, funcs_of, hand_of, hands_of
+from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
 from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
 
 -- What is known of all the functions, and whether this one gives a number
 abbrev pub giving : Shape → Bool → Shape
-giving base gives = record { globals = base.globals; most = base.most; gives = gives; calls = base.calls }
+giving base gives = record { globals = base.globals; most = base.most; gives = gives; calls = base.calls; hands = base.hands }
 
 pub record Suits (base : Shape) (f : Func) (b : Body) : Type 0 where
   pub depths : List ℕ
@@ -35,9 +36,48 @@ Known_as base bodies k it = elim it [
   | None ↦ (g : Sig) → get_elem? base.calls.now k ≢ Some (Some g)
 ]
 
--- The bodies are those of the functions, and `calls` says of each what it is.
-abbrev pub Known : (base : Shape) (funcs : List (Option Func)) (bodies : List (Option Body)) → Type 0
-Known base funcs bodies = (k : ℕ) → Known_as base bodies k (get_elem? funcs k)
+-- ---- Indirect calls
+
+abbrev pub free : Step → Line
+free it = record { cost = 0; step = it }
+
+-- Two lines are for each place of the table. They call its function and return what it gives, or trap, or leave the program.
+abbrev pub Lands : (base : Shape) (h : Hand) (a b : Line) → Option ℕ → Type 0
+Lands base h a b it = elim it [
+  | Some k ↦ ((g : Sig) × (get_elem? base.calls.now k ≡ Some (Some g)) × (g ≡ record { params = h.params; gives = h.gives })
+        × (a ≡ free (Step.Call k 0)) × (b ≡ free (Step.Return 0)))
+      ⊎ (((g : Sig) → get_elem? base.calls.now k ≢ Some (Some g)) × (a ≡ free Step.Outside))
+  | None ↦ a ≡ free Step.Trap
+]
+
+-- The function that the compiler makes for a type. The index is its last argument.
+pub record Passes (base : Shape) (h : Hand) (b : Body) : Type 0 where
+  pub params : b.params ≡ h.params + 1
+  pub locals : b.locals ≡ 0
+  pub gives : b.gives ≡ h.gives
+  pub words : b.words ≡ h.words
+  pub ways : List Exit
+  pub other : ℕ
+  pub first : get_elem? b.lines 0 ≡ Some (free (Step.Table h.params 0 ways (Exit.To other Carry.Nothing)))
+  pub past : length h.aims ≡ length ways
+  pub other_traps : get_elem? b.lines other ≡ Some (free Step.Trap)
+  pub each : (k : ℕ) (it : Option ℕ) → get_elem? h.aims k ≡ Some it
+      → (x y : Line) × (get_elem? ways k ≡ Some (Exit.To (2 * k + 1) Carry.Nothing))
+        × (get_elem? b.lines (2 * k + 1) ≡ Some x) × (get_elem? b.lines (2 * k + 2) ≡ Some y) × Lands base h x y it
+
+-- The bodies for the types come after those of the functions.
+abbrev pub Handed_as : (base : Shape) (bodies : List (Option Body)) (t : ℕ) → Option (Option Hand) → Type 0
+Handed_as base bodies t it = elim it [
+  | Some (Some h) ↦ (b : Body) × (get_elem? bodies (length base.calls.now + t) ≡ Some (Some b)) × Passes base h b
+      × (get_elem? base.hands.now t ≡ Some (Some (record { params = h.params; gives = h.gives })))
+  | Some None ↦ (g : Sig) → get_elem? base.hands.now t ≢ Some (Some g)
+  | None ↦ (g : Sig) → get_elem? base.hands.now t ≢ Some (Some g)
+]
+
+-- The bodies are those of the functions and the types, and `calls` and `hands` say of each what it is.
+pub record Known (base : Shape) (all : Parts) (bodies : List (Option Body)) : Type 0 where
+  pub direct : (k : ℕ) → Known_as base bodies k (get_elem? all.funcs k)
+  pub indirect : (t : ℕ) → Handed_as base bodies t (get_elem? all.hands t)
 
 -- ---- From a module
 
@@ -57,3 +97,35 @@ Made m base k b =
 
 abbrev pub Tried : module-Module → (base : Shape) (n : ℕ) → List (Option Body) → Type 0
 Tried m base n bodies = (length bodies ≡ n) × ((k : ℕ) (b : Body) → get_elem? bodies k ≡ Some (Some b) → Made m base k b)
+
+abbrev pub Made_hand : module-Module → (table : List ℕ) (base : Shape) (t : ℕ) → Body → Type 0
+Made_hand m table base t b =
+    (h : Hand) × (hand_of m table t b.words ≡ Some h) × Passes base h b
+    × (get_elem? base.hands.now t ≡ Some (Some (record { params = h.params; gives = h.gives })))
+
+abbrev pub Tried_hands : module-Module → (table : List ℕ) (base : Shape) (n : ℕ) → List (Option Body) → Type 0
+Tried_hands m table base n bodies = (length bodies ≡ n) × ((t : ℕ) (b : Body) → get_elem? bodies t ≡ Some (Some b) → Made_hand m table base t b)
+
+-- What is known of all that was compiled: first the functions, then the bodies for the types.
+abbrev pub Whole_known : module-Module → (table : List ℕ) (globals most : ℕ) (bodies : List (Option Body)) (count : ℕ) → Type 0
+Whole_known m table globals most bodies count =
+    (funcs hands : List (Option Body)) × (base : Shape) × (bodies ≡ funcs ++ hands) × (count ≡ length funcs)
+    × (base.globals ≡ globals) × (base.most ≡ most)
+    × Known base (record { funcs = funcs_of m 0 (sizes funcs); hands = hands_of m table 0 (sizes hands) }) bodies
+    × Tried m base (length funcs) funcs
+
+-- ---- While a type's body is made
+
+-- Where the lines for each of the first `many` places begin
+abbrev pub Ways : (many : ℕ) → List Exit → Type 0
+Ways many ways = (length ways ≡ many) × ((k : ℕ) → k < many → get_elem? ways k ≡ Some (Exit.To (2 * k + 1) Carry.Nothing))
+
+-- The first line, and those of the first k places
+abbrev pub Filled : module-Module → (table : List ℕ) (t : ℕ) (h : Sig) (calls : List (Option Sig)) (k : ℕ) → List Line → Type 0
+Filled m table t h calls k lines =
+    (ways : List Exit) × (rest : List Line)
+    × (lines ≡ free (Step.Table h.params 0 ways (Exit.To (2 * length table + 1) Carry.Nothing)) ∷ rest)
+    × Ways (length table) ways × (length rest ≡ 2 * k)
+    × ((base : Shape) (hand : Hand) (ty : module-FuncType) (j f : ℕ) → base.calls.now ≡ calls → h ≡ record { params = hand.params; gives = hand.gives }
+        → get_elem? m.types t ≡ Some ty → j < k → get_elem? table j ≡ Some f
+        → (x y : Line) × (get_elem? rest (2 * j) ≡ Some x) × (get_elem? rest (2 * j + 1) ≡ Some y) × Lands base hand x y (aim m ty f))

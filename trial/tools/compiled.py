@@ -49,18 +49,21 @@ def store():
     return Store(pages, most, data, [(t, value(t)) for t in (rnd.choice((I32, I64)) for _ in range(rnd.choice((0, 1, 4))))])
 LOADS = {I32: {0x28: 4, 0x2c: 1, 0x2d: 1, 0x2e: 2, 0x2f: 2}, I64: {0x29: 8, 0x30: 1, 0x31: 1, 0x32: 2, 0x33: 2, 0x34: 4, 0x35: 4}}
 STORES = {I32: {0x36: 4, 0x3a: 1, 0x3b: 2}, I64: {0x37: 8, 0x3c: 1, 0x3d: 2, 0x3e: 4}}
-def wrapped(params, result, local, code, store=Store(), others=()):
+def wrapped(params, result, local, code, store=Store(), others=(), table=()):
     """The function f, others from number 2 on as (params, result or None, locals, code), and an entry point `run` that calls it with the arguments, whose gas the interpreter tells."""
     ty = lambda p, r: b'\x60' + u(len(p)) + bytes(p) + u(len(r)) + bytes(r)
     whole_of = lambda local, code: (lambda b: u(len(b)) + b)(u(len(local)) + b''.join(b'\x01' + bytes([t]) for t in local) + code + b'\x0b')
     def whole(args):
         run = b'\0' + b''.join(const(t, v) for t, v in args) + b'\x10\0\x1a' + b'\x41\0\x42\0\x37\0\0' + b'\x41\0\x42\0\x37\0\x08' + b'\x41\0\x0b'
-        return (b'\0asm\1\0\0\0' + sec(1, u(2 + len(others)) + ty(params, [result]) + ty([], [I32]) + b''.join(ty(p, [r] if r else []) for p, r, _, _ in others)) + sec(3, u(2 + len(others)) + bytes(range(2 + len(others)))) + store.before()
-            + sec(7, b'\2\1f\0\0\3run\0\1') + sec(10, u(2 + len(others)) + whole_of(local, code) + u(len(run)) + run + b''.join(whole_of(l, c) for _, _, l, c in others)) + store.after())
+        return (b'\0asm\1\0\0\0' + sec(1, u(2 + len(others)) + ty(params, [result]) + ty([], [I32]) + b''.join(ty(p, [r] if r else []) for p, r, _, _ in others)) + sec(3, u(2 + len(others)) + bytes(range(2 + len(others)))) + (sec(4, b'\1\x70\0' + u(len(table))) if table else b'') + store.before()
+            + sec(7, b'\2\1f\0\0\3run\0\1') + (sec(9, elems(table)) if any(f is not None for f in table) else b'') + sec(10, u(2 + len(others)) + whole_of(local, code) + u(len(run)) + run + b''.join(whole_of(l, c) for _, _, l, c in others)) + store.after())
     return whole
+def elems(table):
+    there = [(k, f) for k, f in enumerate(table) if f is not None]
+    return u(len(there)) + b''.join(b'\0' + const(I32, k) + b'\x0b\1' + u(f) for k, f in there)
 class Body:
     """Random valid code. Loops may well run until the gas ends."""
-    def __init__(self, params, local, store, sigs=(), most=150): self.sigs = sigs; self.names = params + local; self.store = store; self.uses = collections.Counter(); self.out = b''; self.tables = 0; self.left = min(most, rnd.choice((3, 12, 40, 150)))
+    def __init__(self, params, local, store, sigs=(), most=150, table=(), types=()): self.sigs = sigs; self.table = table; self.types = types; self.names = params + local; self.store = store; self.uses = collections.Counter(); self.out = b''; self.tables = 0; self.left = min(most, rnd.choice((3, 12, 40, 150)))
     def plain(self, stack):
         names = self.names; out = b''; k = rnd.random(); top = stack[-1:]; two = stack[-2:]
         if len(two) == 2 and two[0] == two[1] and k < .5:
@@ -111,7 +114,8 @@ class Body:
             else: self.out += b'\x23' + u(n); stack.append(G[n][0])
     def call(self, stack):
         """`sigs` has the functions that this one may call: (number, params, result or None)."""
-        n, params, result = rnd.choice(self.sigs); self.uses['call'] += 1; own = len(params)
+        n, params, result = rnd.choice(self.sigs); own = len(params); places = [k for k, f in enumerate(self.table) if f == n]
+        by_table = bool(places) and rnd.random() < .6; self.uses['call_indirect' if by_table else 'call'] += 1
         while own and len(stack) >= own and stack[-own:] == params[:own] and rnd.random() < .5 and own == len(params): break
         else: own = 0
         if own: del stack[-own:]
@@ -119,7 +123,14 @@ class Body:
             for t in params:
                 same = [i for i, k in enumerate(self.names) if k == t]
                 self.out += b'\x20' + u(rnd.choice(same)) if same and rnd.random() < .7 else const(t, value(t))
-        self.out += b'\x10' + u(n)
+        if by_table:
+            place = rnd.choice(places); alike = [k for k, it in enumerate(self.types) if it == (params, result)]; ty = rnd.choice(alike)
+            if rnd.random() < .04: place = rnd.choice((rnd.randrange(len(self.table)), len(self.table), 2 ** 31, 2 ** 32 - 1, rnd.randrange(300)))
+            I = [i for i, k in enumerate(self.names) if k == I32]
+            if I and rnd.random() < .3: self.out += const(I32, place) + b'\x22' + u(rnd.choice(I))
+            else: self.out += const(I32, place)
+            self.out += b'\x11' + u(ty) + b'\0'
+        else: self.out += b'\x10' + u(n)
         if result: stack.append(result)
     def told(self, result):
         """After the result: mixes what the memory and the globals have now into it."""
@@ -190,13 +201,16 @@ def program():
     global TABLES
     params = [rnd.choice((I32, I64)) for _ in range(rnd.randrange(5))]; local = [rnd.choice((I32, I64)) for _ in range(rnd.choice((0, 1, 3, 14)))]
     kept = store(); r = rnd.choice((I32, I64)); shapes = [shape() for _ in range(rnd.choice((0, 0, 1, 2, 4)))]
-    sigs = [(k + 2, p, q) for k, (p, q, _) in enumerate(shapes)]; body = Body(params, local, kept, sigs); body.seq(r, [r]); bodies = [body]; others = []
+    if len(shapes) > 1 and rnd.random() < .5: shapes[-1] = (*shapes[0][:2], shapes[-1][2])
+    sigs = [(k + 2, p, q) for k, (p, q, _) in enumerate(shapes)]; types = [(params, r), ([], I32)] + [(p, q) for p, q, _ in shapes]
+    table = [rnd.choice([None, 0] + [n for n, _, _ in sigs] * 3) for _ in range(rnd.choice((1, 5, 12, 40)))] if sigs and rnd.random() < .7 else []
+    body = Body(params, local, kept, sigs, 150, table, types); body.seq(r, [r]); bodies = [body]; others = []
     around_again = rnd.random() < .25
     for k, (p, q, l) in enumerate(shapes):
-        b = Body(p, l, kept, sigs + [(0, params, r)] if around_again else sigs[k + 1:], 40); b.seq(q, [q]); bodies.append(b); others.append((p, q, l, b.out))
+        b = Body(p, l, kept, sigs + [(0, params, r)] if around_again else sigs[k + 1:], 40, table, types); b.seq(q, [q]); bodies.append(b); others.append((p, q, l, b.out))
     for b in bodies: TABLES += b.tables; USES.update(b.uses)
     if rnd.random() < .8: body.told(r)
-    return wrapped(params, r, local, body.out, kept, others), [(t, value(t)) for t in params], r
+    return wrapped(params, r, local, body.out, kept, others, table), [(t, value(t)) for t in params], r
 def compiled(k, m, args, gas=GAS, left=False):
     head = b'f %d %d' % (gas, left) + b''.join(b' %d' % v for _, v in args) + b'\n'
     p = subprocess.run([compiler], input=head + m, capture_output=True, timeout=60)

@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Adapted from Rattle's examples/exprc (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- From the code's first instruction to the whole file.
+
+pub mod Cores
+pub mod Crossing
+pub mod Running
+pub mod Places
+pub mod Scratch
+pub mod Casts
+pub mod Digits
+pub mod Floats
+pub mod Integers
+pub mod Sums
+pub mod Calculations
+pub mod Direct
+pub mod Above
+pub mod Bytes
+pub mod Operations
+pub mod Talking
+pub mod Jumps
+pub mod Shifted
+pub mod Speaking
+pub mod Passing
+pub mod Calling
+pub mod Looping
+pub mod Whole
+mod Instructions
+mod Load
+mod Memory
+mod Output
+pub mod Rules
+mod Stack
+from Load use loads, starts_at_code
+from Prim.Native.Nat use ℕ
+from Rattle.wasmc.specs.Elf use Fits, Parses
+from Rattle.wasmc.specs.Machine use Begins, Code, Hosted, Process, Registers, Setting
+from Rattle.wasmc.specs.Process use Ends_so, ExitStatus, Has_host, Ready, Trace, Wrote, exited, file, writes_succeed
+from Rattle.wasmc.types use elf-HEADERS
+from WasmThread.Setup use linux
+from Rules use Ends
+from X86.Init use ◌#◌
+from X86.Isa use x86Isa
+use X86.Std.BitVec
+from X86User.Abi.Flags use isTaskId
+from X86User.Correct use Correct
+from X86User.Linux.Execve.Loaded use Launch, Launch-valid
+from X86User.Linux.Host use Host
+use X86User.Linux.Mm.Allocator
+use X86User.Linux.Settings
+from X86User.Linux.State use Scope-alone
+from X86User.Machine.Properties use Total
+from X86User.Proofs.Load use startExists
+from native.List use length
+from std.List use List, [], ◌++◌
+from std.Path use refl, subst, ◌≡◌
+
+abbrev pub Printed : (text : List ℕ) → Trace → ExitStatus → Type 0
+Printed text trace status = Wrote text trace × (status ≡ exited 0)
+
+-- Every fair run of the file ends like this.
+abbrev pub Always : (whole : Code) → (Trace → ExitStatus → Type 0) → Type 0
+Always whole post =
+    (host : Host) (launch : Launch)
+    → Ready host launch
+    → Correct x86Isa host Allocator.any Scope-alone writes_succeed (file whole) launch λ _. post
+
+pub file_ends : (head code : Code) (stack : ℕ) (post : Trace → ExitStatus → Type 0)
+    → length head ≡ elf-HEADERS
+    → Fits (length (head ++ code)) stack
+    → Parses (head ++ code) stack
+    → ((x : Setting)
+        → x.file ≡ head ++ code
+        → (start : Process) (g : Registers) → Begins x start code g
+        → Ends x post start)
+    → Always (head ++ code) post
+unfolding isTaskId BitVec.toNat BitVec.ofNat
+file_ends head code stack post sized fits parses ends host launch ready =
+    let (first, can_start, _) =
+      startExists _ host writes_succeed _ launch (1 # 64) tt ready.settings_valid
+        (loads (head ++ code) stack launch parses ready.launch_valid) refl refl in
+    ((first, can_start),
+      λ start started.
+        let (x, registers, at_code, whole, config, _) =
+          starts_at_code head code stack sized fits parses ready started in
+        subst (λ it. Total x86Isa it linux writes_succeed start λ _. post) config
+          (ends x whole start registers at_code))
+
+-- The same for a program that has a host
+pub file_ends_hosted : (head code : Code) (stack : ℕ) (post : Trace → ExitStatus → Type 0)
+    → length head ≡ elf-HEADERS
+    → Fits (length (head ++ code)) stack
+    → Parses (head ++ code) stack
+    → ((x : Setting)
+        → x.file ≡ head ++ code
+        → Hosted x
+        → (start : Process) (g : Registers) → Begins x start code g
+        → Ends x post start)
+    → Ends_so (head ++ code) post
+unfolding isTaskId BitVec.toNat BitVec.ofNat
+file_ends_hosted head code stack post sized fits parses ends host launch ready has =
+    let (first, can_start, _) =
+      startExists _ host writes_succeed _ launch (1 # 64) tt ready.settings_valid
+        (loads (head ++ code) stack launch parses ready.launch_valid) refl refl in
+    ((first, can_start),
+      λ start started.
+        let (x, registers, at_code, whole, config, hosted) =
+          starts_at_code head code stack sized fits parses ready started in
+        subst (λ it. Total x86Isa it linux writes_succeed start λ _. post) config
+          (ends x whole (hosted has) start registers at_code))

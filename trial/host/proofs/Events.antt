@@ -1,0 +1,168 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Adapted from the interpreter's `proofs/Events.antt`, and so from Rattle's examples/zlib/cli (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- What one more call does to the calls so far.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from Rattle.host.specs.Filter use Moved, NoneFailed, OnlyHost, OnlyReads, ReadAll, Reading, is_talk, sent_by, sent_out
+from Rattle.std.specs.Lemmas.Io use append_assoc, count_is, is_a_read, is_a_write, read_adds_input, read_adds_no_output, write_adds_no_input, write_adds_output
+from Rattle.std.specs.System.Io use Exchange, Reads, StartsWith, Writes, bytes_in, bytes_out, count_of, input_of, is_transfer, joined, output_of
+from Rattle.std.specs.System.Messages use Sends
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all
+from native.List use length, take
+from native.Nat use suc-add, zero-add
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, foldl-append, map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub take_more : (front back : List ℕ) (count : ℕ) → take (length front + count) (front ++ back) ≡ front ++ take count back
+take_more [] _ _ = simp zero-add
+take_more (x ∷ front) back count = simp (suc-add, take_more front back count)
+
+all_more : (test : Exchange → Bool) (calls : List Exchange) (call : Exchange) → all test (calls ++ [ call ]) ≡ (all test calls && test call)
+all_more _ [] _ = grind_qf
+all_more test (_ ∷ calls) call = grind_qf (all_more test calls call)
+
+joined_more : (part : Exchange → List ℕ) (calls : List Exchange) (call : Exchange)
+    → joined (map part (calls ++ [ call ])) ≡ joined (map part calls) ++ part call
+joined_more part [] call = append-nil (part call)
+joined_more part (x ∷ calls) call = ap (λ l. part x ++ l) (joined_more part calls call) ∙ sym (append_assoc (part x) _ _)
+
+or_true : (a : Bool) → (a || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+-- ---- Calls on the socket
+
+pub record Talks (call : Exchange) : Type 0 where
+  pub talks : is_talk call ≡ true
+  pub other : is_transfer "read" 0 call ≡ false
+  pub reads : input_of 0 call ≡ []
+  pub writes : output_of 1 call ≡ []
+
+abbrev pub named : (call : Exchange) (name : String) (arguments : List ℕ) → Exchange
+named call name arguments = record call { request = record call.request { name = name; arguments = arguments } }
+
+is_so : {A : Type 0} (f : String → List ℕ → A) {n name : String} {a arguments : List ℕ} → n ≡ name → a ≡ arguments → f n a ≡ f name arguments
+is_so f n a = λ i. f (n i) (a i)
+
+pub reads_talk : {size : ℕ} {before after : List Exchange} (it : Reads 3 size before after) → Talks it.call
+reads_talk {size = zero} it = absurd (omega (it.not_empty))
+reads_talk {size = suc size} it = record {
+    talks = is_so (λ n a. is_talk (named it.call n a)) it.name it.arguments;
+    other = is_so (λ n a. is_transfer "read" 0 (named it.call n a)) it.name it.arguments;
+    reads = is_so (λ n a. input_of 0 (named it.call n a)) it.name it.arguments;
+    writes = is_so (λ n a. output_of 1 (named it.call n a)) it.name it.arguments;
+  }
+
+pub sends_talk : {buffers : List (List ℕ)} {address : List ℕ} {flags : ℕ} {before after : List Exchange}
+    (it : Sends 3 buffers address flags before after) → Talks it.call
+sends_talk it = record {
+    talks = is_so (λ n a. is_talk (named it.call n a)) it.name it.arguments;
+    other = is_so (λ n a. is_transfer "read" 0 (named it.call n a)) it.name it.arguments;
+    reads = is_so (λ n a. input_of 0 (named it.call n a)) it.name it.arguments;
+    writes = is_so (λ n a. output_of 1 (named it.call n a)) it.name it.arguments;
+  }
+
+pub talk_moves : {before after : List Exchange} {input output : List ℕ} (call : Exchange)
+    → Moved before input output → before ++ [ call ] ≡ after → Talks call → Moved after input output
+talk_moves {before} call was is_next it = record {
+    only = rw (← is_next, all_more, was.only, it.talks, or_true) refl;
+    well = rw (← is_next, all_more, was.well, it.talks, or_true) refl;
+    ended = rw (← is_next, foldl-append, it.other) was.ended;
+    read = ap (bytes_in 0) (sym is_next) ∙ joined_more (input_of 0) before call ∙ ap (λ l. bytes_in 0 before ++ l) it.reads ∙ append-nil _ ∙ was.read;
+    wrote = ap (bytes_out 1) (sym is_next) ∙ joined_more (output_of 1) before call ∙ ap (λ l. bytes_out 1 before ++ l) it.writes ∙ append-nil _ ∙ was.wrote;
+  }
+
+pub reads_say_nothing : {file size : ℕ} {before after : List Exchange} (it : Reads file size before after) → sent_out after ≡ sent_out before
+reads_say_nothing {before = before} it = ap sent_out (sym it.is_next) ∙ joined_more sent_by before it.call
+    ∙ ap (λ l. sent_out before ++ l) (is_so (λ n a. sent_by (named it.call n a)) it.name it.arguments) ∙ append-nil _
+
+pub writes_say_nothing : {file : ℕ} {bytes : List ℕ} {before after : List Exchange} (it : Writes file bytes before after) → sent_out after ≡ sent_out before
+writes_say_nothing {before = before} it = ap sent_out (sym it.is_next) ∙ joined_more sent_by before it.call
+    ∙ ap (λ l. sent_out before ++ l) (is_so (λ n a. sent_by (named it.call n a)) it.name it.arguments) ∙ append-nil _
+
+pub writes_hear_nothing : {file : ℕ} {bytes : List ℕ} {before after : List Exchange} (it : Writes file bytes before after) → bytes_in 3 after ≡ bytes_in 3 before
+writes_hear_nothing {before = before} it = ap (bytes_in 3) (sym it.is_next) ∙ joined_more (input_of 3) before it.call
+    ∙ ap (λ l. bytes_in 3 before ++ l) (is_so (λ n a. input_of 3 (named it.call n a)) it.name it.arguments) ∙ append-nil _
+
+pub reads_elsewhere : {size : ℕ} {before after : List Exchange} (it : Reads 0 size before after) → bytes_in 3 after ≡ bytes_in 3 before
+reads_elsewhere {size = zero} it = absurd (omega (it.not_empty))
+reads_elsewhere {size = suc size} {before = before} it = ap (bytes_in 3) (sym it.is_next) ∙ joined_more (input_of 3) before it.call
+    ∙ ap (λ l. bytes_in 3 before ++ l) (is_so (λ n a. input_of 3 (named it.call n a)) it.name it.arguments) ∙ append-nil _
+
+mod _ {bytes : List ℕ} {flags : ℕ} {before after : List Exchange} (it : Sends 3 [ bytes ] [] flags before after) where
+  pub sends_hear_nothing : bytes_in 3 after ≡ bytes_in 3 before
+  sends_hear_nothing = ap (bytes_in 3) (sym it.is_next) ∙ joined_more (input_of 3) before it.call
+      ∙ ap (λ l. bytes_in 3 before ++ l) (is_so (λ n a. input_of 3 (named it.call n a)) it.name it.arguments) ∙ append-nil _
+
+  pub sends_some : sent_out after ≡ sent_out before ++ take (count_of it.call) bytes
+  sends_some = ap sent_out (sym it.is_next) ∙ joined_more sent_by before it.call
+      ∙ ap (λ l. sent_out before ++ l) (is_so (λ n a. sent_by (named it.call n a)) it.name it.arguments
+          ∙ ap (λ s. take (count_of it.call) (joined s)) it.sent ∙ ap (take (count_of it.call)) (append-nil bytes))
+
+-- ---- Reads of standard input
+
+quiet_read : {size : ℕ} {before after : List Exchange} (it : Reads 0 size before after) → is_talk it.call ≡ false
+quiet_read {size = zero} it = absurd (omega (it.not_empty))
+quiet_read {size = suc size} it = is_so (λ n a. is_talk (named it.call n a)) it.name it.arguments
+
+pub read_failed : {size : ℕ} {before after : List Exchange} (it : Reads 0 size before after)
+    → (code : ℕ) × (it.call.result ≡ negsuc code) → ¬ (NoneFailed after)
+read_failed it is well = grind_qf (rw (← it.is_next, all_more, is.1, quiet_read it) at well)
+
+mod _ {before after : List Exchange} {input : List ℕ} {size : ℕ} (was : Reading before input) (it : Reads 0 size before after) where
+  pub any_read : OnlyReads after
+  any_read = rw (← it.is_next, all_more, was.only, is_a_read it) refl
+
+  pub any_host : OnlyHost after
+  any_host = rw (← it.is_next, all_more, was.host, is_a_read it) refl
+
+  pub read_more : (count : ℕ) (spare : List ℕ) → it.call.result ≡ pos count → StartsWith spare it.call → Reading after (input ++ take count spare)
+  read_more count _ is starts = record {
+    only = any_read;
+    host = any_host;
+    well = rw (← it.is_next, all_more, was.well, is) refl;
+    read = cc (read_adds_input it, count_is it.call count is, was.read);
+    wrote = cc (read_adds_no_output it 1, append-nil [], was.wrote);
+    heard = reads_elsewhere it ∙ was.heard;
+    sent = reads_say_nothing it ∙ was.sent;
+  }
+
+  pub found_end : it.call.result ≡ pos 0 → ReadAll after
+  found_end is = rw (← it.is_next, foldl-append, is_a_read it, is) refl
+
+pub all_read : {calls : List Exchange} {input : List ℕ} → Reading calls input → ReadAll calls → Moved calls input []
+all_read {calls} was ended = record { only = was.host; well = was.well; ended = ended; read = was.read; wrote = was.wrote }
+
+-- ---- Writes to standard output
+
+mod _ {before after : List Exchange} {waiting : List ℕ} (it : Writes 1 waiting before after) where
+  quiet_write : is_talk it.call ≡ false
+  quiet_write = is_so (λ n a. is_talk (named it.call n a)) it.name it.arguments
+
+  not_a_read : is_transfer "read" 0 it.call ≡ false
+  not_a_read = is_so (λ n a. is_transfer "read" 0 (named it.call n a)) it.name it.arguments
+
+  pub write_failed : (code : ℕ) × (it.call.result ≡ negsuc code) → ¬ (NoneFailed after)
+  write_failed is well = grind_qf (rw (← it.is_next, all_more, is.1, quiet_write) at well)
+
+  mod _ {input output : List ℕ} (was : Moved before input output) where
+    pub any_write : OnlyHost after
+    any_write = rw (← it.is_next, all_more, was.only, not_a_read, is_a_write it) refl
+
+    pub still_ended : ReadAll after
+    still_ended = rw (← it.is_next, foldl-append, not_a_read) was.ended
+
+    pub wrote_more : (count : ℕ) → it.call.result ≡ pos count → Moved after input (output ++ take count waiting)
+    wrote_more count is = record {
+      only = any_write;
+      well = rw (← it.is_next, all_more, was.well, is) refl;
+      ended = still_ended;
+      read = cc (write_adds_no_input it 0, append-nil input, was.read);
+      wrote = cc (write_adds_output it, count_is it.call count is, was.wrote);
+    }

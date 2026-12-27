@@ -1,0 +1,420 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rule for one instruction whose meaning is a function on cores.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleLemmas.Processor use Core, State, set_mem
+from RattleLists.Cases use by_test
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Environment use
+    AgreesOutside, Environment, HasBytes, IsPaging, to_physical
+from RattleX86Execution.Proofs.Representation use
+    Represents-with_flags, Represents-with_raised, Represents_is_user
+from RattleX86Execution.Proofs.Saving use saving_wp-TreeWp
+from RattleX86Execution.Proofs.Trees use TreeWp_weaken_both
+from RattleX86Execution.Representation use ExecutesRestartably, Represents, View, without_memory
+from RattleX86Execution.Trees use AllowsSaving, IsAnswer, Space, saving_wp
+from RattleX86Execution.User use IsUserState, fixed_part, user_access
+from RattleX86Instructions.Cycle use IsAt
+from RattleX86Instructions.Proofs.Cycle use TreeWp-run, Wp-instructionCycle
+from RattleX86Instructions.Vectors use enables_unit
+from WasmThread.Cores use IsCore, Stands, enabled_bits
+from WasmThread.Instructions use IsCode
+from WasmThread.Plan use Commits, Handles, IsFollowed, IsPoised, Plan, Sight, space
+from WasmThread.Proofs.Calls use handles_interrupt, handles_paging
+from WasmThread.Proofs.Memory use same_hidden, same_null, unchanged
+from WasmThread.Proofs.Reaches use here, then
+use WasmThread.Proofs.Rules.Attempts as Base
+from WasmThread.Proofs.Rules.Attempts use IsPlain-clobber, IsStarting, IsStarting-user
+from WasmThread.Proofs.Step use step
+from WasmThread.Setup use IsStill, Outside, Process, Setup, Trace, linux
+from WasmThread.Thread use HasEnded, IsPlain, Reaches, Shows
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, Option, false, inl, inr, refl, some, true, ◌≡◌, ◌⊎◌
+from X86.Insn.ExecUnit use Instr-unit
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Control use Xcr0
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Regs-inUserMode
+from X86.State.Regs use Regs, UserRegs
+use X86.State.Segment
+from X86.State.Translation use AccessKind
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Encoding
+use X86User.Machine.AddressSpace
+from X86User.Machine.Entry use clobber, clobberSegment, nullDataSegments
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.Modelled use CommitsInModel
+from X86User.Proofs.Plain use UserMode-cycle
+from std.Bool use cond, false≢true
+from std.Path use ap, sym, ◌∙◌
+
+-- ## Registers
+
+IsPlain_of_fixed :
+    {old new : Regs} → fixed_part new ≡ fixed_part old → IsPlain old.user → IsPlain new.user
+unfolding fixed_part nullDataSegments
+IsPlain_of_fixed {old} {new} same plain = record {
+  is_64_bit = ap (λ (it : Regs). Segment.codeSize it.cs) same ∙ plain.is_64_bit;
+  null_segments = same_null old new same ∙ plain.null_segments;
+  copies_forward = ap (λ (it : Regs). it.flags.df) same ∙ plain.copies_forward;
+  no_single_step = ap (λ (it : Regs). it.systemFlags.tf) same ∙ plain.no_single_step;
+  no_alignment_check = ap (λ (it : Regs). it.systemFlags.ac) same ∙ plain.no_alignment_check;
+  no_protection_key = ap (λ (it : Regs). Bits.slice it.pkru 0 2) same ∙ plain.no_protection_key;
+  has_default_floats = ap (λ (it : Regs). it.mxcsr) same ∙ plain.has_default_floats;
+}
+
+mod _ {view : View} {setup : Setup} {core : Core view.isa} {pc : ℕ} where
+  Stands-clobber : {user : UserRegs} {memory : Contents} (junk : Bits.Bits 896)
+      → Stands view setup core pc user memory
+      → Stands view setup core pc (clobber user junk) memory
+  unfolding clobber
+  Stands-clobber _ stands = record {
+    rip = stands.rip;
+    flags = stands.flags;
+    gpr = stands.gpr;
+    vec = stands.vec;
+    vec_fits = stands.vec_fits;
+    mask = stands.mask;
+    shows = stands.shows;
+    perm = stands.perm;
+  }
+
+  mod _ (env : Environment) {regs : Regs} {memory : Contents}
+      (same_permissions : env.permissions ≡ setup.permissions)
+      (same_frames : env.frame_of ≡ setup.frame_of)
+      (same_width : env.start.xcr0 ≡ setup.config.xcr0) where
+    to_represents :
+        fixed_part regs ≡ fixed_part env.start
+        → Stands view setup core pc regs.user memory
+        → Represents view env core pc regs memory
+    to_represents same_fixed stands = record {
+      same_fixed = same_fixed;
+      rip = stands.rip;
+      flags = stands.flags;
+      gpr = stands.gpr;
+      vec = rw same_width stands.vec;
+      vec_fits = stands.vec_fits;
+      mask = stands.mask;
+      mem = record { out = rw (same_permissions, same_frames) stands.shows };
+      perm = stands.perm ∙ sym same_permissions;
+    }
+
+    of_represents :
+        Represents view env core pc regs memory → Stands view setup core pc regs.user memory
+    of_represents related = record {
+      rip = related.rip;
+      flags = related.flags;
+      gpr = related.gpr;
+      vec = rw same_width at related.vec;
+      vec_fits = related.vec_fits;
+      mask = related.mask;
+      shows = rw (same_permissions, same_frames) at related.mem.out;
+      perm = related.perm ∙ same_permissions;
+    }
+
+-- ## Only what may be saved counts in `saving_wp`
+
+abbrev with_harmless : Space → ((Regs → Regs) → Type 0) → Space
+with_harmless it harmless = record it { IsHarmless = harmless }
+
+mod _ (space : Space) (harmless : (Regs → Regs) → Type 0) where
+  still_allowed : (saved : Regs) (request : Req)
+      → AllowsSaving (with_harmless space harmless) saved request
+      → AllowsSaving space saved request
+  still_allowed _ (Req.persist _) allowed = allowed
+  still_allowed _ _ allowed = allowed
+
+  still_answers : (memory : Contents) (request : Req) (answer : Req-Ans request)
+      → IsAnswer space memory request answer
+      → IsAnswer (with_harmless space harmless) memory request answer
+  still_answers _ (Req.any _) _ fits = fits
+  still_answers _ _ _ fits = fits
+
+  saving_wp-harmless :
+      (Faults : Exception → Regs → Contents → Type 0) (Then : Regs → Regs → Contents → Type 0)
+      (tree : Prog Regs) (saved : Regs) (memory : Contents)
+      → saving_wp (with_harmless space harmless) Faults Then tree saved memory
+      → saving_wp space Faults Then tree saved memory
+  saving_wp-harmless _ _ (Prog.ret _) _ _ holds = holds
+  saving_wp-harmless _ _ (Prog.exit _) _ _ holds = holds
+  saving_wp-harmless Faults Then (Prog.ask request next) saved memory holds =
+      (still_allowed saved request holds.0,
+        λ answer fits.
+          saving_wp-harmless Faults Then (next answer) _ _
+            (holds.1 answer (still_answers memory request answer fits)))
+
+-- ## One instruction
+
+mod _ {view : View} {encoding : Encoding} {meaning : ℕ → Core view.isa → Option (State view.isa)}
+    {instruction : Instr} (row : ExecutesRestartably view encoding meaning instruction)
+    (setup : Setup) {core : Core view.isa} {pc next : ℕ} {after : State view.isa}
+    (code : IsCode setup core.mem pc instruction next) (perm : core.perm ≡ setup.permissions)
+    (unit : enables_unit encoding (Instr-unit instruction) ≡ true)
+    (is_legacy : encoding ≡ Encoding.legacy)
+    (dulled : view.forget row.is_lost core.flags ≡ core.flags)
+    (ran : meaning next core ≡ some after) (is_low : after.pc < 2 ^ 47) where
+  abbrev overwritten : ℕ → Bool
+  overwritten = row.overwrites.is_written (without_memory core)
+
+  code_is_kept : (address : ℕ)
+      → can_fetch (setup.permissions address) ≡ true
+      → overwritten address ≡ false
+  code_is_kept address may_fetch =
+      by_test (overwritten address)
+        (λ is. absurd (both (setup.permissions address) may_fetch (
+            rw perm at (row.overwrites.writable next core after ran address is))))
+        λ is. is
+    where
+      both : (it : Permission) → can_fetch it ≡ true → can_write it ≡ true → ⊥
+      both Permission.executable _ writable = false≢true writable
+      both Permission.writable fetchable _ = false≢true fetchable
+      both Permission.unmapped fetchable _ = false≢true fetchable
+      both Permission.shared fetchable _ = false≢true fetchable
+      both Permission.readable fetchable _ = false≢true fetchable
+
+  mod _ (start : Regs) (cpu : CpuModel) (starting : IsStarting setup.config start)
+      (MayPage : Type 0) (memory : Contents) (mem : ℕ → ℕ)
+      (stands : Stands view setup (set_mem core mem) pc start.user memory)
+      (others : (address : ℕ) → overwritten address ≡ false → mem address ≡ core.mem address)
+      (decodes : Decodes cpu code.code instruction) where
+    abbrev base : Environment
+    base = Base.environment setup mem cpu starting MayPage
+
+    abbrev Restartable : Regs → Type 0
+    Restartable regs = Represents view base (set_mem core mem) pc regs memory
+
+    abbrev Harmless : (Regs → Regs) → Type 0
+    Harmless change = (regs : Regs) → Restartable regs → Restartable (change regs)
+
+    abbrev KeepsOthers : Contents → Type 0
+    KeepsOthers left =
+        (address : ℕ)
+        → can_read (setup.permissions address) ≡ true
+        → overwritten address ≡ false
+        → Table.get left (to_physical setup.frame_of address)
+          ≡ Table.get memory (to_physical setup.frame_of address)
+
+    abbrev env : Environment
+    env = record base {
+      AtFault = λ left. MayPage × KeepsOthers left;
+      space = with_harmless base.space Harmless;
+    }
+
+    abbrev Faulted : Exception → Regs → Contents → Type 0
+    Faulted fault saved left = IsPaging env left fault × Restartable saved
+
+    abbrev Retired : Regs → Regs → Contents → Type 0
+    Retired last saved left = Represents view env after.core after.pc last left × Restartable saved
+
+    is_at : IsAt env start memory instruction next
+    is_at = record {
+      bytes = code.code;
+      decodes = decodes;
+      ends = rw stands.rip code.ends;
+      mem = mem;
+      has_bytes = record { out = stands.shows };
+      is_code = rw stands.rip λ index byte listed.
+          let (may, same) = code.in_memory index byte listed in
+          (may, same ∙ sym (others _ (code_is_kept _ may)));
+    }
+
+    cycle :
+        (Faults : Exception → Regs → Contents → Type 0) (Then : Regs → Regs → Contents → Type 0)
+        → ((fault : Exception) (saved : Regs) (left : Contents)
+            → Faulted fault saved left
+            → Faults fault saved left)
+        → ((last saved : Regs) (left : Contents) → Retired last saved left → Then last saved left)
+        → saving_wp
+          (space setup (fixed_part start) MayPage)
+          Faults Then
+          (x86Isa cpu start EntryPoint.instruction)
+          start memory
+    cycle Faults Then on_fault on_end =
+        rw (UserMode-cycle start starting.system cpu) (
+          saving_wp-harmless base.space Harmless Faults Then _ start memory (
+            saving_wp-TreeWp {space = env.space} Restartable
+              (λ change regs harmless related.
+                ((harmless regs related).same_fixed, harmless regs related))
+              {Faults = Faults} {Then = Then}
+              (to_represents base refl refl starting.system.xcr0.0 refl stands)
+              (TreeWp_weaken_both
+                (TreeWp-run (
+                  Wp-instructionCycle {env = env} row unit (rw is_legacy tt)
+                    (to_represents env refl refl starting.system.xcr0.0 refl stands)
+                    (record {
+                      out = λ left outside. record {
+                        can_page = record { out = λ may. (may, outside.out) };
+                        can_raise = λ flags regs related.
+                            Represents-with_raised related (flags regs);
+                      };
+                    })
+                    (record {
+                      out = λ flags forward known regs related.
+                          Represents-with_flags related
+                            (forward ∙ sym (Represents_is_user related).copies_forward)
+                            (rw dulled at known);
+                    })
+                    is_at (row.overwrites.ignores next core mem others ∙ ran) is_low))
+                (λ fault left raised saved related. on_fault fault saved left (raised, related))
+                λ last left related saved kept. on_end last saved left (related, kept))))
+
+  never_pages :
+      (start : Regs) (cpu : CpuModel) (starting : IsStarting setup.config start)
+      (memory : Contents) (mem : ℕ → ℕ)
+      (stands : Stands view setup (set_mem core mem) pc start.user memory)
+      (others : (address : ℕ) → overwritten address ≡ false → mem address ≡ core.mem address)
+      (decodes : Decodes cpu code.code instruction)
+      (fault : Exception) (saved : Regs) (left : Contents)
+      → Faulted start cpu starting ⊥ memory mem stands others decodes fault saved left
+      → ⊥
+  never_pages _ _ _ _ _ _ _ _ _ _ _ (IsPaging.paged_out _ at_fault, _) = at_fault.0
+
+  mod _ (world : Outside) (trace : Trace) where
+    -- An earlier attempt may have written some of the bytes that the instruction overwrites.
+    abbrev Before : Sight
+    Before user memory seen =
+        IsPlain user
+        × (mem : ℕ → ℕ) × Stands view setup (set_mem core mem) pc user memory
+        × ((address : ℕ) → overwritten address ≡ false → mem address ≡ core.mem address)
+        × (seen ≡ trace)
+
+    abbrev After : Sight
+    After user memory seen =
+        IsPlain user × Stands view setup after.core after.pc user memory × (seen ≡ trace)
+
+    abbrev plan : Plan
+    plan = record { Before = Before; After = After; Ends = λ _ _. ⊥ }
+
+    still_before : {user : UserRegs} {memory : Contents} {seen : Trace}
+        → Before user memory seen
+        → (junk : Bits.Bits 896) → Before (clobber user junk) memory seen
+    still_before (plain, mem, stands, others, same) junk =
+        (IsPlain-clobber junk plain, mem, Stands-clobber junk stands, others, same)
+
+    mod _ (start : Regs) (cpu : CpuModel) (starting : IsStarting setup.config start)
+        (MayPage : Type 0) (memory : Contents) (mem : ℕ → ℕ)
+        (stands : Stands view setup (set_mem core mem) pc start.user memory)
+        (others : (address : ℕ) → overwritten address ≡ false → mem address ≡ core.mem address)
+        (decodes : Decodes cpu code.code instruction) where
+      abbrev left_in : Contents → ℕ → ℕ
+      left_in left address =
+          cond (can_read (setup.permissions address))
+            (toNat (Table.get left (to_physical setup.frame_of address)))
+            (core.mem address)
+
+      before_again : (saved : Regs) (left : Contents)
+          → KeepsOthers start cpu starting MayPage memory mem stands others decodes left
+          → Restartable start cpu starting MayPage memory mem stands others decodes saved
+          → Before saved.user left trace
+      before_again saved left kept related =
+          let old =
+            of_represents {setup = setup} (base start cpu starting MayPage memory mem stands others decodes) refl refl
+              starting.system.xcr0.0 related in
+          (IsPlain_of_fixed related.same_fixed starting.user, left_in left,
+            record {
+              rip = old.rip;
+              flags = old.flags;
+              gpr = old.gpr;
+              vec = old.vec;
+              vec_fits = old.vec_fits;
+              mask = old.mask;
+              shows = λ address used. rw used refl;
+              perm = old.perm;
+            },
+            λ address other.
+              by_test (can_read (setup.permissions address))
+                (λ used.
+                  rw used (
+                    ap toNat (kept address used other)
+                    ∙ stands.shows address used
+                    ∙ others address other))
+                λ unused. rw unused refl,
+            refl)
+
+      restarts : (fault : Exception) (saved : Regs) (left : Contents)
+          → Faulted start cpu starting MayPage memory mem stands others decodes fault saved left
+          → Handles setup world plan Before (KernelEntry.fault fault) saved.user left trace
+      restarts _ saved left (IsPaging.paged_out {address} {kind} {cause} permitted at_fault, related) =
+          handles_paging setup world plan Before saved.user left trace address (user_access kind)
+            cause (setup.is_mapped kind _ permitted)
+            (still_before (before_again saved left at_fault.1 related))
+
+      commits : (last saved : Regs) (left : Contents)
+          → Retired start cpu starting MayPage memory mem stands others decodes last saved left
+          → CommitsInModel saved last (Regs-inUserMode last)
+            × Commits setup world plan trace last saved left (Regs-inUserMode last)
+      commits last saved left (related, kept) =
+          rw (Represents_is_user related).in_user_mode (
+            unchanged saved last (related.same_fixed ∙ sym kept.same_fixed)
+              (rw (same_hidden start saved kept.same_fixed) starting.hidden)
+              (same_null start saved kept.same_fixed ∙ starting.user.null_segments),
+            (IsPlain_of_fixed related.same_fixed starting.user,
+              of_represents {setup = setup} (env start cpu starting MayPage memory mem stands others decodes) refl refl
+                starting.system.xcr0.0 related,
+              refl))
+
+    is_followed : IsFollowed setup world plan
+    is_followed = record {
+      instruction = λ number start memory seen mode settled (plain, mem, stands, others, same).
+          let cpu = setup.config.cfg.cpu number in
+          let starting : IsStarting setup.config start = record {
+            user = plain;
+            system = mode;
+            hidden = settled;
+          } in
+          let decodes = code.decodes number in
+          rw same (record {
+            no_protection_key = plain.no_protection_key;
+            settled = settled;
+            null_segments = plain.null_segments;
+            is_safe =
+                cycle start cpu starting (Unit {0}) memory mem stands others decodes
+                  (λ fault saved left.
+                    Handles setup world plan Before (KernelEntry.fault fault) saved.user left trace)
+                  (λ last saved left.
+                    CommitsInModel saved last (Regs-inUserMode last)
+                    × Commits setup world plan trace last saved left (Regs-inUserMode last))
+                  (restarts start cpu starting (Unit {0}) memory mem stands others decodes)
+                  (commits start cpu starting (Unit {0}) memory mem stands others decodes);
+            only_pages = λ _.
+                cycle start cpu starting ⊥ memory mem stands others decodes (λ _ _ _. ⊥)
+                  (λ _ _ _. Unit {0})
+                  (never_pages start cpu starting memory mem stands others decodes)
+                  (λ _ _ _ _. tt);
+          });
+      interrupt = λ user memory seen before.
+          handles_interrupt setup world plan Before user memory seen (still_before before);
+    }
+
+    -- A process at this instruction gets to its end.
+    pub runs : (start : Process)
+        → IsStill world
+        → IsCore view setup trace core pc start
+        → Reaches setup.config world start (IsCore view setup trace after.core after.pc)
+    runs start still poised =
+        then setup.config world start
+          (λ end. IsPoised setup After end ⊎ HasEnded (λ _ _. ⊥) end)
+          (IsCore view setup trace after.core after.pc)
+          (step setup world plan start still is_followed (record {
+            is_alone = poised.is_alone;
+            kernel = poised.kernel;
+            user = poised.user;
+            thread = poised.thread;
+            seen =
+                let (plain, stands, same) = poised.seen in
+                (plain, core.mem, stands, λ _ _. refl, same);
+          }))
+          λ end. elim [
+            | inl arrived ↦ here setup.config world end (IsCore view setup trace after.core after.pc) arrived
+            | inr (_, _, _, never) ↦ absurd never
+          ]

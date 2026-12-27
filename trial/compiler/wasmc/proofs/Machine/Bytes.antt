@@ -1,0 +1,507 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that copies or sets one byte of the memory after another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.wasmc.crate.proofs.Copies use
+    down, down_all, down_here, down_none, down_others, down_reads, fill, fill_all, fill_here, fill_none, fill_others, one_more as adds_one,
+    own, up_here, up_none, up_others, up_reads
+from Rattle.wasmc.crate.proofs.Far use far_is, near_with
+from Rattle.wasmc.crate.proofs.Machine.Calculations use compares
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, below, far_bytes, fits_word, loads, read_above, still_sized, writable_above, writes
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, Makes, Rounds, acts_then, acts_trap
+from Rattle.wasmc.crate.proofs.Machine.Scratch use Has, chooses, constant, here, only_flags, plain, put0, put1, put2, sum, zero_answer, zero_test
+from Rattle.wasmc.specs.Pieces use
+    above, act, acts, asking, bounding, copying, filling, guard, halved, low, one_less, one_more, place, putting_byte, rax, rcx, rdx, reached_mem,
+    reaches, reg, starting, added_up, taken, taking_byte, turning
+from Rattle.wasmc.specs.Slots use Slots, copied, far, filled, with_far, word_at
+from Rattle.wasmc.types use
+    elf-BASE, elf-ROOM, elf-SPACE, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece, pieces-Round as Round, pieces-Test as Test
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address as place_of
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Tests use by_order
+from RattleLemmas.Widths use of_bool, w64
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One instruction
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  pub halves : (r : ℕ) → Does (plain (low (reg r))) c (set_gpr c r (c.gpr r % 4294967296))
+  halves r = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  shifts : (z : ℤ) → Does (plain (Op.Lea Size.S64 (reg 1) (Mem.Base (reg 1) z))) c (set_gpr c 1 (displace (c.gpr 1) z))
+  shifts z = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  brings : (m : Mem) → allowed can_read c.perm 1 (place_of c.gpr m) ≡ true
+      → Does (plain (Op.Movzx Narrow.N8 (reg 2) (Rm.Mem m))) c (set_gpr c 2 (load_bytes c.mem 1 (place_of c.gpr m) % 256))
+  brings m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+  puts : (m : Mem) → allowed can_write c.perm 1 (place_of c.gpr m) ≡ true
+      → Does (plain (Op.Store Width.W8 m (reg 2))) c (set_mem c (store_bytes c.mem 1 (place_of c.gpr m) (c.gpr 2 % 256)))
+  puts m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+  pub compares_two : (a b : ℕ) → Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg a) (Rm.Reg (reg b)))) c
+      (set_flags c (alu_flags AluOp.Cmp 0 w64 (c.gpr a) (c.gpr b)))
+  compares_two a b = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  compares_there : (m : Mem) → allowed can_read c.perm 8 (place_of c.gpr m) ≡ true
+      → Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem m))) c
+          (set_flags c (alu_flags AluOp.Cmp 0 w64 (c.gpr 1) (load_bytes c.mem 8 (place_of c.gpr m))))
+  compares_there m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+-- ---- Lists of them
+
+pub makes_then : (first second : List Op) (c d e : Core) → Makes first c d → Makes second d e → Makes (first ++ second) c e
+makes_then [] second c d e is more = subst (λ it. Makes second it e) (sym is) more
+makes_then (op ∷ rest) second c d e (f, does, is) more = (f, does, makes_then rest second f d e is more)
+
+pub acting : (ops : List Op) (c d : Core) → Makes ops c d → Acts (acts ops) c (some d)
+acting [] c d is = ap some (sym is)
+acting (op ∷ rest) c d (e, does, more) = (e, does, acting rest e d more)
+
+yes_bit : (v b : Bool) → of_bool v ≡ cond b 1 0 → v ≡ b
+yes_bit true true is = refl
+yes_bit false false is = refl
+yes_bit true false is = absurd omega
+yes_bit false true is = absurd omega
+
+no_bit : (v b : Bool) → of_bool v ≡ cond b 0 1 → v ≡ cond b false true
+no_bit true false is = refl
+no_bit false true is = refl
+no_bit true true is = absurd omega
+no_bit false false is = absurd omega
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : elf-BASE + size.file + elf-STACK < elf-STACK_TOP) where
+  -- The slots, and what the scratch registers have
+  abbrev At : Slots → Core → (x y z : ℕ) → Type 0
+  At = Has limit size few room fits
+
+  abbrev To : Slots → List Op → Core → (x y z : ℕ) → Type 0
+  To e ops c x y z = (d : Core) × Makes ops c d × At e d x y z
+
+  abbrev half : Slots → ℕ → ℕ
+  half e k = e k % 4294967296
+
+  so : (e : Slots) (first second : List Op) (c d : Core) (x y z : ℕ) → Makes first c d → To e second d x y z → To e (first ++ second) c x y z
+  so e first second c d x y z made (f, more, has) = (f, makes_then first second c d f made more, has)
+
+  halve0 : (e : Slots) (c : Core) (x y z k : ℕ) → At e c x y z → k < limit → To e (halved 0 k) c (half e k) y z
+  halve0 e c x y z k has inside =
+      let small = fits_word limit size few room fits k e c has.holds inside in
+      let c₁ = set_gpr c 0 (e k) in
+      let has₁ = put0 limit size few room fits e c x y z has c.flags (e k) (e k) refl small in
+      (_, (c₁, loads limit size few room fits (reg 0) k e c has.holds inside, (_, halves c₁ 0, refl)),
+        put0 limit size few room fits e c₁ (e k) y z has₁ c₁.flags (c₁.gpr 0 % 4294967296) (half e k) (ap (λ n. n % 4294967296) has₁.zeroth) omega)
+
+  halve1 : (e : Slots) (c : Core) (x y z k : ℕ) → At e c x y z → k < limit → To e (halved 1 k) c x (half e k) z
+  halve1 e c x y z k has inside =
+      let small = fits_word limit size few room fits k e c has.holds inside in
+      let c₁ = set_gpr c 1 (e k) in
+      let has₁ = put1 limit size few room fits e c x y z has c.flags (e k) (e k) refl small in
+      (_, (c₁, loads limit size few room fits (reg 1) k e c has.holds inside, (_, halves c₁ 1, refl)),
+        put1 limit size few room fits e c₁ x (e k) z has₁ c₁.flags (c₁.gpr 1 % 4294967296) (half e k) (ap (λ n. n % 4294967296) has₁.first) omega)
+
+  halve2 : (e : Slots) (c : Core) (x y z k : ℕ) → At e c x y z → k < limit → To e (halved 2 k) c x y (half e k)
+  halve2 e c x y z k has inside =
+      let small = fits_word limit size few room fits k e c has.holds inside in
+      let c₁ = set_gpr c 2 (e k) in
+      let has₁ = put2 limit size few room fits e c x y z has c.flags (e k) (e k) refl small in
+      (_, (c₁, loads limit size few room fits (reg 2) k e c has.holds inside, (_, halves c₁ 2, refl)),
+        put2 limit size few room fits e c₁ x y (e k) has₁ c₁.flags (c₁.gpr 2 % 4294967296) (half e k) (ap (λ n. n % 4294967296) has₁.second) omega)
+
+  -- ---- One byte
+
+  -- The address of byte number i goes to `rax`.
+  reach : (e : Slots) (c : Core) (x i z k : ℕ) → At e c x i z → k < limit → i ≤ 4294967296 → To e (reaches k) c (half e k + i) i z
+  reach e c x i z k has inside few_bytes =
+      let (d, made, has₁) = halve0 e c x i z k has inside in
+      let v = (d.gpr 0 + d.gpr 1 * 1 + 0) % 2 ^ 64 in
+      let v_is : v ≡ half e k + i = rw (has₁.zeroth, has₁.first) omega in
+      so e (halved 0 k) [ added_up (reg 0) ] c d _ _ _ made
+        (_, (_, sum d 0 0 1, refl), put0 limit size few room fits e d (half e k) i z has₁ d.flags v _ v_is omega)
+
+  spot : (e : Slots) (d : Core) (a : ℕ) → Holds limit size e d → d.gpr 0 ≡ a → a < elf-ROOM → place_of d.gpr (reached_mem 0) ≡ elf-STACK_TOP + a
+  spot e d a held is inside = rw (held.base, is) omega
+
+  takes : (e : Slots) (c : Core) (x i z k : ℕ) → At e c x i z → k < limit → i ≤ 4294967296 → half e k + i < elf-ROOM
+      → To e (taking_byte k) c (half e k + i) i (far e (half e k + i))
+  unfolding load_bytes
+  takes e c x i z k has inside few_bytes low =
+      let a = half e k + i in
+      let (d, made, has₁) = reach e c x i z k has inside few_bytes in
+      let aim = spot e d a has₁.holds has₁.zeroth low in
+      let may : allowed can_read d.perm 1 (elf-STACK_TOP + a) ≡ true =
+        rw has₁.holds.perm (writable_above limit size few room fits can_read refl 1 a omega) in
+      let byte = far_bytes limit size few room fits e d has₁.holds a in
+      let v = load_bytes d.mem 1 (place_of d.gpr (reached_mem 0)) % 256 in
+      let v_is : v ≡ far e a =
+        ap (λ n. n % 256) (ap (load_bytes d.mem 1) aim ∙ read_above limit size few room fits e d has₁.holds 1 a) ∙ omega only byte in
+      so e (reaches k) [ Op.Movzx Narrow.N8 (reg 2) (Rm.Mem (reached_mem 0)) ] c d _ _ _ made
+        (_, (_, brings d (reached_mem 0) (rw aim may), refl), put2 limit size few room fits e d a i z has₁ d.flags v (far e a) v_is omega)
+
+  puts_byte : (e : Slots) (c : Core) (x i v k : ℕ) → At e c x i v → k < limit → i ≤ 4294967296 → half e k + i < elf-ROOM
+      → To (with_far e (store_bytes (far e) 1 (half e k + i) v)) (putting_byte k) c (half e k + i) i v
+  puts_byte e c x i v k has inside few_bytes low =
+      let a = half e k + i in
+      let e' = with_far e (store_bytes (far e) 1 a v) in
+      let (d, made, has₁) = reach e c x i v k has inside few_bytes in
+      let aim = spot e d a has₁.holds has₁.zeroth low in
+      let may : allowed can_write d.perm 1 (elf-STACK_TOP + a) ≡ true =
+        rw has₁.holds.perm (writable_above limit size few room fits can_write refl 1 a omega) in
+      let after = set_mem d (store_bytes d.mem 1 (elf-STACK_TOP + a) (v % 256)) in
+      let put : Does (plain (Op.Store Width.W8 (reached_mem 0) (reg 2))) d after =
+        subst (λ u. Does (plain (Op.Store Width.W8 (reached_mem 0) (reg 2))) d (set_mem d (store_bytes d.mem 1 (elf-STACK_TOP + a) (u % 256)))) has₁.second
+          (subst (λ p. Does (plain (Op.Store Width.W8 (reached_mem 0) (reg 2))) d (set_mem d (store_bytes d.mem 1 p (d.gpr 2 % 256)))) aim
+            (puts d (reached_mem 0) (rw aim may))) in
+      let has₂ : At e' after a i v = record {
+          holds = writes limit size few room fits e d 1 a (v % 256) v has₁.holds omega same_digit
+            (still_sized limit size few room fits e d 1 a (v % 256) has₁.holds (inl omega));
+          zeroth = has₁.zeroth; first = has₁.first; second = has₁.second;
+        } in
+      so e' (reaches k) [ Op.Store Width.W8 (reached_mem 0) (reg 2) ] c d _ _ _ made (after, (after, put, refl), has₂)
+    where
+      same_digit : (j : ℕ) → j < 1 → v % 256 / 256 ^ j % 256 ≡ v / 256 ^ j % 256
+      same_digit zero low = omega
+      same_digit (suc j) low = absurd omega
+
+  goes_down : (e : Slots) (c : Core) (x i z : ℕ) → At e c x (suc i) z → i ≤ 4294967296 → To e [ one_less ] c x i z
+  goes_down e c x i z has few_bytes =
+      let v = displace (c.gpr 1) (neg_ℤ (pos 1)) in
+      let v_is : v ≡ i = rw has.first (below (suc i) 1 omega omega omega ∙ omega) in
+      (_, (_, shifts c (neg_ℤ (pos 1)), refl), put1 limit size few room fits e c x (suc i) z has c.flags v i v_is omega)
+
+  goes_up : (e : Slots) (c : Core) (x i z : ℕ) → At e c x i z → i ≤ 4294967296 → To e [ one_more ] c x (suc i) z
+  goes_up e c x i z has few_bytes =
+      let v = displace (c.gpr 1) (pos 1) in
+      let v_is : v ≡ suc i = rw has.first omega in
+      (_, (_, shifts c (pos 1), refl), put1 limit size few room fits e c x i z has c.flags v (suc i) v_is omega)
+
+  -- ---- When a loop ends
+
+  asks_zero : (e : Slots) (c : Core) (x i z : ℕ) → At e c x i z
+      → (d : Core) × Makes [ Op.Test Width.W64 rcx (reg 1) ] c d × At e d x i z × (holds Cond.E d.flags ≡ some (eqb i 0))
+  asks_zero e c x i z has =
+      let f = alu_flags AluOp.And 0 w64 (c.gpr 1) (c.gpr 1) in
+      (set_flags c f, (_, zero_test c Size.S64 1, refl), only_flags limit size few room fits e c x i z f has,
+        holds_is Cond.E f ∙ zero_answer Size.S64 1 c (has.holds.formed.0 1) ∙ ap (λ n. some (eqb n 0)) has.first)
+
+  asks_count : (e : Slots) (c : Core) (x i z to from count : ℕ) → At e c x i z → count < limit
+      → (d : Core) × Makes (asking (Round.On to from count)) c d × At e d (half e count) i z
+        × (holds Cond.E d.flags ≡ some (eqb i (half e count)))
+  asks_count e c x i z to from count has inside =
+      let (d, made, has₁) = halve0 e c x i z count has inside in
+      let f = alu_flags AluOp.Cmp 0 w64 (d.gpr 1) (d.gpr 0) in
+      let (v, flag, same) = compares Test.Eq Size.S64 (d.gpr 1) (d.gpr 0) (has₁.holds.formed.0 1) (has₁.holds.formed.0 0) in
+      let same : of_bool v ≡ cond (eqb i (half e count)) 1 0 = rw (has₁.first, has₁.zeroth) at same in
+      (set_flags d f,
+        makes_then (halved 0 count) [ Op.Alu AluOp.Cmp Width.W64 (reg 1) rax ] c d _ made (_, compares_two d 1 0, refl),
+        only_flags limit size few room fits e d _ _ _ f has₁, flag ∙ ap some (yes_bit v _ same))
+
+  -- ---- The loops
+
+  -- These slots with other bytes above the stack
+  kept : (e : Slots) (f : ℕ → ℕ) (k : ℕ) → k < limit → half (with_far e f) k ≡ half e k
+  kept e f k inside = ap (λ n. n % 4294967296) (near_with e f k omega)
+
+  -- Without any round
+  mod _ (e : Slots) (c : Core) (x z : ℕ) where
+    none_back : (to from : ℕ) → At e c x 0 z → (d : Core) × Rounds (Round.Back to from) 0 c d × Holds limit size e d
+    none_back to from has =
+        let (d, made, has₁, flag) = asks_zero e c x 0 z has in (d, (made, flag), has₁.holds)
+
+    none_fill : (to value : ℕ) → At e c x 0 z → (d : Core) × Rounds (Round.Fill to value) 0 c d × Holds limit size e d
+    none_fill to value has =
+        let (d, made, has₁, flag) = asks_zero e c x 0 z has in (d, (made, flag), has₁.holds)
+
+    none_on : (to from count i : ℕ) → count < limit → i ≡ half e count → At e c x i z
+        → (d : Core) × Rounds (Round.On to from count) 0 c d × Holds limit size e d
+    none_on to from count i inside is has =
+        let (d, made, has₁, flag) = asks_count e c x i z to from count has inside in
+        let ends : eqb i (half e count) ≡ true = grind_qf only is in
+        (d, (made, flag ∙ ap some ends), has₁.holds)
+
+  mod _ (e : Slots) (to from : ℕ) (near : to < limit) (near_from : from < limit) (n : ℕ) (few_bytes : n ≤ 4294967296)
+      (inside : half e to + n ≤ elf-ROOM) (inside_from : half e from + n ≤ elf-ROOM) where
+    abbrev D : ℕ
+    D = half e to
+    abbrev P : ℕ
+    P = half e from
+    abbrev f : ℕ → ℕ
+    f = far e
+
+    -- A round of copying at number i, from bytes g to bytes g'
+    copies_one : (g g' : ℕ → ℕ) (c : Core) (x i z : ℕ) → At (with_far e g) c x i z → i < n
+        → g (P + i) ≡ f (P + i) → g' (D + i) ≡ f (P + i) → ((a : ℕ) → (a ≡ D + i → ⊥) → g' a ≡ g a)
+        → To (with_far e g') (taking_byte from ++ putting_byte to) c (D + i) i (f (P + i))
+    copies_one g g' c x i z has below_n reads writes_it others =
+        let e₁ = with_far e g in
+        let P_is : half e₁ from ≡ P = kept e g from near_from in
+        let D_is : half e₁ to ≡ D = kept e g to near in
+        let (d, made, has₁) = takes e₁ c x i z from has near_from omega (omega only (P_is, inside_from, below_n)) in
+        let v_is : far e₁ (half e₁ from + i) ≡ f (P + i) = rw P_is (ap (λ h. h (P + i)) (far_is e g) ∙ reads) in
+        let has₁ : At e₁ d (half e₁ from + i) i (f (P + i)) = rw v_is at has₁ in
+        let byte : f (P + i) < 256 = subst (λ m. m < 256) v_is (far_bytes limit size few room fits e₁ d has₁.holds (half e₁ from + i)) in
+        let (d', made', has₂) = puts_byte e₁ d _ i (f (P + i)) to has₁ near omega (omega only (D_is, inside, below_n)) in
+        let v_small : f (P + i) % 256 ≡ f (P + i) = omega only byte in
+        let same : with_far e₁ (store_bytes (far e₁) 1 (D + i) (f (P + i))) ≡ with_far e g' =
+          adds_one e g g' (D + i) (f (P + i)) (writes_it ∙ sym v_small) others in
+        let has₃ : At (with_far e g') d' (D + i) i (f (P + i)) =
+          subst (λ s. At s d' (D + i) i (f (P + i))) same (rw D_is at has₂) in
+        (d', makes_then (taking_byte from) (putting_byte to) c d d' made made', has₃)
+
+    copies_down : P < D → (i : ℕ) → i ≤ n → (c : Core) (x z : ℕ) → At (with_far e (down f D P n i)) c x i z
+        → (d : Core) × Rounds (Round.Back to from) i c d × Holds limit size (with_far e (down f D P n 0)) d
+    copies_down low zero least c x z has = none_back _ c x z to from has
+    copies_down low (suc i) least c x z has =
+        let (d₁, asks, has₁, flag) = asks_zero _ c x (suc i) z has in
+        let (d₂, less, has₂) = goes_down _ d₁ x i z has₁ omega in
+        let (d₃, turns, has₃) = copies_one (down f D P n (suc i)) (down f D P n i) d₂ x i z has₂ omega
+            (down_reads f D P n i low) (down_here f D P n i least) (down_others f D P n i least) in
+        let (d, rounds, held) = copies_down low i omega d₃ _ _ has₃ in
+        let on : eqb (suc i) 0 ≡ false = grind_qf in
+        (d, (d₁, asks, flag ∙ ap some on, d₃, makes_then [ one_less ] (taking_byte from ++ putting_byte to) d₁ d₂ d₃ less turns, rounds), held)
+
+    copies_up : (count : ℕ) → count < limit → half e count ≡ n → D ≤ P → (k i : ℕ) → i + k ≡ n → (c : Core) (x z : ℕ)
+        → At (with_far e (copied f D P i)) c x i z
+        → (d : Core) × Rounds (Round.On to from count) k c d × Holds limit size (with_far e (copied f D P n)) d
+    copies_up count near_count n_is low zero i left c x z has =
+        let i_is : i ≡ n = omega only left in
+        let same : i ≡ half (with_far e (copied f D P i)) count = i_is ∙ sym n_is ∙ sym (kept e (copied f D P i) count near_count) in
+        let (d, rounds, held) = none_on _ c x z to from count i near_count same has in
+        (d, rounds, subst (λ j. Holds limit size (with_far e (copied f D P j)) d) i_is held)
+    copies_up count near_count n_is low (suc k) i left c x z has =
+        let g = copied f D P i in
+        let count_is : half (with_far e g) count ≡ n = kept e g count near_count ∙ n_is in
+        let below_n : i < n = omega only left in
+        let (d₁, asks, has₁, flag) = asks_count _ c x i z to from count has near_count in
+        let (d₂, turns, has₂) = copies_one g (copied f D P (suc i)) d₁ _ i z has₁ below_n
+            (up_reads f D P n i low) (up_here f D P n i) (up_others f D P n i) in
+        let (d₃, more, has₃) = goes_up _ d₂ _ i _ has₂ omega in
+        let (d, rounds, held) = copies_up count near_count n_is low k (suc i) (omega only left) d₃ _ _ has₃ in
+        let on : eqb i (half (with_far e g) count) ≡ false = rw count_is (grind_qf only below_n) in
+        (d, (d₁, asks, flag ∙ ap some on, d₃,
+          makes_then (taking_byte from) (putting_byte to ++ [ one_more ]) d₁ (split d₁ d₂ turns).0 d₃ (split d₁ d₂ turns).1
+            (makes_then (putting_byte to) [ one_more ] _ d₂ d₃ (split d₁ d₂ turns).2 more), rounds), held)
+      where
+        cuts : (first second : List Op) (c d : Core) → Makes (first ++ second) c d → (e : Core) × Makes first c e × Makes second e d
+        cuts [] second c d made = (c, refl, made)
+        cuts (op ∷ rest) second c d (e, does, made) = let (e', front, back) = cuts rest second e d made in (e', (e, does, front), back)
+
+        split : (c d : Core) → Makes (taking_byte from ++ putting_byte to) c d → (e : Core) × Makes (taking_byte from) c e × Makes (putting_byte to) e d
+        split c d made = cuts (taking_byte from) (putting_byte to) c d made
+
+  mod _ (e : Slots) (to value : ℕ) (near : to < limit) (near_value : value < limit) (n : ℕ) (few_bytes : n ≤ 4294967296)
+      (inside : half e to + n ≤ elf-ROOM) where
+    fills_down : (i : ℕ) → i ≤ n → (c : Core) (x z : ℕ) → At (with_far e (fill (far e) (half e to) (e value) n i)) c x i z
+        → (d : Core) × Rounds (Round.Fill to value) i c d × Holds limit size (with_far e (fill (far e) (half e to) (e value) n 0)) d
+    fills_down zero least c x z has = none_fill _ c x z to value has
+    fills_down (suc i) least c x z has =
+        let D = half e to in
+        let g = fill (far e) D (e value) n (suc i) in
+        let e₁ = with_far e g in
+        let D_is : half e₁ to ≡ D = kept e g to near in
+        let v_is : e₁ value ≡ e value = near_with e g value omega in
+        let (d₁, asks, has₁, flag) = asks_zero e₁ c x (suc i) z has in
+        let (d₂, less, has₂) = goes_down e₁ d₁ x i z has₁ omega in
+        let small = fits_word limit size few room fits value e₁ d₂ has₂.holds near_value in
+        let d₃ = set_gpr d₂ 2 (e₁ value) in
+        let has₃ : At e₁ d₃ x i (e value) = put2 limit size few room fits e₁ d₂ x i z has₂ d₂.flags (e₁ value) (e value) v_is small in
+        let (d₄, puts, has₄) = puts_byte e₁ d₃ x i (e value) to has₃ near omega (omega only (D_is, inside, least)) in
+        let same : with_far e₁ (store_bytes (far e₁) 1 (D + i) (e value)) ≡ with_far e (fill (far e) D (e value) n i) =
+          adds_one e g (fill (far e) D (e value) n i) (D + i) (e value) (fill_here (far e) D (e value) n i least) (fill_others (far e) D (e value) n i least) in
+        let has₅ : At (with_far e (fill (far e) D (e value) n i)) d₄ (D + i) i (e value) =
+          subst (λ s. At s d₄ (D + i) i (e value)) same (rw D_is at has₄) in
+        let (d, rounds, held) = fills_down i omega d₄ _ _ has₅ in
+        let on : eqb (suc i) 0 ≡ false = grind_qf in
+        (d, (d₁, asks, flag ∙ ap some on, d₄, makes_then [ one_less ] (taken (reg 2) value ∷ putting_byte to) d₁ d₂ d₄ less
+          (d₃, loads limit size few room fits (reg 2) value e₁ d₂ has₂.holds near_value, puts), rounds), held)
+
+  -- ---- What comes before them
+
+  pub size_low : (e : Slots) (c : Core) → Holds limit size e c → word_at e elf-ROOM ≤ elf-ROOM
+  size_low e c held = (rw (read_above limit size few room fits e c held 8 elf-ROOM) at held.sized).0
+
+  pub bounds : (e : Slots) (c : Core) (at count : ℕ) → Holds limit size e c → at < limit → count < limit
+      → ((half e at + half e count ≤ word_at e elf-ROOM)
+          × ltb (word_at e elf-ROOM) (half e at + half e count) ≡ false
+          × (d : Core) × Acts (bounding at count) c (some d) × Holds limit size e d)
+        ⊎ ((ltb (word_at e elf-ROOM) (half e at + half e count) ≡ true) × Acts (bounding at count) c none)
+  bounds e c at count held near near_count =
+      let (d₁, made₁, has₁) = halve0 e c _ _ _ at (here limit size few room fits e c held) near in
+      let (d₂, made₂, has₂) = halve1 e d₁ _ _ _ count has₁ near_count in
+      let v = (d₂.gpr 0 + d₂.gpr 1 * 1 + 0) % 2 ^ 64 in
+      let N = half e at + half e count in
+      let v_is : v ≡ N = rw (has₂.zeroth, has₂.first) omega in
+      let d₃ = set_gpr d₂ 1 v in
+      let has₃ = put1 limit size few room fits e d₂ _ _ _ has₂ d₂.flags v N v_is omega in
+      let S = word_at e elf-ROOM in
+      let S_low = size_low e c held in
+      let aim : place_of d₃.gpr (above elf-ROOM) ≡ elf-STACK_TOP + elf-ROOM = rw has₃.holds.base omega in
+      let may : allowed can_read d₃.perm 8 (elf-STACK_TOP + elf-ROOM) ≡ true =
+        rw has₃.holds.perm (writable_above limit size few room fits can_read refl 8 elf-ROOM omega) in
+      let there_is : load_bytes d₃.mem 8 (place_of d₃.gpr (above elf-ROOM)) ≡ S =
+        ap (load_bytes d₃.mem 8) aim ∙ read_above limit size few room fits e d₃ has₃.holds 8 elf-ROOM in
+      let f = alu_flags AluOp.Cmp 0 w64 (d₃.gpr 1) S in
+      let d₄ = set_flags d₃ f in
+      let test : Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem (above elf-ROOM)))) d₃ d₄ =
+        subst (λ v. Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem (above elf-ROOM)))) d₃
+            (set_flags d₃ (alu_flags AluOp.Cmp 0 w64 (d₃.gpr 1) v))) there_is (compares_there d₃ (above elf-ROOM) (rw aim may)) in
+      let has₄ = only_flags limit size few room fits e d₃ _ _ _ f has₃ in
+      let (v, flag, same) = compares Test.LeU Size.S64 (d₃.gpr 1) S (has₃.holds.formed.0 1) omega in
+      let v_is : v ≡ cond (ltb S N) false true = no_bit v (ltb S N) (rw has₃.first at same) in
+      let ops = halved 0 at ++ (halved 1 count ++ [ added_up (reg 1) ]) in
+      let made : Makes ops c d₃ =
+        makes_then (halved 0 at) (halved 1 count ++ [ added_up (reg 1) ]) c d₁ d₃ made₁ (makes_then (halved 1 count) [ added_up (reg 1) ] d₁ d₂ d₃ made₂ (d₃, sum d₂ 1 0 1, refl)) in
+      let begins : (result : Option Core) → Acts [ guard ] d₃ result → Acts (bounding at count) c result =
+        λ result more. acts_then (acts ops) [ guard ] c d₃ result (acting ops c d₃ made) more in
+      by_order S N
+        (λ out.
+          let is : ltb S N ≡ true = grind_qf only out in
+          inr (is, begins none (d₄, test, v, flag, inl (v_is ∙ rw is refl, refl, has₄.holds.top))))
+        λ inside.
+          let is : ltb S N ≡ false = grind_qf only inside in
+          inl (inside, is, d₄, begins (some d₄) (d₄, test, v, flag, inr (v_is ∙ rw is refl, refl)), has₄.holds)
+
+  starts : (e : Slots) (c : Core) (to from count : ℕ) → Holds limit size e c → to < limit → from < limit → count < limit
+      → (d : Core) × Acts (starting to from count) c (some d)
+        × At e d (half e to) (cond (ltb (half e from) (half e to)) (half e count) 0) 0
+  starts e c to from count held near near_from near_count =
+      let D = half e to in
+      let P = half e from in
+      let N = half e count in
+      let (d₁, made₁, has₁) = halve1 e c _ _ _ count (here limit size few room fits e c held) near_count in
+      let (d₂, made₂, has₂) = halve0 e d₁ _ _ _ to has₁ near in
+      let (d₃, made₃, has₃) = halve2 e d₂ _ _ _ from has₂ near_from in
+      let f = alu_flags AluOp.Cmp 0 w64 (d₃.gpr 0) (d₃.gpr 2) in
+      let (v, flag, same) = compares Test.LeU Size.S64 (d₃.gpr 0) (d₃.gpr 2) (has₃.holds.formed.0 0) (has₃.holds.formed.0 2) in
+      let v_is : v ≡ cond (ltb P D) false true = no_bit v (ltb P D) (rw (has₃.zeroth, has₃.second) at same) in
+      let d₄ = set_flags d₃ f in
+      let has₄ = only_flags limit size few room fits e d₃ _ _ _ f has₃ in
+      let d₅ = set_gpr d₄ 2 (0 % 2 ^ 64) in
+      let has₅ : At e d₅ D N 0 = put2 limit size few room fits e d₄ _ _ _ has₄ d₄.flags (0 % 2 ^ 64) 0 omega omega in
+      let w = cond v (d₅.gpr 2) (d₅.gpr 1) in
+      let w_is : w ≡ cond (ltb P D) N 0 = rw (has₅.second, has₅.first, v_is) (swap (ltb P D) N) in
+      let d₆ = set_gpr d₅ 1 w in
+      let small : cond (ltb P D) N 0 < 2 ^ 64 = either (ltb P D) N omega in
+      let has₆ = put1 limit size few room fits e d₅ D N 0 has₅ d₅.flags w _ w_is (rw w_is small) in
+      let last = [ Op.Alu AluOp.Cmp Width.W64 (reg 0) rdx, Op.Const (reg 2) 0, Op.Cmov Cond.Be Size.S64 (reg 1) rdx ] in
+      (d₆, acting (halved 1 count ++ (halved 0 to ++ (halved 2 from ++ last))) c d₆
+          (makes_then (halved 1 count) (halved 0 to ++ (halved 2 from ++ last)) c d₁ d₆ made₁ (makes_then (halved 0 to) (halved 2 from ++ last) d₁ d₂ d₆ made₂ (makes_then (halved 2 from) last d₂ d₃ d₆ made₃
+            (d₄, compares_two d₃ 0 2, (d₅, constant d₄ 2 0, (d₆, chooses d₅ Cond.Be 1 2 v flag, refl)))))),
+        has₆)
+    where
+      swap : (b : Bool) (n : ℕ) → cond (cond b false true) 0 n ≡ cond b n 0
+      swap true n = refl
+      swap false n = refl
+
+      either : (b : Bool) (n : ℕ) → n < 2 ^ 64 → cond b n 0 < 2 ^ 64
+      either true n small = small
+      either false n small = omega
+
+  -- ---- The whole code
+
+  -- After this code the slots are these, or it traps.
+  abbrev pub Leaves : List Piece → Core → Option Slots → Type 0
+  Leaves ps c (some e) = (d : Core) × Acts ps c (some d) × Holds limit size e d
+  Leaves ps c none = Acts ps c none
+
+  after : (first rest : List Piece) (c d : Core) (it : Option Slots) → Acts first c (some d) → Leaves rest d it → Leaves (first ++ rest) c it
+  after first rest c d none acts more = acts_then first rest c d none acts more
+  after first rest c d (some e) acts (d', more, held) = (d', acts_then first rest c d (some d') acts more, held)
+
+  pub fill_leaves : (e : Slots) (c : Core) (to value count : ℕ) → Holds limit size e c → to < limit → value < limit → count < limit
+      → Leaves (filling to value count) c
+          (cond (ltb (word_at e elf-ROOM) (half e to + half e count)) none (some (with_far e (filled (far e) (half e to) (e value) (half e count)))))
+  fill_leaves e c to value count held near near_value near_count = elim (bounds e c to count held near near_count) [
+    | inr (is, trap) ↦ rw is (acts_trap (bounding to count) (acts (halved 1 count) ++ [ Piece.Loop (Round.Fill to value) ]) c trap)
+    | inl (inside, is, d, acts₁, held₁) ↦
+        let N = half e count in
+        let D = half e to in
+        let (d₁, made, has) = halve1 e d _ _ _ count (here limit size few room fits e d held₁) near_count in
+        let begins : with_far e (fill (far e) D (e value) N N) ≡ e = own e _ (fill_none (far e) D (e value) N) in
+        let ends : with_far e (fill (far e) D (e value) N 0) ≡ with_far e (filled (far e) D (e value) N) =
+          ap (with_far e) (fun_ext (fill_all (far e) D (e value) N)) in
+        let S_low = size_low e c held in
+        let (d₂, rounds, held₂) = fills_down e to value near near_value N omega (omega only (inside, S_low)) N omega d₁ _ _
+            (subst (λ s. At s d₁ _ N _) (sym begins) has) in
+        rw is (after (bounding to count) (acts (halved 1 count) ++ [ Piece.Loop (Round.Fill to value) ]) c d (some _) acts₁
+          (after (acts (halved 1 count)) [ Piece.Loop (Round.Fill to value) ] d d₁ (some _) (acting (halved 1 count) d d₁ made)
+            (d₂, (N, d₂, rounds, refl), subst (λ s. Holds limit size s d₂) ends held₂)))
+  ]
+
+  pub copy_leaves : (e : Slots) (c : Core) (to from count : ℕ) → Holds limit size e c → to < limit → from < limit → count < limit
+      → Leaves (copying to from count) c
+          (cond (ltb (word_at e elf-ROOM) (half e to + half e count)) none (
+           cond (ltb (word_at e elf-ROOM) (half e from + half e count)) none
+             (some (with_far e (copied (far e) (half e to) (half e from) (half e count))))))
+  copy_leaves e c to from count held near near_from near_count = elim (bounds e c to count held near near_count) [
+    | inr (is, trap) ↦ rw is (acts_trap (bounding to count) (bounding from count ++ (starting to from count ++ ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ])))) c trap)
+    | inl (inside, is, d, acts₁, held₁) ↦ elim (bounds e d from count held₁ near_from near_count) [
+      | inr (is', trap) ↦ rw (is, is') (after (bounding to count) (bounding from count ++ (starting to from count ++ ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ])))) c d none acts₁ (acts_trap (bounding from count) (starting to from count ++ ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ]))) d trap))
+      | inl (inside', is', d', acts₂, held₂) ↦
+          let S_low = size_low e c held in
+          rw (is, is') (after (bounding to count) (bounding from count ++ (starting to from count ++ ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ])))) c d (some _) acts₁ (after (bounding from count) (starting to from count ++ ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ]))) d d' (some _) acts₂
+            (both d' held₂ (omega only (inside, S_low)) (omega only (inside', S_low)))))
+    ]
+  ]
+    where
+      both : (c : Core) → Holds limit size e c → half e to + half e count ≤ elf-ROOM → half e from + half e count ≤ elf-ROOM
+          → Leaves (starting to from count ++ ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ]))) c
+              (some (with_far e (copied (far e) (half e to) (half e from) (half e count))))
+      both c held inside inside_from =
+          let D = half e to in
+          let P = half e from in
+          let N = half e count in
+          let g = copied (far e) D P N in
+          let (d₁, acts₁, has₁) = starts e c to from count held near near_from near_count in
+          by_order P D
+            (λ less.
+              let is : ltb P D ≡ true = grind_qf only less in
+              let begins : with_far e (down (far e) D P N N) ≡ e = own e _ (down_none (far e) D P N) in
+              let ends : with_far e (down (far e) D P N 0) ≡ with_far e g = ap (with_far e) (fun_ext (down_all (far e) D P N)) in
+              let has₁ : At e d₁ D N 0 = rw is at has₁ in
+              let (d₂, rounds, held₂) = copies_down e to from near near_from N omega inside inside_from less N omega d₁ D 0
+                  (subst (λ s. At s d₁ D N 0) (sym begins) has₁) in
+              let held₂ : Holds limit size (with_far e g) d₂ = subst (λ s. Holds limit size s d₂) ends held₂ in
+              let (d₃, acts₃, has₃) = starts (with_far e g) d₂ to from count held₂ near near_from near_count in
+              let e₂ = with_far e g in
+              let begin : ℕ = cond (ltb (half e₂ from) (half e₂ to)) (half e₂ count) 0 in
+              let begin_is : begin ≡ N = rw (kept e g to near, kept e g from near_from, kept e g count near_count, is) refl in
+              let has₃ : At e₂ d₃ D N 0 = subst (λ y. At e₂ d₃ D y 0) begin_is (subst (λ x. At e₂ d₃ x begin 0) (kept e g to near) has₃) in
+              let (d₄, stays, held₄) = none_on (with_far e g) d₃ D 0 to from count N near_count (sym (kept e g count near_count)) has₃ in
+              after (starting to from count) ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ])) c d₁ (some _) acts₁
+                (after [ Piece.Loop (Round.Back to from) ] (starting to from count ++ [ Piece.Loop (Round.On to from count) ]) d₁ d₂ (some _) (N, d₂, rounds, refl)
+                  (after (starting to from count) [ Piece.Loop (Round.On to from count) ] d₂ d₃ (some _) acts₃ (d₄, (0, d₄, stays, refl), held₄))))
+            λ least.
+              let is : ltb P D ≡ false = grind_qf only least in
+              let begins : with_far e (copied (far e) D P 0) ≡ e = own e _ (up_none (far e) D P N) in
+              let has₁ : At e d₁ D 0 0 = rw is at has₁ in
+              let (d₂, stays, held₂) = none_back e d₁ D 0 to from has₁ in
+              let (d₃, acts₃, has₃) = starts e d₂ to from count held₂ near near_from near_count in
+              let has₃ : At e d₃ D 0 0 = rw is at has₃ in
+              let (d₄, rounds, held₄) = copies_up e to from near near_from N omega inside inside_from count near_count refl least N 0 omega d₃ D 0
+                  (subst (λ s. At s d₃ D 0 0) (sym begins) has₃) in
+              after (starting to from count) ([ Piece.Loop (Round.Back to from) ] ++ (starting to from count ++ [ Piece.Loop (Round.On to from count) ])) c d₁ (some _) acts₁
+                (after [ Piece.Loop (Round.Back to from) ] (starting to from count ++ [ Piece.Loop (Round.On to from count) ]) d₁ d₂ (some _) (0, d₂, stays, refl)
+                  (after (starting to from count) [ Piece.Loop (Round.On to from count) ] d₂ d₃ (some _) acts₃ (d₄, (N, d₄, rounds, refl), held₄)))

@@ -1,0 +1,1725 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! Machine code for operations on slots. Each loads what it needs into `rax`, `rcx` and `rdx`, works there, and puts
+//! the result in its slot.
+
+use crate::elf::{ROOM, SPACE, STACK, STACK_TOP};
+use crate::slots::Op;
+use machine::{Float, Reg, Scale, Size, Vreg, Width};
+use x64::{AluOp, Coding, Cond, FloatOp, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp, Xm};
+use machine::FloatUn;
+
+ghost { use Rattle.wasmc.specs.Pieces as model };
+ghost { use Rattle.wasmc.specs.Speech as speech };
+ghost { use Rattle.wasmc.specs.Emitted as emitted };
+ghost { use Rattle.wasmc.specs.Slots as slots };
+ghost { use Rattle.wasmc.types as types };
+ghost { from Rattle.wasm.specs.Numerics use binop, unop };
+ghost { from Rattle.wasm.specs.Access use loaded, size };
+
+/// What compiled code is made of.
+#[derive(Clone, Copy)]
+pub enum Piece {
+    Do { inst: Inst },
+    /// The program ends with the trap's status if `rcx` is zero.
+    NonZero { s: Size },
+    /// It runs the instruction, and the program ends with the trap's status unless the condition holds then.
+    Guard { inst: Inst, cond: Cond },
+    /// It does something to one byte after another.
+    Loop { round: Round },
+}
+
+/// What a loop does each time. The slots have addresses, and `rcx` has a byte's number, counted from there.
+#[derive(Clone, Copy)]
+pub enum Round {
+    /// Copies the byte below it. It ends at 0.
+    Back { to: usize, from: usize },
+    /// Copies this byte. It ends at the count.
+    On { to: usize, from: usize, count: usize },
+    /// Sets the byte below it. It ends at 0.
+    Fill { to: usize, value: usize },
+}
+
+#[derive(Clone, Copy)]
+pub enum Test {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
+#[derive(Clone, Copy)]
+pub enum Arith {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+/// What this compiler can do to two numbers.
+#[derive(Clone, Copy)]
+pub enum Calc {
+    Alu { op: Arith },
+    Mul,
+    Shift { op: ShiftOp },
+    RotateRight,
+    Is { test: Test },
+    Div,
+    Rem,
+    DivSigned,
+    RemSigned,
+    /// The first float with the sign of the second
+    CopySign,
+    Float { op: Sum },
+    /// Compares two floats.
+    Compare { how: Relation },
+    /// The less of two floats, or the greater
+    Pick { least: bool },
+}
+
+/// How two floats may compare. With a NaN only `Ne` holds.
+#[derive(Clone, Copy)]
+pub enum Relation {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+/// Arithmetic on floats
+#[derive(Clone, Copy)]
+pub enum Sum {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// And to one.
+#[derive(Clone, Copy)]
+pub enum Change {
+    IsZero { s: Size },
+    Low,
+    Sign { from: Narrow, s: Size },
+    SignLow,
+    /// The zeros above the highest one, or below the lowest
+    Zeros { side: Side, s: Size },
+    Ones { s: Size },
+    Same,
+    /// A float without its sign, or with the other one
+    Abs { s: Size },
+    Neg { s: Size },
+    /// A float's square root
+    Root { s: Size },
+    /// The whole number next to a float
+    Whole { way: Way, s: Size },
+    /// The float nearest to a signed integer, or to an unsigned one of 32 bits
+    OfSigned { to: Size, from: Size },
+    OfLow { to: Size },
+    OfWide { to: Size },
+    /// The same float in the other format, or the nearest
+    Promote,
+    Demote,
+    /// A float's whole part as an integer. If it doesn't fit, it traps, or with `sat` gives the nearest that does.
+    Cast { from: Size, signed: bool, to: Size, sat: bool },
+}
+
+/// `Near` is the nearest whole number, or the even one of two as near.
+#[derive(Clone, Copy)]
+pub enum Way {
+    Up,
+    Down,
+    Cut,
+    Near,
+}
+
+/// How a load gets its bytes
+#[derive(Clone, Copy)]
+pub enum Fetch {
+    Plain { s: Size },
+    Zeros { from: Narrow },
+    Signs { from: Narrow, s: Size },
+    SignLow,
+}
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    High,
+    Low,
+}
+
+/// Where the WebAssembly's memory begins
+const BASE: Reg = Reg { n: 15 };
+const GAS: Reg = Reg { n: 3 };
+// What the arguments of system calls are in, besides `rdx`
+const RSI: Reg = Reg { n: 6 };
+const RDI: Reg = Reg { n: 7 };
+const R8: Reg = Reg { n: 8 };
+const R10: Reg = Reg { n: 10 };
+
+/// Slots past these are in memory.
+const HELD: usize = 11;
+
+/// Slots past this are refused, so that each displacement fits.
+pub const MOST_SLOTS: usize = 1_000_000;
+
+/// Offsets from here on are refused, for the same reason.
+const MOST_OFFSET: u32 = 0x7fff_ffc0;
+
+/// So many globals have room after the memory's size.
+const MOST_GLOBALS: usize = 8191;
+
+const MOST_PAGES: u32 = 512;
+
+fn on_stack(slot: usize) -> Mem
+    requires { (11 ≤ slot) × (slot < 1000000) }
+    ensures { result ≡ model.in_memory slot }
+{
+    Mem::Base { base: RSP, disp: -(8 * (slot as i32 - 10)) }
+}
+
+fn place(slot: usize) -> Rm
+    requires { slot < 1000000 }
+    ensures { result ≡ model.place slot }
+{
+    if slot == 0 {
+        Rm::Reg { reg: GAS }
+    } else if slot < HELD {
+        Rm::Reg { reg: Reg { n: slot as u32 + 4 } }
+    } else {
+        Rm::Mem { mem: on_stack(slot) }
+    }
+}
+
+fn act(op: Does) -> Piece
+    ensures { result ≡ model.act op }
+{
+    Piece::Do { inst: Inst::Op { coding: Coding::Plain, op } }
+}
+
+pub fn load(reg: Reg, slot: usize) -> Piece
+    requires { slot < 1000000 }
+    ensures { result ≡ model.load reg slot }
+{
+    act(Does::Mov { s: Size::S64, dst: reg, src: place(slot) })
+}
+
+/// Puts the stack pointer a word below where the stack ends, and the base of the memory where it ends.
+pub fn start() -> Vec<Piece>
+    ensures { result ≡ model.start }
+{
+    vec![act(Does::Const { dst: RSP, value: STACK_TOP - 8 }), act(Does::Const { dst: BASE, value: STACK_TOP })]
+}
+
+/// Takes the gas from slot 0. The flags have a borrow if there is less.
+pub fn pay(cost: u32) -> Piece
+    requires { cost < 2147483648 }
+    ensures { result ≡ emitted.pay cost }
+{
+    act(Does::AluImm { op: AluOp::Sub, dst: place(0), imm: Imm::I64 { value: cost as i32 } })
+}
+
+/// The flags have a borrow if fewer words of the stack are left than frames of these sizes and a return address need.
+pub fn check_room(words: usize, inner: usize) -> Vec<Piece>
+    requires { (words ≤ 400000) × (inner ≤ 400000) }
+    ensures { result ≡ emitted.checking words inner }
+{
+    vec![
+        act(Does::Const { dst: RAX, value: STACK_TOP - STACK + 8 * (words as u64 + 1 + inner as u64) }),
+        act(Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RSP, src: Rm::Reg { reg: RAX } }),
+    ]
+}
+
+/// Moves the stack pointer below a frame of so many words.
+pub fn lower(words: usize) -> Piece
+    requires { words ≤ 400000 }
+    ensures { result ≡ emitted.lowering words }
+{
+    act(Does::Lea { s: Size::S64, dst: RSP, src: Mem::Base { base: RSP, disp: -(8 * (words as i32)) } })
+}
+
+/// Moves it back.
+pub fn raise(words: usize) -> Piece
+    requires { words ≤ 400000 }
+    ensures { result ≡ emitted.raising words }
+{
+    act(Does::Lea { s: Size::S64, dst: RSP, src: Mem::Base { base: RSP, disp: 8 * (words as i32) } })
+}
+
+/// Copies the gas that is left to `rax`.
+pub fn show_gas() -> Piece
+    ensures { result ≡ model.load (model.reg 0) 0 }
+{
+    load(RAX, 0)
+}
+
+/// Tests the low half of `rcx`.
+pub fn low_test() -> Piece
+    ensures { result ≡ emitted.low_test }
+{
+    act(Does::Test { w: Width::W32, a: Rm::Reg { reg: RCX }, b: RCX })
+}
+
+/// Puts `rax` in a slot.
+pub fn keep(slot: usize) -> Piece
+    requires { slot < 1000000 }
+    ensures { result ≡ model.keep slot }
+{
+    act(match place(slot) {
+        Rm::Reg { reg } => Does::Mov { s: Size::S64, dst: reg, src: Rm::Reg { reg: RAX } },
+        Rm::Mem { mem } => Does::Store { w: Width::W64, dst: mem, src: RAX },
+    })
+}
+
+/// Whether slot `to` is a register to compute in, as it doesn't have the second number
+fn is_aimed(to: usize, b: usize) -> bool
+    ensures { result ≡ model.aimed to b }
+{
+    if to == 0 {
+        false
+    } else if to < HELD {
+        to != b
+    } else {
+        false
+    }
+}
+
+/// An operation in register `dst`
+fn direct(how: Calc, s: Size, dst: Reg, src: Rm) -> Option<Does>
+    ensures { result ≡ model.direct how s dst src }
+{
+    match how {
+        Calc::Alu { op } => Some(Does::Alu { op: alu(op), w: wide(s), dst, src }),
+        Calc::Mul => Some(Does::Imul { s, dst, src }),
+        _ => None,
+    }
+}
+
+fn push_binary(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, b: usize)
+    requires { (to < 1000000) × (a < 1000000) × (b < 1000000) }
+    ensures { out.new ≡ out.old ++ model.binary how s to a b }
+{
+    let here = is_aimed(to, b);
+    let at = if here { Reg { n: to as u32 + 4 } } else { RAX };
+    match direct(how, s, at, place(b)) {
+        Some(op) => push_in_place(out, to, a, here, at, op),
+        None => {
+            out.push(load(RAX, a));
+            out.push(load(RCX, b));
+            push_calc(out, s, how);
+            out.push(keep(to));
+        }
+    }
+}
+
+/// An operation in register `dst` with a number that is known
+fn immediate(how: Calc, s: Size, dst: Reg, value: u64) -> Option<Does>
+    ensures { result ≡ model.immediate how s dst value }
+{
+    let bits = match s {
+        Size::S32 => 32,
+        Size::S64 => 64,
+    };
+    let count = value % bits;
+    match how {
+        Calc::Alu { op } => if halves(s, op, value) {
+            Some(Does::Mov { s: Size::S32, dst, src: Rm::Reg { reg: dst } })
+        } else {
+            match imm(s, value) {
+                Some(imm) => Some(Does::AluImm { op: alu(op), dst: Rm::Reg { reg: dst }, imm }),
+                None => None,
+            }
+        },
+        Calc::Shift { op } => if count == 0 {
+            None
+        } else {
+            Some(Does::Shift { op, s, dst: Rm::Reg { reg: dst }, count: count as u8 })
+        },
+        Calc::RotateRight => if count == 0 {
+            None
+        } else {
+            Some(Does::Shift { op: ShiftOp::Rol, s, dst: Rm::Reg { reg: dst }, count: (bits - count) as u8 })
+        },
+        _ => None,
+    }
+}
+
+/// The number in an instruction, which has room for 32 bits
+fn imm(s: Size, value: u64) -> Option<Imm>
+    requires { value < 2 ^ 64 }
+    ensures { result ≡ cond (model.fits_in s value) (Option.some (model.imm_of s value)) Option.none }
+{
+    match s {
+        Size::S32 => Some(Imm::I32 { bits: (value % 4294967296) as u32 }),
+        Size::S64 => if value < 2147483648 { Some(Imm::I64 { value: value as i32 }) } else { None },
+    }
+}
+
+/// Whether this leaves the low half of a number
+fn halves(s: Size, op: Arith, value: u64) -> bool
+    ensures { result ≡ model.halving_with s op value }
+{
+    match (s, op) {
+        (Size::S64, Arith::And) => value == 4294967295,
+        _ => false,
+    }
+}
+
+/// The answer in `rax` for the number in it and one that is known
+fn push_knowing(out: &mut Vec<Piece>, s: Size, how: Calc, value: u64)
+    ensures { out.new ≡ out.old ++ model.knowing how s value }
+{
+    if let Calc::Is { test } = how {
+        if let Some(imm) = imm(s, value) {
+            out.push(act(Does::AluImm { op: AluOp::Cmp, dst: Rm::Reg { reg: RAX }, imm }));
+            push_flag(out, cond(test));
+            return;
+        }
+    }
+    out.push(act(Does::Const { dst: RCX, value }));
+    push_calc(out, s, how);
+}
+
+fn push_binary_with(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, value: u64)
+    requires { (to < 1000000) × (a < 1000000) }
+    ensures { out.new ≡ out.old ++ model.binary_with how s to a value }
+{
+    let here = is_aimed(to, 0);
+    let at = if here { Reg { n: to as u32 + 4 } } else { RAX };
+    match immediate(how, s, at, value) {
+        Some(op) => push_in_place(out, to, a, here, at, op),
+        None => {
+            out.push(load(RAX, a));
+            push_knowing(out, s, how, value);
+            out.push(keep(to));
+        }
+    }
+}
+
+/// An operation in the register of slot `to`, or in `rax` if it can't be there
+fn push_in_place(out: &mut Vec<Piece>, to: usize, a: usize, here: bool, at: Reg, op: Does)
+    requires { (to < 1000000) × (a < 1000000) × (here ≡ true → at ≡ model.reg (to + 4)) }
+    ensures { out.new ≡ out.old ++ model.placing here to a op }
+{
+    if !here {
+        out.push(load(RAX, a));
+        out.push(act(op));
+        out.push(keep(to));
+    } else {
+        if a != to {
+            out.push(load(at, a));
+        }
+        out.push(act(op));
+    }
+}
+
+fn push_move(out: &mut Vec<Piece>, to: usize, from: usize)
+    requires { (to < 1000000) × (from < 1000000) }
+    ensures { out.new ≡ out.old ++ model.moving to from }
+{
+    if to > 0 && to < HELD {
+        out.push(load(Reg { n: to as u32 + 4 }, from));
+    } else {
+        out.push(load(RAX, from));
+        out.push(keep(to));
+    }
+}
+
+/// Adds the code of an operation on the first `limit` slots, or gives false if there is none.
+pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures { result ≡ true → (ps : _) × (out.new ≡ out.old ++ ps) × model.Codes limit op ps }
+{
+    match op {
+        Op::Keep => true,
+        Op::Const { to, value } => {
+            if to >= limit {
+                return false;
+            }
+            out.push(act(Does::Const { dst: RAX, value }));
+            out.push(keep(to));
+            true
+        }
+        Op::Move { to, from } => {
+            if to >= limit || from >= limit {
+                return false;
+            }
+            push_move(out, to, from);
+            true
+        }
+        Op::Un { op, to, from } => {
+            if to >= limit || from >= limit {
+                return false;
+            }
+            let Some(how) = change(op) else {
+                return false
+            };
+            out.push(load(RAX, from));
+            push_change(out, how);
+            out.push(keep(to));
+            true
+        }
+        Op::Bin { op, to, a, b } => {
+            if to >= limit || a >= limit || b >= limit {
+                return false;
+            }
+            let Some((s, how)) = calc(op) else {
+                return false
+            };
+            push_binary(out, s, how, to, a, b);
+            true
+        }
+        Op::Imm { op, to, a, value } => {
+            if to >= limit || a >= limit {
+                return false;
+            }
+            let Some((s, how)) = calc(op) else {
+                return false
+            };
+            push_binary_with(out, s, how, to, a, value);
+            true
+        }
+        Op::Select { to, a, b, c } => {
+            if to >= limit || a >= limit || b >= limit || c >= limit {
+                return false;
+            }
+            out.push(load(RAX, a));
+            out.push(load(RDX, b));
+            out.push(load(RCX, c));
+            out.push(act(Does::Test { w: Width::W32, a: Rm::Reg { reg: RCX }, b: RCX }));
+            out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+            out.push(keep(to));
+            true
+        }
+        Op::Load { op, to, from, offset } => {
+            if to >= limit || from >= limit || offset >= MOST_OFFSET {
+                return false;
+            }
+            let Some(how) = fetch(op) else {
+                return false
+            };
+            out.extend_from_slice(&loading(how, to, from, offset));
+            true
+        }
+        Op::Store { op, at, from, offset } => {
+            if at >= limit || from >= limit || offset >= MOST_OFFSET {
+                return false;
+            }
+            let Some(w) = width(op) else {
+                return false
+            };
+            out.extend_from_slice(&storing(w, at, from, offset));
+            true
+        }
+        Op::Size { to } => {
+            if to >= limit {
+                return false;
+            }
+            out.extend_from_slice(&sizing(to));
+            true
+        }
+        Op::Grow { to, from, most } => {
+            if to >= limit || from >= limit || most > MOST_PAGES {
+                return false;
+            }
+            out.extend_from_slice(&growing(to, from, most));
+            true
+        }
+        Op::Get { to, global } => {
+            if to >= limit || global >= MOST_GLOBALS {
+                return false;
+            }
+            out.extend_from_slice(&getting(to, global));
+            true
+        }
+        Op::Put { global, from } => {
+            if from >= limit || global >= MOST_GLOBALS {
+                return false;
+            }
+            out.extend_from_slice(&putting(global, from));
+            true
+        }
+        Op::Copy { to, from, count } => {
+            if to >= limit || from >= limit || count >= limit {
+                return false;
+            }
+            push_copying(out, to, from, count);
+            true
+        }
+        Op::Fill { to, value, count } => {
+            if to >= limit || value >= limit || count >= limit {
+                return false;
+            }
+            push_filling(out, to, value, count);
+            true
+        }
+        Op::Word { at, value } => {
+            if !has_room(at, value) {
+                return false;
+            }
+            out.extend_from_slice(&setting_word(at, value));
+            true
+        }
+    }
+}
+
+/// The bytes above the stack from this one on
+fn above(at: u64) -> Mem
+    requires { at < 2147483648 }
+    ensures { result ≡ model.above at }
+{
+    Mem::Base { base: BASE, disp: at as i32 }
+}
+
+/// Where a load or store begins whose address is in `rax`
+fn reached(offset: u32) -> Mem
+    requires { offset < 2147483648 }
+    ensures { result ≡ model.reached_mem offset }
+{
+    Mem::Indexed { base: BASE, index: RAX, scale: Scale::X1, disp: offset as i32 }
+}
+
+/// Adds up where the access of `n` bytes ends. The address has 32 bits, so nothing wraps around.
+fn ending(offset: u32, n: u32) -> Piece
+    requires { offset + n < 2147483648 }
+    ensures { result ≡ model.ending offset n }
+{
+    act(Does::Lea { s: Size::S64, dst: RCX, src: Mem::Base { base: RAX, disp: (offset + n) as i32 } })
+}
+
+/// It traps if that is past the memory's end.
+fn guard() -> Piece
+    ensures { result ≡ model.guard }
+{
+    let op = Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RCX, src: Rm::Mem { mem: above(ROOM) } };
+    Piece::Guard { inst: Inst::Op { coding: Coding::Plain, op }, cond: Cond::Be }
+}
+
+fn moved(how: Fetch) -> u32
+    ensures { (result ≡ model.moved how) × (result ≤ 8) }
+{
+    match how {
+        Fetch::Plain { s: Size::S32 } => 4,
+        Fetch::Plain { s: Size::S64 } => 8,
+        Fetch::Zeros { from: Narrow::N8 } => 1,
+        Fetch::Zeros { from: Narrow::N16 } => 2,
+        Fetch::Signs { from: Narrow::N8, s } => 1,
+        Fetch::Signs { from: Narrow::N16, s } => 2,
+        Fetch::SignLow => 4,
+    }
+}
+
+fn fetching(how: Fetch, mem: Mem) -> Piece
+    ensures { result ≡ model.fetching how mem }
+{
+    let src = Rm::Mem { mem };
+    act(match how {
+        Fetch::Plain { s } => Does::Mov { s, dst: RAX, src },
+        Fetch::Zeros { from } => Does::Movzx { from, dst: RAX, src },
+        Fetch::Signs { from, s } => Does::Movsx { from, to: s, dst: RAX, src },
+        Fetch::SignLow => Does::Movsxd { dst: RAX, src },
+    })
+}
+
+/// The low half of the address goes to `rax`.
+fn address() -> Piece
+    ensures { result ≡ model.address }
+{
+    act(Does::Mov { s: Size::S32, dst: RAX, src: Rm::Reg { reg: RCX } })
+}
+
+fn loading(how: Fetch, to: usize, from: usize, offset: u32) -> Vec<Piece>
+    requires { (to < 1000000) × (from < 1000000) × (offset < 2147483584) }
+    ensures { result ≡ model.loading how to from offset }
+{
+    let n = moved(how);
+    vec![load(RCX, from), address(), ending(offset, n), guard(), fetching(how, reached(offset)), keep(to)]
+}
+
+fn bytes_in(w: Width) -> u32
+    ensures { (result ≡ model.bytes_in w) × (result ≤ 8) }
+{
+    match w {
+        Width::W8 => 1,
+        Width::W16 => 2,
+        Width::W32 => 4,
+        Width::W64 => 8,
+    }
+}
+
+fn storing(w: Width, at: usize, from: usize, offset: u32) -> Vec<Piece>
+    requires { (at < 1000000) × (from < 1000000) × (offset < 2147483584) }
+    ensures { result ≡ model.storing w at from offset }
+{
+    let n = bytes_in(w);
+    let store = act(Does::Store { w, dst: reached(offset), src: RCX });
+    vec![load(RCX, at), address(), ending(offset, n), guard(), load(RCX, from), store]
+}
+
+fn load_above(reg: Reg, at: u64) -> Piece
+    requires { at < 2147483648 }
+    ensures { result ≡ model.load_above reg at }
+{
+    act(Does::Mov { s: Size::S64, dst: reg, src: Rm::Mem { mem: above(at) } })
+}
+
+fn keep_above(at: u64) -> Piece
+    requires { at < 2147483648 }
+    ensures { result ≡ model.keep_above at }
+{
+    act(Does::Store { w: Width::W64, dst: above(at), src: RAX })
+}
+
+fn sizing(to: usize) -> Vec<Piece>
+    requires { to < 1000000 }
+    ensures { result ≡ model.sizing to }
+{
+    let halve = act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: Rm::Reg { reg: RAX }, count: 16 });
+    vec![load_above(RAX, ROOM), halve, keep(to)]
+}
+
+/// `rax` gets the new size and `rdx` the old one in pages. If the new one is too large, `rax` gets the old one instead
+/// and `rdx` the number for a failure.
+fn growing(to: usize, from: usize, most: u32) -> Vec<Piece>
+    requires { (to < 1000000) × (from < 1000000) × (most ≤ 512) }
+    ensures { result ≡ model.growing to from most }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    let past = Imm::I64 { value: ((most + 1) * 65536) as i32 };
+    vec![
+        load(RCX, from),
+        address(),
+        act(Does::Shift { op: ShiftOp::Shl, s: Size::S64, dst: rax, count: 16 }),
+        load_above(RCX, ROOM),
+        act(Does::Alu { op: AluOp::Add, w: Width::W64, dst: RAX, src: rcx }),
+        act(Does::Mov { s: Size::S64, dst: RDX, src: rcx }),
+        act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rdx, count: 16 }),
+        act(Does::AluImm { op: AluOp::Cmp, dst: rax, imm: past }),
+        act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RAX, src: rcx }),
+        act(Does::Const { dst: RCX, value: 0xffff_ffff }),
+        act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RDX, src: rcx }),
+        keep_above(ROOM),
+        act(Does::Mov { s: Size::S64, dst: RAX, src: rdx }),
+        keep(to),
+    ]
+}
+
+fn taken(reg: Reg, slot: usize) -> Does
+    requires { slot < 1000000 }
+    ensures { result ≡ model.taken reg slot }
+{
+    Does::Mov { s: Size::S64, dst: reg, src: place(slot) }
+}
+
+fn low(reg: Reg) -> Does
+    ensures { result ≡ model.low reg }
+{
+    Does::Mov { s: Size::S32, dst: reg, src: Rm::Reg { reg } }
+}
+
+/// `rax` and `rcx` are added up.
+fn added_up(reg: Reg) -> Does
+    ensures { result ≡ model.added_up reg }
+{
+    Does::Lea { s: Size::S64, dst: reg, src: Mem::Indexed { base: RAX, index: RCX, scale: Scale::X1, disp: 0 } }
+}
+
+/// It traps unless so many bytes from the address on are inside the memory.
+fn bounding(at: usize, count: usize) -> Vec<Piece>
+    requires { (at < 1000000) × (count < 1000000) }
+    ensures { result ≡ model.bounding at count }
+{
+    vec![act(taken(RAX, at)), act(low(RAX)), act(taken(RCX, count)), act(low(RCX)), act(added_up(RCX)), guard()]
+}
+
+/// The same, for lines
+pub fn check_range(at: usize, count: usize) -> Vec<Piece>
+    requires { (at < 1000000) × (count < 1000000) }
+    ensures { result ≡ model.bounding at count }
+{
+    bounding(at, count)
+}
+
+// ---- Messages to the host and from it
+
+fn number(reg: Reg, value: u64) -> Piece
+    ensures { result ≡ model.act (speech.number reg value) }
+{
+    act(Does::Const { dst: reg, value })
+}
+
+/// Sends the six words in the slots from this one on.
+pub fn say_words(from: usize) -> Vec<Piece>
+    requires { (10 ≤ from) × (from + 6 < 1000000) }
+    ensures { result ≡ model.acts (speech.at_words from ++ speech.to_host) }
+{
+    vec![address_of(from + 6), number(RDX, 48), number(RDI, 3), number(RAX, 1)]
+}
+
+/// Asks for six words, which go to the slots from this one on.
+pub fn hear_words(to: usize) -> Vec<Piece>
+    requires { (10 ≤ to) × (to + 6 < 1000000) }
+    ensures { result ≡ model.acts (speech.at_words to ++ speech.from_host) }
+{
+    vec![
+        address_of(to + 6),
+        number(RDX, 48),
+        number(RDI, 3),
+        number(RAX, 45),
+        number(R10, 256),
+        number(R8, 0),
+    ]
+}
+
+/// The address of a slot in memory goes to `rsi`.
+fn address_of(slot: usize) -> Piece
+    requires { (11 ≤ slot) × (slot < 1000000) }
+    ensures { result ≡ model.act (speech.address_of slot) }
+{
+    act(Does::Lea { s: Size::S64, dst: RSI, src: on_stack(slot) })
+}
+
+/// Sends or asks for so many bytes of the memory.
+pub fn share_bytes(at: usize, count: usize, ask: bool) -> Vec<Piece>
+    requires { (at < 999999) × (count < 999999) }
+    ensures { result ≡ model.acts (speech.at_bytes at count ++ cond ask speech.from_host speech.to_host) }
+{
+    let rsi = Mem::Indexed { base: BASE, index: RSI, scale: Scale::X1, disp: 0 };
+    let mut out = vec![
+        act(taken(RDX, count + 1)),
+        act(low(RDX)),
+        act(taken(RSI, at + 1)),
+        act(low(RSI)),
+        act(Does::Lea { s: Size::S64, dst: RSI, src: rsi }),
+        number(RDI, 3),
+    ];
+    if ask {
+        out.push(number(RAX, 45));
+        out.push(number(R10, 256));
+        out.push(number(R8, 0));
+    } else {
+        out.push(number(RAX, 1));
+    }
+    out
+}
+
+/// Whether all bytes went
+pub fn all_went() -> Piece
+    ensures { result ≡ speech.all_went }
+{
+    act(Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RDX } })
+}
+
+/// The slots in registers get 0.
+pub fn hush() -> Vec<Piece>
+    ensures { result ≡ speech.hushing }
+{
+    vec![
+        number(Reg { n: 5 }, 0),
+        number(RSI, 0),
+        number(RDI, 0),
+        number(R8, 0),
+        number(Reg { n: 9 }, 0),
+        number(R10, 0),
+        number(Reg { n: 11 }, 0),
+        number(Reg { n: 12 }, 0),
+        number(Reg { n: 13 }, 0),
+        number(Reg { n: 14 }, 0),
+    ]
+}
+
+/// Whether the gas is less than what is in `rcx`
+pub fn too_much() -> Piece
+    ensures { result ≡ speech.too_much }
+{
+    act(Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: GAS, src: Rm::Reg { reg: RCX } })
+}
+
+/// `rcx` gets the count if the bytes have to be copied from the last one down, and otherwise 0.
+fn starting(to: usize, from: usize, count: usize) -> Vec<Piece>
+    requires { (to < 1000000) × (from < 1000000) × (count < 1000000) }
+    ensures { result ≡ model.starting to from count }
+{
+    let rdx = Rm::Reg { reg: RDX };
+    vec![
+        act(taken(RCX, count)),
+        act(low(RCX)),
+        act(taken(RAX, to)),
+        act(low(RAX)),
+        act(taken(RDX, from)),
+        act(low(RDX)),
+        act(Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RAX, src: rdx }),
+        act(Does::Const { dst: RDX, value: 0 }),
+        act(Does::Cmov { cond: Cond::Be, s: Size::S64, dst: RCX, src: rdx }),
+    ]
+}
+
+/// Copies down from the count to 0, or up from 0 to the count, so that no byte is written before it is read. One of the
+/// two loops has nothing to do.
+fn push_copying(out: &mut Vec<Piece>, to: usize, from: usize, count: usize)
+    requires { (to < 1000000) × (from < 1000000) × (count < 1000000) }
+    ensures { out.new ≡ out.old ++ model.copying to from count }
+{
+    out.extend_from_slice(&bounding(to, count));
+    out.extend_from_slice(&bounding(from, count));
+    out.extend_from_slice(&starting(to, from, count));
+    out.push(Piece::Loop { round: Round::Back { to, from } });
+    out.extend_from_slice(&starting(to, from, count));
+    out.push(Piece::Loop { round: Round::On { to, from, count } });
+}
+
+fn push_filling(out: &mut Vec<Piece>, to: usize, value: usize, count: usize)
+    requires { (to < 1000000) × (value < 1000000) × (count < 1000000) }
+    ensures { out.new ≡ out.old ++ model.filling to value count }
+{
+    out.extend_from_slice(&bounding(to, count));
+    out.push(act(taken(RCX, count)));
+    out.push(act(low(RCX)));
+    out.push(Piece::Loop { round: Round::Fill { to, value } });
+}
+
+/// A loop ends if `E` holds after these.
+pub fn asking(round: Round) -> Option<Vec<Does>>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ model.asking round }
+{
+    let test = Does::Test { w: Width::W64, a: Rm::Reg { reg: RCX }, b: RCX };
+    Some(match round {
+        Round::Back { to, from } => vec![test],
+        Round::On { to, from, count } => {
+            if count >= MOST_SLOTS {
+                return None;
+            }
+            let compare = Does::Alu { op: AluOp::Cmp, w: Width::W64, dst: RCX, src: Rm::Reg { reg: RAX } };
+            vec![taken(RAX, count), low(RAX), compare]
+        }
+        Round::Fill { to, value } => vec![test],
+    })
+}
+
+/// Otherwise it does these and asks again.
+pub fn turning(round: Round) -> Option<Vec<Does>>
+    ensures { (it : _) → result ≡ Option.some it → it ≡ model.turning round }
+{
+    let less = Does::Lea { s: Size::S64, dst: RCX, src: Mem::Base { base: RCX, disp: -1 } };
+    let more = Does::Lea { s: Size::S64, dst: RCX, src: Mem::Base { base: RCX, disp: 1 } };
+    let byte = Mem::Indexed { base: BASE, index: RAX, scale: Scale::X1, disp: 0 };
+    let read = Does::Movzx { from: Narrow::N8, dst: RDX, src: Rm::Mem { mem: byte } };
+    let write = Does::Store { w: Width::W8, dst: byte, src: RDX };
+    Some(match round {
+        Round::Back { to, from } => {
+            if to >= MOST_SLOTS || from >= MOST_SLOTS {
+                return None;
+            }
+            vec![less, taken(RAX, from), low(RAX), added_up(RAX), read, taken(RAX, to), low(RAX), added_up(RAX), write]
+        }
+        Round::On { to, from, count } => {
+            if to >= MOST_SLOTS || from >= MOST_SLOTS {
+                return None;
+            }
+            vec![taken(RAX, from), low(RAX), added_up(RAX), read, taken(RAX, to), low(RAX), added_up(RAX), write, more]
+        }
+        Round::Fill { to, value } => {
+            if to >= MOST_SLOTS || value >= MOST_SLOTS {
+                return None;
+            }
+            vec![less, taken(RDX, value), taken(RAX, to), low(RAX), added_up(RAX), write]
+        }
+    })
+}
+
+fn global_at(global: usize) -> u64
+    requires { global < 8191 }
+    ensures { result ≡ slots.global_at global }
+{
+    ROOM + 8 * (global as u64 + 1)
+}
+
+fn getting(to: usize, global: usize) -> Vec<Piece>
+    requires { (to < 1000000) × (global < 8191) }
+    ensures { result ≡ model.getting to global }
+{
+    vec![load_above(RAX, global_at(global)), keep(to)]
+}
+
+fn putting(global: usize, from: usize) -> Vec<Piece>
+    requires { (from < 1000000) × (global < 8191) }
+    ensures { result ≡ model.putting global from }
+{
+    vec![load(RAX, from), keep_above(global_at(global))]
+}
+
+/// The size has to stay a number of pages that there is room for.
+fn has_room(at: usize, value: u64) -> bool
+    ensures { result ≡ true → model.Has_room at value }
+{
+    let at = at as u64;
+    if at >= ROOM + 8 {
+        at <= SPACE - 8
+    } else if at == ROOM {
+        value <= ROOM && value % 65536 == 0
+    } else {
+        at <= ROOM - 8
+    }
+}
+
+fn setting_word(at: usize, value: u64) -> Vec<Piece>
+    requires { at + 8 ≤ types.elf-SPACE }
+    ensures { result ≡ model.setting_word at value }
+{
+    vec![act(Does::Const { dst: RAX, value }), keep_above(at as u64)]
+}
+
+fn fetch(op: u8) -> Option<Fetch>
+    ensures {
+        (how : _) → result ≡ Option.some how
+        → (size op ≡ model.moved how) × ((a : ℕ) → a < 256 ^ model.moved how → loaded op a ≡ model.fetched how a)
+    }
+{
+    Some(match op {
+        40 | 42 | 53 => Fetch::Plain { s: Size::S32 },
+        41 | 43 => Fetch::Plain { s: Size::S64 },
+        44 => Fetch::Signs { from: Narrow::N8, s: Size::S32 },
+        45 | 49 => Fetch::Zeros { from: Narrow::N8 },
+        46 => Fetch::Signs { from: Narrow::N16, s: Size::S32 },
+        47 | 51 => Fetch::Zeros { from: Narrow::N16 },
+        48 => Fetch::Signs { from: Narrow::N8, s: Size::S64 },
+        50 => Fetch::Signs { from: Narrow::N16, s: Size::S64 },
+        52 => Fetch::SignLow,
+        _ => return None,
+    })
+}
+
+fn width(op: u8) -> Option<Width>
+    ensures { (w : _) → result ≡ Option.some w → size op ≡ model.bytes_in w }
+{
+    Some(match op {
+        54 | 56 | 62 => Width::W32,
+        55 | 57 => Width::W64,
+        58 | 60 => Width::W8,
+        59 | 61 => Width::W16,
+        _ => return None,
+    })
+}
+
+fn change(op: u8) -> Option<Change>
+    ensures { (how : _) → result ≡ Option.some how → (a : ℕ) → unop op a ≡ model.changed how a }
+{
+    Some(match op {
+        69 => Change::IsZero { s: Size::S32 },
+        80 => Change::IsZero { s: Size::S64 },
+        103 => Change::Zeros { side: Side::High, s: Size::S32 },
+        104 => Change::Zeros { side: Side::Low, s: Size::S32 },
+        105 => Change::Ones { s: Size::S32 },
+        121 => Change::Zeros { side: Side::High, s: Size::S64 },
+        122 => Change::Zeros { side: Side::Low, s: Size::S64 },
+        123 => Change::Ones { s: Size::S64 },
+        139 => Change::Abs { s: Size::S32 },
+        140 => Change::Neg { s: Size::S32 },
+        153 => Change::Abs { s: Size::S64 },
+        154 => Change::Neg { s: Size::S64 },
+        141 => Change::Whole { way: Way::Up, s: Size::S32 },
+        142 => Change::Whole { way: Way::Down, s: Size::S32 },
+        143 => Change::Whole { way: Way::Cut, s: Size::S32 },
+        144 => Change::Whole { way: Way::Near, s: Size::S32 },
+        155 => Change::Whole { way: Way::Up, s: Size::S64 },
+        156 => Change::Whole { way: Way::Down, s: Size::S64 },
+        157 => Change::Whole { way: Way::Cut, s: Size::S64 },
+        158 => Change::Whole { way: Way::Near, s: Size::S64 },
+        168 => Change::Cast { from: Size::S32, signed: true, to: Size::S32, sat: false },
+        169 => Change::Cast { from: Size::S32, signed: false, to: Size::S32, sat: false },
+        170 => Change::Cast { from: Size::S64, signed: true, to: Size::S32, sat: false },
+        171 => Change::Cast { from: Size::S64, signed: false, to: Size::S32, sat: false },
+        174 => Change::Cast { from: Size::S32, signed: true, to: Size::S64, sat: false },
+        175 => Change::Cast { from: Size::S32, signed: false, to: Size::S64, sat: false },
+        176 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: false },
+        177 => Change::Cast { from: Size::S64, signed: false, to: Size::S64, sat: false },
+        224 => Change::Cast { from: Size::S32, signed: true, to: Size::S32, sat: true },
+        225 => Change::Cast { from: Size::S32, signed: false, to: Size::S32, sat: true },
+        226 => Change::Cast { from: Size::S64, signed: true, to: Size::S32, sat: true },
+        227 => Change::Cast { from: Size::S64, signed: false, to: Size::S32, sat: true },
+        228 => Change::Cast { from: Size::S32, signed: true, to: Size::S64, sat: true },
+        229 => Change::Cast { from: Size::S32, signed: false, to: Size::S64, sat: true },
+        230 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: true },
+        231 => Change::Cast { from: Size::S64, signed: false, to: Size::S64, sat: true },
+        181 => Change::OfWide { to: Size::S32 },
+        186 => Change::OfWide { to: Size::S64 },
+        145 => Change::Root { s: Size::S32 },
+        159 => Change::Root { s: Size::S64 },
+        178 => Change::OfSigned { to: Size::S32, from: Size::S32 },
+        179 => Change::OfLow { to: Size::S32 },
+        180 => Change::OfSigned { to: Size::S32, from: Size::S64 },
+        182 => Change::Demote,
+        183 => Change::OfSigned { to: Size::S64, from: Size::S32 },
+        184 => Change::OfLow { to: Size::S64 },
+        185 => Change::OfSigned { to: Size::S64, from: Size::S64 },
+        187 => Change::Promote,
+        189 | 191 => Change::Same,
+        167 | 173 | 188 | 190 => Change::Low,
+        172 | 196 => Change::SignLow,
+        192 => Change::Sign { from: Narrow::N8, s: Size::S32 },
+        193 => Change::Sign { from: Narrow::N16, s: Size::S32 },
+        194 => Change::Sign { from: Narrow::N8, s: Size::S64 },
+        195 => Change::Sign { from: Narrow::N16, s: Size::S64 },
+        _ => return None,
+    })
+}
+
+fn calc(op: u8) -> Option<(Size, Calc)>
+    ensures {
+        (s : _) (how : _) → result ≡ Option.some (s, how)
+        → (a b : ℕ) → binop op a b ≡ model.calculated how s (model.cut s a) (model.cut s b)
+    }
+{
+    let (s, base) = match op {
+        70..=79 => (Size::S32, op - 70),
+        106..=120 => (Size::S32, op - 106 + 10),
+        81..=90 => (Size::S64, op - 81),
+        124..=138 => (Size::S64, op - 124 + 10),
+        91 => return Some((Size::S32, Calc::Compare { how: Relation::Eq })),
+        92 => return Some((Size::S32, Calc::Compare { how: Relation::Ne })),
+        93 => return Some((Size::S32, Calc::Compare { how: Relation::Lt })),
+        94 => return Some((Size::S32, Calc::Compare { how: Relation::Gt })),
+        95 => return Some((Size::S32, Calc::Compare { how: Relation::Le })),
+        96 => return Some((Size::S32, Calc::Compare { how: Relation::Ge })),
+        97 => return Some((Size::S64, Calc::Compare { how: Relation::Eq })),
+        98 => return Some((Size::S64, Calc::Compare { how: Relation::Ne })),
+        99 => return Some((Size::S64, Calc::Compare { how: Relation::Lt })),
+        100 => return Some((Size::S64, Calc::Compare { how: Relation::Gt })),
+        101 => return Some((Size::S64, Calc::Compare { how: Relation::Le })),
+        102 => return Some((Size::S64, Calc::Compare { how: Relation::Ge })),
+        150 => return Some((Size::S32, Calc::Pick { least: true })),
+        151 => return Some((Size::S32, Calc::Pick { least: false })),
+        164 => return Some((Size::S64, Calc::Pick { least: true })),
+        165 => return Some((Size::S64, Calc::Pick { least: false })),
+        152 => return Some((Size::S32, Calc::CopySign)),
+        166 => return Some((Size::S64, Calc::CopySign)),
+        146 => return Some((Size::S32, Calc::Float { op: Sum::Add })),
+        147 => return Some((Size::S32, Calc::Float { op: Sum::Sub })),
+        148 => return Some((Size::S32, Calc::Float { op: Sum::Mul })),
+        149 => return Some((Size::S32, Calc::Float { op: Sum::Div })),
+        160 => return Some((Size::S64, Calc::Float { op: Sum::Add })),
+        161 => return Some((Size::S64, Calc::Float { op: Sum::Sub })),
+        162 => return Some((Size::S64, Calc::Float { op: Sum::Mul })),
+        163 => return Some((Size::S64, Calc::Float { op: Sum::Div })),
+        _ => return None,
+    };
+    let how = match base {
+        0 => Calc::Is { test: Test::Eq },
+        1 => Calc::Is { test: Test::Ne },
+        2 => Calc::Is { test: Test::LtS },
+        3 => Calc::Is { test: Test::LtU },
+        4 => Calc::Is { test: Test::GtS },
+        5 => Calc::Is { test: Test::GtU },
+        6 => Calc::Is { test: Test::LeS },
+        7 => Calc::Is { test: Test::LeU },
+        8 => Calc::Is { test: Test::GeS },
+        9 => Calc::Is { test: Test::GeU },
+        10 => Calc::Alu { op: Arith::Add },
+        11 => Calc::Alu { op: Arith::Sub },
+        12 => Calc::Mul,
+        13 => Calc::DivSigned,
+        14 => Calc::Div,
+        15 => Calc::RemSigned,
+        16 => Calc::Rem,
+        17 => Calc::Alu { op: Arith::And },
+        18 => Calc::Alu { op: Arith::Or },
+        19 => Calc::Alu { op: Arith::Xor },
+        20 => Calc::Shift { op: ShiftOp::Shl },
+        21 => Calc::Shift { op: ShiftOp::Sar },
+        22 => Calc::Shift { op: ShiftOp::Shr },
+        23 => Calc::Shift { op: ShiftOp::Rol },
+        24 => Calc::RotateRight,
+        _ => return None,
+    };
+    Some((s, how))
+}
+
+fn wide(s: Size) -> Width
+    ensures { result ≡ model.wide s }
+{
+    match s {
+        Size::S32 => Width::W32,
+        Size::S64 => Width::W64,
+    }
+}
+
+fn alu(op: Arith) -> AluOp
+    ensures { result ≡ model.alu_of op }
+{
+    match op {
+        Arith::Add => AluOp::Add,
+        Arith::Sub => AluOp::Sub,
+        Arith::And => AluOp::And,
+        Arith::Or => AluOp::Or,
+        Arith::Xor => AluOp::Xor,
+    }
+}
+
+fn cond(test: Test) -> Cond
+    ensures { result ≡ model.cond_of test }
+{
+    match test {
+        Test::Eq => Cond::E,
+        Test::Ne => Cond::Ne,
+        Test::LtS => Cond::L,
+        Test::LtU => Cond::B,
+        Test::GtS => Cond::G,
+        Test::GtU => Cond::A,
+        Test::LeS => Cond::Le,
+        Test::LeU => Cond::Be,
+        Test::GeS => Cond::Ge,
+        Test::GeU => Cond::Ae,
+    }
+}
+
+/// `rax` becomes 1 or 0.
+fn push_flag(out: &mut Vec<Piece>, k: Cond)
+    ensures { out.new ≡ out.old ++ model.flag k }
+{
+    out.push(act(Does::Set { cond: k, dst: Rm::Reg { reg: RAX } }));
+    out.push(act(Does::Movzx { from: Narrow::N8, dst: RAX, src: Rm::Reg { reg: RAX } }));
+}
+
+fn push_change(out: &mut Vec<Piece>, how: Change)
+    ensures { out.new ≡ out.old ++ model.changing how }
+{
+    let rax = Rm::Reg { reg: RAX };
+    match how {
+        Change::IsZero { s } => {
+            out.push(act(Does::Test { w: wide(s), a: rax, b: RAX }));
+            push_flag(out, Cond::E);
+        }
+        Change::Low => out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax })),
+        Change::Sign { from, s } => out.push(act(Does::Movsx { from, to: s, dst: RAX, src: rax })),
+        Change::SignLow => out.push(act(Does::Movsxd { dst: RAX, src: rax })),
+        Change::Zeros { side, s } => push_zeros(out, side, s),
+        Change::Ones { s } => push_ones(out, s),
+        Change::Same => {}
+        Change::Abs { s } => push_abs(out, s),
+        Change::Neg { s } => push_neg(out, s),
+        Change::Root { s } => push_one(out, FloatUn::Sqrt, s),
+        Change::Whole { way, s } => push_one(out, rounding(way), s),
+        Change::OfWide { to } => push_of_wide(out, to),
+        Change::Cast { from, signed, to, sat } => push_cast(out, from, signed, to, sat),
+        Change::OfSigned { to, from } => push_of_int(out, to, from),
+        Change::OfLow { to } => {
+            out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax }));
+            push_of_int(out, to, Size::S64);
+        }
+        Change::Promote => push_between(out, Size::S64, Size::S32),
+        Change::Demote => push_between(out, Size::S32, Size::S64),
+    }
+}
+
+/// From `rax` and `rcx` to `rax`.
+fn push_calc(out: &mut Vec<Piece>, s: Size, how: Calc)
+    ensures { out.new ≡ out.old ++ model.calculating how s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    match how {
+        Calc::Alu { op } => out.push(act(Does::Alu { op: alu(op), w: wide(s), dst: RAX, src: rcx })),
+        Calc::Mul => out.push(act(Does::Imul { s, dst: RAX, src: rcx })),
+        Calc::Shift { op } => out.push(act(Does::ShiftCl { op, s, dst: rax })),
+        Calc::RotateRight => {
+            out.push(act(Does::Unary { op: UnaryOp::Neg, w: wide(s), dst: rcx }));
+            out.push(act(Does::ShiftCl { op: ShiftOp::Rol, s, dst: rax }));
+        }
+        Calc::Is { test } => {
+            out.push(act(Does::Alu { op: AluOp::Cmp, w: wide(s), dst: RAX, src: rcx }));
+            push_flag(out, cond(test));
+        }
+        Calc::Div => push_divide(out, s),
+        Calc::Rem => {
+            push_divide(out, s);
+            out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+        }
+        Calc::DivSigned => push_divide_signed(out, s),
+        Calc::RemSigned => push_remainder_signed(out, s),
+        Calc::CopySign => push_copy_sign(out, s),
+        Calc::Float { op } => push_float(out, s, op),
+        Calc::Compare { how } => push_compare(out, s, how),
+        Calc::Pick { least } => push_pick(out, s, least),
+    }
+}
+
+/// All bits below the sign are 1.
+fn below_sign(s: Size) -> u64
+    ensures { result ≡ model.below_sign s }
+{
+    match s {
+        Size::S32 => 0x7fff_ffff,
+        Size::S64 => 0x7fff_ffff_ffff_ffff,
+    }
+}
+
+/// `rax` loses its sign, and all above it.
+fn push_abs(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.unsigning s }
+{
+    out.push(act(Does::Const { dst: RCX, value: below_sign(s) }));
+    out.push(act(Does::Alu { op: AluOp::And, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+/// To add the sign's bit is to flip it.
+fn push_neg(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.flipping s }
+{
+    out.push(act(Does::Const { dst: RCX, value: least(s) }));
+    out.push(act(Does::Alu { op: AluOp::Add, w: wide(s), dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+/// Two shifts leave only the sign in `rcx`.
+fn push_copy_sign(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.copying_sign s }
+{
+    let rcx = Rm::Reg { reg: RCX };
+    let count = sign_at(s);
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s, dst: rcx, count }));
+    out.push(act(Does::Shift { op: ShiftOp::Shl, s: Size::S64, dst: rcx, count }));
+    out.push(act(Does::Const { dst: RDX, value: below_sign(s) }));
+    out.push(act(Does::Alu { op: AluOp::And, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RAX, src: Mem::Indexed { base: RAX, index: RCX, scale: Scale::X1, disp: 0 } }));
+}
+
+fn as_float(s: Size) -> Float
+    ensures { result ≡ model.as_float s }
+{
+    match s {
+        Size::S32 => Float::F32,
+        Size::S64 => Float::F64,
+    }
+}
+
+/// The NaN that every node gets
+fn one_nan(s: Size) -> u64
+    ensures { result ≡ model.nan_of s }
+{
+    match s {
+        Size::S32 => 0x7fc0_0000,
+        Size::S64 => 0x7ff8_0000_0000_0000,
+    }
+}
+
+fn float_op(op: Sum) -> FloatOp
+    ensures { result ≡ model.float_op op }
+{
+    match op {
+        Sum::Add => FloatOp::Add,
+        Sum::Sub => FloatOp::Sub,
+        Sum::Mul => FloatOp::Mul,
+        Sum::Div => FloatOp::Div,
+    }
+}
+
+const FIRST: Vreg = Vreg { n: 0 };
+const SECOND: Vreg = Vreg { n: 1 };
+
+/// The result in `xmm0`, unless it is a NaN: a comparison with itself tells that.
+fn push_settled(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.settling s }
+{
+    out.push(act(Does::Ucomis { f: as_float(s), a: FIRST, b: Xm::Xmm { xmm: FIRST } }));
+    out.push(act(Does::FromXmm { s, dst: RAX, src: FIRST }));
+    out.push(act(Does::Const { dst: RCX, value: one_nan(s) }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+fn rounding(way: Way) -> FloatUn
+    ensures { result ≡ model.rounding way }
+{
+    match way {
+        Way::Up => FloatUn::Ceil,
+        Way::Down => FloatUn::Floor,
+        Way::Cut => FloatUn::Trunc,
+        Way::Near => FloatUn::RoundEven,
+    }
+}
+
+fn push_one(out: &mut Vec<Piece>, op: FloatUn, s: Size)
+    ensures { out.new ≡ out.old ++ model.on_one op s }
+{
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::FloatArith { op: FloatOp::Of { op }, f: as_float(s), dst: FIRST, first: FIRST, src: Xm::Xmm { xmm: FIRST } }));
+    push_settled(out, s);
+}
+
+/// There is a float near every integer, so no NaN comes out.
+fn push_of_int(out: &mut Vec<Piece>, to: Size, from: Size)
+    ensures { out.new ≡ out.old ++ model.of_integer to from }
+{
+    out.push(act(Does::IntToFloat { f: as_float(to), s: from, dst: FIRST, first: FIRST, src: Rm::Reg { reg: RAX } }));
+    out.push(act(Does::FromXmm { s: to, dst: RAX, src: FIRST }));
+}
+
+fn plus_rcx(reg: Reg) -> Does
+    ensures { result ≡ model.plus_rcx reg }
+{
+    Does::Lea { s: Size::S64, dst: reg, src: Mem::Indexed { base: reg, index: RCX, scale: Scale::X1, disp: 0 } }
+}
+
+/// The weight of the lowest digit of a float's exponent.
+fn next_power(s: Size) -> u64
+    ensures { result ≡ model.next_power s }
+{
+    match s {
+        Size::S32 => 0x80_0000,
+        Size::S64 => 0x10_0000_0000_0000,
+    }
+}
+
+/// The processor reads the integer as signed. From 2^63 on it gets half of it, with the lowest bit set if the half isn't
+/// exact: that rounds as the integer itself does, and the exponent is one less than it should be.
+fn push_of_wide(out: &mut Vec<Piece>, to: Size)
+    ensures { out.new ≡ out.old ++ model.of_wide to }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rdx, count: 1 }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RCX, src: rax }));
+    out.push(act(Does::AluImm { op: AluOp::And, dst: rcx, imm: Imm::I32 { bits: 1 } }));
+    out.push(act(Does::Alu { op: AluOp::Or, w: Width::W64, dst: RDX, src: rcx }));
+    out.push(act(Does::Test { w: Width::W64, a: rax, b: RAX }));
+    out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RAX, src: rdx }));
+    out.push(act(Does::Const { dst: RCX, value: 0 }));
+    out.push(act(Does::Const { dst: RDX, value: next_power(to) }));
+    out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RCX, src: rdx }));
+    push_of_int(out, to, Size::S64);
+    out.push(act(plus_rcx(RAX)));
+}
+
+/// The bits of the least and of the first too large float, whether the least one is itself too small, and what `sat` gives
+fn bounds(from: Size, signed: bool, to: Size) -> (u64, bool, u64, u64, u64)
+    ensures { result ≡ model.bounds from signed to }
+{
+    match (from, signed, to) {
+        (Size::S32, false, Size::S32) => (0xbf80_0000, true, 0x4f80_0000, 0, 0xffff_ffff),
+        (Size::S64, false, Size::S32) => (0xbff0_0000_0000_0000, true, 0x41f0_0000_0000_0000, 0, 0xffff_ffff),
+        (Size::S32, true, Size::S32) => (0xcf00_0000, false, 0x4f00_0000, 0x8000_0000, 0x7fff_ffff),
+        (Size::S64, true, Size::S32) => (0xc1e0_0000_0020_0000, true, 0x41e0_0000_0000_0000, 0x8000_0000, 0x7fff_ffff),
+        (Size::S32, false, Size::S64) => (0xbf80_0000, true, 0x5f80_0000, 0, 0xffff_ffff_ffff_ffff),
+        (Size::S64, false, Size::S64) => (0xbff0_0000_0000_0000, true, 0x43f0_0000_0000_0000, 0, 0xffff_ffff_ffff_ffff),
+        (Size::S32, true, Size::S64) => (0xdf00_0000, false, 0x5f00_0000, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+        (Size::S64, true, Size::S64) => (0xc3e0_0000_0000_0000, false, 0x43e0_0000_0000_0000, 0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff),
+    }
+}
+
+/// How far a float's digits are below the top, if its value is from 2^63 to 2^64.
+fn digits_up(from: Size) -> u8
+    ensures { result ≡ model.digits_up from }
+{
+    match from {
+        Size::S32 => 40,
+        Size::S64 => 11,
+    }
+}
+
+/// The whole part of the float in `rax` and `xmm0`, if it fits. The processor has only the conversion to a signed integer
+/// of 64 bits. From 2^63 on that sets the sign, and then the float's digits are shifted to their place.
+fn push_whole_part(out: &mut Vec<Piece>, from: Size, signed: bool, to: Size)
+    ensures { out.new ≡ out.old ++ model.whole_part from signed to }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    let whole = Does::FloatToInt { f: as_float(from), s: Size::S64, dst: RAX, src: Xm::Xmm { xmm: FIRST } };
+    match to {
+        Size::S32 => {
+            out.push(act(whole));
+            out.push(act(Does::Mov { s: Size::S32, dst: RAX, src: rax }));
+        }
+        Size::S64 => {
+            if signed {
+                out.push(act(whole));
+            } else {
+                out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+                out.push(act(Does::Shift { op: ShiftOp::Shl, s: Size::S64, dst: rdx, count: digits_up(from) }));
+                out.push(act(Does::Const { dst: RCX, value: 0x8000_0000_0000_0000 }));
+                out.push(act(plus_rcx(RDX)));
+                out.push(act(whole));
+                out.push(act(Does::Test { w: Width::W64, a: rax, b: RAX }));
+                out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RAX, src: rdx }));
+            }
+        }
+    }
+}
+
+fn push_cast(out: &mut Vec<Piece>, from: Size, signed: bool, to: Size, sat: bool)
+    ensures { out.new ≡ out.old ++ model.casting from signed to sat }
+{
+    let rcx = Rm::Reg { reg: RCX };
+    let (low, strict, high, least, most) = bounds(from, signed, to);
+    let compare = Does::Ucomis { f: as_float(from), a: FIRST, b: Xm::Xmm { xmm: SECOND } };
+    out.push(act(Does::ToXmm { s: from, dst: FIRST, src: RAX }));
+    if sat {
+        push_whole_part(out, from, signed, to);
+        out.push(act(Does::Const { dst: RCX, value: low }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(act(Does::Const { dst: RCX, value: least }));
+        out.push(act(compare));
+        out.push(act(Does::Cmov { cond: if strict { Cond::Be } else { Cond::B }, s: Size::S64, dst: RAX, src: rcx }));
+        out.push(act(Does::Const { dst: RCX, value: high }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(act(Does::Const { dst: RCX, value: most }));
+        out.push(act(compare));
+        out.push(act(Does::Cmov { cond: Cond::Ae, s: Size::S64, dst: RAX, src: rcx }));
+        out.push(act(Does::Const { dst: RCX, value: 0 }));
+        out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: rcx }));
+    } else {
+        let inst = Inst::Op { coding: Coding::Plain, op: compare };
+        out.push(act(Does::Const { dst: RCX, value: low }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(Piece::Guard { inst, cond: if strict { Cond::A } else { Cond::Ae } });
+        out.push(act(Does::Const { dst: RCX, value: high }));
+        out.push(act(Does::ToXmm { s: from, dst: SECOND, src: RCX }));
+        out.push(Piece::Guard { inst, cond: Cond::B });
+        push_whole_part(out, from, signed, to);
+    }
+}
+
+/// The processor keeps a NaN's sign and the top of its payload, as the rule wants it.
+fn push_between(out: &mut Vec<Piece>, to: Size, from: Size)
+    ensures { out.new ≡ out.old ++ model.reformatting to from }
+{
+    out.push(act(Does::ToXmm { s: from, dst: FIRST, src: RAX }));
+    out.push(act(Does::FloatToFloat { to: as_float(to), dst: FIRST, first: FIRST, src: Xm::Xmm { xmm: FIRST } }));
+    out.push(act(Does::FromXmm { s: to, dst: RAX, src: FIRST }));
+}
+
+/// The flags of one comparison, for which the two may change places. It says less and equal at once of a NaN, so that gets its own answer.
+fn push_compare(out: &mut Vec<Piece>, s: Size, how: Relation)
+    ensures { out.new ≡ out.old ++ model.relating how s }
+{
+    let (a, b, cond, with_nan) = match how {
+        Relation::Eq => (FIRST, SECOND, Cond::E, 0),
+        Relation::Ne => (FIRST, SECOND, Cond::Ne, 1),
+        Relation::Lt => (FIRST, SECOND, Cond::B, 0),
+        Relation::Gt => (SECOND, FIRST, Cond::B, 0),
+        Relation::Le => (FIRST, SECOND, Cond::Be, 0),
+        Relation::Ge => (SECOND, FIRST, Cond::Be, 0),
+    };
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));
+    out.push(act(Does::Ucomis { f: as_float(s), a, b: Xm::Xmm { xmm: b } }));
+    push_flag(out, cond);
+    out.push(act(Does::Const { dst: RCX, value: with_nan }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+/// `rdx` gets what holds if the two are equal: they may be the two zeros, and then the sign of the first tells which one it is.
+fn push_pick(out: &mut Vec<Piece>, s: Size, least: bool)
+    ensures { out.new ≡ out.old ++ model.picking least s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rcx = Rm::Reg { reg: RCX };
+    let (plus, minus, other) = if least { (rcx, rax, Cond::Ae) } else { (rax, rcx, Cond::B) };
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));
+    out.push(act(Does::FromXmm { s, dst: RAX, src: FIRST }));
+    out.push(act(Does::FromXmm { s, dst: RCX, src: SECOND }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: plus }));
+    out.push(act(Does::Test { w: wide(s), a: rax, b: RAX }));
+    out.push(act(Does::Cmov { cond: Cond::S, s: Size::S64, dst: RDX, src: minus }));
+    out.push(act(Does::Ucomis { f: as_float(s), a: FIRST, b: Xm::Xmm { xmm: SECOND } }));
+    out.push(act(Does::Cmov { cond: other, s: Size::S64, dst: RAX, src: rcx }));
+    out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+    out.push(act(Does::Const { dst: RCX, value: one_nan(s) }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: rcx }));
+}
+
+fn push_float(out: &mut Vec<Piece>, s: Size, op: Sum)
+    ensures { out.new ≡ out.old ++ model.summing op s }
+{
+    out.push(act(Does::ToXmm { s, dst: FIRST, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: SECOND, src: RCX }));
+    out.push(act(Does::FloatArith { op: float_op(op), f: as_float(s), dst: FIRST, first: FIRST, src: Xm::Xmm { xmm: SECOND } }));
+    push_settled(out, s);
+}
+
+fn sign_at(s: Size) -> u8
+    ensures { result ≡ model.sign_at s }
+{
+    match s {
+        Size::S32 => 31,
+        Size::S64 => 63,
+    }
+}
+
+fn push_divide(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.dividing s }
+{
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Const { dst: RDX, value: 0 }));
+    out.push(act(Does::Wide { op: WideOp::Div, s, src: Rm::Reg { reg: RCX } }));
+}
+
+/// Compares the low half of `rcx` with this number.
+pub fn compare(k: u32) -> Piece
+    ensures { result ≡ emitted.comparing k }
+{
+    act(Does::AluImm { op: AluOp::Cmp, dst: Rm::Reg { reg: RCX }, imm: Imm::I32 { bits: k } })
+}
+
+/// The least signed number
+fn least(s: Size) -> u64
+    ensures { result ≡ model.least s }
+{
+    match s {
+        Size::S32 => 1 << 31,
+        Size::S64 => 1 << 63,
+    }
+}
+
+/// It traps where `rcx` is 0, and for the least number by -1, whose quotient doesn't fit: only then does `rcx` become 0.
+/// Meanwhile `rdx` has the divisor's complement.
+fn push_divide_signed(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.dividing_signed s }
+{
+    let w = wide(s);
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rcx }));
+    out.push(act(Does::Unary { op: UnaryOp::Not, w, dst: rdx }));
+    out.push(act(Does::Const { dst: RCX, value: least(s) }));
+    out.push(act(Does::Alu { op: AluOp::Sub, w, dst: RCX, src: Rm::Reg { reg: RAX } }));
+    out.push(act(Does::Alu { op: AluOp::Or, w, dst: RCX, src: rdx }));
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Unary { op: UnaryOp::Not, w, dst: rdx }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RCX, src: rdx }));
+    out.push(act(Does::Cdq { s }));
+    out.push(act(Does::Wide { op: WideOp::Idiv, s, src: rcx }));
+}
+
+/// It divides by 1 in place of -1. Both leave 0, and the processor would refuse the least number by -1.
+fn push_remainder_signed(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.remaining_signed s }
+{
+    let w = wide(s);
+    let rcx = Rm::Reg { reg: RCX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(Piece::NonZero { s });
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rcx }));
+    out.push(act(Does::Unary { op: UnaryOp::Not, w, dst: rdx }));
+    out.push(act(Does::Test { w, a: rdx, b: RDX }));
+    out.push(act(Does::Const { dst: RDX, value: 1 }));
+    out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RCX, src: rdx }));
+    out.push(act(Does::Cdq { s }));
+    out.push(act(Does::Wide { op: WideOp::Idiv, s, src: rcx }));
+    out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: rdx }));
+}
+
+/// `rcx` gets one more binary digit: 1 if one side of `rax`, the high part or its `k` low bits, is all zeros. `rax`
+/// goes on with the other side then. `mask` has the `k` low bits.
+fn push_half(out: &mut Vec<Piece>, side: Side, k: u8, mask: u32)
+    ensures { out.new ≡ out.old ++ model.halving side k mask }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rdx, count: k }));
+    push_narrower(out, side, mask);
+    out.push(act(Does::Set { cond: Cond::E, dst: rdx }));
+    out.push(act(Does::Movzx { from: Narrow::N8, dst: RDX, src: rdx }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RCX, src: Mem::Indexed { base: RDX, index: RCX, scale: Scale::X2, disp: 0 } }));
+}
+
+/// `rdx` has the high part. It goes to `rax` if that is the side to go on with.
+fn push_narrower(out: &mut Vec<Piece>, side: Side, mask: u32)
+    ensures { out.new ≡ out.old ++ model.narrower side mask }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    match side {
+        Side::High => {
+            out.push(act(Does::Test { w: Width::W64, a: rdx, b: RDX }));
+            out.push(act(Does::Cmov { cond: Cond::Ne, s: Size::S64, dst: RAX, src: rdx }));
+        }
+        Side::Low => {
+            out.push(act(Does::TestImm { a: rax, imm: Imm::I32 { bits: mask } }));
+            out.push(act(Does::Cmov { cond: Cond::E, s: Size::S64, dst: RAX, src: rdx }));
+        }
+    }
+}
+
+fn push_first_half(out: &mut Vec<Piece>, side: Side, s: Size)
+    ensures { out.new ≡ out.old ++ model.first_half side s }
+{
+    match s {
+        Size::S32 => {}
+        Size::S64 => push_half(out, side, 32, 0xffff_ffff),
+    }
+}
+
+fn push_zeros(out: &mut Vec<Piece>, side: Side, s: Size)
+    ensures { out.new ≡ out.old ++ model.zeros side s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    out.push(act(Does::Mov { s, dst: RAX, src: rax }));
+    out.push(act(Does::Const { dst: RCX, value: 0 }));
+    push_first_half(out, side, s);
+    push_half(out, side, 16, 0xffff);
+    push_half(out, side, 8, 0xff);
+    push_half(out, side, 4, 15);
+    push_half(out, side, 2, 3);
+    push_half(out, side, 1, 1);
+    // One more if the last bit is 0 too
+    out.push(act(Does::AluImm { op: AluOp::And, dst: rax, imm: Imm::I32 { bits: 1 } }));
+    out.push(act(Does::Const { dst: RDX, value: 1 }));
+    out.push(act(Does::Alu { op: AluOp::Sub, w: Width::W64, dst: RDX, src: rax }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RAX, src: Mem::Indexed { base: RDX, index: RCX, scale: Scale::X1, disp: 0 } }));
+}
+
+/// Adds up the bits one at a time.
+fn push_ones(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.ones s }
+{
+    let rax = Rm::Reg { reg: RAX };
+    out.push(act(Does::Mov { s, dst: RAX, src: rax }));
+    out.push(act(Does::Const { dst: RCX, value: 0 }));
+    push_bits(out, bits_of(s));
+    out.push(act(Does::Mov { s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+fn bits_of(s: Size) -> u32
+    ensures { result ≡ model.bits_of s }
+{
+    match s {
+        Size::S32 => 32,
+        Size::S64 => 64,
+    }
+}
+
+fn push_bits(out: &mut Vec<Piece>, count: u32)
+    ensures { out.new ≡ out.old ++ model.repeated count model.one_bit }
+{
+    let mut k = 0;
+    while k < count {
+        push_bit(out);
+        k += 1;
+    }
+}
+
+fn push_bit(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ model.one_bit }
+{
+    let rax = Rm::Reg { reg: RAX };
+    let rdx = Rm::Reg { reg: RDX };
+    out.push(act(Does::Mov { s: Size::S64, dst: RDX, src: rax }));
+    out.push(act(Does::AluImm { op: AluOp::And, dst: rdx, imm: Imm::I32 { bits: 1 } }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RCX, src: Mem::Indexed { base: RCX, index: RDX, scale: Scale::X1, disp: 0 } }));
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s: Size::S64, dst: rax, count: 1 }));
+}

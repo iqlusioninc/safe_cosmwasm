@@ -1,0 +1,75 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code that sends a message to the host and receives one, and what slots have afterwards.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.wasmc.specs.Pieces use act, acts, in_memory, low, rcx, rdx, reg, taken
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with_far
+from Rattle.wasmc.types use pieces-Piece as Piece
+from Rattle.x64.types use AluOp, Mem-Type as Mem, Op-Type as Does
+from RattleGenerated.Prelude use List, [], cond, ltb, ◌&&◌, ◌++◌, ◌∷◌
+from RattleIntegers.Integer use pos
+from RattleLemmas.Memory use load_bytes
+from native.Bool use leb
+from native.List use get_or, length
+
+-- ---- The code. `rsi` gets the address, `rdx` the length, and `rdi` the descriptor.
+
+-- Six words lie in the slots from this one on. The last word is in the first of them, since later slots have lower addresses.
+abbrev pub address_of : (slot : ℕ) → Does
+address_of slot = Does.Lea Size.S64 (reg 6) (in_memory slot)
+
+abbrev pub number : Reg → ℕ → Does
+number r v = Does.Const r v
+
+abbrev pub at_words : (from : ℕ) → List Does
+at_words from = [ Does.Lea Size.S64 (reg 6) (in_memory (from + 6)), Does.Const (reg 2) 48 ]
+
+-- So many bytes of the memory
+abbrev pub at_bytes : (at count : ℕ) → List Does
+at_bytes at count =
+    [ taken (reg 2) (count + 1), low (reg 2), taken (reg 6) (at + 1), low (reg 6),
+      Does.Lea Size.S64 (reg 6) (Mem.Indexed (reg 15) (reg 6) Scale.X1 (pos 0)) ]
+
+-- The numbers of `write` and `recvfrom`. The latter waits for all bytes (256 is `MSG_WAITALL`), and doesn't ask who sent them.
+abbrev pub to_host : List Does
+to_host = [ Does.Const (reg 7) 3, Does.Const (reg 0) 1 ]
+
+abbrev pub from_host : List Does
+from_host = [ Does.Const (reg 7) 3, Does.Const (reg 0) 45, Does.Const (reg 10) 256, Does.Const (reg 8) 0 ]
+
+-- Whether all bytes went: an error is a large number.
+abbrev pub all_went : Piece
+all_went = act (Does.Alu AluOp.Cmp Width.W64 (reg 0) rdx)
+
+-- The slots that are in registers get 0, since the call used some of these.
+abbrev pub hushing : List Piece
+hushing = acts [ Does.Const (reg 5) 0, Does.Const (reg 6) 0, Does.Const (reg 7) 0, Does.Const (reg 8) 0, Does.Const (reg 9) 0,
+                 Does.Const (reg 10) 0, Does.Const (reg 11) 0, Does.Const (reg 12) 0, Does.Const (reg 13) 0, Does.Const (reg 14) 0 ]
+
+-- Whether the gas is less than what is in `rcx`
+abbrev pub too_much : Piece
+too_much = act (Does.Alu AluOp.Cmp Width.W64 (reg 3) rcx)
+
+-- ---- The slots
+
+unfoldable pub hushed : Slots → Slots
+hushed e k = cond (ltb k 10) 0 (e k)
+
+-- These bytes, one after another
+unfoldable pub bytes_from : (ℕ → ℕ) → (at n : ℕ) → List ℕ
+bytes_from bytes at zero = []
+bytes_from bytes at (suc n) = bytes at ∷ bytes_from bytes (at + 1) n
+
+unfoldable pub placed_at : (ℕ → ℕ) → (at : ℕ) → List ℕ → ℕ → ℕ
+placed_at bytes at text a = cond (leb at a && ltb a (at + length text)) (get_or text (a - at) 0) (bytes a)
+
+-- Word i of a message
+unfoldable pub word_of : List ℕ → (i : ℕ) → ℕ
+word_of text i = load_bytes (λ a. get_or text a 0) 8 (8 * i)
+
+-- The six words of a message come to the slots from `to` on, the last one first.
+unfoldable pub heard : Slots → (to : ℕ) → List ℕ → Slots
+heard e to text k = cond (leb to k && ltb k (to + 6)) (word_of text (to + 5 - k)) (e k)

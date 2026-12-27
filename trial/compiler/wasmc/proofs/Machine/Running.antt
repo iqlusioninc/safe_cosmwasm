@@ -1,0 +1,352 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole lists of machine code: what they do to a numeric core, and that a process at their bytes does the same.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.wasmc.crate.proofs.Machine.Cores use AtCore, Legit, Runs, step
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop, leave
+from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_is_low, later, toNat-address
+from Rattle.wasmc.crate.proofs.Machine.Rules use Ends
+from Rattle.wasmc.specs.Assembled use Loops, Spelled, Spells, TrapStatus, again, check, leave as leaves_by, skip, skip_if
+from Rattle.wasmc.specs.Machine use Code, Exits, Process, Setting, unsigned
+from Rattle.wasmc.specs.Pieces use acts, asking, cut, turning, wide
+from Rattle.wasmc.specs.Process use ExitStatus, Trace, exited, writes_succeed
+from Rattle.wasmc.types use pieces-Piece as Piece, pieces-Round as Round
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Needs use Feature, beyond, state
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Coding, Cond, Inst, Op-Type as Op
+from RattleIntegers.Integer use neg_ℤ, pos
+from Rattle.x64_theory.specs.Lemmas.Alu use logic_flags_cut, logical, test_flags
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleLemmas.Processor use at, set_flags
+from RattleLemmas.Widths use of_ℤ, w32, w64
+from WasmThread.Proofs.Reaches use here
+from X86.Syntax.Operand use Encoding
+from native.Bool use eqb
+from native.List use length, length-append
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- This instruction only goes on to the next one, and the processor has it.
+pub record Does (i : Inst) (c d : Core) : Type 0 where
+  pub baseline : (beyond i ≡ []) ⊎ (beyond i ≡ [ Feature.sse41 ])
+  pub legacy : state i ≡ Encoding.legacy
+  pub ran : (next : ℕ) → exec i next c ≡ some (at next d)
+
+-- The core after a test of `rcx`.
+abbrev pub tested : Size → Core → Core
+tested Size.S32 c = set_flags c (alu_flags AluOp.And 0 w32 (c.gpr 1 % 2 ^ 32) (c.gpr 1 % 2 ^ 32))
+tested Size.S64 c = set_flags c (alu_flags AluOp.And 0 w64 (c.gpr 1) (c.gpr 1))
+
+-- These instructions make the core `d` of `c`.
+abbrev pub Makes : List Op → (c d : Core) → Type 0
+Makes [] c d = c ≡ d
+Makes (op ∷ rest) c d = (e : Core) × Does (Inst.Op Coding.Plain op) c e × Makes rest e d
+
+-- And a loop that goes around n times
+abbrev pub Rounds : Round → (n : ℕ) → (c d : Core) → Type 0
+Rounds r zero c d = Makes (asking r) c d × (holds Cond.E d.flags ≡ some true)
+Rounds r (suc n) c d =
+    (e : Core) × Makes (asking r) c e × (holds Cond.E e.flags ≡ some false)
+    × (f : Core) × Makes (turning r) e f × Rounds r n f d
+
+-- What code does to a core. It gives none for a trap.
+abbrev pub Acts : List Piece → Core → Option Core → Type 0
+Acts [] c result = result ≡ some c
+Acts (Piece.Do i ∷ rest) c result = (d : Core) × Does i c d × Acts rest d result
+Acts (Piece.NonZero s ∷ rest) c result =
+    (c.gpr 1 < 2 ^ 64)
+    × (((cut s (c.gpr 1) ≡ 0) × (result ≡ none) × AtTop c)
+      ⊎ ((cut s (c.gpr 1) ≢ 0) × Acts rest (tested s c) result))
+Acts (Piece.Guard i k ∷ rest) c result =
+    (d : Core) × Does i c d × (b : Bool) × (holds k d.flags ≡ some b)
+    × (((b ≡ false) × (result ≡ none) × AtTop d) ⊎ ((b ≡ true) × Acts rest d result))
+Acts (Piece.Loop r ∷ rest) c result = (n : ℕ) × (d : Core) × Rounds r n c d × Acts rest d result
+
+pub acts_then : (first second : List Piece) (c d : Core) (result : Option Core)
+    → Acts first c (some d)
+    → Acts second d result
+    → Acts (first ++ second) c result
+acts_then [] second c d result is more = subst (λ it. Acts second it result) (same_core is) more
+  where
+    same_core : {a b : Core} → some a ≡ some b → a ≡ b
+    same_core e = cc
+acts_then (Piece.Do i ∷ rest) second c d result (e, does, is) more =
+    (e, does, acts_then rest second e d result is more)
+acts_then (Piece.NonZero s ∷ rest) second c d result (_, inl (_, never, _)) more = absurd cc
+acts_then (Piece.NonZero s ∷ rest) second c d result (word, inr (some_left, is)) more =
+    (word, inr (some_left, acts_then rest second _ d result is more))
+acts_then (Piece.Guard i k ∷ rest) second c d result (e, does, b, flag, inl (_, never, _)) more = absurd cc
+acts_then (Piece.Guard i k ∷ rest) second c d result (e, does, b, flag, inr (good, is)) more =
+    (e, does, b, flag, inr (good, acts_then rest second e d result is more))
+acts_then (Piece.Loop r ∷ rest) second c d result (n, e, rounds, is) more =
+    (n, e, rounds, acts_then rest second e d result is more)
+
+pub acts_trap : (first second : List Piece) (c : Core)
+    → Acts first c none
+    → Acts (first ++ second) c none
+acts_trap [] second c is = absurd cc
+acts_trap (Piece.Do i ∷ rest) second c (e, does, is) = (e, does, acts_trap rest second e is)
+acts_trap (Piece.NonZero s ∷ rest) second c (word, inl trapped) = (word, inl trapped)
+acts_trap (Piece.NonZero s ∷ rest) second c (word, inr (some_left, is)) =
+    (word, inr (some_left, acts_trap rest second _ is))
+acts_trap (Piece.Guard i k ∷ rest) second c (e, does, b, flag, inl trapped) = (e, does, b, flag, inl trapped)
+acts_trap (Piece.Guard i k ∷ rest) second c (e, does, b, flag, inr (good, is)) =
+    (e, does, b, flag, inr (good, acts_trap rest second e is))
+acts_trap (Piece.Loop r ∷ rest) second c (n, e, rounds, is) = (n, e, rounds, acts_trap rest second e is)
+
+-- ---- The check
+
+ran_check : (s : Size) (next : ℕ) (c : Core) → exec (check s) next c ≡ some (at next (tested s c))
+unfolding exec Rattle.x64.specs.Meaning.meaning RattleLemmas.Instructions.perform
+ran_check Size.S32 next c = refl
+ran_check Size.S64 next c = refl
+
+zero_flag : (s : Size) (c : Core) → c.gpr 1 < 2 ^ 64 → (tested s c).flags.zf ≡ some (eqb (cut s (c.gpr 1)) 0)
+zero_flag Size.S32 c word =
+    let cut_twice : c.gpr 1 % 2 ^ 32 % 2 ^ 32 ≡ c.gpr 1 % 2 ^ 32 = omega in
+    let is : (tested Size.S32 c).flags ≡ _ =
+      test_flags w32 (c.gpr 1 % 2 ^ 32) ∙ logic_flags_cut w32 (c.gpr 1 % 2 ^ 32) in
+    ap (λ f. f.zf) is ∙ ap (λ n. some (eqb n 0)) cut_twice
+zero_flag Size.S64 c word =
+    let is : (tested Size.S64 c).flags ≡ _ = test_flags w64 (c.gpr 1) ∙ logic_flags_cut w64 (c.gpr 1) in
+    ap (λ f. f.zf) is ∙ ap (λ n. some (eqb n 0)) (mod-eq_of_lt word)
+
+-- ---- A process
+
+past : (x : Setting) (out rest : Code) (here : EndsWith x (out ++ rest))
+    → unsigned (address x (out ++ rest)) + length out ≡ unsigned (address x rest)
+past x out rest (before, is) =
+    let same : (later x out rest (before, is)).0 ≡ before ++ out = refl in
+    omega only (ap length same, toNat-address x (out ++ rest) (before, is), toNat-address x rest (later x out rest (before, is)),
+      length-append before out)
+
+-- The jump over the trap, as the flags say.
+jumps : (size next : ℕ) (c : Core) (b : Bool)
+    → c.flags.zf ≡ some b
+    → next + size < 2 ^ 47
+    → exec (skip size) next c ≡ some (at (cond b next (next + size)) c)
+unfolding exec
+jumps size next c true zf low = rw (holds_is Cond.Ne c.flags, zf) refl
+jumps size next c false zf low = rw (holds_is Cond.Ne c.flags, zf) (grind_qf (low))
+
+jumps_if : (k : Cond) (size next : ℕ) (c : Core) (b : Bool)
+    → holds k c.flags ≡ some b
+    → next + size < 2 ^ 47
+    → exec (skip_if k size) next c ≡ some (at (cond b (next + size) next) c)
+unfolding exec
+jumps_if k size next c true is low = rw is (grind_qf (low))
+jumps_if k size next c false is low = rw is refl
+
+abbrev pub Trapped : Trace → Trace → ExitStatus → Type 0
+Trapped trace after status = (after ≡ trace) × (status ≡ exited TrapStatus)
+
+mod _ (x : Setting) (Goal : Process → Type 0) (trace : Trace) where
+  one : (i : Inst) (c d : Core) (rest : Code)
+      → Does i c d
+      → Fit i → Encodable i
+      → Runs x Goal trace rest d
+      → Runs x Goal trace (bytes_of i ++ rest) c
+  one i c d rest does fit real k =
+      step x Goal trace i (record { fit = fit; real = real; baseline = does.baseline; legacy = does.legacy })
+        rest c (at _ d) rest (λ here. does.ran _) (λ here. (later x (bytes_of i) rest here, refl)) k
+
+  stops : (out rest : Code) (c : Core)
+      → Exits out TrapStatus
+      → AtTop c
+      → ((start : Process) → Ends x (Trapped trace) start → Goal start)
+      → Runs x Goal trace (out ++ rest) c
+  unfolding Runs
+  stops out rest c exits top trap start at =
+      let (before, is_at, _, empty, quiet) = leave x start (out ++ rest) c trace at top in
+      here _ _ start Goal (trap start (rw quiet at (exits x rest before start is_at)))
+
+  all_of : (ops : List Op) (code rest : Code) (c d : Core)
+      → Spelled code ops → Makes ops c d → Runs x Goal trace rest d → Runs x Goal trace (code ++ rest) c
+  all_of [] code rest c d is same k = rw (is, same) k
+  all_of (op ∷ ops) code rest c d (after, is, fit, real, more) (e, does, makes) k =
+      rw (is, append_assoc) (one _ c e (after ++ rest) does fit real (all_of ops after rest e d more makes k))
+
+  mod _ (r : Round) (rest : Code) (code first turn : List ℕ)
+      (code_is : code ≡ first ++ (bytes_of (leaves_by (length turn)) ++ (turn ++ bytes_of (again (length first) (length turn)))))
+      (asked : Spelled first (asking r)) (turned : Spelled turn (turning r))
+      (leave_size : length (bytes_of (leaves_by (length turn))) ≡ 2)
+      (again_size : length (bytes_of (again (length first) (length turn))) ≡ 2)
+      (leaves : Fit (leaves_by (length turn)) × Encodable (leaves_by (length turn)))
+      (goes_back : Fit (again (length first) (length turn)) × Encodable (again (length first) (length turn))) where
+    abbrev T : ℕ
+    T = length turn
+    abbrev out : List ℕ
+    out = bytes_of (leaves_by T)
+    abbrev back : List ℕ
+    back = bytes_of (again (length first) T)
+
+    whole : code ++ rest ≡ first ++ (out ++ (turn ++ (back ++ rest)))
+    whole = rw code_is (simp append_assoc)
+
+    size : length code ≡ length first + T + 4
+    size = ap length code_is ∙ omega (length-append first (out ++ (turn ++ back)), length-append out (turn ++ back),
+        length-append turn back, leave_size, again_size)
+
+    -- The jump out, after the test
+    parts : (d : Core) (b : Bool) → holds Cond.E d.flags ≡ some b
+        → Runs x Goal trace (cond b rest (turn ++ (back ++ rest))) d
+        → Runs x Goal trace (out ++ (turn ++ (back ++ rest))) d
+    parts d b flag next =
+        step x Goal trace (leaves_by T) (record { fit = leaves.0; real = leaves.1; baseline = inl refl; legacy = refl })
+          (turn ++ (back ++ rest)) d
+          (at (cond b (unsigned (address x (turn ++ (back ++ rest))) + (T + 2)) (unsigned (address x (turn ++ (back ++ rest))))) d)
+          (cond b rest (turn ++ (back ++ rest)))
+          (λ here. let inner = later x out _ here in
+            jumps_if Cond.E (T + 2) _ d b flag (omega (distance inner, address_is_low x rest (last inner))))
+          (λ here. let inner = later x out _ here in lands b inner) next
+      where
+        last : EndsWith x (turn ++ (back ++ rest)) → EndsWith x rest
+        last here = later x back rest (later x turn (back ++ rest) here)
+
+        distance : (here : EndsWith x (turn ++ (back ++ rest)))
+            → unsigned (address x (turn ++ (back ++ rest))) + (T + 2) ≡ unsigned (address x rest)
+        distance here =
+            omega only (past x turn (back ++ rest) here, past x back rest (later x turn (back ++ rest) here), again_size)
+
+        lands : (b : Bool) (here : EndsWith x (turn ++ (back ++ rest)))
+            → EndsWith x (cond b rest (turn ++ (back ++ rest)))
+              × (cond b (unsigned (address x (turn ++ (back ++ rest))) + (T + 2)) (unsigned (address x (turn ++ (back ++ rest))))
+                ≡ unsigned (address x (cond b rest (turn ++ (back ++ rest)))))
+        lands true here = (last here, distance here)
+        lands false here = (here, refl)
+
+    -- And the one back to the test
+    returns : EndsWith x (code ++ rest) → (f : Core) → Runs x Goal trace (code ++ rest) f → Runs x Goal trace (back ++ rest) f
+    unfolding exec
+    returns begins f next =
+        let there = unsigned (address x (code ++ rest)) in
+        step x Goal trace (again (length first) T) (record { fit = goes_back.0; real = goes_back.1; baseline = inl refl; legacy = refl })
+          rest f (at there f) (code ++ rest)
+          (λ here.
+            let far : there + (length first + T + 4) ≡ unsigned (address x rest) =
+              omega only (past x code rest begins, size, same_place (later x code rest begins) (later x back rest here)) in
+            let low : unsigned (address x rest) < 2 ^ 47 = address_is_low x rest (later x back rest here) in
+            let aim : (unsigned (address x rest) + of_ℤ w64 (neg_ℤ (pos (length first + T + 4)))) % 2 ^ 64 ≡ there =
+              below_it (unsigned (address x rest)) (length first + T + 4) omega omega omega ∙ omega only far in
+            let near : there < 2 ^ 47 = omega only (far, low) in
+            rw aim (grind_qf only near))
+          (λ here. (begins, refl)) next
+      where
+        same_place : (p q : EndsWith x rest) → unsigned (address x rest) ≡ unsigned (address x rest)
+        same_place p q = refl
+
+        below_it : (a n : ℕ) → 0 < n → n ≤ a → a < 2 ^ 64 → (a + of_ℤ w64 (neg_ℤ (pos n))) % 2 ^ 64 ≡ a - n
+        below_it a zero some_there inside small = absurd omega
+        below_it a (suc n) some_there inside small = omega
+
+    rounds : (n : ℕ) (c d : Core) → Rounds r n c d → Runs x Goal trace rest d → Runs x Goal trace (code ++ rest) c
+    unfolding Runs
+    rounds zero c d (asks, flag) k =
+        rw whole (all_of (asking r) first _ c d asked asks (parts d true flag k))
+    rounds (suc n) c d (e, asks, flag, f, turns, more) k = λ start here.
+        let around : Runs x Goal trace (code ++ rest) c =
+          rw whole (all_of (asking r) first _ c e asked asks
+            (parts e false flag (all_of (turning r) turn _ e f turned turns (returns here.ends f (rounds n f d more k))))) in
+        around start here
+
+  -- From bytes that spell the code, any process gets to the goal, if it does so from the end, or after a trap.
+  pub goes : (ps : List Piece) (code rest : Code) (c : Core) (result : Option Core)
+      → Spells code ps
+      → Acts ps c result
+      → ((d : Core) → result ≡ some d → Runs x Goal trace rest d)
+      → (result ≡ none → (start : Process) → Ends x (Trapped trace) start → Goal start)
+      → Runs x Goal trace (code ++ rest) c
+  goes [] code rest c result is ends k trap = rw is (k c ends)
+  goes (Piece.Do i ∷ ps) code rest c result (after, is, fit, real, more) (d, does, acts) k trap =
+      rw (is, append_assoc) (one i c d (after ++ rest) does fit real (goes ps after rest d result more acts k trap))
+  goes (Piece.NonZero s ∷ ps) code rest c result (out, after, is, exits, short, first, second, more) (word, acts) k trap =
+      let code_is : code ++ rest ≡ bytes_of (check s) ++ (bytes_of (skip (length out)) ++ (out ++ (after ++ rest))) =
+        rw is (simp append_assoc) in
+      rw code_is (
+        one (check s) c (tested s c) _ (record { baseline = inl refl; legacy = refl; ran = λ next. ran_check s next c })
+          first.0 first.1
+          (elim acts [
+            | inl (zeroed, never, top) ↦
+                jump true (zero_flag s c word ∙ ap (λ n. some (eqb n 0)) zeroed) (out ++ (after ++ rest)) (λ here. here)
+                  (λ here. refl) (stops out (after ++ rest) _ exits (top_kept s c top) (trap never))
+            | inr (some_left, acts) ↦
+                jump false (zero_flag s c word ∙ ap some (grind_qf only some_left)) (after ++ rest)
+                  (λ here. later x out (after ++ rest) here)
+                  (λ here. past x out (after ++ rest) here) (goes ps after rest _ result more acts k trap)
+          ]))
+    where
+      top_kept : (s : Size) (c : Core) → AtTop c → AtTop (tested s c)
+      top_kept Size.S32 c top = top
+      top_kept Size.S64 c top = top
+
+      jump : (b : Bool)
+          → (tested s c).flags.zf ≡ some b
+          → (target : Code)
+          → (EndsWith x (out ++ (after ++ rest)) → EndsWith x target)
+          → ((here : EndsWith x (out ++ (after ++ rest)))
+              → cond b (unsigned (address x (out ++ (after ++ rest)))) (unsigned (address x (out ++ (after ++ rest))) + length out)
+                ≡ unsigned (address x target))
+          → Runs x Goal trace target (tested s c)
+          → Runs x Goal trace (bytes_of (skip (length out)) ++ (out ++ (after ++ rest))) (tested s c)
+      jump b zf target there lands next =
+          let i = skip (length out) in
+          step x Goal trace i (record { fit = second.0; real = second.1; baseline = inl refl; legacy = refl })
+            (out ++ (after ++ rest)) (tested s c)
+            (at (cond b (unsigned (address x (out ++ (after ++ rest))))
+                  (unsigned (address x (out ++ (after ++ rest))) + length out)) (tested s c))
+            target
+            (λ here.
+              let inner = later x (bytes_of i) _ here in
+              jumps (length out) _ (tested s c) b zf
+                (omega (past x out (after ++ rest) inner, address_is_low x (after ++ rest) (later x out _ inner))))
+            (λ here. let inner = later x (bytes_of i) _ here in (there inner, lands inner)) next
+  goes (Piece.Loop r ∷ ps) code rest c result (bytes, after, is, (first, turn, code_is, asked, turned, two, two', leaves, back), more) (n, d, turns, acts) k trap =
+      rw (is, append_assoc) (rounds r (after ++ rest) bytes first turn code_is asked turned two two' leaves back n c d turns
+        (goes ps after rest d result more acts k trap))
+  goes (Piece.Guard i k' ∷ ps) code rest c result (out, after, is, exits, short, first, second, more) (d, does, b, flag, acts) k trap =
+      let code_is : code ++ rest ≡ bytes_of i ++ (bytes_of (skip_if k' (length out)) ++ (out ++ (after ++ rest))) =
+        rw is (simp append_assoc) in
+      rw code_is (one i c d _ does first.0 first.1
+          (elim acts [
+            | inl (bad, never, top) ↦
+                jump false (flag ∙ ap some bad) (out ++ (after ++ rest)) (λ here. here)
+                  (λ here. refl) (stops out (after ++ rest) _ exits top (trap never))
+            | inr (good, acts) ↦
+                jump true (flag ∙ ap some good) (after ++ rest)
+                  (λ here. later x out (after ++ rest) here)
+                  (λ here. past x out (after ++ rest) here) (goes ps after rest _ result more acts k trap)
+          ]))
+    where
+      jump : (b : Bool)
+          → holds k' d.flags ≡ some b
+          → (target : Code)
+          → (EndsWith x (out ++ (after ++ rest)) → EndsWith x target)
+          → ((here : EndsWith x (out ++ (after ++ rest)))
+              → cond b (unsigned (address x (out ++ (after ++ rest))) + length out) (unsigned (address x (out ++ (after ++ rest))))
+                ≡ unsigned (address x target))
+          → Runs x Goal trace target d
+          → Runs x Goal trace (bytes_of (skip_if k' (length out)) ++ (out ++ (after ++ rest))) d
+      jump b flag target there lands next =
+          let i = skip_if k' (length out) in
+          step x Goal trace i (record { fit = second.0; real = second.1; baseline = inl refl; legacy = refl })
+            (out ++ (after ++ rest)) d
+            (at (cond b (unsigned (address x (out ++ (after ++ rest))) + length out)
+                  (unsigned (address x (out ++ (after ++ rest))))) d)
+            target
+            (λ here.
+              let inner = later x (bytes_of i) _ here in
+              jumps_if k' (length out) _ d b flag
+                (omega (past x out (after ++ rest) inner, address_is_low x (after ++ rest) (later x out _ inner))))
+            (λ here. let inner = later x (bytes_of i) _ here in (there inner, lands inner)) next

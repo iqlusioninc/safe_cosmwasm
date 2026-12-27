@@ -1,0 +1,720 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! The functions that a plugin may import. They are the plugin's only way out of its box, and each
+//! reaches the plugin's memory only through `Memory`'s methods.
+//!
+//! - `env.print(ptr: i32, len: i32)` writes len bytes of the plugin's memory at ptr to the output.
+//! - `env.print_i32(v: i32)`, `env.print_i64(v: i64)` write a number in decimal and a newline.
+//! - `env.input_len() -> i32` is the length of the plugin's input.
+//! - `env.input_read(dst: i32, from: i32, len: i32) -> i32` copies up to len bytes of the input,
+//!   starting at byte `from`, into memory at dst, and gives how many it copied.
+//! - `spectest.print*` take any arguments and do nothing, for WebAssembly's own tests.
+
+use crate::address;
+use crate::exec::{HOST, QUERY, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
+use crate::gas;
+use crate::gas::{Meter, Prices};
+use crate::iterator;
+use crate::iterator::Iter;
+use crate::memory::Memory;
+use crate::module::{FuncType, I32, I64, same};
+use crate::region;
+use crate::store::Store;
+use crate::text;
+
+ghost { from native.List use get_elem?, length, set };
+ghost { from Rattle.wasm.specs.Database use Deletes, Reads, Writes };
+ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
+ghost { from Rattle.wasm.specs.Region use Holds };
+ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
+ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
+
+pub const PRINT: u8 = 1;
+pub const PRINT_I32: u8 = 2;
+pub const PRINT_I64: u8 = 3;
+pub const INPUT_LEN: u8 = 4;
+pub const INPUT_READ: u8 = 5;
+pub const SPECTEST_PRINT: u8 = 6;
+
+// CosmWasm's. `exec` runs DB_READ itself, since that calls back into the contract.
+pub const DB_READ: u8 = 7;
+pub const DB_WRITE: u8 = 8;
+pub const DB_REMOVE: u8 = 9;
+pub const ADDR_VALIDATE: u8 = 10;
+pub const DEBUG: u8 = 11;
+/// CosmWasm's other functions. A contract that imports them loads, and a call of one ends the run.
+pub const NOT_YET: u8 = 12;
+// These may also have to give the contract a region, so `exec` runs them too.
+pub const QUERY_CHAIN: u8 = 13;
+pub const ADDR_CANONICALIZE: u8 = 14;
+pub const ADDR_HUMANIZE: u8 = 15;
+pub const DB_SCAN: u8 = 16;
+pub const DB_NEXT: u8 = 17;
+pub const DB_NEXT_KEY: u8 = 18;
+pub const DB_NEXT_VALUE: u8 = 19;
+
+/// The limits of cosmwasm-vm 2.3.7's imports.rs.
+pub const MAX_KEY: u32 = 65536;
+pub const MAX_VALUE: u32 = 131072;
+/// The most iterators in a call of a contract, and the most bytes that they may keep. cosmwasm-vm has only gas
+/// to limit them.
+const MAX_ITERATORS: usize = 65536;
+pub const ITERATOR_ROOM: usize = 1 << 26;
+pub const MAX_REQUEST: u32 = 65536;
+const MAX_ADDRESS: u32 = 256;
+const MAX_CANONICAL: u32 = 64;
+/// What a conversion of an address costs. That takes at most 256 characters, each compared with 32.
+const ADDRESS_FUEL: u64 = 1000;
+pub const MAX_DEBUG: u32 = 2097152;
+
+/// The most output that a job may write.
+pub const MAX_OUTPUT: usize = 1 << 26;
+
+#[derive(Drop)]
+pub struct Host<'a> {
+    /// The plugin's input, borrowed from the job rather than copied.
+    pub input: &'a [u8],
+    pub out: Vec<u8>,
+    /// Whether a plugin's prints reach the output.
+    pub echo: bool,
+    /// The contract's storage, and whether it may only read it, as in a query.
+    pub store: Store,
+    pub read_only: bool,
+    /// The prefix of the chain's addresses, or nothing if the job doesn't give one.
+    pub prefix: &'a [u8],
+    /// The chain's answers to queries, by request, and the request that stopped the run for lack of one.
+    pub answers: Store,
+    pub asked: Option<Vec<u8>>,
+    /// The iterators of this call. The contract knows them by their numbers, from 1.
+    pub iterators: Vec<Iter>,
+    pub room: usize,
+    pub prices: Prices,
+    /// The gas that the chain took for each answer, by request, as a little-endian u64.
+    pub costs: Store,
+}
+
+/// Pays for looking through the whole store for a key of n bytes.
+#[total]
+pub fn charge_search(h: &Host<'_>, n: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let entries = h.store.entries().len() as u64;
+    let each = 1 + for_bytes(n as u64);
+    charge(fuel, entries.saturating_mul(each))
+}
+
+#[total]
+fn is_cosmwasm(field: &[u8]) -> bool {
+    same(field, b"abort")
+        || same(field, b"secp256k1_verify") || same(field, b"secp256k1_recover_pubkey")
+        || same(field, b"secp256r1_verify") || same(field, b"secp256r1_recover_pubkey")
+        || same(field, b"ed25519_verify") || same(field, b"ed25519_batch_verify")
+        || same(field, b"bls12_381_aggregate_g1") || same(field, b"bls12_381_aggregate_g2")
+        || same(field, b"bls12_381_pairing_equality")
+        || same(field, b"bls12_381_hash_to_g1") || same(field, b"bls12_381_hash_to_g2")
+}
+
+/// Which host function an import names, or 0 if none.
+#[total]
+pub fn find(module: &[u8], field: &[u8]) -> u8 {
+    if same(module, b"env") {
+        if same(field, b"print") { PRINT }
+        else if same(field, b"print_i32") { PRINT_I32 }
+        else if same(field, b"print_i64") { PRINT_I64 }
+        else if same(field, b"input_len") { INPUT_LEN }
+        else if same(field, b"input_read") { INPUT_READ }
+        else if same(field, b"db_read") { DB_READ }
+        else if same(field, b"db_write") { DB_WRITE }
+        else if same(field, b"db_remove") { DB_REMOVE }
+        else if same(field, b"addr_validate") { ADDR_VALIDATE }
+        else if same(field, b"debug") { DEBUG }
+        else if same(field, b"db_scan") { DB_SCAN }
+        else if same(field, b"db_next") { DB_NEXT }
+        else if same(field, b"db_next_key") { DB_NEXT_KEY }
+        else if same(field, b"db_next_value") { DB_NEXT_VALUE }
+        else if same(field, b"query_chain") { QUERY_CHAIN }
+        else if same(field, b"addr_canonicalize") { ADDR_CANONICALIZE }
+        else if same(field, b"addr_humanize") { ADDR_HUMANIZE }
+        else if is_cosmwasm(field) { NOT_YET }
+        else { 0 }
+    } else if same(module, b"spectest") {
+        if same(field, b"print") || same(field, b"print_i32") || same(field, b"print_i64")
+            || same(field, b"print_i32_i32") || same(field, b"print_i64_i64") {
+            SPECTEST_PRINT
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+#[total]
+fn types_are(list: &[u8], a: u8, b: u8, c: u8, n: usize) -> bool {
+    if list.len() != n {
+        return false;
+    }
+    (n < 1 || list[0] == a) && (n < 2 || list[1] == b) && (n < 3 || list[2] == c)
+}
+
+/// Whether an import of host function `id` has the type that the function has.
+#[total]
+pub fn fits(id: u8, t: &FuncType) -> bool {
+    let p = &t.params;
+    let r = &t.results;
+    if id == PRINT { types_are(p, I32, I32, 0, 2) && r.is_empty() }
+    else if id == PRINT_I32 { types_are(p, I32, 0, 0, 1) && r.is_empty() }
+    else if id == PRINT_I64 { types_are(p, I64, 0, 0, 1) && r.is_empty() }
+    else if id == INPUT_LEN { p.is_empty() && types_are(r, I32, 0, 0, 1) }
+    else if id == INPUT_READ { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
+    else if id == SPECTEST_PRINT { r.is_empty() }
+    else if id == DB_READ || id == ADDR_VALIDATE || id == QUERY_CHAIN || id == DB_NEXT || id == DB_NEXT_KEY || id == DB_NEXT_VALUE { types_are(p, I32, 0, 0, 1) && types_are(r, I32, 0, 0, 1) }
+    else if id == ADDR_CANONICALIZE || id == ADDR_HUMANIZE { types_are(p, I32, I32, 0, 2) && types_are(r, I32, 0, 0, 1) }
+    else if id == DB_SCAN { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
+    else if id == DB_WRITE { types_are(p, I32, I32, 0, 2) && r.is_empty() }
+    else if id == DB_REMOVE || id == DEBUG { types_are(p, I32, 0, 0, 1) && r.is_empty() }
+    else if id == NOT_YET { true }
+    else { false }
+}
+
+#[total]
+fn lo(v: Option<u64>) -> Result<u32, u8>
+    ensures { (p : _) (x : _) → result ≡ Ok p → v ≡ Some x → p ≡ x % 4294967296 }
+{
+    match v {
+        Some(x) => Ok((x % 4294967296) as u32),
+        None => Err(INVALID_CODE),
+    }
+}
+
+#[total]
+pub fn copied(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ b.now }
+{
+    let mut v = Vec::with_capacity(b.len());
+    v.extend_from_slice(b);
+    v
+}
+
+#[total]
+pub fn room(h: &Host<'_>, n: usize) -> Result<(), u8> {
+    if h.out.len() > MAX_OUTPUT || n > MAX_OUTPUT - h.out.len() {
+        return Err(OUTPUT_LIMIT);
+    }
+    Ok(())
+}
+
+/// Adds a plugin's bytes to the output.
+#[total]
+pub fn print(h: &mut Host<'_>, bytes: &[u8]) -> Result<(), u8>
+    ensures input { h.new.input ≡ h.old.input }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+{
+    room(h, bytes.len())?;
+    let mut i = 0;
+    while i < bytes.len() {
+        h.out.push(bytes[i]);
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Which part of the input INPUT_READ copies: where it starts, and how many bytes it has.
+#[total]
+pub fn part(have: usize, from: usize, len: usize) -> (usize, usize)
+    ensures { result.0 + result.1 ≤ have }
+{
+    let start = if from < have { from } else { have };
+    (start, if len < have - start { len } else { have - start })
+}
+
+/// The value of the key in the region at ptr, if it has one.
+#[total]
+pub fn db_look_up(h: &Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Option<Vec<u8>>, u8>
+    ensures { (found : _) → result ≡ Ok found → Reads ptr memory.now h.now.store found }
+    ensures paid {
+        (found : _) → result ≡ Ok found → (k : _) × Holds memory.now ptr k
+        × (gas.new.left + region_price (length k) + get_price h.now.prices k found ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let key = region::read(memory, ptr, MAX_KEY, gas)?;
+    look_up(h, key, fuel, gas)
+}
+
+/// The value of this key, if it has one.
+#[total]
+pub fn look_up(h: &Host<'_>, key: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<Option<Vec<u8>>, u8>
+    ensures { (found : _) → result ≡ Ok found → h.now.store key.now ≡ found }
+    ensures paid { (found : _) → result ≡ Ok found → gas.new.left + get_price h.now.prices key.now found ≡ gas.old.left }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    gas::take(gas, h.prices.read_flat)?;
+    gas::times(gas, h.prices.read_key, key.len() as u64)?;
+    charge_search(h, key.len(), fuel)?;
+    let Some(value) = h.store.get(key) else { return Ok(None) };
+    gas::times(gas, h.prices.read_value, value.len() as u64)?;
+    // It is copied here, and into the contract's memory later.
+    charge(fuel, for_bytes(value.len() as u64))?;
+    charge(fuel, for_bytes(value.len() as u64))?;
+    if value.len() > MAX_VALUE as usize {
+        return Err(HOST);
+    }
+    Ok(Some(copied(value)))
+}
+
+#[total]
+fn db_write(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, value_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Writes key_ptr value_ptr memory.now h.old.store h.new.store }
+    ensures paid {
+        result ≡ Ok tt → (k : _) × (v : _) × Holds memory.now key_ptr k × Holds memory.now value_ptr v
+        × (gas.new.left + region_price (length k) + region_price (length v) + set_price h.old.prices k v ≡ gas.old.left)
+    }
+    ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
+    if h.read_only {
+        return Err(HOST);
+    }
+    let key = region::read(memory, key_ptr, MAX_KEY, gas)?;
+    let value = region::read(memory, value_ptr, MAX_VALUE, gas)?;
+    set(h, key, value, fuel, gas)
+}
+
+/// Gives the key this value.
+#[total]
+pub fn set(h: &mut Host<'_>, key: &[u8], value: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Sets key.now value.now h.old.store h.new.store }
+    ensures paid { result ≡ Ok tt → gas.new.left + set_price h.old.prices key.now value.now ≡ gas.old.left }
+    ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+{
+    gas::take(gas, h.prices.write_flat)?;
+    gas::times(gas, h.prices.write_key, key.len() as u64)?;
+    gas::times(gas, h.prices.write_value, value.len() as u64)?;
+    charge(fuel, for_bytes(key.len() as u64 + value.len() as u64))?;
+    charge_search(h, key.len(), fuel)?;
+    h.store.set(copied(key), copied(value));
+    Ok(())
+}
+
+#[total]
+fn db_remove(h: &mut Host<'_>, memory: &Memory, key_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Deletes key_ptr memory.now h.old.store h.new.store }
+    ensures paid {
+        result ≡ Ok tt → (k : _) × Holds memory.now key_ptr k
+        × (gas.new.left + region_price (length k) + remove_price h.old.prices k ≡ gas.old.left)
+    }
+    ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
+    if h.read_only {
+        return Err(HOST);
+    }
+    let key = region::read(memory, key_ptr, MAX_KEY, gas)?;
+    remove(h, key, fuel, gas)
+}
+
+/// Takes the key out of the storage.
+#[total]
+pub fn remove(h: &mut Host<'_>, key: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Removes key.now h.old.store h.new.store }
+    ensures paid { result ≡ Ok tt → gas.new.left + remove_price h.old.prices key.now ≡ gas.old.left }
+    ensures refused { (code : _) → result ≡ Err code → h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+{
+    gas::take(gas, h.prices.remove_flat)?;
+    gas::times(gas, h.prices.remove_key, key.len() as u64)?;
+    charge_search(h, key.len(), fuel)?;
+    h.store.remove(key);
+    Ok(())
+}
+
+/// The chain's answer to the request in the region at ptr. If the job doesn't give one, this keeps the
+/// request, and the run stops, so that the job can be run again with the answer. A run is deterministic, and
+/// the chain doesn't change during it, so it then comes to the same request.
+#[total]
+pub fn query_chain(h: &mut Host<'_>, memory: &Memory, ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Vec<u8>, u8>
+    ensures { (v : _) → result ≡ Ok v → Reads ptr memory.now h.old.answers (Some v) }
+    ensures paid {
+        (v : _) → result ≡ Ok v → (k : _) × (c : _) × Holds memory.now ptr k × (h.old.costs k ≡ Some c)
+        × (gas.new.left + region_price (length k) + number c ≡ gas.old.left)
+    }
+    ensures answers { h.new.answers ≡ h.old.answers }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let request = region::read(memory, ptr, MAX_REQUEST, gas)?;
+    ask(h, request, fuel, gas)
+}
+
+/// The chain's answer to this request.
+#[total]
+pub fn ask(h: &mut Host<'_>, request: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<Vec<u8>, u8>
+    ensures { (v : _) → result ≡ Ok v → h.old.answers request.now ≡ Some v }
+    ensures paid {
+        (v : _) → result ≡ Ok v → (c : _) × (h.old.costs request.now ≡ Some c) × (gas.new.left + number c ≡ gas.old.left)
+    }
+    ensures answers { h.new.answers ≡ h.old.answers }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let entries = h.answers.entries().len() as u64;
+    let each = 1 + for_bytes(request.len() as u64);
+    charge(fuel, entries.saturating_mul(each))?;
+    let Some(answer) = h.answers.get(request) else {
+        h.asked = Some(copied(request));
+        return Err(QUERY);
+    };
+    let Some(cost) = h.costs.get(request) else { return Err(HOST) };
+    if cost.len() != 8 {
+        return Err(HOST);
+    }
+    gas::take(gas, region::u32_at(cost, 0) as u64 + 4294967296 * (region::u32_at(cost, 4) as u64))?;
+    charge(fuel, for_bytes(answer.len() as u64))?;
+    charge(fuel, for_bytes(answer.len() as u64))?;
+    Ok(copied(answer))
+}
+
+/// The key in the region at ptr, or nothing if ptr is 0.
+#[total]
+fn bound<'a>(memory: &'a Memory, ptr: u32, gas: &mut Meter) -> Result<&'a [u8], u8>
+    ensures paid { (b : _) → result ≡ Ok b → gas.new.left + bound_price ptr (length b.now) ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures gives { (b : _) → result ≡ Ok b → Bound ptr memory.now b.now }
+{
+    if ptr == 0 {
+        return Ok(b"");
+    }
+    region::read(memory, ptr, MAX_KEY, gas)
+}
+
+/// Makes an iterator, and gives its number.
+#[total]
+fn db_scan(h: &mut Host<'_>, memory: &Memory, start_ptr: u32, end_ptr: u32, order: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    ensures scans {
+        (id : _) → result ≡ Ok id → (it : _) × (s : _) × (e : _)
+        × (h.new.iterators ≡ h.old.iterators ++ [ it ]) × (id ≡ length h.new.iterators)
+        × Bound start_ptr memory.now s × Bound end_ptr memory.now e
+        × Scans s e (not (eqb end_ptr 0)) h.old.store it.entries × (it.back ≡ eqb order 2) × (it.at ≡ 0)
+        × (gas.new.left + bound_price start_ptr (length s) + bound_price end_ptr (length e) + h.old.prices.scan
+            ≡ gas.old.left)
+    }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let start = bound(memory, start_ptr, gas)?;
+    let end = bound(memory, end_ptr, gas)?;
+    scan(h, start, end, end_ptr != 0, order, fuel, gas)
+}
+
+/// Makes an iterator over the keys from `start` on, and if it `ends`, below `end`.
+#[total]
+pub fn scan(h: &mut Host<'_>, start: &[u8], end: &[u8], ends: bool, order: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    ensures scans {
+        (id : _) → result ≡ Ok id → (it : _)
+        × (h.new.iterators ≡ h.old.iterators ++ [ it ]) × (id ≡ length h.new.iterators)
+        × Scans start.now end.now ends h.old.store it.entries × (it.back ≡ eqb order 2) × (it.at ≡ 0)
+        × (gas.new.left + h.old.prices.scan ≡ gas.old.left)
+    }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if order != 1 && order != 2 {
+        return Err(HOST);
+    }
+    gas::take(gas, h.prices.scan)?;
+    if h.iterators.len() >= MAX_ITERATORS {
+        return Err(HOST);
+    }
+    charge(fuel, 1)?;
+    let entries = iterator::scan(&h.store, start, end, ends, &mut h.room, fuel)?;
+    h.iterators.push(Iter { entries, back: order == 2, at: 0 });
+    Ok(h.iterators.len() as u32)
+}
+
+/// The next entry of iterator `id`, or a part of it, as `what` says: DB_NEXT, DB_NEXT_KEY or DB_NEXT_VALUE.
+#[total]
+pub fn db_next(h: &mut Host<'_>, id: u32, what: u8, fuel: &mut u64, gas: &mut Meter) -> Result<Option<Vec<u8>>, u8>
+    ensures gives {
+        (it : _) (out : _) → result ≡ Ok out → get_elem? h.old.iterators (id - 1) ≡ Some it
+        → out ≡ shown what (item it.entries it.back it.at)
+    }
+    ensures moves {
+        (it : _) (out : _) → result ≡ Ok out → get_elem? h.old.iterators (id - 1) ≡ Some it
+        → h.new.iterators ≡ cond (ltb it.at (length it.entries))
+            (set h.old.iterators (id - 1) (record { entries = it.entries; back = it.back; at = it.at + 1 }))
+            h.old.iterators
+    }
+    ensures paid {
+        (it : _) (out : _) → result ≡ Ok out → get_elem? h.old.iterators (id - 1) ≡ Some it
+        → gas.new.left + next_price h.old.prices (item it.entries it.back it.at) ≡ gas.old.left
+    }
+    ensures known { (out : _) → result ≡ Ok out → (1 ≤ id) × (id ≤ length h.old.iterators) }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if id == 0 || id as usize > h.iterators.len() {
+        return Err(HOST);
+    }
+    let i = id as usize - 1;
+    let n = h.iterators[i].entries.len();
+    let at = h.iterators[i].at;
+    let mut out: Vec<u8> = Vec::new();
+    if at >= n {
+        gas::take(gas, h.prices.end)?;
+        if what != DB_NEXT {
+            return Ok(None);
+        }
+        iterator::push_section(&mut out, b"");
+        iterator::push_section(&mut out, b"");
+        return Ok(Some(out));
+    }
+    let k = if h.iterators[i].back { n - 1 - at } else { at };
+    let e = &h.iterators[i].entries[k];
+    gas::take(gas, h.prices.next_flat)?;
+    gas::times(gas, h.prices.next_key, e.key.len() as u64)?;
+    gas::times(gas, h.prices.next_value, e.value.len() as u64)?;
+    // They are copied here, and into the contract's memory later.
+    charge(fuel, 2 * for_bytes(e.key.len() as u64))?;
+    charge(fuel, 2 * for_bytes(e.value.len() as u64))?;
+    if what == DB_NEXT {
+        iterator::push_section(&mut out, &e.key);
+        iterator::push_section(&mut out, &e.value);
+    } else if what == DB_NEXT_KEY {
+        out.extend_from_slice(&e.key);
+    } else {
+        out.extend_from_slice(&e.value);
+    }
+    h.iterators[i].at = at + 1;
+    Ok(Some(out))
+}
+
+/// Pays for checking that an address is text, and if so, for converting it.
+#[total]
+fn pay_text(h: &Host<'_>, s: &[u8], gas: &mut Meter) -> Result<(), u8>
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if s.is_empty() {
+        return Ok(());
+    }
+    gas::take(gas, gas::TEXT_FLAT)?;
+    gas::times(gas, gas::TEXT_BYTE, s.len() as u64)?;
+    if core::str::from_utf8(s).is_err() {
+        return Ok(());
+    }
+    gas::take(gas, h.prices.canonicalize)
+}
+
+/// Whether the job has a chain with addresses. Pays for the work on one.
+#[total]
+pub fn has_addresses(h: &Host<'_>, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    if h.prefix.is_empty() {
+        return Err(HOST);
+    }
+    charge(fuel, ADDRESS_FUEL)
+}
+
+/// The most bytes that function `id` on addresses takes.
+#[total]
+pub fn longest(id: u8) -> u32 {
+    if id == ADDR_HUMANIZE { MAX_CANONICAL } else { MAX_ADDRESS }
+}
+
+/// What is wrong with the address s, if anything is.
+#[total]
+pub fn validate(h: &Host<'_>, s: &[u8], gas: &mut Meter) -> Result<Option<&'static [u8]>, u8>
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    pay_text(h, s, gas)?;
+    if address::canonical(h.prefix, s).is_ok() {
+        gas::take(gas, h.prices.humanize)?;
+    }
+    Ok(address::wrong(h.prefix, s))
+}
+
+/// The bytes of an address or, for ADDR_HUMANIZE, the address of these bytes, or what is wrong.
+#[total]
+pub fn convert(h: &Host<'_>, id: u8, s: &[u8], gas: &mut Meter) -> Result<Result<Vec<u8>, &'static [u8]>, u8>
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if id == ADDR_CANONICALIZE {
+        pay_text(h, s, gas)?;
+        Ok(address::canonical(h.prefix, s))
+    } else {
+        gas::take(gas, h.prices.humanize)?;
+        Ok(address::human(h.prefix, s))
+    }
+}
+
+/// CosmWasm's functions on addresses. Gives the message for the contract if the address is wrong.
+#[total]
+pub fn address(h: &Host<'_>, memory: &mut Memory, id: u8, stack: &mut Vec<u64>, fuel: &mut u64, gas: &mut Meter) -> Result<Option<&'static [u8]>, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures refused { (why : _) → result ≡ Ok (Some why) → memory.new ≡ memory.old }
+    ensures validate { id ≡ 10 → memory.new ≡ memory.old }
+{
+    has_addresses(h, fuel)?;
+    if id == ADDR_VALIDATE {
+        let ptr = lo(stack.pop())?;
+        let s = region::read(memory, ptr, longest(id), gas)?;
+        return validate(h, s, gas);
+    }
+    let to = lo(stack.pop())?;
+    let from = lo(stack.pop())?;
+    let s = region::read(memory, from, longest(id), gas)?;
+    match convert(h, id, s, gas)? {
+        Ok(bytes) => {
+            region::write(memory, to, &bytes)?;
+            Ok(None)
+        }
+        Err(why) => Ok(Some(why)),
+    }
+}
+
+/// Calls host function `id`, whose `np` arguments are on the stack, and leaves its result there.
+#[total]
+pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usize, stack: &mut Vec<u64>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures db_write {
+        (s : _) (k v : ℕ) → id ≡ 8 → result ≡ Ok tt → stack.old ≡ s ++ [ k ] ++ [ v ]
+        → Writes (k % 4294967296) (v % 4294967296) mem.old h.old.store h.new.store
+    }
+    ensures db_remove {
+        (s : _) (k : ℕ) → id ≡ 9 → result ≡ Ok tt → stack.old ≡ s ++ [ k ]
+        → Deletes (k % 4294967296) mem.old h.old.store h.new.store
+    }
+    ensures others { id ≢ 8 → id ≢ 9 → h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
+    if id == DB_WRITE {
+        let value_ptr = lo(stack.pop())?;
+        let key_ptr = lo(stack.pop())?;
+        return db_write(h, mem, key_ptr, value_ptr, fuel, gas);
+    }
+    if id == DB_REMOVE {
+        let key_ptr = lo(stack.pop())?;
+        return db_remove(h, mem, key_ptr, fuel, gas);
+    }
+    if id == DB_SCAN {
+        let order = lo(stack.pop())?;
+        let end_ptr = lo(stack.pop())?;
+        let start_ptr = lo(stack.pop())?;
+        let number = db_scan(h, mem, start_ptr, end_ptr, order, fuel, gas)?;
+        stack.push(number as u64);
+        return Ok(());
+    }
+    if id == PRINT {
+        let len = lo(stack.pop())?;
+        let ptr = lo(stack.pop())?;
+        let Some(bytes) = mem.read(ptr, 0, len as usize) else { return Err(OUT_OF_BOUNDS) };
+        charge(fuel, for_bytes(len as u64))?;
+        near.page(ptr, 0, fuel)?;
+        if h.echo {
+            print(h, bytes)?;
+        }
+        Ok(())
+    } else if id == PRINT_I32 {
+        let v = lo(stack.pop())?;
+        if h.echo {
+            room(h, 24)?;
+            text::push_signed(&mut h.out, (v.cast_signed() as i64).cast_unsigned());
+            h.out.push(b'\n');
+        }
+        Ok(())
+    } else if id == PRINT_I64 {
+        let Some(v) = stack.pop() else { return Err(INVALID_CODE) };
+        if h.echo {
+            room(h, 24)?;
+            text::push_signed(&mut h.out, v);
+            h.out.push(b'\n');
+        }
+        Ok(())
+    } else if id == INPUT_LEN {
+        stack.push(h.input.len() as u64 & 0xffff_ffff);
+        Ok(())
+    } else if id == INPUT_READ {
+        let len = lo(stack.pop())? as usize;
+        let from = lo(stack.pop())? as usize;
+        let dst = lo(stack.pop())?;
+        let (start, n) = part(h.input.len(), from, len);
+        if dst as u64 + n as u64 > mem.len() as u64 {
+            return Err(OUT_OF_BOUNDS);
+        }
+        charge(fuel, for_bytes(n as u64))?;
+        near.page(dst, 0, fuel)?;
+        near.place(INPUT, start as u64 >> 12, FAR, fuel)?;
+        if !mem.write(dst, 0, &h.input[start..start + n]) {
+            return Err(OUT_OF_BOUNDS);
+        }
+        stack.push(n as u64);
+        Ok(())
+    } else if id == DEBUG {
+        let ptr = lo(stack.pop())?;
+        let _ = region::read(mem, ptr, MAX_DEBUG, gas)?;
+        Ok(())
+    } else if id == NOT_YET {
+        Err(crate::exec::NOT_YET)
+    } else if id == SPECTEST_PRINT {
+        let mut i = 0;
+        while i < np {
+            if stack.pop().is_none() {
+                return Err(INVALID_CODE);
+            }
+            i += 1;
+        }
+        Ok(())
+    } else {
+        Err(INVALID_CODE)
+    }
+}

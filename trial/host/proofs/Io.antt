@@ -1,0 +1,173 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Adapted from the interpreter's `proofs/Cli.antt`, and so from Rattle's examples/zlib/cli (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- The goals of `io.rt`: what each call did.
+from RattleGenerated.Prelude use ThisTarget
+mod Io {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+use Rattle.host.crate.needs {𝓁} as needs
+from Rattle.host.crate.proofs.Events use
+    all_read, any_host, any_read, any_write, found_end, read_failed, read_more, reads_elsewhere, reads_say_nothing, reads_talk,
+    sends_hear_nothing, sends_some, sends_talk, still_ended, take_more, talk_moves,
+    write_failed, wrote_more, writes_hear_nothing, writes_say_nothing
+from Rattle.host.specs.Filter use sent_out
+from Rattle.std.specs.System.Messages use Sends
+from Rattle.std.specs.Lemmas.Io use append_assoc, count_is, read_adds_input, take-drop, take_front
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_read, count_of, decode
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.List use drop, lengths, take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev as_result : ℤ → Result ℕ io-Errno
+as_result = decode Ok λ code. Err (record { field-0 = code })
+
+was_count : (answer : ℤ) (count : ℕ) → as_result answer ≡ Ok count → answer ≡ pos count
+was_count (pos _) _ is = cc
+was_count (negsuc _) _ is = absurd cc
+
+was_error : (answer : ℤ) (it : io-Errno) → as_result answer ≡ Err it → (code : ℕ) × (answer ≡ negsuc code)
+was_error (pos _) _ is = absurd cc
+was_error (negsuc code) _ _ = (code, refl)
+
+sends_rest : {bytes : List ℕ} {flags : ℕ} {before after : List Exchange} (it : Sends 3 [ bytes ] [] flags before after)
+    → sent_out after ++ drop (count_of it.call) bytes ≡ sent_out before ++ bytes
+sends_rest {bytes} {flags} {before} it = ap (λ l. l ++ drop (count_of it.call) bytes) (sends_some it)
+    ∙ append_assoc (sent_out before) _ _ ∙ ap (λ l. sent_out before ++ l) (take-drop (count_of it.call) bytes)
+
+pub io-read_input-loop-buffer-preserved : needs.io-read_input-loop-buffer-preserved-goal
+io-read_input-loop-buffer-preserved known = grind (take_front, lengths)
+
+pub io-read_input-read-count-always : needs.io-read_input-read-count-always-goal
+io-read_input-read-count-always known =
+    let was = known.loop-buffer.invariant.0 in own_steps λ _ it. (any_host was it, inl (any_read was it))
+
+pub io-read_input-returns-else-read : needs.io-read_input-returns-else-read-goal
+io-read_input-returns-else-read known =
+    let was = known.loop-buffer.invariant.0 in
+    let (it, _, is) = known.read-count.ensures.io in
+    record { plain = tt; io = (read_failed it (was_error it.call.result _ (sym is ∙ known.in-Err.is)), reads_elsewhere it ∙ was.heard, reads_say_nothing it ∙ was.sent) }
+
+pub io-read_input-returns-then-count-eq0 : needs.io-read_input-returns-then-count-eq0-goal
+io-read_input-returns-then-count-eq0 known =
+    let now = known.loop-buffer in
+    let was = now.invariant.0 in
+    let (it, starts, is) = known.read-count.ensures.io in
+    let none = was_count it.call.result 0 cc in
+    let same : known.borrow-truncate.new ≡ take now.filled now.buffer ++ take 0 known.borrow.new =
+      grind (take_more (take now.filled now.buffer) known.borrow.new 0, lengths) in
+    record { plain = tt; io = (rw same (all_read (read_more was it 0 _ none starts) (found_end was it none)),
+        reads_elsewhere it ∙ was.heard, reads_say_nothing it ∙ was.sent) }
+
+pub io-read_input-loop-buffer-preserved-2 : needs.io-read_input-loop-buffer-preserved-2-goal
+io-read_input-loop-buffer-preserved-2 known =
+    let now = known.loop-buffer in
+    let count = known.in-Ok.field-0 in
+    let (it, starts, is) = known.read-count.ensures.io in
+    let more : take known.filled.result known.borrow-deref_mut.new ≡ take now.filled now.buffer ++ take count known.borrow.new =
+      grind (take_more (take now.filled now.buffer) known.borrow.new count, lengths) in
+    (rw more (read_more now.invariant.0 it count _ (was_count it.call.result count cc) starts), grind lengths)
+
+pub io-write_output-write-count-always : needs.io-write_output-write-count-always-goal
+io-write_output-write-count-always known =
+    let was = known.loop-waiting.invariant.0 in own_steps λ _ it. (any_write it was, inr (still_ended it was))
+
+pub io-write_output-returns-else-write : needs.io-write_output-returns-else-write-goal
+io-write_output-returns-else-write known =
+    let (it, is) = known.write-count.ensures.io in
+    let bad = write_failed it (was_error it.call.result _ (sym is ∙ known.in-Err.is)) in
+    record { plain = tt; io = ((λ well. absurd (bad well), λ _. refl), λ well. absurd (bad well), writes_say_nothing it ∙ known.loop-waiting.invariant.2, writes_hear_nothing it ∙ known.loop-waiting.invariant.3) }
+
+pub io-write_output-loop-waiting-preserved : needs.io-write_output-loop-waiting-preserved-goal
+io-write_output-loop-waiting-preserved known =
+    let (moved, all, sent, heard) = known.loop-waiting.invariant in
+    let (it, is) = known.write-count.ensures.io in
+    let more = wrote_more it moved _ (was_count it.call.result known.in-Ok.field-0 cc) in
+    rw (more.read, more.wrote, known.index-waiting.ensures.value, append_assoc, take-drop) (more, all, writes_say_nothing it ∙ sent, writes_hear_nothing it ∙ heard)
+
+pub io-write_output-returns : needs.io-write_output-returns-goal
+io-write_output-returns known =
+    let (moved, all, sent, heard) = known.loop-waiting.invariant in
+    record { plain = tt; io = ((λ _. (moved.ended, refl), λ bad. absurd (bad moved.well)), λ _. grind append-nil, sent, heard) }
+
+pub io-receive-read-count-always : needs.io-receive-read-count-always-goal
+io-receive-read-count-always known =
+    let was = known.loop-filled.invariant.0 in
+    own_steps λ _ it. let now = talk_moves it.call was it.is_next (reads_talk it) in (now.only, inr now.ended)
+
+-- The program is gone. The bytes that came first are lost.
+pub io-receive-loop-filled-init : needs.io-receive-loop-filled-init-goal
+io-receive-loop-filled-init known = (known.requires.io, refl, sym (append-nil _), grind (known.zeroed-buffer.ensures), grind)
+
+pub io-receive-returns-else-read : needs.io-receive-returns-else-read-goal
+io-receive-returns-else-read known =
+    let (was, sent, heard, _, _) = known.loop-filled.invariant in
+    let (it, _, _) = known.read-count.ensures.io in
+    record { plain = grind; io = (talk_moves it.call was it.is_next (reads_talk it), reads_say_nothing it ∙ sent,
+        (take known.loop-filled.filled known.loop-filled.buffer ++ bytes_read it.call,
+         read_adds_input it ∙ ap (λ l. l ++ bytes_read it.call) heard ∙ append_assoc (bytes_in 3 known.io.old) (take known.loop-filled.filled known.loop-filled.buffer) (bytes_read it.call), λ message is. absurd (grind_qf (is)))) }
+
+pub io-receive-returns-then-count-eq0 : needs.io-receive-returns-then-count-eq0-goal
+io-receive-returns-then-count-eq0 known =
+    let (was, sent, heard, _, _) = known.loop-filled.invariant in
+    let (it, _, _) = known.read-count.ensures.io in
+    record { plain = grind; io = (talk_moves it.call was it.is_next (reads_talk it), reads_say_nothing it ∙ sent,
+        (take known.loop-filled.filled known.loop-filled.buffer ++ bytes_read it.call,
+         read_adds_input it ∙ ap (λ l. l ++ bytes_read it.call) heard ∙ append_assoc (bytes_in 3 known.io.old) (take known.loop-filled.filled known.loop-filled.buffer) (bytes_read it.call), λ message is. absurd (grind_qf (is)))) }
+
+pub io-receive-loop-filled-preserved : needs.io-receive-loop-filled-preserved-goal
+io-receive-loop-filled-preserved known =
+    let now = known.loop-filled in
+    let (was, sent, heard, _, _) = now.invariant in
+    let count = known.in-Ok.field-0 in
+    let (it, starts, is) = known.read-count.ensures.io in
+    let got : bytes_read it.call ≡ take count known.borrow.new =
+        sym starts ∙ ap (λ k. take k known.borrow.new) (count_is it.call count (was_count it.call.result count cc)) in
+    let more : take known.filled.result known.borrow-deref_mut.new ≡ take now.filled now.buffer ++ take count known.borrow.new =
+      grind (take_more (take now.filled now.buffer) known.borrow.new count, lengths) in
+    (talk_moves it.call was it.is_next (reads_talk it), reads_say_nothing it ∙ sent,
+     read_adds_input it ∙ ap (λ l. l ++ bytes_read it.call) heard ∙ append_assoc (bytes_in 3 known.io.old) (take now.filled now.buffer) (bytes_read it.call)
+        ∙ ap (λ l. bytes_in 3 known.io.old ++ (take now.filled now.buffer ++ l)) got ∙ ap (λ l. bytes_in 3 known.io.old ++ l) (sym more),
+     grind lengths, grind lengths)
+
+pub io-receive-returns : needs.io-receive-returns-goal
+io-receive-returns known =
+    let now = known.loop-filled in
+    let (was, sent, heard, long, _) = now.invariant in
+    let whole : take now.filled now.buffer ≡ now.buffer = take_of_length-le now.buffer (grind_qf) in
+    record { plain = grind; io = (was, sent, (now.buffer, heard ∙ ap (λ l. bytes_in 3 known.io.old ++ l) whole, λ message is. grind_qf (is))) }
+
+pub io-send-send_message-count-always : needs.io-send-send_message-count-always-goal
+io-send-send_message-count-always known =
+    own_steps λ _ it. let now = talk_moves it.call known.loop-waiting.invariant.0 it.is_next (sends_talk it) in (now.only, inr now.ended)
+
+pub io-send-returns-else-send_message : needs.io-send-returns-else-send_message-goal
+io-send-returns-else-send_message known =
+    let now = known.loop-waiting in
+    let (was, heard, all) = now.invariant in
+    let (it, _) = known.send_message-count.ensures.io in
+    record { plain = tt; io = (talk_moves it.call was it.is_next (sends_talk it), sends_hear_nothing it ∙ heard,
+        (drop (count_of it.call) known.new.result, (sends_rest it ∙ ap (λ l. sent_out known.loop-waiting.io ++ l) known.new.ensures.value ∙ all), λ bad. absurd (grind_qf (bad)))) }
+
+pub io-send-returns-then-count-eq0 : needs.io-send-returns-then-count-eq0-goal
+io-send-returns-then-count-eq0 known =
+    let now = known.loop-waiting in
+    let (was, heard, all) = now.invariant in
+    let (it, _) = known.send_message-count.ensures.io in
+    record { plain = tt; io = (talk_moves it.call was it.is_next (sends_talk it), sends_hear_nothing it ∙ heard,
+        (drop (count_of it.call) known.new.result, (sends_rest it ∙ ap (λ l. sent_out known.loop-waiting.io ++ l) known.new.ensures.value ∙ all), λ bad. absurd (grind_qf (bad)))) }
+
+pub io-send-loop-waiting-preserved : needs.io-send-loop-waiting-preserved-goal
+io-send-loop-waiting-preserved known =
+    let now = known.loop-waiting in
+    let (was, heard, all) = now.invariant in
+    let (it, is) = known.send_message-count.ensures.io in
+    let count = count_is it.call known.in-Ok.field-0 (was_count it.call.result known.in-Ok.field-0 cc) in
+    (talk_moves it.call was it.is_next (sends_talk it), sends_hear_nothing it ∙ heard,
+     ap (λ l. sent_out known.send_message-count.io ++ l) (known.index-waiting.ensures.value ∙ ap (λ k. drop k now.waiting.now) (sym count) ∙ ap (drop (count_of it.call)) (sym known.new.ensures.value)) ∙ (sends_rest it ∙ ap (λ l. sent_out known.loop-waiting.io ++ l) known.new.ensures.value ∙ all))

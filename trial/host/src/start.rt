@@ -1,0 +1,185 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The job before the run, and its output after. The job is the interpreter's (`job.rt` there), and so is the output.
+//! Of the calls, a compiled program can do just one, of an entry point (4). Writing out the storage (3) may stand
+//! before and after it.
+
+use wasm::host::{Host, ITERATOR_ROOM, copied};
+use wasm::exec::QUERY;
+use wasm::job;
+use wasm::job::{Job, sized, trap, u32_le, u64_le, unlimited, write_storage};
+use wasm::module;
+use wasm::module::{I32, Module};
+use wasm::reader::byte;
+use wasm::text::{push_dec, push_hex, push_str};
+
+use crate::calls::WRITE_ROOM;
+use crate::talk::{End, Now, Session};
+
+/// A run, and the rest of its job.
+#[derive(Drop)]
+pub struct Plan<'a> {
+    pub session: Session<'a>,
+    pub pos: usize,
+    /// How many calls are left, and whether they have a gas limit.
+    pub count: u32,
+    pub priced: bool,
+}
+
+#[total]
+fn says(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_str(&mut out, text);
+    out
+}
+
+/// Whether the module itself has an exported function of this name and type.
+#[total]
+fn has(m: &Module, name: &[u8], params: &[u8], results: &[u8]) -> bool {
+    match m.find_export(name, 0) {
+        Some(f) => f >= m.imports.len() && m.has_type(f, params, results),
+        None => false,
+    }
+}
+
+/// Reads the job up to and with the call of an entry point, or gives the output if there is nothing to run.
+#[total]
+pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>> {
+    let mut pos = 0;
+    if !job::is_job(bytes, &mut pos) {
+        return Err(says(b"error: not a job\n"));
+    }
+    let Some(it) = job::head(bytes, &mut pos) else { return Err(says(b"error: bad job\n")) };
+    let Job { wasm, input, cap: _, flags, start_fuel: _, max_module, store, prefix, answers, prices, costs, count } = it;
+    let m = match module::decode(wasm, max_module) {
+        Ok(m) => m,
+        Err(code) => {
+            let mut out = Vec::new();
+            job::decode_error(&mut out, code);
+            return Err(out);
+        }
+    };
+    if m.start.is_some() {
+        // A compiled program doesn't run it.
+        return Err(says(b"module: error: a start function\n"));
+    }
+    let priced = flags & 32 != 0;
+    let host = Host {
+        input, out: says(b"module: ok\n"), echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None,
+        iterators: Vec::new(), room: ITERATOR_ROOM, prices, costs,
+    };
+    let session = Session {
+        host, args: Vec::new(), ptrs: Vec::new(),
+        allocates: has(&m, b"allocate", &[I32], &[I32]), frees: has(&m, b"deallocate", &[I32], &[]), fits: false,
+        waiting: Vec::new(), held: 0, now: Now::Over { end: End::Idle }, gas: unlimited().left, spare: 0, left: 0, room: WRITE_ROOM,
+    };
+    let mut plan = Plan { session, pos, count, priced };
+    while plan.count > 0 {
+        plan.count -= 1;
+        let Some(kind) = byte(bytes, &mut plan.pos) else {
+            plan.count = 0;
+            break;
+        };
+        if kind == 3 {
+            write_storage(&plan.session.host.store, &mut plan.session.host.out);
+        } else {
+            if kind != 4 || !entry(bytes, &mut plan, &m) {
+                push_str(&mut plan.session.host.out, b"error: bad job\n");
+                plan.count = 0;
+            }
+            break;
+        }
+    }
+    Ok(plan)
+}
+
+/// Reads the call of an entry point. Gives false if the job is malformed.
+#[total]
+fn entry(bytes: &[u8], plan: &mut Plan<'_>, m: &Module) -> bool {
+    let Some(name) = sized(bytes, &mut plan.pos) else { return false };
+    let Some(argc) = u32_le(bytes, &mut plan.pos) else { return false };
+    if argc > 3 {
+        // A message has room for three.
+        return false;
+    }
+    let mut types: Vec<u8> = Vec::new();
+    for _ in 0..argc {
+        let Some(arg) = sized(bytes, &mut plan.pos) else { return false };
+        plan.session.args.push(copied(arg));
+        types.push(I32);
+    }
+    let Some(fuel) = u64_le(bytes, &mut plan.pos) else { return false };
+    if plan.priced {
+        let Some(limit) = u64_le(bytes, &mut plan.pos) else { return false };
+        plan.session.gas = limit;
+    }
+    if m.find_export(name, 0).is_none() {
+        push_str(&mut plan.session.host.out, b"error: no such function\n");
+        return true;
+    }
+    plan.session.fits = has(m, name, &types, &[I32]);
+    // The interpreter takes at least 1 unit of fuel for each of its at most 5 calls and for each host call in them, and
+    // the host takes at most 5 messages for one of those.
+    plan.session.left = fuel.saturating_mul(32).saturating_add(32);
+    plan.session.now = Now::Begin;
+    true
+}
+
+/// The output, once the run is over.
+#[total]
+pub fn finish(bytes: &[u8], plan: Plan<'_>) -> Vec<u8> {
+    let Plan { session, pos, count, priced } = plan;
+    let Session { host, args: _, ptrs: _, allocates: _, frees: _, fits: _, waiting: _, held: _, now, gas, spare, left: _, room: _ } = session;
+    let Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, iterators: _, room: _, prices: _, costs: _ } = host;
+    let mut out = out;
+    let mut pos = pos;
+    let mut gas = gas;
+    let told = match now {
+        Now::Over { end: End::Idle } => false,
+        Now::Over { end: End::Reply { data } } => {
+            push_str(&mut out, b"ok ");
+            push_hex(&mut out, &data);
+            out.push(b'\n');
+            true
+        }
+        Now::Over { end: End::Code { code } } => {
+            // The request stands at the end.
+            if code != QUERY {
+                trap(&mut out, code);
+            }
+            true
+        }
+        Now::Over { end: End::Wrong } => {
+            push_str(&mut out, b"error: the program broke the rules\n");
+            false
+        }
+        Now::Over { end: End::Gone { asked } } => {
+            push_str(&mut out, b"ended\n");
+            // Otherwise only the program knew it.
+            gas = spare;
+            asked
+        }
+        _ => false,
+    };
+    if told && priced {
+        push_str(&mut out, b"gas ");
+        push_dec(&mut out, gas);
+        out.push(b'\n');
+    }
+    if let Some(request) = asked {
+        push_str(&mut out, b"query ");
+        push_hex(&mut out, &request);
+        out.push(b'\n');
+        return out;
+    }
+    for _ in 0..count {
+        let Some(kind) = byte(bytes, &mut pos) else { break };
+        if kind != 3 {
+            push_str(&mut out, b"error: bad job\n");
+            break;
+        }
+        write_storage(&store, &mut out);
+    }
+    out
+}

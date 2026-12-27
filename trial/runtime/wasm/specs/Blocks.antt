@@ -1,0 +1,92 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which `end` and `else` belong to which block. WebAssembly's code is nested, and the runtime's is a flat list, in
+-- which each block's first instruction says where its `end` is. `Placed` is that it says it right.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleGenerated.Prelude use Bool, List, Option, Some, [], cond, eqb, false, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, get_or, length
+from std.List use map
+from std.Logic use ◌⊎◌
+from Rattle.wasm.types use module-Func, module-Ins
+
+abbrev pub op_of : module-Ins → ℕ
+op_of i = i.op
+
+-- `block`, `loop` and `if`.
+abbrev pub opener : ℕ → Bool
+opener op = cond (eqb op 2) true (cond (eqb op 3) true (eqb op 4))
+
+abbrev pub outer : List ℕ → List ℕ
+outer [] = []
+outer (_ ∷ rest) = rest
+
+-- The open blocks after the instruction at p, by the places of their first instructions, the innermost first.
+abbrev pub after : (op p : ℕ) → List ℕ → List ℕ
+after op p blocks = cond (opener op) (p ∷ blocks) (cond (eqb op 11) (outer blocks) blocks)
+
+-- Those open just before the instruction at p, by the opcodes alone.
+abbrev pub blocks_at : (ops : List ℕ) (p : ℕ) → List ℕ
+blocks_at ops zero = []
+blocks_at ops (suc p) = after (get_or ops p 1) p (blocks_at ops p)
+
+abbrev pub open_at : List module-Ins → (p : ℕ) → List ℕ
+open_at code p = blocks_at (map op_of code) p
+
+-- The block that starts at o, whose first instruction is j, has an `else` at h.
+pub record ElseAt (code : List module-Ins) (o : ℕ) (j : module-Ins) (h : ℕ) (k : module-Ins) : Type 0 where
+  pub there : get_elem? code h ≡ Some k
+  pub is_else : k.op ≡ 5
+  pub within : (rest : List ℕ) × (open_at code h ≡ o ∷ rest)
+  pub told : j.v ≡ h + 1
+
+-- What j says when the block's `end` is at e. A loop says where it starts, and `if` also where its false arm does:
+-- just past the `else`, or just past the `end` if there is none. The `else` says where the `end` is.
+pub record Closed (code : List module-Ins) (o : ℕ) (j : module-Ins) (e : ℕ) : Type 0 where
+  pub to_end : j.op ≢ 3 → j.x ≡ e
+  pub false_arm : j.op ≡ 4 → (j.v ≡ e + 1) ⊎ (h : ℕ) × (k : module-Ins) × ElseAt code o j h k × (k.x ≡ e)
+
+pub record EndOf (code : List module-Ins) (e : ℕ) (i : module-Ins) (o : ℕ) : Type 0 where
+  pub within : (rest : List ℕ) × (open_at code e ≡ o ∷ rest)
+  pub inner : i.a ≡ 0
+  pub closed : (j : module-Ins) × (get_elem? code o ≡ Some j) × (opener j.op ≡ true) × Closed code o j e
+
+pub record Placed (code : List module-Ins) : Type 0 where
+  pub loops : (p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i → i.op ≡ 3 → i.x ≡ p
+  pub elses : (h : ℕ) (k : module-Ins) → get_elem? code h ≡ Some k → k.op ≡ 5
+      → (o : ℕ) × (j : module-Ins) × (get_elem? code o ≡ Some j) × (j.op ≡ 4) × ElseAt code o j h k
+  -- An `end` is a block's, or it is the function's own, and then the last instruction.
+  pub ends : (e : ℕ) (i : module-Ins) → get_elem? code e ≡ Some i → i.op ≡ 11
+      → ((o : ℕ) × EndOf code e i o) ⊎ ((open_at code e ≡ []) × (i.a ≡ 1) × (e + 1 ≡ length code))
+
+-- Every block has its `end`: none is open where the code stops.
+pub record Whole (code : List module-Ins) : Type 0 where
+  pub placed : Placed code
+  pub none_open : open_at code (length code) ≡ []
+
+-- The other way round.
+abbrev pub outward : List ℕ → List ℕ
+outward [] = []
+outward (o ∷ rest) = outward rest ++ [ o ]
+
+abbrev pub Within : ℕ → List ℕ → Type 0
+Within o [] = ⊥
+Within o (x ∷ rest) = (o ≡ x) ⊎ Within o rest
+
+-- While a function is decoded: `blocks` are the open ones, the innermost last.
+pub record Building (code : List module-Ins) (blocks : List ℕ) (ended : Bool) : Type 0 where
+  pub placed : Placed code
+  pub open_now : blocks ≡ outward (open_at code (length code))
+  pub waiting : (o : ℕ) → Within o (open_at code (length code))
+      → (j : module-Ins) × (get_elem? code o ≡ Some j) × (opener j.op ≡ true)
+          × ((j.v ≡ 0) ⊎ (h : ℕ) × (k : module-Ins) × ElseAt code o j h k)
+  pub no_end_yet : ended ≡ false → (e : ℕ) (i : module-Ins) → get_elem? code e ≡ Some i → i.op ≡ 11 → open_at code e ≢ []
+  pub at_end : ended ≡ true → open_at code (length code) ≡ []
+
+-- Neither opens a block nor closes one, nor is an `else`.
+abbrev pub is_simple : ℕ → Bool
+is_simple op = cond (opener op) false (cond (eqb op 5) false (cond (eqb op 11) false true))
+
+abbrev pub AllWhole : List module-Func → Type 0
+AllWhole funcs = (k : ℕ) (f : module-Func) → get_elem? funcs k ≡ Some f → Whole f.code

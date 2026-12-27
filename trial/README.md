@@ -1,0 +1,162 @@
+# Rattle trial
+
+Can a Wasm engine written in [Rattle](https://github.com/anthropics/rattle) run CosmWasm contracts and agree
+with `cosmwasm-vm`? This is an experiment. Rattle's authors say not to use it in production or on untrusted code.
+
+- `harness/`: `harness vm DIR` runs contracts in `cosmwasm-vm` 2.3.7 and prints test vectors.
+  `harness wasmi FILE` runs a rewritten contract in wasmi. It is its own Cargo workspace.
+- `tools/scan.py DIR GLOB...` collects distinct contracts, `tools/rewrite.py` replaces a contract's imports
+  with stubs, and `tools/compare.py` compares the engines' responses.
+
+First result, with stubbed host functions, for VarunChopra261/rattle-wasm at 369181e: 49 of 49 responses equal,
+34 of them successes and 15 of them the contract refusing the message. An argon2 call took about 1,150 ms,
+against 208 ms in wasmi and 39 ms in Wasmer's singlepass.
+
+`compiler/` is a small compiler to machine code, proved against the same rules as the interpreter in `runtime/`. So far
+it takes instructions on integers and floats, blocks, loops, branches, calls, also by the table and of the host, a memory, globals and gas.
+An argon2 call of a real contract that needs no host takes 43 to 50 ms in it. See its README.
+
+## Storage
+
+The runtime has CosmWasm's `db_read`, `db_write` and `db_remove`. `db_read` calls the contract's `allocate` by
+pushing an ordinary frame, so the interpreter still never recurses.
+
+- `harness seq DIR` makes sequences of calls in `cosmwasm-vm`, with the storage before and after each.
+- `tools/sequences.py WORK RUNNER` repeats each call in the runtime, and compares the response and every entry.
+- `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
+- `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
+- `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
+- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions one at a time, and the proof has to refuse each.
+
+WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
+all are equal.
+
+## Iterators
+
+`db_scan` copies the entries in the range, so later writes don't change what an iterator gives, as in `cosmwasm-vm`'s
+`MockStorage`. A chain's own storage may behave differently there. The store is kept in the order of its keys.
+
+- `harness drive WORK/drive` makes a contract that does what its message says, and 3,000 random messages with scans in
+  both directions, writes and removals between steps, unknown iterators and bad orders. It prints them as `seq` does.
+- `tools/iterators.py WORK/drive RUNNER` tries the limits.
+
+Two limits are the runtime's own: a call can make 65,536 iterators, and they can hold 64 MiB
+together, counting 64 bytes more for each entry. A call that goes over stops, where `cosmwasm-vm` would go on until its
+gas ends. A scan pays fuel for every entry in the storage, also those out of its range.
+
+## Chain queries and addresses
+
+The runtime still only reads standard input and writes standard output, so it can't ask a chain. When a contract calls
+`query_chain` with a request that the job has no answer to, the run ends with `query REQUEST`. The caller asks the
+chain, and runs the job again with the answer. A run is deterministic, so it comes to the same request. The caller has
+to answer from one fixed state of the chain, and to drop what a run that ended this way wrote. A call with n different
+queries takes up to n + 1 runs, and nothing here limits n.
+
+`addr_validate`, `addr_canonicalize` and `addr_humanize` do bech32 with the prefix that the job gives, and give the
+contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use other messages or allow other lengths.
+
+## Gas
+
+With prices in the job, each call of an entry point has a gas limit, and the runtime counts gas exactly as `cosmwasm-vm`
+2.3.7 does. Fuel stays beside it: gas doesn't follow this runtime's own work, and argon2 does about 1.6 times as much
+for the same gas as other calls.
+
+An instruction costs 115, and one that branches or that a branch can go to 1,610. The price of plain ones waits until
+the next of those, which pays for them all before it runs, so a trap between them leaves the last ones unpaid. Every
+branch lands right after one that pays, so what is owed at an instruction doesn't depend on how the call got there.
+`gas::price` therefore works it out once, when the module is decoded, and plain instructions do no work for gas.
+`specs/Gas.antt` has the whole table. What a chain charges for storage, iterators and addresses comes with the job as
+flat prices and prices for each byte, and each answer from the chain comes with its gas.
+
+- `harness limited WORK N` repeats each call of WORK/seq.txt with just its gas, 1 less, and N random amounts below, and
+  `tools/gas.py WORK RUNNER` compares: the outcome, the gas left and every entry of the storage.
+- With N = 20 for the 113 calls and 3 for the 3,000 random programs, all 17,486 runs are equal. `tools/chain.py` compares
+  the gas of its 12,023 addresses and requests too.
+
+A real chain's prices don't all fit. The Cosmos SDK also charges for the first entry when an iterator is made, for one.
+Nothing here has been compared with a real chain.
+
+A branch now goes on after the `loop` or `end` that it goes to, where the vendored runtime ran that again.
+WebAssembly's own tests (20,369, run with the vendored project's `tests/spec`) and 2,000 random modules against Wasmtime
+agree.
+
+## Comparing compiled contracts with the interpreter
+
+A contract that [`wasmc`](compiler/README.md#contracts) compiled runs as a process that speaks to another one, its [`host`](host/README.md), in [these messages](compiler/HOST.md). Both are proved. All 15,136 calls that cosmwasm-vm's results were recorded for end
+the same as in the interpreter, with the same replies, storage and gas.
+
+- `tools/survey.py WASMC INTERPRETER CONTRACT..` says for each contract what it imports, how many of its functions `wasmc` compiles, and why not the others.
+- `tools/contracts.py compare WORK INTERPRETER --second ...` runs the calls of `harness seq`, `drive` and `probe` in two runners, each from the same storage, and
+  compares the end, the reply, the storage, the gas and the requests to the chain. It runs some again with just their gas and with 1 less.
+  `--cuts N` adds N random limits of gas. What the two can't agree on for a known reason is counted apart from mismatches.
+- `tools/contracts.py selftest WORK INTERPRETER` compares the interpreter with itself, and then with runners that are wrong on purpose in 18 ways.
+- `tools/contracts.py time WORK INTERPRETER --second ...` times each message in both.
+- `tools/rogue_host.py PROGRAM` is a host that sends short messages, bad addresses, too much gas, calls of functions that aren't there and requests without end, or goes away. It speaks the messages of `compiler/HOST.md`. With `--wasmc WASMC` it tries that on a compiled contract.
+
+## What is proved
+
+**Proved**, for every contract:
+
+- No undefined behaviour and no panic, every call ends within its fuel, and the only system calls read standard
+  input and write standard output.
+- The store in `store.rt` is a mapping from keys to values. After `set`, the key has the new value; after `remove`, it
+  has none; both leave every other key as it was; and `get` gives what the mapping holds. `specs/Storage.antt` states
+  this, and `proofs/Storage.antt` and `proofs/Store.antt` prove it.
+- `db_scan` makes an iterator over just the storage's entries with keys from the start on and below the end, in order.
+  Each `db_next`, `db_next_key` or `db_next_value` gives the next one from the front or the back, in CosmWasm's
+  encoding, moves that iterator by one and changes no other. `specs/Iterator.antt` states this.
+- `region::read` gives just the bytes that a valid region describes. `region::write` changes just those bytes and the
+  region's length, or nothing. `fills_holds` in `proofs/Region.antt`: the region then holds the data, unless the
+  contract put the data over the region's own 12 bytes.
+- `db_write` and `db_remove` change the store at the key in the contract's memory, to the value there.
+- `db_read` looks up the key in the contract's memory. If it has a value, that waits for `allocate`, and the step that
+  finishes the read writes the waiting value to the region that `allocate` gave.
+- `query_chain` gives the contract the job's answer to the request in the contract's memory, or stops the run. It
+  doesn't change the store.
+- Each instruction takes just the gas that the table says for its place in the code, and no function runs before its
+  instructions have those prices. The same goes for reading a region, `db_read`, `db_write`,
+  `db_remove`, `query_chain`, `db_scan` and the `db_next` functions, apart from the flat 18,000 for any call of a host
+  function. What a call has left never goes up, and a price that it can't pay stops it with none left.
+- Integer instructions, constants, `drop`, `select`, `nop` and the instructions on locals do what the WebAssembly
+  standard says, in one step of the interpreter: the values left on the stack, or a trap, and nothing else changed.
+  So do loads and stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `global.get` and `global.set`.
+  A step may instead stop where the stack is full or the fuel or gas is gone.
+- So do all instructions on floats, bit for bit: arithmetic, `sqrt` and conversions give the exact result, rounded once to the nearest. Where the result is a NaN, the standard
+  allows several, and this is always the positive one with nothing else in it, `7ff8000000000000` or `7fc00000`. `abs`, `neg`, `copysign` and
+  `reinterpret` keep a NaN's other bits. `promote` and `demote` keep its sign and as much of the rest as there is room for, and make it quiet, as x86 does.
+- A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
+  label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. A branch
+  to the function's own label returns.
+- `block`, `loop`, `if`, `else` and `end` do what the standard says: which arm runs, what the label carries, and what
+  stays on the stack. So do `call`, `call_indirect` and `return`: which function runs, or which trap, its locals, and
+  what the caller has when it returns. Where there are conditions, such as enough arguments on the stack, they are those
+  that validation gives. The runtime doesn't validate types, so for an invalid module this can say nothing.
+- In every module that `decode` accepts, each `block`, `if` and `else` has the place of its own `end`, each `loop` that of
+  its start, and each `if` that of its `else`. Which blocks are open at an instruction is defined by the opcodes before it alone.
+- While a contract runs, each call that is under way has one label for its body and one for each block that is open where
+  it stands. Each of those goes just past that block's `end`, or for a loop to its first instruction. So a branch lands
+  where the standard says. `specs/Blocks.antt` and `specs/Frames.antt` state these two.
+- A call with a read-only store, as for a query, never changes the store, whatever the contract does.
+
+`specs/Region.antt` and `specs/Database.antt` state these, and for the instructions `specs/Numerics.antt`,
+`specs/Access.antt` and `specs/Machine.antt`. Those three were written by hand from the text of the standard, so they
+are to be read against it. As a check, `tools/standard.py` turns 782 results of the official tests into theorems about
+the integer definitions, in `proofs/Standard.antt`.
+
+**Only tested:**
+
+- That `address.rt` is bech32.
+- The two halves of `db_read`, `query_chain` and `db_next`, as one: no theorem follows the value through the run of `allocate` between them.
+- That each call of a contract starts without iterators.
+- The flat price of a host function, the prices of addresses, and that every branch
+  lands right after an instruction that pays, which is what makes the price of a place that of a run.
+- That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
+- That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
+  `memory.init` and `data.drop`, and filling the table. That the decoder reads each block's type right, and gives
+  each function the type that its module declares.
+
+One difference from `cosmwasm-vm` with floats is known: `f64.neg` right after an instruction that made a NaN gives `fff8000000000000` here, as the
+standard asks, and `7ff8000000000000` there. Before, `0/0` differed too: it gave the processor's negative NaN here.
+
+**Not done:** cryptography and `abort`, which end the run. A failed call's
+writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

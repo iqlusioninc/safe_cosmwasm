@@ -1,0 +1,154 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that has a host begins with the lines of a call of the host, and they do what the rules say of such a call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Answering use Answers, Comes, Matches, zeros_at
+use Rattle.wasmc.crate.proofs.Answering as Answering
+from Rattle.wasmc.crate.proofs.Calling use ran
+from Rattle.wasmc.crate.proofs.Ending use Fair, bound, fewer
+from Rattle.wasmc.crate.proofs.Far use far_is, near_with
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Over
+from Rattle.wasmc.crate.proofs.Nesting use get_front
+from Rattle.wasmc.crate.proofs.Serving use serves_it
+from Rattle.wasmc.crate.proofs.Started use started
+from Rattle.wasmc.specs.Assembled use TrapStatus
+from Rattle.wasmc.specs.Conversation use Spoken, Unfinished
+from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, SpentStatus
+from Rattle.wasmc.specs.Flow use At
+from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Module use Finish, Func, Hand, Import, Part, Parts, Talk, calls, run
+from Rattle.wasmc.specs.Process use Trace, exited
+from Rattle.wasmc.specs.Ran use Out, Ran
+from Rattle.wasmc.specs.Served use Served_by, starter, status_of
+from Rattle.wasmc.specs.Slots use Slots, far, with_far
+from Rattle.wasmc.specs.Starts use after_all, starting
+from Rattle.wasmc.specs.Suits use Handed_as, Hosts, Known, Known_as
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-ROOM, elf-STACK_WORDS, flow-Body as Body, slots-Shape as Shape
+from native.List use get_elem?, get_or, length, replicate
+from std.Bool use Bool, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+there : {A : Type 0} (list : List A) (k : ℕ) (a : A) → get_elem? list k ≡ some a → k < length list
+there [] k a is = absurd cc
+there (x ∷ list) zero a is = omega
+there (x ∷ list) (suc k) a is = omega (there list k a is)
+
+-- One more body changes nothing for the others.
+pub one_more_body : (base : Shape) (all : Parts) (bodies : List (Option Body)) (x : Option Body) → Known base all bodies → Known base all (bodies ++ [ x ])
+one_more_body base all bodies x known = record {
+    offers = known.offers;
+    direct = λ k. direct_ k (get_elem? all.funcs k) (known.direct k);
+    indirect = λ t. indirect_ t (get_elem? all.hands t) (known.indirect t);
+  }
+  where
+    still : (k : ℕ) (b : Body) → get_elem? bodies k ≡ some (some b) → get_elem? (bodies ++ [ x ]) k ≡ some (some b)
+    still k b is = get_front bodies [ x ] k (there bodies k (some b) is) ∙ is
+    direct_ : (k : ℕ) (it : Option (Option Part)) → Known_as base bodies k it → Known_as base (bodies ++ [ x ]) k it
+    direct_ k none is = is
+    direct_ k (some none) is = is
+    direct_ k (some (some (Part.Host h))) (b, low, found, hosts, has) = (b, low, still k b found, hosts, has)
+    direct_ k (some (some (Part.Code f))) (b, high, found, suits, has) = (b, high, still k b found, suits, has)
+    indirect_ : (t : ℕ) (it : Option (Option Hand)) → Handed_as base bodies t it → Handed_as base (bodies ++ [ x ]) t it
+    indirect_ t none is = is
+    indirect_ t (some none) is = is
+    indirect_ t (some (some h)) (b, found, passes, has) = (b, still (length base.calls.now + t) b found, passes, has)
+
+abbrev pub status_out : Out → ℕ
+status_out (Out.Gives r bytes gas) = 0
+status_out Out.Trapped = TrapStatus
+status_out Out.Spent = SpentStatus
+status_out Out.Deep = DeepStatus
+status_out Out.Outside = OutsideStatus
+status_out Out.Broken = BrokenStatus
+
+-- What the rules say of a run that came to `o` when `log` was said
+pub record Ruled (all : Parts) (w : World) (gas : ℕ) (log : Log) (o : Out) : Type 0 where
+  pub heard : List (List ℕ)
+  pub end : Finish
+  pub unsent : Log
+  pub steps : ℕ
+  pub rules : calls all (run all steps) (Part.Host starter) elf-STACK_WORDS [] w gas (record { coming = heard; log = [] })
+      ≡ some (end, record { coming = []; log = log ++ unsent })
+  pub status : status_out o ≡ status_of end
+  pub all_said : end ≢ Finish.Broken → unsent ≡ []
+  pub broken : o ≡ Out.Broken → end ≡ Finish.Broken
+
+same_status : (base : Shape) (gives : Bool) (end : Finish) (o : Out) → Matches base gives end o → status_out o ≡ status_of end
+same_status base gives Finish.Trapped o is = rw is refl
+same_status base gives Finish.Spent o is = rw is refl
+same_status base gives Finish.Deep o is = rw is refl
+same_status base gives Finish.Outside o is = rw is refl
+same_status base gives Finish.Broken o is = rw is refl
+same_status base gives (Finish.Gives r w gas) Out.Trapped is = absurd is
+same_status base gives (Finish.Gives r w gas) Out.Spent is = absurd is
+same_status base gives (Finish.Gives r w gas) Out.Deep is = absurd is
+same_status base gives (Finish.Gives r w gas) Out.Outside is = absurd is
+same_status base gives (Finish.Gives r w gas) Out.Broken is = absurd is
+same_status base gives (Finish.Gives r w gas) (Out.Gives r' bytes gas') is = refl
+
+broken_so : (base : Shape) (gives : Bool) (end : Finish) (o : Out) → Matches base gives end o → o ≡ Out.Broken → end ≡ Finish.Broken
+broken_so base gives Finish.Trapped o is gone = absurd (cc (sym is ∙ gone))
+broken_so base gives Finish.Spent o is gone = absurd (cc (sym is ∙ gone))
+broken_so base gives Finish.Deep o is gone = absurd (cc (sym is ∙ gone))
+broken_so base gives Finish.Outside o is gone = absurd (cc (sym is ∙ gone))
+broken_so base gives Finish.Broken o is gone = refl
+broken_so base gives (Finish.Gives r w gas) o is gone = absurd (subst (Matches base gives (Finish.Gives r w gas)) gone is)
+
+-- The slots that the start-up code leaves are those that such a call begins with.
+pub from_start : (longest : ℕ) (base : Shape) (all : Parts) (bodies : List (Option Body)) → Known base all bodies
+    → (b : Body) → Hosts base starter b
+    → (memory globals : List ℕ) (most gas : ℕ)
+    → base.globals ≡ length globals → base.most ≡ most
+    → length globals < 8191 → most ≤ 512 → length memory % 65536 ≡ 0 → length memory ≤ most * 65536
+    → ((k : ℕ) → get_or memory k 0 < 256) → ((k : ℕ) → get_or globals k 0 < 18446744073709551616)
+    → Fair longest all.funcs
+    → (start : Slots) → ((a : ℕ) → a < elf-ROOM → far start a ≡ 0)
+    → (f : Slots) × (e : Slots) × (after_all (starting (gas ∷ replicate 20 0) memory globals) start ≡ some f) × Over f gas e
+      × (n : ℕ) × Ran bodies n b elf-STACK_WORDS (record { pc = 0; e = e; gas = gas }) [] (Ruled all (record { memory = memory; globals = globals; most = most }) gas)
+unfolding replicate
+from_start longest base all bodies known b hosts memory globals most gas count limit few_globals room_for whole fits bytes words fair start blank =
+    let w : World = record { memory = memory; globals = globals; most = most } in
+    let size : length (gas ∷ replicate 20 0) ≡ 21 = refl in
+    let (f, f_is, mine, shows) = started (gas ∷ replicate 20 0) memory globals most start (omega size) few_globals room_for whole fits bytes words blank in
+    let e : Slots = with_far (λ k. f (k + 1)) (far f) in
+    let same_far : far e ≡ far f = far_is (λ k. f (k + 1)) (far f) in
+    let zeroed : (k : ℕ) → 0 ≤ k → k < 20 → e k ≡ 0 = λ k _ below.
+      let next : suc k ≡ k + 1 = omega in
+      near_with (λ k. f (k + 1)) (far f) k omega ∙ sym (ap f next) ∙ sym (mine (suc k) (omega (size, below))) ∙ zeros_at 20 k in
+    let n = (elf-STACK_WORDS + gas) * suc longest + 0 in
+    let small : (g : Func) → length g.code ≤ longest → (room' : ℕ) (at : At) → room' < elf-STACK_WORDS → at.gas ≤ gas → bound longest g room' at < n =
+      λ g short room' at less poorer. fewer longest (room' + at.gas) (elf-STACK_WORDS + gas) (length g.code - at.pc) 0 omega omega in
+    (f, e, f_is, record {
+        first = sym (mine 0 (omega size));
+        others = λ k below. sym (near_with (λ k. f (k + 1)) (far f) k omega);
+        beyond = sym same_far;
+      }, _, serves_it base all bodies known longest fair n (ran base all bodies known longest fair n) starter b hosts elf-STACK_WORDS gas small e [] w [] (Ruled all w gas)
+        omega (λ k below. absurd omega) zeroed (Answering.shows_as base base w f e refl refl same_far (shows base count limit)) (says w n))
+  where
+    says : (w : World) (n : ℕ) → Answers base true (calls all (run all n) (Part.Host starter) elf-STACK_WORDS [] w gas) [] (Ruled all w gas)
+    says w n =
+        (λ used fin log' o comes is. record {
+          heard = used ++ []; end = fin; unsent = []; steps = n;
+          rules = comes [] ∙ ap (λ l. some (fin, record { coming = []; log = l })) (sym (append-nil log'));
+          status = same_status base true fin o is; all_said = λ _. refl; broken = broken_so base true fin o is;
+        }, λ used log' more breaks. record {
+          heard = used; end = Finish.Broken; unsent = more; steps = n;
+          rules = breaks;
+          status = refl; all_said = λ whole. absurd (whole refl); broken = λ _. refl;
+        })
+
+-- So the process's system calls and its status are those that the theorem names.
+pub so_served : (all : Parts) (w : World) (gas : ℕ) (log : Log) (trace more : Trace) (o : Out) → Spoken log trace → Unfinished more → (more ≡ []) ⊎ (o ≡ Out.Broken)
+    → Ruled all w gas log o → Served_by all w gas (trace ++ more) (exited (status_out o))
+so_served all w gas log trace more o spoken cut either it = record {
+    heard = it.heard; end = it.end; log = log; unsent = it.unsent; steps = it.steps; rules = it.rules;
+    spoken = trace; more = more; is_trace = refl; says_so = spoken; cut_off = cut;
+    whole = λ sound. (it.all_said sound, elim either [ | inl none_ ↦ none_ | inr gone ↦ absurd (sound (it.broken gone)) ]);
+    ends_so = ap exited it.status;
+  }

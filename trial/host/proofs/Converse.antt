@@ -1,0 +1,70 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `converse` in `main.rt`: the bytes on the socket are those that `talk::next` takes and gives, in their order.
+from RattleGenerated.Prelude use ThisTarget
+mod Converse {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+use Rattle.host.crate.needs {𝓁} as needs
+from Rattle.host.specs.Filter use Moved, sent_out
+from Rattle.host.specs.Talk use Talked, Whole_run, opening
+from Rattle.std.specs.System.Io use Exchange, bytes_in
+from std.List use List, [], append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+same_input : {calls : List Exchange} {a b out : List ℕ} → a ≡ b → Moved calls a out → Moved calls b out
+same_input is it = record { only = it.only; well = it.well; ended = it.ended; read = it.read ∙ is; wrote = it.wrote }
+
+pub converse-loop-wants-init : needs.converse-loop-wants-init-goal
+converse-loop-wants-init known =
+    let (moved, heard, sent) = known.requires.io in
+    let wants : known.match-now.wants ≡ opening known.args.s.old.now =
+      elim known.match-now.branch [ inl way ↦ grind (way.in-Begin.is) | inr way ↦ elim way.in_default.is [
+        inl runs ↦ grind (runs.is) | inr (inl works) ↦ grind (works.is) | inr (inr over) ↦ grind (over.is) ] ] in
+    (moved, rw (heard, sent, wants) (Talked.nothing_yet))
+
+pub converse-returns-else-receive : needs.converse-returns-else-receive-goal
+converse-returns-else-receive known =
+    let (moved, talked) = known.loop-wants.invariant in
+    let (now, silent, (more, heard, _)) = known.receive-message.ensures.io in
+    record { plain = tt; io = (same_input moved.read now,
+     (known.loop-wants.s, known.loop-wants.wants, bytes_in 3 known.loop-wants.io, sent_out known.loop-wants.io, more, [],
+      talked, heard, append-nil _ ∙ silent, inr known.gone.ensures.value)) }
+
+pub converse-returns-then-not-send : needs.converse-returns-then-not-send-goal
+converse-returns-then-not-send known =
+    let (moved, talked) = known.loop-wants.invariant in
+    let (now, silent, (more, heard, is)) = known.receive-message.ensures.io in
+    let (then, deaf, (rest, sent, _)) = known.send.ensures.io in
+    let message = known.in-Some.field-0 in
+    let step = known.next-step.result in
+    record { plain = tt; io = (same_input (now.read ∙ moved.read) then,
+     (known.borrow-next.new, step.wants, bytes_in 3 known.loop-wants.io ++ message, sent_out known.loop-wants.io ++ step.out, [], rest,
+      Talked.one_turn _ _ message known.loop-wants.s _ known.loop-wants.wants step talked (grind (known.loop-wants-test.is))
+          (known.receive-message.ensures.plain.value message known.in-Some.is) known.next-step.ensures.value,
+      deaf ∙ heard ∙ ap (λ l. bytes_in 3 known.loop-wants.io ++ l) (is message known.in-Some.is) ∙ sym (append-nil _),
+      sent ∙ ap (λ l. l ++ known.deref.result.now) silent ∙ ap (λ l. sent_out known.loop-wants.io ++ l) (known.deref.ensures.value),
+      elim known.if-wants-gt0.branch [ inl way ↦ inr way.gone-then-wants-gt0.ensures.value | inr way ↦ inl (way.end-s, grind (way.if-wants-gt0.is), refl) ])) }
+
+pub converse-loop-wants-preserved : needs.converse-loop-wants-preserved-goal
+converse-loop-wants-preserved known =
+    let (moved, talked) = known.loop-wants.invariant in
+    let (now, silent, (more, heard, is)) = known.receive-message.ensures.io in
+    let (then, deaf, (rest, sent, all)) = known.send.ensures.io in
+    let message = known.in-Some.field-0 in
+    let step = known.next-step.result in
+    let came : bytes_in 3 known.send.io ≡ bytes_in 3 known.loop-wants.io ++ message =
+      deaf ∙ heard ∙ ap (λ l. bytes_in 3 known.loop-wants.io ++ l) (is message known.in-Some.is) in
+    let went : sent_out known.send.io ≡ sent_out known.loop-wants.io ++ step.out =
+      sym (append-nil _) ∙ ap (λ l. sent_out known.send.io ++ l) (sym (all known.if-not-send.is))
+        ∙ sent ∙ ap (λ l. l ++ known.deref.result.now) silent ∙ ap (λ l. sent_out known.loop-wants.io ++ l) (known.deref.ensures.value) in
+    (same_input (now.read ∙ moved.read) then,
+     rw (came, went) (Talked.one_turn _ _ message known.loop-wants.s _ known.loop-wants.wants step talked (grind (known.loop-wants-test.is))
+          (known.receive-message.ensures.plain.value message known.in-Some.is) known.next-step.ensures.value))
+
+pub converse-returns : needs.converse-returns-goal
+converse-returns known =
+    let (moved, talked) = known.loop-wants.invariant in
+    record { plain = tt; io = (moved, (known.loop-wants.s, known.loop-wants.wants, bytes_in 3 known.loop-wants.io, sent_out known.loop-wants.io, [], [],
+      talked, sym (append-nil _), append-nil _, inl (known.end-s, grind, refl))) }

@@ -1,0 +1,491 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that compute in a slot's own register, with their second number wherever that is.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Calculations use alu_is, alu_result, alu_small, calculates, compares, flag_gives, product, negated_is, shift_is, times_small, turns_back
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, Kind, first, memory, register, flagged, held, in_register, keeps, kind, loads, number, scratch, spot, spot_is, writable_there
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
+from Rattle.wasmc.crate.proofs.Machine.Scratch use Gives, constant, plain, width_of, word_fits
+from native.Nat use mod-eq_of_lt
+from Rattle.wasmc.specs.Machine use layout
+from Rattle.wasmc.specs.Pieces use act, aimed, alu_of, bits_of, calculated, calculating, cond_of, cut, direct, fits_in, flag, halving_with, imm_of, immediate, in_memory, in_place, keep, knowing, load, moving, place, reg, target, wide
+from Rattle.wasmc.specs.Slots use Slots, with
+from Rattle.wasmc.types use elf-BASE, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Piece as Piece
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, imul_flags
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_lt
+from Rattle.x64.specs.Wide use low_half
+from Rattle.x64.types use Mem-Type as Mem, AluOp, Op-Type as Op, Rm, ShiftOp
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Widths use of_bool
+from RattleLemmas.Memory use Permission, allowed, can_read, load_bytes, update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use allowed_of_each, load_bytes-lt, update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes_of_true, by_equality, by_order, true_of_Passes
+from RattleLemmas.Proofs.Bits.Numerals use bit_and_low_numeral
+from X86.Syntax.General use Sign
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev bytes_of : Size → ℕ
+bytes_of Size.S32 = 4
+bytes_of Size.S64 = 8
+
+-- A number in an instruction as the processor reads it
+abbrev read : Size → ℕ → ℕ
+read Size.S32 v = v % 4294967296 % 4294967296
+read Size.S64 v = v % 18446744073709551616
+
+read_is : (s : Size) (v : ℕ) → v < 2 ^ 64 → read s v ≡ cut s v
+read_is Size.S32 v few = omega
+read_is Size.S64 v few = omega
+
+-- The low half of a word is its first four bytes.
+half : (memory : ℕ → ℕ) (a : ℕ) → ((k : ℕ) → memory k < 256) → load_bytes memory 4 a ≡ load_bytes memory 8 a % 4294967296
+unfolding load_bytes
+half m a are_bytes = omega (are_bytes a, are_bytes (suc a), are_bytes (suc (suc a)), are_bytes (suc (suc (suc a))))
+
+mod _ (c : Core) (n : ℕ) where
+  unfolding exec meaning perform update
+
+  -- What the instruction leaves with the numbers a and b
+  abbrev alu_after : (op : Arith) (s : Size) (a b : ℕ) → Core
+  alu_after op s a b = set_gpr (set_flags c (alu_flags (alu_of op) 0 (width_of s) a b)) n (alu_val (alu_of op) 0 (width_of s) a b)
+
+  abbrev times_after : (s : Size) (a b : ℕ) → Core
+  times_after s a b = set_gpr (set_flags c (imul_flags (width_of s) a b)) n (low_half Sign.signed (bits_of s) a b)
+
+  alu_register : (op : Arith) (s : Size) (m : ℕ)
+      → Does (plain (Op.Alu (alu_of op) (wide s) (reg n) (Rm.Reg (reg m)))) c (alu_after op s (cut s (c.gpr n)) (cut s (c.gpr m)))
+  alu_register Arith.Add Size.S32 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Add Size.S64 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Sub Size.S32 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Sub Size.S64 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.And Size.S32 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.And Size.S64 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Or Size.S32 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Or Size.S64 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Xor Size.S32 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_register Arith.Xor Size.S64 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  alu_memory : (op : Arith) (s : Size) (m : Mem) → allowed can_read c.perm (bytes_of s) (address c.gpr m) ≡ true
+      → Does (plain (Op.Alu (alu_of op) (wide s) (reg n) (Rm.Mem m))) c
+          (alu_after op s (cut s (c.gpr n)) (cut s (load_bytes c.mem (bytes_of s) (address c.gpr m))))
+  alu_memory Arith.Add Size.S32 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Add Size.S64 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Sub Size.S32 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Sub Size.S64 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.And Size.S32 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.And Size.S64 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Or Size.S32 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Or Size.S64 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Xor Size.S32 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  alu_memory Arith.Xor Size.S64 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+  times_register : (s : Size) (m : ℕ)
+      → Does (plain (Op.Imul s (reg n) (Rm.Reg (reg m)))) c (times_after s (cut s (c.gpr n)) (cut s (c.gpr m)))
+  times_register Size.S32 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  times_register Size.S64 m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  times_memory : (s : Size) (m : Mem) → allowed can_read c.perm (bytes_of s) (address c.gpr m) ≡ true
+      → Does (plain (Op.Imul s (reg n) (Rm.Mem m))) c (times_after s (cut s (c.gpr n)) (cut s (load_bytes c.mem (bytes_of s) (address c.gpr m))))
+  times_memory Size.S32 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  times_memory Size.S64 m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+mod _ (c : Core) (n : ℕ) where
+  unfolding exec meaning perform
+
+  alu_known : (op : Arith) (s : Size) (v : ℕ)
+      → Does (plain (Op.AluImm (alu_of op) (Rm.Reg (reg n)) (imm_of s v))) c (alu_after c n op s (cut s (c.gpr n)) (read s v))
+  alu_known Arith.Add Size.S32 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Add Size.S64 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Sub Size.S32 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Sub Size.S64 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.And Size.S32 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.And Size.S64 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Or Size.S32 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Or Size.S64 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Xor Size.S32 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  alu_known Arith.Xor Size.S64 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  compare_known : (s : Size) (v : ℕ)
+      → Does (plain (Op.AluImm AluOp.Cmp (Rm.Reg (reg 0)) (imm_of s v))) c
+          (set_flags c (alu_flags AluOp.Cmp 0 (width_of s) (cut s (c.gpr 0)) (read s v)))
+  compare_known Size.S32 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  compare_known Size.S64 v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  shift_known : (op : ShiftOp) (s : Size) (k : ℕ)
+      → Does (plain (Op.Shift op s (Rm.Reg (reg n)) k)) c
+          (set_gpr (set_flags c (shift_flags op (width_of s) (cut s (c.gpr n)) (k % bits_of s) c.flags)) n
+            (shift_val op (width_of s) (cut s (c.gpr n)) (k % bits_of s)))
+  shift_known op Size.S32 k = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  shift_known op Size.S64 k = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  low_half_of : Does (plain (Op.Mov Size.S32 (reg n) (Rm.Reg (reg n)))) c (set_gpr (set_flags c c.flags) n (c.gpr n % 4294967296))
+  low_half_of = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : elf-BASE + size.file + elf-STACK < elf-STACK_TOP) where
+  readable : (s : Size) (k : ℕ) → 11 ≤ k → k < limit → allowed can_read (layout size.file) (bytes_of s) (spot size k) ≡ true
+  readable s k high inside =
+      true_of_Passes _ (allowed_of_each can_read (layout size.file) (bytes_of s) (spot size k) λ offset below.
+        let near : offset < 8 = word s below in
+        Passes_of_true _ (ap can_read (writable_there limit size few room fits (spot size k + offset) omega omega)))
+    where
+      word : (s : Size) {offset : ℕ} → offset < bytes_of s → offset < 8
+      word Size.S32 below = omega
+      word Size.S64 below = below
+
+  -- An instruction that takes its second number from a register or from memory takes it from a slot.
+  from_slot : (op : Rm → Op) (s : Size) (after : ℕ → Core) (k : ℕ) (e : Slots) (c : Core) → Holds limit size e c → k < limit
+      → ((m : ℕ) → Does (plain (op (Rm.Reg (reg m)))) c (after (cut s (c.gpr m))))
+      → ((m : Mem) → allowed can_read c.perm (bytes_of s) (address c.gpr m) ≡ true
+          → Does (plain (op (Rm.Mem m))) c (after (cut s (load_bytes c.mem (bytes_of s) (address c.gpr m)))))
+      → Does (plain (op (place k))) c (after (cut s (e k)))
+  unfolding held
+  from_slot op s after k e c holds inside registers words = elim (kind k) [
+    | first is ↦ rw is
+        (subst (λ v. Does (plain (op (Rm.Reg (reg 3)))) c (after (cut s v))) (rw is at (holds.values k inside)) (registers 3))
+    | register other low some_there below ↦ rw (other, low)
+        (subst (λ v. Does (plain (op (Rm.Reg (reg (k + 4))))) c (after (cut s v))) (rw (other, low) at (holds.values k inside)) (registers (k + 4)))
+    | memory other low high ↦
+        let there = spot_is limit size few room fits c k holds.low high inside in
+        let value : load_bytes c.mem 8 (spot size k) ≡ e k = rw (other, low) at (holds.values k inside) in
+        rw (other, low)
+          (subst (λ v. Does (plain (op (Rm.Mem (in_memory k)))) c (after v))
+            (ap (λ a. cut s (load_bytes c.mem (bytes_of s) a)) there ∙ first_bytes s (spot size k) ∙ ap (cut s) value)
+            (words (in_memory k) (rw (there, holds.perm) (readable s k high inside))))
+  ]
+    where
+      first_bytes : (s : Size) (a : ℕ) → cut s (load_bytes c.mem (bytes_of s) a) ≡ cut s (load_bytes c.mem 8 a)
+      first_bytes Size.S32 a = omega (half c.mem a holds.formed.2)
+      first_bytes Size.S64 a = refl
+
+  -- What such an operation does in register n
+  record In (op : Op) (n : ℕ) (c : Core) (result : Option ℕ) : Type 0 where
+    flags : Flags
+    value : ℕ
+    does : Does (plain op) c (set_gpr (set_flags c flags) n value)
+    small : value < 2 ^ 64
+    is : result ≡ some value
+
+  computes : (how : Calc) (s : Size) (op : Op) (n b : ℕ) (e : Slots) (c : Core) → direct how s (reg n) (place b) ≡ some op
+      → Holds limit size e c → b < limit → e b < 2 ^ 64
+      → In op n c (calculated how s (cut s (c.gpr n)) (cut s (e b)))
+  computes (Calc.Alu a) s op n b e c is holds inside small =
+      subst (λ op. In op n c _) (same is) (record {
+        flags = _; value = _;
+        does = from_slot (Op.Alu (alu_of a) (wide s) (reg n)) s (alu_after c n a s (cut s (c.gpr n))) b e c holds inside (alu_register c n a s) (alu_memory c n a s);
+        small = alu_small a s _ _;
+        is = alu_result a s _ _ ∙ ap some (sym (alu_is a s (c.gpr n) (e b) (holds.formed.0 n) small));
+      })
+    where
+      same : {a b : Op} → some a ≡ some b → a ≡ b
+      same e = cc
+  computes Calc.Mul s op n b e c is holds inside small =
+      subst (λ op. In op n c _) (same is) (record {
+        flags = _; value = _;
+        does = from_slot (Op.Imul s (reg n)) s (times_after c n s (cut s (c.gpr n))) b e c holds inside (times_register c n s) (times_memory c n s);
+        small = rw (product s (cut s (c.gpr n)) (cut s (e b))) (times_small s _);
+        is = ap some (sym (product s (cut s (c.gpr n)) (cut s (e b))));
+      })
+    where
+      same : {a b : Op} → some a ≡ some b → a ≡ b
+      same e = cc
+  computes (Calc.Shift o) s op n b e c is holds inside small = absurd cc
+  computes Calc.RotateRight s op n b e c is holds inside small = absurd cc
+  computes (Calc.Is t) s op n b e c is holds inside small = absurd cc
+  computes Calc.Div s op n b e c is holds inside small = absurd cc
+  computes Calc.Rem s op n b e c is holds inside small = absurd cc
+  computes Calc.DivSigned s op n b e c is holds inside small = absurd cc
+  computes Calc.RemSigned s op n b e c is holds inside small = absurd cc
+  computes Calc.CopySign s op n b e c is holds inside small = absurd cc
+  computes (Calc.Float o) s op n b e c is holds inside small = absurd cc
+  computes (Calc.Compare how) s op n b e c is holds inside small = absurd cc
+  computes (Calc.Pick least) s op n b e c is holds inside small = absurd cc
+
+  half_of : (a : ℕ) → bit_and a 4294967295 ≡ a % 4294967296
+  half_of a = bit_and_low_numeral a 4294967294 grind_qf
+
+  shifted : (o : ShiftOp) (s : Size) (n k : ℕ) (c : Core) → c.gpr n < 2 ^ 64
+      → In (Op.Shift o s (Rm.Reg (reg n)) k) n c (calculated (Calc.Shift o) s (cut s (c.gpr n)) (cut s k))
+  shifted o s n k c small = record {
+      flags = _; value = _;
+      does = shift_known c n o s k;
+      small = word_fits s _ (shift_lt o (width_of s) _ _);
+      is = sym (shift_is o s (c.gpr n) k small);
+    }
+
+  same : {a b : Op} → some a ≡ some b → a ≡ b
+  same e = cc
+
+  never : {b : Op} → none ≡ some b → ⊥
+  never e = cc
+
+  knows : (how : Calc) (s : Size) (op : Op) (n v : ℕ) (e : Slots) (c : Core) → immediate how s (reg n) v ≡ some op
+      → Holds limit size e c → v < 2 ^ 64 → In op n c (calculated how s (cut s (c.gpr n)) (cut s v))
+  knows (Calc.Alu a) s op n v e c is holds few_v = halves_or (halving_with s a v) refl
+    where
+      with_imm : (yes_ : Bool) → halving_with s a v ≡ false → fits_in s v ≡ yes_ → In op n c (calculated (Calc.Alu a) s (cut s (c.gpr n)) (cut s v))
+      with_imm false whole_ far = absurd (never (rw (whole_, far) at is))
+      with_imm true whole_ near =
+          subst (λ op. In op n c _) (same (rw (whole_, near) at is)) (record {
+            flags = _; value = _;
+            does = rw (read_is s v few_v) at (alu_known c n a s v);
+            small = alu_small a s _ _;
+            is = alu_result a s _ _ ∙ ap some (sym (alu_is a s (c.gpr n) v (holds.formed.0 n) few_v));
+          })
+
+      halving : (s : Size) (a : Arith) → halving_with s a v ≡ true → some (Op.Mov Size.S32 (reg n) (Rm.Reg (reg n))) ≡ some op
+          → In op n c (calculated (Calc.Alu a) s (cut s (c.gpr n)) (cut s v))
+      halving Size.S32 a yes_ is = absurd cc
+      halving Size.S64 Arith.Add yes_ is = absurd cc
+      halving Size.S64 Arith.Sub yes_ is = absurd cc
+      halving Size.S64 Arith.Or yes_ is = absurd cc
+      halving Size.S64 Arith.Xor yes_ is = absurd cc
+      halving Size.S64 Arith.And yes_ is =
+          let v_is : v ≡ 4294967295 = grind_qf only yes_ in
+          subst (λ op. In op n c _) (same is) (record {
+            flags = c.flags; value = c.gpr n % 4294967296;
+            does = low_half_of c n;
+            small = omega;
+            is = rw v_is (ap some (half_of (c.gpr n)));
+          })
+
+      halves_or : (it : Bool) → halving_with s a v ≡ it → In op n c (calculated (Calc.Alu a) s (cut s (c.gpr n)) (cut s v))
+      halves_or true yes_ = halving s a yes_ (rw yes_ at is)
+      halves_or false no_ = with_imm (fits_in s v) no_ refl
+  knows (Calc.Shift o) s op n v e c is holds few_v =
+      by_equality (v % bits_of s) 0
+        (λ zero_. let none_ : eqb (v % bits_of s) 0 ≡ true = grind_qf only zero_ in absurd (never (rw none_ at is)))
+        λ some_. let not : eqb (v % bits_of s) 0 ≡ false = grind_qf only some_ in
+          subst (λ op. In op n c _) (same (rw not at is))
+            (rw (counted s v) at (shifted o s n (v % bits_of s) c (holds.formed.0 n)))
+    where
+      counted : (s : Size) (v : ℕ) → calculated (Calc.Shift o) s (cut s (c.gpr n)) (cut s (v % bits_of s)) ≡ calculated (Calc.Shift o) s (cut s (c.gpr n)) (cut s v)
+      counted Size.S32 v = by_count o (omega)
+        where
+          by_count : (o : ShiftOp) → v % 32 % 4294967296 % 32 ≡ v % 4294967296 % 32
+              → calculated (Calc.Shift o) Size.S32 (cut Size.S32 (c.gpr n)) (v % 32 % 4294967296) ≡ calculated (Calc.Shift o) Size.S32 (cut Size.S32 (c.gpr n)) (v % 4294967296)
+          by_count ShiftOp.Shl is = rw is refl
+          by_count ShiftOp.Shr is = rw is refl
+          by_count ShiftOp.Sar is = rw is refl
+          by_count ShiftOp.Rol is = rw is refl
+      counted Size.S64 v = by_count o (omega)
+        where
+          by_count : (o : ShiftOp) → v % 64 % 64 ≡ v % 64
+              → calculated (Calc.Shift o) Size.S64 (c.gpr n) (v % 64) ≡ calculated (Calc.Shift o) Size.S64 (c.gpr n) v
+          by_count ShiftOp.Shl is = rw is refl
+          by_count ShiftOp.Shr is = rw is refl
+          by_count ShiftOp.Sar is = rw is refl
+          by_count ShiftOp.Rol is = rw is refl
+  knows Calc.RotateRight s op n v e c is holds few_v =
+      let k = (bits_of s - v % bits_of s) % bits_of s in
+      by_equality k 0
+        (λ zero_. let none_ : eqb k 0 ≡ true = grind_qf only zero_ in absurd (never (rw none_ at is)))
+        λ some_. let not : eqb k 0 ≡ false = grind_qf only some_ in
+          subst (λ op. In op n c _) (same (rw not at is)) (record {
+            flags = _; value = _;
+            does = shift_known c n ShiftOp.Rol s k;
+            small = word_fits s _ (shift_lt ShiftOp.Rol (width_of s) _ _);
+            is = ap some (sym (ap (shift_val ShiftOp.Rol (width_of s) (cut s (c.gpr n))) (count s) ∙ turns_back s (c.gpr n) v (holds.formed.0 n) few_v));
+          })
+    where
+      count : (s : Size) → (bits_of s - v % bits_of s) % bits_of s % bits_of s ≡ alu_val AluOp.Sub 0 (width_of s) 0 (cut s v) % bits_of s
+      count Size.S32 = rw (negated_is Size.S32 v few_v) omega
+      count Size.S64 = rw (negated_is Size.S64 v few_v) omega
+  knows Calc.Mul s op n v e c is holds few_v = absurd cc
+  knows (Calc.Is t) s op n v e c is holds few_v = absurd cc
+  knows Calc.Div s op n v e c is holds few_v = absurd cc
+  knows Calc.Rem s op n v e c is holds few_v = absurd cc
+  knows Calc.DivSigned s op n v e c is holds few_v = absurd cc
+  knows Calc.RemSigned s op n v e c is holds few_v = absurd cc
+  knows Calc.CopySign s op n v e c is holds few_v = absurd cc
+  knows (Calc.Float o) s op n v e c is holds few_v = absurd cc
+  knows (Calc.Compare h) s op n v e c is holds few_v = absurd cc
+  knows (Calc.Pick least) s op n v e c is holds few_v = absurd cc
+
+  with_with : (e : Slots) (k v w : ℕ) → with (with e k v) k w ≡ with e k w
+  with_with e k v w = fun_ext λ j. by_equality j k
+    (λ here. rw here (with_same (with e k v) k w ∙ sym (with_same e k w)))
+    λ other. with_other (with e k v) k w j other ∙ with_other e k v j other ∙ sym (with_other e k w j other)
+
+  -- Whatever goes to a slot's register is in the slot.
+  own : (e : Slots) (c : Core) (k v : ℕ) → Holds limit size e c → 1 ≤ k → k < 11 → v < 2 ^ 64 → Holds limit size (with e k v) (set_gpr c (k + 4) v)
+  unfolding number
+  own e c k v holds some_there low small =
+      let other : eqb k 0 ≡ false = grind_qf only some_there in
+      let here : number limit size few room fits k ≡ k + 4 = rw other refl in
+      subst (λ n. Holds limit size (with e k v) (set_gpr c n v)) here (in_register limit size few room fits e c k v holds low small)
+
+  -- ---- A whole operation
+
+  abbrev pub Puts : List Piece → Core → Slots → (to : ℕ) → Option ℕ → Type 0
+  Puts ps c e to none = Acts ps c none
+  Puts ps c e to (some v) = (d : Core) × Acts ps c (some d) × Holds limit size (with e to v) d
+
+  aim : (to b : ℕ) → ((aimed to b ≡ true) × (1 ≤ to) × (to < 11) × (b ≢ to)) ⊎ (aimed to b ≡ false)
+  aim to b = by_equality to 0
+    (λ zero_. inr (rw zero_ refl))
+    λ some_there.
+      let not_first : eqb to 0 ≡ false = grind_qf only some_there in
+      by_order to 11
+        (λ low. let near : ltb to 11 ≡ true = grind_qf only low in
+          by_equality to b
+            (λ same. let equal : eqb to b ≡ true = grind_qf only same in inr (rw (not_first, near, equal) refl))
+            λ differs. let other : eqb to b ≡ false = grind_qf only differs in inl (rw (not_first, near, other) refl, omega some_there, low, λ same. differs (sym same)))
+        λ high. let past : ltb to 11 ≡ false = grind_qf only high in inr (rw (not_first, past) refl)
+
+  here : (to : ℕ) (e : Slots) (c : Core) → to < limit → 1 ≤ to → to < 11 → Holds limit size e c → c.gpr (to + 4) ≡ e to
+  unfolding held
+  here to e c to_in some_there low holds =
+      let not_first : eqb to 0 ≡ false = grind_qf only some_there in
+      let near : ltb to 11 ≡ true = grind_qf only low in
+      rw (not_first, near) at (holds.values to to_in)
+
+  -- An operation that comes to `result` in the register for slot `to`, whatever else changes, if slot b doesn't
+  whole : (op : Op) (to a b : ℕ) (e : Slots) (c : Core) (result : Option ℕ)
+      → Holds limit size e c → to < limit → a < limit → ((k : ℕ) → k < limit → e k < 2 ^ 64)
+      → ((n : ℕ) (e' : Slots) (c' : Core) → target to b ≡ reg n → Holds limit size e' c' → c'.gpr n ≡ e a → (aimed to b ≡ true → b ≢ to → e' b ≡ e b)
+          → (aimed to b ≡ false → e' b ≡ e b) → In op n c' result)
+      → Puts (in_place to a b op) c e to result
+  whole op to a b e c result holds to_in a_in small comes =
+      elim (aim to b) [
+        | inl (free, some_there, low, other_b) ↦
+            let at : target to b ≡ reg (to + 4) = rw free refl in
+            rw free (by_equality a to
+              (λ same.
+                let equal : eqb a to ≡ true = grind_qf only same in
+                let mine : c.gpr (to + 4) ≡ e a = here to e c to_in some_there low holds ∙ ap e (sym same) in
+                let it = comes (to + 4) e c at holds mine (λ yes_ differs. refl) (λ no_. refl) in
+                rw equal (Puts_some [ act op ] it.is
+                  (_, (_, it.does, refl), own e (set_flags c it.flags) to it.value (flagged limit size few room fits e c it.flags holds) some_there low it.small)))
+              λ differs.
+                let other : eqb a to ≡ false = grind_qf only differs in
+                let e₁ : Slots = with e to (e a) in
+                let c₁ = set_gpr c (to + 4) (e a) in
+                let holds₁ : Holds limit size e₁ c₁ = own e c to (e a) holds some_there low (small a a_in) in
+                let b_is : e₁ b ≡ e b = with_other e to (e a) b other_b in
+                let mine : c₁.gpr (to + 4) ≡ e a = update_same c.gpr (to + 4) (e a) in
+                let it = comes (to + 4) e₁ c₁ at holds₁ mine (λ yes_ differs. b_is) (λ no_. b_is) in
+                rw other (Puts_some [ load (reg (to + 4)) a, act op ] it.is
+                  (_, (_, loads limit size few room fits (reg (to + 4)) a e c holds a_in, (_, it.does, refl)),
+                    subst (λ e. Holds limit size e (set_gpr (set_flags c₁ it.flags) (to + 4) it.value)) (with_with e to (e a) it.value)
+                      (own e₁ (set_flags c₁ it.flags) to it.value (flagged limit size few room fits e₁ c₁ it.flags holds₁) some_there low it.small))))
+        | inr not ↦
+            let at : target to b ≡ reg 0 = rw not refl in
+            let c₁ = set_gpr c 0 (e a) in
+            let holds₁ = scratch limit size few room fits e c 0 (e a) holds omega (small a a_in) in
+            let mine : c₁.gpr 0 ≡ e a = update_same c.gpr 0 (e a) in
+            let it = comes 0 e c₁ at holds₁ mine (λ yes_ differs. refl) (λ no_. refl) in
+            let c₂ = set_gpr (set_flags c₁ it.flags) 0 it.value in
+            let holds₂ = scratch limit size few room fits e (set_flags c₁ it.flags) 0 it.value (flagged limit size few room fits e c₁ it.flags holds₁) omega it.small in
+            let (d, does, kept) = keeps limit size few room fits to e c₂ holds₂ to_in in
+            rw not (Puts_some [ load (reg 0) a, act op, keep to ] it.is
+              (d, (_, loads limit size few room fits (reg 0) a e c holds a_in, (_, it.does, (_, does, refl))),
+                subst (λ v. Holds limit size (with e to v) d) (update_same c₁.gpr 0 it.value) kept))
+      ]
+    where
+      Puts_some : (ps : List Piece) {v : ℕ} → result ≡ some v
+          → (d : Core) × Acts ps c (some d) × Holds limit size (with e to v) d → Puts ps c e to result
+      Puts_some ps is it = subst (Puts ps c e to) (sym is) it
+
+  pub in_place_puts : (how : Calc) (s : Size) (op : Op) (to a b : ℕ) (e : Slots) (c : Core)
+      → direct how s (target to b) (place b) ≡ some op → Holds limit size e c → to < limit → a < limit → b < limit
+      → ((k : ℕ) → k < limit → e k < 2 ^ 64)
+      → Puts (in_place to a b op) c e to (calculated how s (cut s (e a)) (cut s (e b)))
+  in_place_puts how s op to a b e c is holds to_in a_in b_in small =
+      whole op to a b e c _ holds to_in a_in small λ n e' c' at holds' mine yes_ no_.
+        let b_is : e' b ≡ e b = elim (aim to b) [ | inl (free, _, _, differs) ↦ yes_ free differs | inr not ↦ no_ not ] in
+        let it = computes how s op n b e' c' (rw at at is) holds' b_in (rw b_is (small b b_in)) in
+        rw (mine, b_is) at it
+
+  -- ---- With a number that is known
+
+  pub known_puts : (how : Calc) (s : Size) (op : Op) (to a v : ℕ) (e : Slots) (c : Core)
+      → immediate how s (target to 0) v ≡ some op → Holds limit size e c → to < limit → a < limit → v < 2 ^ 64
+      → ((k : ℕ) → k < limit → e k < 2 ^ 64)
+      → Puts (in_place to a 0 op) c e to (calculated how s (cut s (e a)) (cut s v))
+  known_puts how s op to a v e c is holds to_in a_in few_v small =
+      whole op to a 0 e c _ holds to_in a_in small λ n e' c' at holds' mine yes_ no_.
+        rw mine at (knows how s op n v e' c' (rw at at is) holds' few_v)
+
+  -- Code with one more instruction in front
+  before : (op : Op) (rest : List Piece) (e : Slots) (c d : Core) (r : Option ℕ)
+      → Does (plain op) c d → Gives limit size e rest d r → Gives limit size e (act op ∷ rest) c r
+  before op rest e c d none does acts = (_, does, acts)
+  before op rest e c d (some r) does (last, acts, holds, is) = (last, (_, does, acts), holds, is)
+
+  -- The number gets into `rcx` first.
+  loaded_first : (how : Calc) (s : Size) (v : ℕ) (e : Slots) (c : Core) → Holds limit size e c → v < 2 ^ 64
+      → Gives limit size e (act (Op.Const (reg 1) v) ∷ calculating how s) c (calculated how s (cut s (c.gpr 0)) (cut s v))
+  loaded_first how s v e c holds few_v =
+      let d = set_gpr c 1 (v % 2 ^ 64) in
+      let kept = scratch limit size few room fits e c 1 (v % 2 ^ 64) holds omega omega in
+      let one_is : d.gpr 1 ≡ v = update_same c.gpr 1 (v % 2 ^ 64) ∙ mod-eq_of_lt few_v in
+      let zero_is : d.gpr 0 ≡ c.gpr 0 = update_other c.gpr 1 (v % 2 ^ 64) 0 (λ same. omega) in
+      before (Op.Const (reg 1) v) (calculating how s) e c d _ (constant c 1 v)
+        (rw (one_is, zero_is) at (calculates limit size few room fits e how s d kept))
+
+  pub knows_rax : (how : Calc) (s : Size) (v : ℕ) (e : Slots) (c : Core) → Holds limit size e c → v < 2 ^ 64
+      → Gives limit size e (knowing how s v) c (calculated how s (cut s (c.gpr 0)) (cut s v))
+  knows_rax (Calc.Is t) s v e c holds few_v = by_size (fits_in s v)
+    where
+      by_size : (it : Bool) → Gives limit size e
+          (cond it (act (Op.AluImm AluOp.Cmp (Rm.Reg (reg 0)) (imm_of s v)) ∷ flag (cond_of t)) (act (Op.Const (reg 1) v) ∷ calculating (Calc.Is t) s))
+          c (calculated (Calc.Is t) s (cut s (c.gpr 0)) (cut s v))
+      by_size false = loaded_first (Calc.Is t) s v e c holds few_v
+      by_size true =
+          let (b, is, same) = compares t s (c.gpr 0) v (holds.formed.0 0) few_v in
+          let f = alu_flags AluOp.Cmp 0 (width_of s) (cut s (c.gpr 0)) (cut s v) in
+          rw (← same) (before _ (flag (cond_of t)) e c (set_flags c f) (some (of_bool b)) (rw (read_is s v few_v) at (compare_known c 0 s v))
+            (flag_gives limit size few room fits e (cond_of t) (set_flags c f) b (flagged limit size few room fits e c f holds) is))
+  knows_rax (Calc.Alu o) s v e c holds few_v = loaded_first (Calc.Alu o) s v e c holds few_v
+  knows_rax Calc.Mul s v e c holds few_v = loaded_first Calc.Mul s v e c holds few_v
+  knows_rax (Calc.Shift o) s v e c holds few_v = loaded_first (Calc.Shift o) s v e c holds few_v
+  knows_rax Calc.RotateRight s v e c holds few_v = loaded_first Calc.RotateRight s v e c holds few_v
+  knows_rax Calc.Div s v e c holds few_v = loaded_first Calc.Div s v e c holds few_v
+  knows_rax Calc.Rem s v e c holds few_v = loaded_first Calc.Rem s v e c holds few_v
+  knows_rax Calc.DivSigned s v e c holds few_v = loaded_first Calc.DivSigned s v e c holds few_v
+  knows_rax Calc.RemSigned s v e c holds few_v = loaded_first Calc.RemSigned s v e c holds few_v
+  knows_rax Calc.CopySign s v e c holds few_v = loaded_first Calc.CopySign s v e c holds few_v
+  knows_rax (Calc.Float o) s v e c holds few_v = loaded_first (Calc.Float o) s v e c holds few_v
+  knows_rax (Calc.Compare h) s v e c holds few_v = loaded_first (Calc.Compare h) s v e c holds few_v
+  knows_rax (Calc.Pick least) s v e c holds few_v = loaded_first (Calc.Pick least) s v e c holds few_v
+
+  pub moves : (to from : ℕ) (e : Slots) (c : Core) → Holds limit size e c → to < limit → from < limit → e from < 2 ^ 64
+      → (d : Core) × Acts (moving to from) c (some d) × Holds limit size (with e to (e from)) d
+  moves to from e c holds to_in from_in small = by_equality to 0
+      (λ zero_. let first : eqb to 0 ≡ true = grind_qf only zero_ in slowly (ap (λ b. cond b by_rax_ (cond (ltb to 11) [ load (reg (to + 4)) from ] by_rax_)) first))
+      λ some_there.
+        let other : eqb to 0 ≡ false = grind_qf only some_there in
+        by_order to 11
+          (λ low. let near : ltb to 11 ≡ true = grind_qf only low in
+            rw (other, near) (_, (_, loads limit size few room fits (reg (to + 4)) from e c holds from_in, refl), own e c to (e from) holds (omega some_there) low small))
+          λ high. let past : ltb to 11 ≡ false = grind_qf only high in
+            slowly (ap (λ b. cond b by_rax_ (cond (ltb to 11) [ load (reg (to + 4)) from ] by_rax_)) other ∙ ap (λ b. cond b [ load (reg (to + 4)) from ] by_rax_) past)
+    where
+      by_rax_ : List Piece
+      by_rax_ = [ load (reg 0) from, keep to ]
+
+      by_scratch : (d : Core) × Acts [ load (reg 0) from, keep to ] c (some d) × Holds limit size (with e to (e from)) d
+      by_scratch =
+          let holds₁ = scratch limit size few room fits e c 0 (e from) holds omega small in
+          let (d, does, kept) = keeps limit size few room fits to e (set_gpr c 0 (e from)) holds₁ to_in in
+          (d, (_, loads limit size few room fits (reg 0) from e c holds from_in, (_, does, refl)),
+            subst (λ v. Holds limit size (with e to v) d) (update_same c.gpr 0 (e from)) kept)
+
+      slowly : moving to from ≡ by_rax_ → (d : Core) × Acts (moving to from) c (some d) × Holds limit size (with e to (e from)) d
+      slowly is = subst (λ ps. (d : Core) × Acts ps c (some d) × Holds limit size (with e to (e from)) d) (sym is) by_scratch

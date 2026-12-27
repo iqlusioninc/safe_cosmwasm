@@ -1,0 +1,144 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What copying and filling do to the bytes above the stack, one byte after another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Far use far_is
+from Rattle.wasmc.specs.Slots use FAR, Slots, copied, far, filled, with_far
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+within : (d n a : ℕ) → d ≤ a → a < d + n → (leb d a && ltb a (d + n)) ≡ true
+within d n a low high = grind_qf only (low, high)
+
+without : (d n a : ℕ) → (a < d) ⊎ (d + n ≤ a) → (leb d a && ltb a (d + n)) ≡ false
+without d n a (inl low) = grind_qf only low
+without d n a (inr high) = grind_qf only high
+
+mod _ (f : ℕ → ℕ) where
+  pub copied_in : (d p n a : ℕ) → d ≤ a → a < d + n → copied f d p n a ≡ f (p + (a - d))
+  copied_in d p n a low high = rw (within d n a low high) refl
+
+  pub copied_out : (d p n a : ℕ) → (a < d) ⊎ (d + n ≤ a) → copied f d p n a ≡ f a
+  copied_out d p n a apart = rw (without d n a apart) refl
+
+  pub filled_in : (d v n a : ℕ) → d ≤ a → a < d + n → filled f d v n a ≡ v % 256
+  filled_in d v n a low high = rw (within d n a low high) refl
+
+  pub filled_out : (d v n a : ℕ) → (a < d) ⊎ (d + n ≤ a) → filled f d v n a ≡ f a
+  filled_out d v n a apart = rw (without d n a apart) refl
+
+-- One byte that is written
+pub one_byte : (f : ℕ → ℕ) (at v : ℕ) → store_bytes f 1 at v at ≡ v % 256
+one_byte f at v =
+    let here : at + 0 ≡ at = omega in
+    let whole : v / 256 ^ 0 ≡ v = omega in
+    rw (here, whole) at (store_bytes_inside f 1 at v 0 omega)
+
+pub other_byte : (f : ℕ → ℕ) (at v a : ℕ) → a ≢ at → store_bytes f 1 at v a ≡ f a
+other_byte f at v a differs = store_bytes_outside f 1 at v a (elim (order a at) [ inl low ↦ inl low | inr high ↦ inr omega ])
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    order a b = omega
+
+-- The slots with some bytes above the stack, and then with others
+pub twice : (e : Slots) (f g : ℕ → ℕ) → with_far (with_far e f) g ≡ with_far e g
+unfolding with_far
+twice e f g = fun_ext λ k. by_order k FAR
+  (λ near. let is : ltb k FAR ≡ true = grind_qf only near in rw is refl)
+  λ past. let is : ltb k FAR ≡ false = grind_qf only past in rw is refl
+
+pub own : (e : Slots) (f : ℕ → ℕ) → ((a : ℕ) → f a ≡ far e a) → with_far e f ≡ e
+unfolding with_far far
+own e f same = fun_ext λ k. by_order k FAR
+  (λ near. let is : ltb k FAR ≡ true = grind_qf only near in rw is refl)
+  λ past.
+    let is : ltb k FAR ≡ false = grind_qf only past in
+    let back : FAR + (k - FAR) ≡ k = omega in rw is (same (k - FAR) ∙ ap e back)
+
+-- After one more byte the slots have the bytes g if they had f.
+pub one_more : (e : Slots) (f g : ℕ → ℕ) (at v : ℕ) → g at ≡ v % 256 → ((a : ℕ) → a ≢ at → g a ≡ f a)
+    → with_far (with_far e f) (store_bytes (far (with_far e f)) 1 at v) ≡ with_far e g
+one_more e f g at v here others =
+    twice e f _ ∙ ap (with_far e) (ap (λ h. store_bytes h 1 at v) (far_is e f) ∙ fun_ext λ a. by_equality a at
+      (λ same. rw same (one_byte f at v ∙ sym here))
+      λ differs. other_byte f at v a differs ∙ sym (others a differs))
+
+mod _ (f : ℕ → ℕ) (d p n : ℕ) where
+  -- Copying down: the bytes from number i on are there.
+  pub down : ℕ → ℕ → ℕ
+  down i = copied f (d + i) (p + i) (n - i)
+
+  pub down_all : (a : ℕ) → down 0 a ≡ copied f d p n a
+  unfolding down
+  down_all a = let first : d + 0 ≡ d = omega in let second : p + 0 ≡ p = omega in let third : n - 0 ≡ n = omega in rw (first, second, third) refl
+
+  pub down_none : (a : ℕ) → down n a ≡ f a
+  unfolding down
+  down_none a = copied_out f (d + n) (p + n) (n - n) a omega
+
+  -- The byte to read is still the one from before.
+  pub down_reads : (i : ℕ) → p < d → down (suc i) (p + i) ≡ f (p + i)
+  unfolding down
+  down_reads i low = copied_out f (d + suc i) (p + suc i) (n - suc i) (p + i) (inl omega)
+
+  pub down_here : (i : ℕ) → suc i ≤ n → down i (d + i) ≡ f (p + i)
+  unfolding down
+  down_here i inside = copied_in f (d + i) (p + i) (n - i) (d + i) omega omega ∙ ap f omega
+
+  pub down_others : (i : ℕ) → suc i ≤ n → (a : ℕ) → a ≢ d + i → down i a ≡ down (suc i) a
+  unfolding down
+  down_others i inside a differs = by_order a (d + i)
+    (λ low. copied_out f (d + i) (p + i) (n - i) a (inl low) ∙ sym (copied_out f (d + suc i) (p + suc i) (n - suc i) a (inl omega)))
+    λ high. by_order a (d + n)
+      (λ low. copied_in f (d + i) (p + i) (n - i) a high omega
+        ∙ ap f omega ∙ sym (copied_in f (d + suc i) (p + suc i) (n - suc i) a (omega (high, differs)) omega))
+      λ past. copied_out f (d + i) (p + i) (n - i) a (inr omega) ∙ sym (copied_out f (d + suc i) (p + suc i) (n - suc i) a (inr omega))
+
+  -- Copying up: the first i bytes are there.
+  pub up_none : (a : ℕ) → copied f d p 0 a ≡ f a
+  up_none a = copied_out f d p 0 a omega
+
+  pub up_reads : (i : ℕ) → d ≤ p → copied f d p i (p + i) ≡ f (p + i)
+  up_reads i low = copied_out f d p i (p + i) (inr omega)
+
+  pub up_here : (i : ℕ) → copied f d p (suc i) (d + i) ≡ f (p + i)
+  up_here i = copied_in f d p (suc i) (d + i) omega omega ∙ ap f omega
+
+  pub up_others : (i a : ℕ) → a ≢ d + i → copied f d p (suc i) a ≡ copied f d p i a
+  up_others i a differs = by_order a d
+    (λ low. copied_out f d p (suc i) a (inl low) ∙ sym (copied_out f d p i a (inl low)))
+    λ high. by_order a (d + i)
+      (λ low. copied_in f d p (suc i) a high omega ∙ sym (copied_in f d p i a high low))
+      λ past. copied_out f d p (suc i) a (inr (omega (past, differs))) ∙ sym (copied_out f d p i a (inr past))
+
+mod _ (f : ℕ → ℕ) (d v n : ℕ) where
+  -- Filling down
+  pub fill : ℕ → ℕ → ℕ
+  fill i = filled f (d + i) v (n - i)
+
+  pub fill_all : (a : ℕ) → fill 0 a ≡ filled f d v n a
+  unfolding fill
+  fill_all a = let first : d + 0 ≡ d = omega in let second : n - 0 ≡ n = omega in rw (first, second) refl
+
+  pub fill_none : (a : ℕ) → fill n a ≡ f a
+  unfolding fill
+  fill_none a = filled_out f (d + n) v (n - n) a omega
+
+  pub fill_here : (i : ℕ) → suc i ≤ n → fill i (d + i) ≡ v % 256
+  unfolding fill
+  fill_here i inside = filled_in f (d + i) v (n - i) (d + i) omega omega
+
+  pub fill_others : (i : ℕ) → suc i ≤ n → (a : ℕ) → a ≢ d + i → fill i a ≡ fill (suc i) a
+  unfolding fill
+  fill_others i inside a differs = by_order a (d + i)
+    (λ low. filled_out f (d + i) v (n - i) a (inl low) ∙ sym (filled_out f (d + suc i) v (n - suc i) a (inl omega)))
+    λ high. by_order a (d + n)
+      (λ low. filled_in f (d + i) v (n - i) a high omega ∙ sym (filled_in f (d + suc i) v (n - suc i) a (omega (high, differs)) omega))
+      λ past. filled_out f (d + i) v (n - i) a (inr omega) ∙ sym (filled_out f (d + suc i) v (n - suc i) a (inr omega))

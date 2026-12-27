@@ -1,0 +1,132 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The parts of the program's memory that it has sent. A host function here reads them as the interpreter's reads
+//! `Memory`. If it needs one that isn't there, it stops, the host asks for that part, and the function starts again.
+//! It changes nothing before it has all, so that is as if it had waited.
+
+use wasm::gas::Meter;
+use wasm::region;
+use wasm::region::Region;
+
+ghost { from native.List use length };
+ghost { from Rattle.wasm.specs.Gas use bound_price, region_price };
+ghost { from Rattle.wasm.specs.Iterator use Bound };
+ghost { from Rattle.wasm.specs.Region use Holds, Valid, capacity, offset, size, word_bytes };
+ghost { from Rattle.wasm.specs.Access use slice };
+ghost { from Rattle.host.specs.Memory use Known };
+
+/// Bytes that the program sent, and where its memory has them.
+#[derive(Drop)]
+pub struct Piece {
+    pub at: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Why a host function gives nothing.
+#[derive(Clone, Copy)]
+pub enum Stop {
+    /// It ends the run, with one of the codes in the interpreter's `exec.rt`.
+    Ends { code: u8 },
+    /// It needs these n bytes of the memory first.
+    Wants { at: u32, n: u32 },
+}
+
+/// The n bytes at `at`.
+#[total]
+pub fn piece<'a>(known: &'a [Piece], at: u32, n: u32) -> Result<&'a [u8], Stop>
+    ensures long { (s : _) → result ≡ Ok s → length s.now ≡ n }
+    ensures there {
+        (s : _) (m : List ℕ) → result ≡ Ok s → Known m known.now → (at + n ≤ length m) × (s.now ≡ slice m at n)
+    }
+{
+    let mut i = 0;
+    while i < known.len() {
+        if known[i].at == at && known[i].bytes.len() == n as usize {
+            return Ok(&known[i].bytes);
+        }
+        i += 1;
+    }
+    Err(Stop::Wants { at, n })
+}
+
+/// Whether `end` is in the memory or right after it. A part of 0 bytes isn't sent, so this asks for the byte before.
+#[total]
+pub fn reaches(known: &[Piece], end: u32) -> Result<(), Stop>
+    ensures { (m : List ℕ) → result ≡ Ok tt → Known m known.now → end ≤ length m }
+{
+    if end == 0 {
+        return Ok(());
+    }
+    let _ = piece(known, end - 1, 1)?;
+    Ok(())
+}
+
+/// The interpreter's code for the end of a run, as a stop.
+#[total]
+pub fn or_ends<T: Drop>(it: Result<T, u8>) -> Result<T, Stop>
+    ensures ok { (x : _) → result ≡ Ok x → it ≡ Ok x }
+    ensures err { (s : _) → result ≡ Err s → (code : ℕ) × (s ≡ types.known-Stop.Ends code) × (it ≡ Err code) }
+{
+    match it {
+        Ok(x) => Ok(x),
+        Err(code) => Err(Stop::Ends { code }),
+    }
+}
+
+/// `region` of the interpreter's region.rt.
+#[total]
+pub fn region(known: &[Piece], ptr: u32) -> Result<Region, Stop>
+    ensures {
+        (r : _) (m : List ℕ) → result ≡ Ok r → Known m known.now → Valid m ptr × (r.offset ≡ offset m ptr)
+        × (r.capacity ≡ capacity m ptr) × (r.length ≡ size m ptr)
+    }
+    ensures sane { (r : _) → result ≡ Ok r → (r.offset ≢ 0) × (r.length ≤ r.capacity) × (r.offset + r.capacity < 4294967296) }
+{
+    let b = piece(known, ptr, 12)?;
+    or_ends(region::described(b))
+}
+
+/// `read` of the interpreter's region.rt: the data of the region at ptr, if it has at most `max` bytes.
+#[total]
+pub fn read<'a>(known: &'a [Piece], ptr: u32, max: u32, gas: &mut Meter) -> Result<&'a [u8], Stop>
+    ensures paid { (d : _) → result ≡ Ok d → gas.new.left + region_price (length d.now) ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures short { (d : _) → result ≡ Ok d → length d.now ≤ max }
+    ensures holds { (d : _) (m : List ℕ) → result ≡ Ok d → Known m known.now → Holds m ptr d.now }
+{
+    let r = region(known, ptr)?;
+    or_ends(region::pay(r, max, gas))?;
+    if r.length == 0 {
+        reaches(known, r.offset)?;
+        return Ok(b"");
+    }
+    piece(known, r.offset, r.length)
+}
+
+/// `bound` of the interpreter's host.rt: the key in the region at ptr, or nothing if ptr is 0.
+#[total]
+pub fn bound<'a>(known: &'a [Piece], ptr: u32, gas: &mut Meter) -> Result<&'a [u8], Stop>
+    ensures paid { (b : _) → result ≡ Ok b → gas.new.left + bound_price ptr (length b.now) ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures gives { (b : _) (m : List ℕ) → result ≡ Ok b → Known m known.now → Bound ptr m b.now }
+{
+    if ptr == 0 {
+        return Ok(b"");
+    }
+    read(known, ptr, wasm::host::MAX_KEY, gas)
+}
+
+/// `write` of the interpreter's region.rt, as far as the memory's parts tell: where the data goes in the region at ptr, and
+/// the bytes of its length, which go at ptr + 8. The program itself refuses a range that isn't in its memory.
+#[total]
+pub fn fill(known: &[Piece], ptr: u32, data: &[u8]) -> Result<(u32, [u8; 4]), Stop>
+    ensures {
+        (it : _) (m : List ℕ) → result ≡ Ok it → Known m known.now
+        → Valid m ptr × (length data.now ≤ capacity m ptr) × (it.0 ≡ offset m ptr) × (it.1 ≡ word_bytes (length data.now))
+    }
+{
+    let r = region(known, ptr)?;
+    let length = or_ends(region::length_for(r, data))?;
+    Ok((r.offset, length))
+}

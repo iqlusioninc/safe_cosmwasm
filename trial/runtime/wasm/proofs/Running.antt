@@ -1,0 +1,223 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `exec.rt` on labels: that they keep fitting the blocks that are open.
+from RattleGenerated.Prelude use ThisTarget
+mod Running {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, None, Some, [], cond, eqb, false, inl, inr, refl, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length, length-append, take
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, take_next
+from Rattle.wasm.crate.proofs.Labels {𝓁} use block_on, branch_on, call_on, else_on, end_on, first_on, past_on, plain_on, return_on, skip_on
+from Rattle.wasm.specs.Blocks use AllWhole, opener
+from Rattle.wasm.specs.Numerics use is_plain
+from Rattle.wasm.specs.Frames use Ran, Runs, RunsOn
+from Rattle.wasm.types use exec-Frame, exec-Label, exec-Machine, module-Func, module-Ins
+
+-- `RunsOn` of what the machine has now.
+on : {funcs : List module-Func} {frames frames' : List exec-Frame} {labels labels' : List exec-Label} {base base' fi fi' pc pc' : ℕ}
+    → frames' ≡ frames → labels' ≡ labels → base' ≡ base → fi' ≡ fi → pc' ≡ pc
+    → RunsOn funcs frames labels base fi pc → RunsOn funcs frames' labels' base' fi' pc'
+on {funcs} {frames} {frames'} {labels} {labels'} {base} {base'} {fi} {fi'} {pc} {pc'} a b c d e it =
+    subst (λ x. RunsOn funcs x labels' base' fi' pc') (sym a) (subst (λ x. RunsOn funcs frames x base' fi' pc') (sym b)
+        (subst (λ x. RunsOn funcs frames labels x fi' pc') (sym c) (subst (λ x. RunsOn funcs frames labels base x pc') (sym d)
+            (subst (RunsOn funcs frames labels base fi) (sym e) it))))
+
+-- After an instruction that has nothing to do with blocks.
+ran : (funcs : List module-Func) (m : exec-Machine) (i : module-Ins) → opener i.op ≡ false → i.op ≢ 11 → Ran funcs m i → Runs funcs m
+ran funcs m i no_open no_end it =
+    on refl refl refl refl it.2 (plain_on funcs m.frames m.labels m.label_base m.fi it.0 it.1 i (it.3, it.4) no_open no_end it.5)
+
+plain_no_open : (op : ℕ) → is_plain op ≡ true → opener op ≡ false
+plain_no_open op is = grind_qf (is)
+
+plain_no_end : (op : ℕ) → is_plain op ≡ true → op ≢ 11
+plain_no_end op is = grind_qf (is)
+
+pub exec-branch-returns-clause-runs : needs.exec-branch-returns-clause-runs-goal
+exec-branch-returns-clause-runs known funcs apart it ok =
+    let m = known.args.m.old in
+    let l = known.element-value.value in
+    let at = known.at.result in
+    let is : get_elem? m.labels at ≡ Some l = grind_qf (known.deref-label.ensures.value, known.element-value.is) in
+    let low : m.label_base < at = omega (known.at.is, known.len-n.ensures.value, known.if-depth-n.is, known.if-label_base-n.is, apart) in
+    let goes = known.jump.ensures.goes in
+    let left : known.borrow-truncate.new ≡ take at m.labels ++ cond l.again [ l ] [] = known.truncate.ensures.keeps ∙ elim known.if-again.branch [
+      | inl way ↦ ap (λ n. take n m.labels) way.value-is ∙ take_next m.labels at is
+          ∙ ap (λ b. take at m.labels ++ cond b [ l ] []) (sym way.if-again.is)
+      | inr way ↦ ap (λ n. take n m.labels) way.value-is ∙ sym (append-nil (take at m.labels))
+          ∙ ap (λ b. take at m.labels ++ cond b [ l ] []) (sym way.if-again.is)
+    ] in
+    on goes.2 (goes.1 ∙ left) goes.6 goes.3 (grind_qf (goes.8, ok))
+        (branch_on funcs m.frames m.labels m.label_base m.fi m.pc at l low is it)
+
+pub exec-ret-returns-clause-runs : needs.exec-ret-returns-clause-runs-goal
+exec-ret-returns-clause-runs known funcs it ok =
+    let m = known.args.m.old in
+    let fr = known.in-Some.field-0 in
+    let last : get_elem? m.frames (length m.frames - 1) ≡ Some fr = sym known.pop-f.ensures.last ∙ known.in-Some.is in
+    let low = at_bound m.frames (length m.frames - 1) last in
+    let one : (length m.frames - 1) + 1 ≡ length m.frames = omega (low) in
+    let all : m.frames ≡ known.borrow-pop.new ++ [ fr ] =
+        sym (whole m.frames) ∙ ap (λ n. take n m.frames) (sym one) ∙ take_next m.frames (length m.frames - 1) last
+        ∙ ap (λ x. x ++ [ fr ]) (sym known.pop-f.ensures.rest) in
+    let more : known.borrow-pop.new ≢ [] = λ none. absurd (grind_qf (ok, known.is_empty.ensures.value, ap length none)) in
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m ∙ known.truncate.ensures.keeps)
+        (ap (λ m. m.label_base) known.end-m) (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (return_on funcs m.frames known.borrow-pop.new m.labels m.label_base m.fi m.pc fr all more it)
+  where
+    whole : {A : Type 0} (l : List A) → take (length l) l ≡ l
+    whole [] = refl
+    whole (x ∷ rest) = ap (λ l. x ∷ l) (whole rest)
+
+pub exec-enter-returns-clause-runs : needs.exec-enter-returns-clause-runs-goal
+exec-enter-returns-clause-runs known it _ =
+    let m = known.args.m.old in
+    let funcs = known.args.module.now.funcs in
+    let g = known.element-value.value in
+    let fr : exec-Frame = record { fi = m.fi; pc = m.pc; locals = m.locals; nlocals = m.nlocals; labels = m.label_base } in
+    let l : exec-Label = record { cont = known.len-4.result - 1; height = known.len-5.result; arity = known.len-nr.result; again = false } in
+    let is : get_elem? funcs known.args.k ≡ Some g = grind_qf (known.deref-func.ensures.value, known.element-value.is) in
+    let some : length g.code ≢ 0 = λ none. absurd (grind_qf (known.if-is_empty.is, known.is_empty.ensures.value, none)) in
+    on (ap (λ m. m.frames) known.end-m ∙ known.push-2.ensures.value) (ap (λ m. m.labels) known.end-m ∙ known.push-3.ensures.value)
+        (ap (λ m. m.label_base) known.end-m ∙ known.len-label_base.ensures.value) (ap (λ m. m.fi) known.end-m)
+        (ap (λ m. m.pc) known.end-m)
+        (call_on funcs m.frames m.labels m.label_base m.fi m.pc known.args.k g fr l is refl refl refl refl
+            (omega (known.len-4.ensures.value, some)) it)
+
+pub exec-enter-returns-clause-first : needs.exec-enter-returns-clause-first-goal
+exec-enter-returns-clause-first known no_frames no_labels _ =
+    let m = known.args.m.old in
+    let funcs = known.args.module.now.funcs in
+    let g = known.element-value.value in
+    let fr : exec-Frame = record { fi = m.fi; pc = m.pc; locals = m.locals; nlocals = m.nlocals; labels = m.label_base } in
+    let l : exec-Label = record { cont = known.len-4.result - 1; height = known.len-5.result; arity = known.len-nr.result; again = false } in
+    let is : get_elem? funcs known.args.k ≡ Some g = grind_qf (known.deref-func.ensures.value, known.element-value.is) in
+    let some : length g.code ≢ 0 = λ none. absurd (grind_qf (known.if-is_empty.is, known.is_empty.ensures.value, none)) in
+    on (ap (λ m. m.frames) known.end-m ∙ known.push-2.ensures.value ∙ ap (λ x. x ++ [ fr ]) no_frames)
+        (ap (λ m. m.labels) known.end-m ∙ known.push-3.ensures.value ∙ ap (λ x. x ++ [ l ]) no_labels)
+        (ap (λ m. m.label_base) known.end-m ∙ known.len-label_base.ensures.value ∙ ap length no_labels) (ap (λ m. m.fi) known.end-m)
+        (ap (λ m. m.pc) known.end-m) (first_on funcs known.args.k g fr l is refl (omega (known.len-4.ensures.value, some)))
+
+pub exec-open_block-returns-then-v-x-clause-runs : needs.exec-open_block-returns-then-v-x-clause-runs-goal
+exec-open_block-returns-then-v-x-clause-runs known funcs opens good it ok =
+    let m = known.args.m.old in
+    let i = known.args.ins in
+    let goes = known.jump.ensures.goes in
+    let is_if : i.op ≡ 4 = elim known.if-op-eq4.branch [
+      | inl way ↦ way.if-op-eq4.is
+      | inr way ↦ absurd (grind_qf (way.go-is, known.if-not-go.is))
+    ] in
+    on goes.2 goes.1 goes.6 goes.3 (grind_qf (goes.8, ok))
+        (past_on funcs m.frames m.labels m.label_base m.fi it.0 it.1 i good (it.3, it.4) is_if known.if-v-x.is it.5)
+
+pub exec-open_block-returns-then-not-go-clause-runs : needs.exec-open_block-returns-then-not-go-clause-runs-goal
+exec-open_block-returns-then-not-go-clause-runs known funcs opens good it ok =
+    let m = known.args.m.old in
+    let i = known.args.ins in
+    let goes = known.jump-then-not-go.ensures.goes in
+    let adds = known.push_label.ensures.pushes (grind_qf (known.in_ok-push_label.is)) in
+    let is_if : i.op ≡ 4 = elim known.if-op-eq4.branch [
+      | inl way ↦ way.if-op-eq4.is
+      | inr way ↦ absurd (grind_qf (way.go-is, known.if-not-go-2.is))
+    ] in
+    let low : i.v ≤ i.x = elim known.not-then-not-go.branch [
+      | inl way ↦ absurd (grind_qf (way.if-not-go.is, known.if-not-go-2.is))
+      | inr way ↦ way.if-v-x.is
+    ] in
+    let cont : known.in-Some.field-0 ≡ i.x + 1 = grind_qf (known.checked_add-cont.ensures.value, known.in-Some.is) in
+    let l : exec-Label = record { cont = known.in-Some.field-0; height = known.len-len.result - known.np.result;
+        arity = known.if-again.arity; again = known.again.result } in
+    on (goes.2 ∙ adds.2) (goes.1 ∙ adds.0) (goes.6 ∙ adds.7) (goes.3 ∙ adds.3) (grind_qf (goes.8, ok))
+        (else_on funcs m.frames m.labels m.label_base m.fi it.0 it.1 i l good (it.3, it.4) is_if low
+            (grind_qf (known.again.is, is_if)) cont it.5)
+
+pub exec-open_block-returns-clause-runs : needs.exec-open_block-returns-clause-runs-goal
+exec-open_block-returns-clause-runs known funcs opens good it ok =
+    let m = known.args.m.old in
+    let i = known.args.ins in
+    let adds = known.push_label.ensures.pushes (grind_qf (known.in_ok-push_label.is)) in
+    let cont : known.in-Some.field-0 ≡ i.x + 1 = grind_qf (known.checked_add-cont.ensures.value, known.in-Some.is) in
+    let l : exec-Label = record { cont = known.in-Some.field-0; height = known.len-len.result - known.np.result;
+        arity = known.if-again.arity; again = known.again.result } in
+    on (ap (λ m. m.frames) known.end-m ∙ adds.2) (ap (λ m. m.labels) known.end-m ∙ adds.0) (ap (λ m. m.label_base) known.end-m ∙ adds.7)
+        (ap (λ m. m.fi) known.end-m ∙ adds.3) (ap (λ m. m.pc) known.end-m ∙ adds.4 ∙ it.2)
+        (block_on funcs m.frames m.labels m.label_base m.fi it.0 it.1 i l good (it.3, it.4) opens known.again.is cont it.5)
+
+pub exec-skip_else-returns-clause-runs : needs.exec-skip_else-returns-clause-runs-goal
+exec-skip_else-returns-clause-runs known funcs is_else good it ok =
+    let m = known.args.m.old in
+    let goes = known.jump.ensures.goes in
+    let next : known.in-Some.field-0 ≡ known.args.ins.x + 1 = grind_qf (known.checked_add-next.ensures.value, known.in-Some.is) in
+    let to : known.args.m.new.pc ≡ known.in-Some.field-0 = grind_qf (goes.8, ok) in
+    on goes.2 (goes.1 ∙ known.pop.ensures.rest) goes.6 goes.3 (to ∙ next)
+        (skip_on funcs m.frames m.labels m.label_base m.fi it.0 it.1 known.args.ins good (it.3, it.4) is_else it.5)
+
+pub exec-close_block-returns-clause-runs : needs.exec-close_block-returns-clause-runs-goal
+exec-close_block-returns-clause-runs known funcs is_end inner good it _ =
+    let m = known.args.m.old in
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m ∙ known.pop.ensures.rest) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m ∙ it.2)
+        (end_on funcs m.frames m.labels m.label_base m.fi it.0 it.1 known.args.ins good (it.3, it.4) is_end inner it.5)
+
+pub exec-act-returns-then-is_plain-clause-runs : needs.exec-act-returns-then-is_plain-clause-runs-goal
+exec-act-returns-then-is_plain-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (plain_no_open known.args.ins.op (sym known.is_plain.ensures.value ∙ known.if-is_plain.is)) (plain_no_end known.args.ins.op (sym known.is_plain.ensures.value ∙ known.if-is_plain.is)) it)
+
+pub exec-act-returns-then-op-le53-clause-runs : needs.exec-act-returns-then-op-le53-clause-runs-goal
+exec-act-returns-then-op-le53-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.if-op-ge40.is)) (grind_qf (known.if-op-ge40.is)) it)
+
+pub exec-act-returns-then-op-le62-clause-runs : needs.exec-act-returns-then-op-le62-clause-runs-goal
+exec-act-returns-then-op-le62-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.if-op-ge54.is)) (grind_qf (known.if-op-ge54.is)) it)
+
+pub exec-act-returns-then-op-le231-clause-runs : needs.exec-act-returns-then-op-le231-clause-runs-goal
+exec-act-returns-then-op-le231-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.after-if-op-ge91-else-op-ge54.branch)) (grind_qf (known.after-if-op-ge91-else-op-ge54.branch)) it)
+
+pub exec-act-returns-in_63-clause-runs : needs.exec-act-returns-in_63-clause-runs-goal
+exec-act-returns-in_63-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.in_63)) (grind_qf (known.in_63)) it)
+
+pub exec-act-returns-in_35-clause-runs : needs.exec-act-returns-in_35-clause-runs-goal
+exec-act-returns-in_35-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.in_35)) (grind_qf (known.in_35)) it)
+
+pub exec-act-returns-clause-runs : needs.exec-act-returns-clause-runs-goal
+exec-act-returns-clause-runs known good it ok =
+    on (ap (λ m. m.frames) known.end-m) (ap (λ m. m.labels) known.end-m) (ap (λ m. m.label_base) known.end-m)
+        (ap (λ m. m.fi) known.end-m) (ap (λ m. m.pc) known.end-m)
+        (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.after-if-op-ge91)) (grind_qf (known.after-if-op-ge91)) it)
+
+pub exec-act-returns-in_15-clause-runs : needs.exec-act-returns-in_15-clause-runs-goal
+exec-act-returns-in_15-clause-runs known good it ok =
+    known.leave-in_15.ensures.runs known.args.inst.old.module.funcs (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.in_15.is)) (grind_qf (known.in_15.is)) it) ok
+
+pub exec-act-returns-in_16-clause-runs : needs.exec-act-returns-in_16-clause-runs-goal
+exec-act-returns-in_16-clause-runs known good it ok =
+    known.call.ensures.runs (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.in_16.is)) (grind_qf (known.in_16.is)) it) (grind_qf (known.in_ok-call.is))
+
+pub exec-act-returns-in_17-clause-runs : needs.exec-act-returns-in_17-clause-runs-goal
+exec-act-returns-in_17-clause-runs known good it ok =
+    known.call-in_17.ensures.runs
+        (on refl refl refl refl refl (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.in_17.is)) (grind_qf (known.in_17.is)) it)) (grind_qf (known.in_ok-call-2.is))
+
+pub exec-act-returns-then-op-le14-clause-runs : needs.exec-act-returns-then-op-le14-clause-runs-goal
+exec-act-returns-then-op-le14-clause-runs known good it ok =
+    known.choose.ensures.runs known.args.inst.old.module.funcs (ran known.args.inst.old.module.funcs known.args.m.old known.args.ins (grind_qf (known.if-op-ge12.is, known.if-op-le14.is)) (grind_qf (known.if-op-ge12.is)) it) ok

@@ -1,0 +1,154 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bytes of machine code, by the encoder of Rattle's own backend.
+
+use crate::link::exit;
+use crate::pieces::{Piece, Round, asking, turning};
+use machine::{Reg, Size, Width};
+use x64::{Cond, Inst, RCX, Rel, Rm};
+use x64::{Coding, Op as Does};
+use x64_encode::{MAX_LENGTH, try_encode};
+
+ghost { from Rattle.wasmc.specs.Assembled use Adds, Loops, Spelled, Spells, TrapStatus, check, skip, skip_if };
+ghost { from Rattle.wasmc.specs.Machine use Exits };
+
+/// What a program exits with when its code traps. It prints nothing then.
+pub const TRAPPED: u64 = 2;
+
+pub fn assemble(pieces: &[Piece]) -> Option<Vec<u8>>
+    ensures { (code : _) → result ≡ Option.some code → Spells code pieces.now }
+{
+    let mut code = Vec::new();
+    let mut next = 0;
+    while next < pieces.len() {
+        match pieces[next] {
+            Piece::Do { inst } => {
+                if !add(&mut code, inst) {
+                    return None;
+                }
+            }
+            Piece::NonZero { s } => {
+                if !add_check(&mut code, s) {
+                    return None;
+                }
+            }
+            Piece::Guard { inst, cond } => {
+                if !add_guard(&mut code, inst, cond) {
+                    return None;
+                }
+            }
+            Piece::Loop { round } => {
+                if !add_loop(&mut code, round) {
+                    return None;
+                }
+            }
+        }
+        next += 1;
+    }
+    Some(code)
+}
+
+fn add_check(code: &mut Vec<u8>, s: Size) -> bool
+    ensures {
+        result ≡ true
+        → (out : List ℕ) × Exits out TrapStatus × (length out < 128)
+          × Adds code.old [ check s, skip (length out) ] out code.new
+    }
+{
+    let w = match s {
+        Size::S32 => Width::W32,
+        Size::S64 => Width::W64,
+    };
+    let stop = exit(TRAPPED);
+    let test = Does::Test { w, a: Rm::Reg { reg: RCX }, b: RCX };
+    if !add(code, Inst::Op { coding: Coding::Plain, op: test }) {
+        return false;
+    }
+    if !add(code, Inst::Jcc { cond: Cond::Ne, to: Rel::Short { by: stop.len() as i8 } }) {
+        return false;
+    }
+    code.extend_from_slice(&stop);
+    true
+}
+
+/// Adds the instruction, and a trap that it jumps over if the condition holds.
+fn add_guard(code: &mut Vec<u8>, inst: Inst, cond: Cond) -> bool
+    ensures {
+        result ≡ true
+        → (out : List ℕ) × Exits out TrapStatus × (length out < 128)
+          × Adds code.old [ inst, skip_if cond (length out) ] out code.new
+    }
+{
+    let stop = exit(TRAPPED);
+    if !add(code, inst) {
+        return false;
+    }
+    if !add(code, Inst::Jcc { cond, to: Rel::Short { by: stop.len() as i8 } }) {
+        return false;
+    }
+    code.extend_from_slice(&stop);
+    true
+}
+
+/// The bytes of these instructions
+fn spell(ops: &[Does]) -> Option<Vec<u8>>
+    ensures { (code : _) → result ≡ Option.some code → Spelled code ops.now }
+{
+    let mut code = Vec::new();
+    let mut next = 0;
+    while next < ops.len() {
+        if !add(&mut code, Inst::Op { coding: Coding::Plain, op: ops[next] }) {
+            return None;
+        }
+        next += 1;
+    }
+    Some(code)
+}
+
+/// Adds a loop, if both of its jumps are short.
+fn add_loop(code: &mut Vec<u8>, round: Round) -> bool
+    ensures { result ≡ true → (bytes : List ℕ) × (code.new ≡ code.old ++ bytes) × Loops bytes round }
+{
+    let Some(asking) = asking(round) else {
+        return false
+    };
+    let Some(turning) = turning(round) else {
+        return false
+    };
+    let Some(first) = spell(&asking) else {
+        return false
+    };
+    let Some(turn) = spell(&turning) else {
+        return false
+    };
+    if first.len() > 60 || turn.len() > 60 {
+        return false;
+    }
+    let mut leave = Vec::new();
+    if !add(&mut leave, Inst::Jcc { cond: Cond::E, to: Rel::Short { by: (turn.len() + 2) as i8 } }) || leave.len() != 2 {
+        return false;
+    }
+    let mut again = Vec::new();
+    let back = (first.len() + turn.len() + 4) as i8;
+    if !add(&mut again, Inst::Jmp { to: Rel::Short { by: -back } }) || again.len() != 2 {
+        return false;
+    }
+    code.extend_from_slice(&first);
+    code.extend_from_slice(&leave);
+    code.extend_from_slice(&turn);
+    code.extend_from_slice(&again);
+    true
+}
+
+/// Adds an instruction's bytes, if it has any.
+pub fn add(code: &mut Vec<u8>, inst: Inst) -> bool
+    ensures { result ≡ true → Adds code.old [ inst ] [] code.new }
+{
+    let mut bytes = [0u8; MAX_LENGTH];
+    let Some(end) = try_encode(&inst, &mut bytes, 0) else {
+        return false
+    };
+    code.extend_from_slice(&bytes[..end]);
+    true
+}

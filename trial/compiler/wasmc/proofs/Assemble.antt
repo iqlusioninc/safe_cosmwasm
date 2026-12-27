@@ -1,0 +1,144 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes spell the pieces.
+from RattleGenerated.Prelude use ThisTarget
+mod Assemble {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.wasmc.crate.proofs.Lists use appended, drop_at
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Assembled use Adds, Spelled, Spells, check, skip, skip_if
+from Rattle.wasmc.specs.Pieces use wide
+from Rattle.wasmc.types use pieces-Piece as Piece
+from Rattle.x64.types use Inst
+from RattleLemmas.Lists use overwrite
+from RattleLemmas.Proofs.Lists.Edits use overwrite-eq-append
+from native.List use drop, drop_of_length-le, length, length-replicate, replicate, take, take-append_of_le, take-length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Bytes that were written over others are there.
+written : (bytes : List ℕ) (room : ℕ) → length bytes ≤ room
+    → take (0 + length bytes) (overwrite (replicate room 0) 0 bytes) ≡ bytes
+written bytes room short =
+    let zeros : List ℕ = replicate room 0 in
+    let left = drop (length bytes) zeros in
+    let size : length zeros ≡ room = length-replicate room 0 in
+    rw (overwrite-eq-append bytes zeros 0 (omega (size, short)))
+      let whole : 0 + length bytes ≡ length bytes = omega in
+      rw whole (take-append_of_le (length bytes) bytes left omega ∙ take-length bytes)
+
+pub assemble-add-returns : needs.assemble-add-returns-goal
+assemble-add-returns it _ =
+    let (fit, real, short, wrote) = it.try_encode-end.ensures.wrote _ it.in-Some.is in
+    let part : it.index.result.now ≡ bytes_of it.args.inst =
+      it.index.ensures.value ∙ rw (wrote.ends, wrote.holds) (written (bytes_of it.args.inst) 15 short) in
+    (fit, real, appended it.extend_from_slice.ensures.value ∙ rw part (sym (append-nil _)))
+
+pub assemble-add_check-returns : needs.assemble-add_check-returns-goal
+assemble-add_check-returns it _ =
+    let stop = it.exit-stop.result in
+    let same : it.match-s.w ≡ wide it.args.s = elim it.match-s.branch [
+      | inl way ↦ rw (way.in-S32.is, way.w-is) refl
+      | inr way ↦ rw (way.in-S64.is, way.w-is) refl
+    ] in
+    let (fit₁, real₁, first) = rw same at (it.add.ensures.value it.if-not-add.is) in
+    let (fit₂, real₂, second) = rw it.len.ensures.value at (it.add-2.ensures.value it.if-not-add-2.is) in
+    let last = appended it.extend_from_slice.ensures.value in
+    (stop, it.exit-stop.ensures.runs, omega only it.exit-stop.ensures.size, (fit₁, real₁, (fit₂, real₂,
+      last ∙ rw (it.deref.ensures.value, second, first, append-nil, append-nil) refl)))
+
+pub assemble-add_guard-returns : needs.assemble-add_guard-returns-goal
+assemble-add_guard-returns it _ =
+    let stop = it.exit-stop.result in
+    let (fit₁, real₁, first) = it.add.ensures.value it.if-not-add.is in
+    let (fit₂, real₂, second) = rw it.len.ensures.value at (it.add-2.ensures.value it.if-not-add-2.is) in
+    let last = appended it.extend_from_slice.ensures.value in
+    (stop, it.exit-stop.ensures.runs, omega only it.exit-stop.ensures.size, (fit₁, real₁, (fit₂, real₂,
+      last ∙ rw (it.deref.ensures.value, second, first, append-nil, append-nil) refl)))
+
+pub assemble-assemble-loop-next-preserved : needs.assemble-assemble-loop-next-preserved-goal
+assemble-assemble-loop-next-preserved it =
+    let (inside, all) = it.loop-next.invariant in
+    let next = drop_at _ _ _ _ it.element-pieces.is it.next.is in
+    (omega (it.next.is, it.loop-next-test.is, it.len.ensures.value), λ later spells.
+      elim it.match-pieces.branch [
+        | inl way ↦
+            let (fit, real, added) = way.add.ensures.value way.if-not-add.is in
+            rw (way.code-is, added, append-nil, append_assoc)
+              (all _ (rw (next, way.in-Do.is) (later, refl, fit, real, spells)))
+        | inr (inl way) ↦
+            let (out, exits, short, (fit₁, real₁, (fit₂, real₂, added))) =
+              way.add_check.ensures.value way.if-not-add_check.is in
+            rw (way.code-is, added, append_assoc, append_assoc, append_assoc)
+              (all (bytes_of (check way.in-NonZero.s) ++ (bytes_of (skip (length out)) ++ (out ++ later)))
+                (rw (next, way.in-NonZero.is)
+                (out, later, simp append_assoc, exits, short, (fit₁, real₁), (fit₂, real₂), spells)))
+        | inr (inr (inl way)) ↦
+            let (out, exits, short, (fit₁, real₁, (fit₂, real₂, added))) =
+              way.add_guard.ensures.value way.if-not-add_guard.is in
+            rw (way.code-is, added, append_assoc, append_assoc, append_assoc)
+              (all (bytes_of way.in-Guard.inst ++ (bytes_of (skip_if way.in-Guard.cond (length out)) ++ (out ++ later)))
+                (rw (next, way.in-Guard.is)
+                (out, later, simp append_assoc, exits, short, (fit₁, real₁), (fit₂, real₂), spells)))
+        | inr (inr (inr way)) ↦
+            let (bytes, added, loops) = way.add_loop.ensures.value way.if-not-add_loop.is in
+            rw (way.code-is, added, append_assoc)
+              (all _ (rw (next, way.in-Loop.is) (bytes, later, refl, loops, spells)))
+      ])
+
+pub assemble-assemble-returns : needs.assemble-assemble-returns-goal
+assemble-assemble-returns it code is =
+    let (inside, all) = it.loop-next.invariant in
+    let past : length it.args.pieces.now ≤ it.loop-next.next =
+      omega (it.loop-next-test.is, it.len.ensures.value) in
+    let over : drop it.loop-next.next it.args.pieces.now ≡ [] = drop_of_length-le it.args.pieces.now past in
+    subst (λ c. Spells c it.args.pieces.now) (same is) (rw append-nil at (all [] (rw over refl)))
+  where
+    same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+    same e = cc
+
+pub assemble-spell-loop-next-init : needs.assemble-spell-loop-next-init-goal
+assemble-spell-loop-next-init it = (omega, λ later spells. rw it.new-code.ensures.value spells)
+
+pub assemble-spell-loop-next-preserved : needs.assemble-spell-loop-next-preserved-goal
+assemble-spell-loop-next-preserved it =
+    let (inside, all) = it.loop-next.invariant in
+    let next = drop_at _ _ _ _ it.element-ops.is it.next.is in
+    let (fit, real, added) = it.add.ensures.value it.if-not-add.is in
+    (omega (it.next.is, it.loop-next-test.is, it.len.ensures.value), λ later spells.
+      rw (added, append-nil, append_assoc) (all _ (rw next (later, refl, fit, real, spells))))
+
+pub assemble-spell-returns : needs.assemble-spell-returns-goal
+assemble-spell-returns it code is =
+    let (inside, all) = it.loop-next.invariant in
+    let past : length it.args.ops.now ≤ it.loop-next.next =
+      omega (it.loop-next-test.is, it.len.ensures.value) in
+    let over : drop it.loop-next.next it.args.ops.now ≡ [] = drop_of_length-le it.args.ops.now past in
+    subst (λ c. Spelled c it.args.ops.now) (same is) (rw append-nil at (all [] (rw over refl)))
+  where
+    same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+    same e = cc
+
+pub assemble-add_loop-returns : needs.assemble-add_loop-returns-goal
+assemble-add_loop-returns it _ =
+    let first : List ℕ = it.in-Some-spell.field-0 in
+    let turn : List ℕ = it.in-Some-spell-2.field-0 in
+    let asked = rw (it.deref.ensures.value, it.asking-asking.ensures.value _ it.in-Some.is) at (it.spell-first.ensures.value _ it.in-Some-spell.is) in
+    let turned = rw (it.deref-2.ensures.value, it.turning-turning.ensures.value _ it.in-Some-turning.is) at
+        (it.spell-turn.ensures.value _ it.in-Some-spell-2.is) in
+    let (fit₁, real₁, added₁) = rw (it.len-2.ensures.value, it.new-leave.ensures.value) at (it.add.ensures.value it.if-not-add.is) in
+    let (fit₂, real₂, added₂) = rw (it.back.is, it.len-3.ensures.value, it.len-4.ensures.value, it.new-again.ensures.value) at
+        (it.add-2.ensures.value it.if-not-add-2.is) in
+    let out = added₁ ∙ append-nil _ in
+    let back = added₂ ∙ append-nil _ in
+    let size₁ = ap length (sym out) ∙ sym it.len-else-not-add.ensures.value ∙ it.if-len-ne2.is in
+    let size₂ = ap length (sym back) ∙ sym it.len-else-not-add-2.ensures.value ∙ it.if-len-ne2-else-not-add.is in
+    let all = appended it.extend_from_slice-4.ensures.value
+      ∙ rw (it.deref-6.ensures.value, back, appended it.extend_from_slice-3.ensures.value, it.deref-5.ensures.value,
+          appended it.extend_from_slice-2.ensures.value, it.deref-4.ensures.value, out,
+          appended it.extend_from_slice.ensures.value, it.deref-3.ensures.value) (simp append_assoc) in
+    (_, all, (first, turn, refl, asked, turned, size₁, size₂, (fit₁, real₁), (fit₂, real₂)))

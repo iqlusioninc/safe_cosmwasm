@@ -1,0 +1,525 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Building` holds as the decoder adds instructions.
+from RattleGenerated.Prelude use ThisTarget
+mod Building {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, List, Option, None, Some, [], cond, eqb, false, inl, inr, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_or, length, length-append, set
+from std.List use map
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.wasm.crate.proofs.Open {𝓁} use Absent, Falling, after_is, below_top, blocks_same, falls, gone
+from Rattle.wasm.specs.Blocks use Building, Closed, ElseAt, EndOf, Placed, Within, after, blocks_at, op_of, open_at, opener, outward
+from Rattle.wasm.types use module-Ins
+
+-- ---- The opcode at a place
+
+pub op_at : (code : List module-Ins) (p : ℕ) (i : module-Ins) → get_elem? code p ≡ Some i → get_or (map op_of code) p 1 ≡ i.op
+op_at [] p i is = absurd (grind_qf (is))
+op_at (x ∷ rest) zero i is = grind_qf (is)
+op_at (x ∷ rest) (suc p) i is = op_at rest p i is
+
+-- ---- One more instruction
+
+pub at_front : (code : List module-Ins) (i : module-Ins) (p : ℕ) → p < length code → get_elem? (code ++ [ i ]) p ≡ get_elem? code p
+at_front [] i p low = absurd omega
+at_front (x ∷ rest) i zero low = refl
+at_front (x ∷ rest) i (suc p) low = at_front rest i p (omega (low))
+
+pub at_last : (code : List module-Ins) (i : module-Ins) → get_elem? (code ++ [ i ]) (length code) ≡ Some i
+at_last [] i = refl
+at_last (x ∷ rest) i = at_last rest i
+
+op_front : (code : List module-Ins) (i : module-Ins) (p : ℕ) → p < length code
+    → get_or (map op_of (code ++ [ i ])) p 1 ≡ get_or (map op_of code) p 1
+op_front [] i p low = absurd omega
+op_front (x ∷ rest) i zero low = refl
+op_front (x ∷ rest) i (suc p) low = op_front rest i p (omega (low))
+
+pub open_front : (code : List module-Ins) (i : module-Ins) (p : ℕ) → p ≤ length code → open_at (code ++ [ i ]) p ≡ open_at code p
+open_front code i p low =
+    blocks_same (map op_of (code ++ [ i ])) (map op_of code) p (λ k below. op_front code i k (omega (low, below)))
+
+pub open_last : (code : List module-Ins) (i : module-Ins)
+    → open_at (code ++ [ i ]) (length (code ++ [ i ])) ≡ after i.op (length code) (open_at code (length code))
+open_last code i =
+    let long : length (code ++ [ i ]) ≡ suc (length code) = length-append code [ i ] ∙ omega in
+    ap (open_at (code ++ [ i ])) long
+    ∙ ap (λ op. after op (length code) (open_at (code ++ [ i ]) (length code)))
+        (op_at (code ++ [ i ]) (length code) i (at_last code i))
+    ∙ ap (after i.op (length code)) (open_front code i (length code) omega)
+
+-- An instruction of the longer code is one of the shorter, or the last.
+pub which : (code : List module-Ins) (i : module-Ins) (p : ℕ) (j : module-Ins) → get_elem? (code ++ [ i ]) p ≡ Some j
+    → ((p < length code) × (get_elem? code p ≡ Some j)) ⊎ ((p ≡ length code) × (j ≡ i))
+which [] i zero j is = inr (refl, grind_qf (is))
+which [] i (suc p) j is = absurd (grind_qf (is))
+which (x ∷ rest) i zero j is = inl (omega, is)
+which (x ∷ rest) i (suc p) j is = elim (which rest i p j is) [
+  | inl way ↦ inl (omega (way.0), way.1)
+  | inr way ↦ inr (omega (way.0), way.1)
+]
+
+pub stays_at : (code : List module-Ins) (i : module-Ins) (p : ℕ) (j : module-Ins) → get_elem? code p ≡ Some j
+    → get_elem? (code ++ [ i ]) p ≡ Some j
+stays_at code i p j is = at_front code i p (at_bound code p is) ∙ is
+
+pub else_stays : (code : List module-Ins) (i : module-Ins) (o : ℕ) (j : module-Ins) (h : ℕ) (k : module-Ins)
+    → ElseAt code o j h k → ElseAt (code ++ [ i ]) o j h k
+else_stays code i o j h k it =
+    let low : h < length code = at_bound code h it.there in
+    record {
+      there = stays_at code i h k it.there;
+      is_else = it.is_else;
+      within = (it.within.0, open_front code i h (omega (low)) ∙ it.within.1);
+      told = it.told;
+    }
+
+pub closed_stays : (code : List module-Ins) (i : module-Ins) (o : ℕ) (j : module-Ins) (e : ℕ)
+    → Closed code o j e → Closed (code ++ [ i ]) o j e
+closed_stays code i o j e it = record {
+  to_end = it.to_end;
+  false_arm = λ is_if. elim (it.false_arm is_if) [
+    | inl past ↦ inl past
+    | inr one ↦ inr (one.0, one.1, else_stays code i o j one.0 one.1 one.2, one.3)
+  ];
+}
+
+-- The facts on the instructions before it. Its own come with each kind.
+pub placed_more : (code : List module-Ins) (i : module-Ins) → Placed code
+    → (i.op ≡ 3 → i.x ≡ length code)
+    → (i.op ≡ 5 → (o : ℕ) × (j : module-Ins) × (get_elem? code o ≡ Some j) × (j.op ≡ 4)
+        × ElseAt (code ++ [ i ]) o j (length code) i)
+    → (i.op ≡ 11 → ((o : ℕ) × EndOf (code ++ [ i ]) (length code) i o)
+        ⊎ ((open_at code (length code) ≡ []) × (i.a ≡ 1)))
+    → ((e : ℕ) (j : module-Ins) → get_elem? code e ≡ Some j → j.op ≡ 11 → open_at code e ≢ [])
+    → Placed (code ++ [ i ])
+placed_more code i it loop else_ end none = record {
+  loops = λ p j is op. elim (which code i p j is) [
+    | inl way ↦ it.loops p j way.1 op
+    | inr way ↦ grind_qf (loop (ap op_of (sym way.1) ∙ op), way.0, ap (λ i. i.x) way.1)
+  ];
+  elses = λ h k is op. elim (which code i h k is) [
+    | inl way ↦
+        let old = it.elses h k way.1 op in
+        (old.0, old.1, stays_at code i old.0 old.1 old.2, old.3, else_stays code i old.0 old.1 h k old.4)
+    | inr way ↦
+        let new = else_ (ap op_of (sym way.1) ∙ op) in
+        (new.0, new.1, stays_at code i new.0 new.1 new.2, new.3,
+          subst (λ h. ElseAt (code ++ [ i ]) new.0 new.1 h k) (sym way.0)
+            (subst (λ k. ElseAt (code ++ [ i ]) new.0 new.1 (length code) k) (sym way.1) new.4))
+  ];
+  ends = λ e j is op. elim (which code i e j is) [
+    | inl way ↦ elim (it.ends e j way.1 op) [
+      | inl old ↦
+          let at = old.1 in
+          inl (old.0, record {
+            within = (at.within.0, open_front code i e (omega (way.0)) ∙ at.within.1);
+            inner = at.inner;
+            closed = (at.closed.0, stays_at code i old.0 at.closed.0 at.closed.1, at.closed.2, closed_stays code i old.0 at.closed.0 e at.closed.3);
+          })
+      | inr own ↦ absurd (none e j way.1 op own.0)
+    ]
+    | inr way ↦
+        let far : length code + 1 ≡ length (code ++ [ i ]) = sym (length-append code [ i ]) in
+        elim (end (ap op_of (sym way.1) ∙ op)) [
+          | inl new ↦ inl (new.0, subst (λ e. EndOf (code ++ [ i ]) e j new.0) (sym way.0)
+              (subst (λ j. EndOf (code ++ [ i ]) (length code) j new.0) (sym way.1) new.1))
+          | inr own ↦ inr (ap (open_at (code ++ [ i ])) way.0 ∙ open_front code i (length code) omega ∙ own.0,
+              ap (λ i. i.a) way.1 ∙ own.1, ap (λ n. n + 1) way.0 ∙ far)
+        ]
+  ];
+}
+
+-- An instruction that opens no block and closes none.
+pub adds : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) → opener i.op ≡ false → i.op ≢ 5 → i.op ≢ 11
+    → Building code blocks false → Building (code ++ [ i ]) blocks false
+adds code blocks i no_open no_else no_end it =
+    let now : open_at (code ++ [ i ]) (length (code ++ [ i ])) ≡ open_at code (length code) =
+        open_last code i ∙ grind_qf (no_open, no_end) in
+    record {
+      placed = placed_more code i it.placed (λ is. absurd (grind_qf (is, no_open))) (λ is. absurd (no_else is))
+          (λ is. absurd (no_end is)) (it.no_end_yet refl);
+      open_now = it.open_now ∙ ap outward (sym now);
+      waiting = λ o within.
+          let old = it.waiting o (subst (Within o) now within) in
+          (old.0, stays_at code i o old.0 old.1, old.2, elim old.3 [
+            | inl none ↦ inl none
+            | inr one ↦ inr (one.0, one.1, else_stays code i o old.0 one.0 one.1 one.2)
+          ]);
+      no_end_yet = λ same e j is op none. elim (which code i e j is) [
+        | inl way ↦ it.no_end_yet refl e j way.1 op (sym (open_front code i e (omega (way.0))) ∙ none)
+        | inr way ↦ no_end (ap op_of (sym way.1) ∙ op)
+      ];
+      at_end = λ is. absurd (grind_qf (is));
+    }
+
+snoc_not_empty : (l : List ℕ) (x : ℕ) → [] ≢ l ++ [ x ]
+snoc_not_empty [] x is = absurd (grind_qf (is))
+snoc_not_empty (y ∷ rest) x is = absurd (grind_qf (is))
+
+empty_turned : (l : List ℕ) → [] ≡ outward l → l ≡ []
+empty_turned [] is = refl
+empty_turned (x ∷ rest) is = absurd (snoc_not_empty (outward rest) x is)
+
+-- One that opens a block. An `else` isn't there yet, so its `v` is 0.
+pub starts : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) → opener i.op ≡ true → i.v ≡ 0
+    → (i.op ≡ 3 → i.x ≡ length code)
+    → Building code blocks false → Building (code ++ [ i ]) (blocks ++ [ length code ]) false
+starts code blocks i opens none loop it =
+    let n = length code in
+    let l = open_at code n in
+    let now : open_at (code ++ [ i ]) (length (code ++ [ i ])) ≡ n ∷ l = open_last code i ∙ grind_qf (opens) in
+    record {
+      placed = placed_more code i it.placed loop (λ is. absurd (grind_qf (is, opens))) (λ is. absurd (grind_qf (is, opens)))
+          (it.no_end_yet refl);
+      open_now = ap (λ b. b ++ [ n ]) it.open_now ∙ ap outward (sym now);
+      waiting = λ o within. elim (subst (Within o) now within) [
+        | inl here ↦ (i, ap (get_elem? (code ++ [ i ])) here ∙ at_last code i, opens, inl none)
+        | inr inside ↦
+            let old = it.waiting o inside in
+            (old.0, stays_at code i o old.0 old.1, old.2, elim old.3 [
+              | inl none ↦ inl none
+              | inr one ↦ inr (one.0, one.1, else_stays code i o old.0 one.0 one.1 one.2)
+            ])
+      ];
+      no_end_yet = λ same e j is op empty. elim (which code i e j is) [
+        | inl way ↦ it.no_end_yet refl e j way.1 op (sym (open_front code i e (omega (way.0))) ∙ empty)
+        | inr way ↦ absurd (grind_qf (ap op_of (sym way.1) ∙ op, opens))
+      ];
+      at_end = λ is. absurd (grind_qf (is));
+    }
+
+-- The function's own `end`.
+pub finishes : (code : List module-Ins) (i : module-Ins) → i.op ≡ 11 → i.a ≡ 1
+    → Building code [] false → Building (code ++ [ i ]) [] true
+finishes code i op own it =
+    let none : open_at code (length code) ≡ [] = empty_turned (open_at code (length code)) it.open_now in
+    let now : open_at (code ++ [ i ]) (length (code ++ [ i ])) ≡ [] = open_last code i ∙ grind_qf (op, none) in
+    record {
+      placed = placed_more code i it.placed (λ is. absurd (grind_qf (is, op))) (λ is. absurd (grind_qf (is, op)))
+          (λ _. inr (none, own)) (it.no_end_yet refl);
+      open_now = ap outward (sym now);
+      waiting = λ o within. absurd (subst (Within o) now within);
+      no_end_yet = λ is. absurd (grind_qf (is));
+      at_end = λ _. now;
+    }
+
+pub same_or_not : (m n : ℕ) → (m ≡ n) ⊎ (m ≢ n)
+same_or_not m n = elim (ℕ_discrete m n) [ yes is ↦ inl is | no differs ↦ inr differs ]
+
+-- ---- An instruction that says more than before
+
+-- F is E with new facts in the block at o, and in its `else`, if it has one. Opcodes stay.
+pub record Told (E F : List module-Ins) (o : ℕ) : Type 0 where
+  pub on : (p : ℕ) (k : module-Ins) → get_elem? E p ≡ Some k
+      → (k' : module-Ins) × (get_elem? F p ≡ Some k') × (k'.op ≡ k.op) × (k'.a ≡ k.a) × (p ≢ o → k'.v ≡ k.v)
+          × (p ≢ o → (k.op ≡ 5 → (rest : List ℕ) × (open_at E p ≡ o ∷ rest) → ⊥) → k'.x ≡ k.x)
+  pub back : (p : ℕ) (k' : module-Ins) → get_elem? F p ≡ Some k' → (k : module-Ins) × (get_elem? E p ≡ Some k)
+  pub ops : (p : ℕ) → open_at F p ≡ open_at E p
+  pub long : length F ≡ length E
+
+one_top : {x y : ℕ} {xs ys : List ℕ} → x ∷ xs ≡ y ∷ ys → x ≡ y
+one_top is = grind_qf (is)
+
+not_within : (o : ℕ) (l : List ℕ) → Absent o l → Within o l → ⊥
+not_within o [] out within = within
+not_within o (x ∷ rest) out within = elim within [ inl is ↦ out.0 (sym is) | inr inside ↦ not_within o rest out.1 inside ]
+
+-- An `else` of another block says what it said.
+else_told : (E F : List module-Ins) (o : ℕ) → Told E F o → (o1 : ℕ) → o1 ≢ o
+    → (j1 j1' : module-Ins) → j1'.v ≡ j1.v → (h : ℕ) (k : module-Ins) → h ≢ o → ElseAt E o1 j1 h k
+    → (k' : module-Ins) × ElseAt F o1 j1' h k' × (k'.x ≡ k.x)
+else_told E F o told o1 other j1 j1' same h k apart it =
+    let new = told.on h k it.there in
+    (new.0, record {
+      there = new.1;
+      is_else = new.2 ∙ it.is_else;
+      within = (it.within.0, told.ops h ∙ it.within.1);
+      told = same ∙ it.told;
+    }, new.5 apart (λ _ mine. other (one_top (sym it.within.1 ∙ mine.1))))
+
+-- An `end` that closes the innermost block. E is the code with the `end`, i, and F what the decoder makes of it.
+pub closes : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) (o : ℕ) (rest : List ℕ) (F : List module-Ins)
+    (j j' : module-Ins)
+    → Building code blocks false → i.op ≡ 11 → i.a ≡ 0 → open_at code (length code) ≡ o ∷ rest
+    → get_elem? code o ≡ Some j → get_elem? F o ≡ Some j'
+    → Told (code ++ [ i ]) F o → Closed F o j' (length code)
+    → (j.op ≡ 3 → j'.x ≡ j.x) → (j.v ≢ 0 → j'.v ≡ j.v)
+    → Building F (outward rest) false
+closes code blocks i o rest F j j' it is_end inner top first new told closed loop kept =
+    let n = length code in
+    let E = code ++ [ i ] in
+    let low : o < n = at_bound code o first in
+    let opens : opener j.op ≡ true =
+        let old = it.waiting o (subst (Within o) (sym top) (inl refl)) in
+        let same : old.0 ≡ j = grind_qf (old.1, first) in ap (λ j. opener j.op) (sym same) ∙ old.2 in
+    let at_o = told.on o j (stays_at code i o j first) in
+    let new_is : at_o.0 ≡ j' = grind_qf (at_o.1, new) in
+    let opens' : opener j'.op ≡ true = ap (λ j. opener j.op) (sym new_is) ∙ ap opener at_o.2 ∙ opens in
+    let same_op : j'.op ≡ j.op = ap op_of (sym new_is) ∙ at_o.2 in
+    let far : length E ≡ suc n = length-append code [ i ] ∙ omega in
+    let now : open_at F (length F) ≡ rest =
+        ap (open_at F) told.long ∙ told.ops (length E) ∙ open_last code i ∙ grind_qf (is_end, top) in
+    let out = (below_top (map op_of code) n o rest top).1 in
+    let front : (p : ℕ) → p < n → open_at F p ≡ open_at code p =
+        λ p less. told.ops p ∙ open_front code i p (omega (less)) in
+    -- What a block other than this one says.
+    let other : (o1 : ℕ) (j1 : module-Ins) → o1 ≢ o → opener j1.op ≡ true → get_elem? code o1 ≡ Some j1
+        → (j1' : module-Ins) × (get_elem? F o1 ≡ Some j1') × (j1'.op ≡ j1.op) × (j1'.v ≡ j1.v) × (j1'.x ≡ j1.x) =
+        λ o1 j1 differs is_open there.
+          let one = told.on o1 j1 (stays_at code i o1 j1 there) in
+          (one.0, one.1, one.2, one.4 differs, one.5 differs (λ is_else _. absurd (grind_qf (is_open, is_else)))) in
+    let else_of : (o1 : ℕ) (j1 j1' : module-Ins) (h : ℕ) (k : module-Ins) → o1 ≢ o → j1'.v ≡ j1.v → ElseAt code o1 j1 h k
+        → (k' : module-Ins) × ElseAt F o1 j1' h k' × (k'.x ≡ k.x) =
+        λ o1 j1 j1' h k differs same one.
+          let apart : h ≢ o = λ is. absurd (grind_qf (ap (get_elem? code) is, one.there, first, one.is_else, opens)) in
+          else_told E F o told o1 differs j1 j1' same h k apart (else_stays code i o1 j1 h k one) in
+    let old_at : (p : ℕ) (k' : module-Ins) → get_elem? F p ≡ Some k' → k'.op ≢ 11
+        → (k : module-Ins) × (get_elem? code p ≡ Some k) × (k'.op ≡ k.op) =
+        λ p k' there no_end.
+          let before = told.back p k' there in
+          let after_ = told.on p before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i p before.0 before.1) [
+            | inl way ↦ (before.0, way.1, ap op_of (sym same) ∙ after_.2)
+            | inr way ↦ absurd (no_end (ap op_of (sym same) ∙ after_.2 ∙ ap op_of way.1 ∙ is_end))
+          ] in
+    record {
+      placed = record {
+        loops = λ p k' there is_loop.
+          let old = old_at p k' there (λ is. absurd (grind_qf (is, is_loop))) in
+          let was = it.placed.loops p old.0 old.1 (sym old.2 ∙ is_loop) in
+          elim (same_or_not p o) [
+            | inl is ↦
+                let was_j : old.0 ≡ j = grind_qf (ap (get_elem? code) is, old.1, first) in
+                let is_new : k' ≡ j' = grind_qf (ap (get_elem? F) is, there, new) in
+                ap (λ k. k.x) is_new ∙ loop (ap op_of (sym was_j) ∙ sym old.2 ∙ is_loop) ∙ ap (λ k. k.x) (sym was_j) ∙ was
+            | inr differs ↦
+                let one = other p old.0 differs (grind_qf (old.2, is_loop)) old.1 in
+                let is_one : one.0 ≡ k' = grind_qf (one.1, there) in
+                ap (λ k. k.x) (sym is_one) ∙ one.4 ∙ was
+          ];
+        elses = λ h k' there is_else.
+          let old = old_at h k' there (λ is. absurd (grind_qf (is, is_else))) in
+          let was = it.placed.elses h old.0 old.1 (sym old.2 ∙ is_else) in
+          elim (same_or_not was.0 o) [
+            | inl is ↦
+                let was_j : was.1 ≡ j = grind_qf (ap (get_elem? code) is, was.2, first) in
+                let v : j.v ≡ h + 1 = ap (λ k. k.v) (sym was_j) ∙ was.4.told in
+                (o, j', new, same_op ∙ ap op_of (sym was_j) ∙ was.3, record {
+                  there = there;
+                  is_else = is_else;
+                  within = (was.4.within.0, front h (at_bound code h old.1) ∙ was.4.within.1 ∙ ap (λ o. o ∷ was.4.within.0) is);
+                  told = kept (λ none. absurd (omega (none, v))) ∙ v;
+                })
+            | inr differs ↦
+                let one = other was.0 was.1 differs (grind_qf (was.3)) was.2 in
+                let e = else_of was.0 was.1 one.0 h old.0 differs one.3 was.4 in
+                let is_k : e.0 ≡ k' = grind_qf (e.1.there, there) in
+                (was.0, one.0, one.1, one.2 ∙ was.3, subst (ElseAt F was.0 one.0 h) is_k e.1)
+          ];
+        ends = λ e k' there ends_it.
+          let before = told.back e k' there in
+          let after_ = told.on e before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i e before.0 before.1) [
+            | inr way ↦ inl (o, record {
+                within = (rest, ap (open_at F) way.0 ∙ told.ops n ∙ open_front code i n omega ∙ top);
+                inner = ap (λ k. k.a) (sym same) ∙ after_.3 ∙ ap (λ k. k.a) way.1 ∙ inner;
+                closed = (j', new, opens', subst (Closed F o j') (sym way.0) closed);
+              })
+            | inl way ↦
+                let was_end : before.0.op ≡ 11 = sym after_.2 ∙ ap op_of same ∙ ends_it in
+                elim (it.placed.ends e before.0 way.1 was_end) [
+                  | inr own ↦ absurd (it.no_end_yet refl e before.0 way.1 was_end own.0)
+                  | inl was ↦
+                      let at = was.1 in
+                      let differs : was.0 ≢ o = λ is.
+                          not_within was.0 (open_at code n)
+                            (gone (map op_of code) was.0 e n at.within.0 (op_at code e before.0 way.1 ∙ was_end) at.within.1 way.0)
+                            (subst (Within was.0) (sym top) (inl is)) in
+                      let one = other was.0 at.closed.0 differs at.closed.2 at.closed.1 in
+                      inl (was.0, record {
+                        within = (at.within.0, front e way.0 ∙ at.within.1);
+                        inner = ap (λ k. k.a) (sym same) ∙ after_.3 ∙ at.inner;
+                        closed = (one.0, one.1, ap opener one.2 ∙ at.closed.2, record {
+                          to_end = λ not_loop. one.4 ∙ at.closed.3.to_end (λ is. not_loop (one.2 ∙ is));
+                          false_arm = λ is_if. elim (at.closed.3.false_arm (sym one.2 ∙ is_if)) [
+                            | inl past ↦ inl (one.3 ∙ past)
+                            | inr arm ↦
+                                let e' = else_of was.0 at.closed.0 one.0 arm.0 arm.1 differs one.3 arm.2 in
+                                inr (arm.0, e'.0, e'.1, e'.2 ∙ arm.3)
+                          ];
+                        });
+                      })
+                ]
+          ];
+      };
+      open_now = ap outward (sym now);
+      waiting = λ o1 within.
+          let inside : Within o1 rest = subst (Within o1) now within in
+          let differs : o1 ≢ o = λ is. not_within o rest out (subst (λ o. Within o rest) is inside) in
+          let old = it.waiting o1 (subst (Within o1) (sym top) (inr inside)) in
+          let one = other o1 old.0 differs old.2 old.1 in
+          (one.0, one.1, ap opener one.2 ∙ old.2, elim old.3 [
+            | inl none ↦ inl (one.3 ∙ none)
+            | inr arm ↦ let e = else_of o1 old.0 one.0 arm.0 arm.1 differs one.3 arm.2 in inr (arm.0, e.0, e.1)
+          ]);
+      no_end_yet = λ _ e k' there ends_it empty.
+          let before = told.back e k' there in
+          let after_ = told.on e before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i e before.0 before.1) [
+            | inl way ↦ it.no_end_yet refl e before.0 way.1 (sym after_.2 ∙ ap op_of same ∙ ends_it) (sym (front e way.0) ∙ empty)
+            | inr way ↦ absurd (grind_qf (sym empty ∙ ap (open_at F) way.0 ∙ told.ops n ∙ open_front code i n omega ∙ top))
+          ];
+      at_end = λ is. absurd (grind_qf (is));
+    }
+
+-- An `else`, whose `if` now says where its false arm starts.
+pub turns : (code : List module-Ins) (blocks : List ℕ) (i : module-Ins) (o : ℕ) (rest : List ℕ) (F : List module-Ins)
+    (j j' : module-Ins)
+    → Building code blocks false → i.op ≡ 5 → j.op ≡ 4 → j.v ≡ 0 → open_at code (length code) ≡ o ∷ rest
+    → get_elem? code o ≡ Some j → get_elem? F o ≡ Some j'
+    → Told (code ++ [ i ]) F o → j'.v ≡ length code + 1
+    → Building F blocks false
+turns code blocks i o rest F j j' it is_else_ is_if none top first new told arm =
+    let n = length code in
+    let E = code ++ [ i ] in
+    let low : o < n = at_bound code o first in
+    let opens : opener j.op ≡ true =
+        let old = it.waiting o (subst (Within o) (sym top) (inl refl)) in
+        let same : old.0 ≡ j = grind_qf (old.1, first) in ap (λ j. opener j.op) (sym same) ∙ old.2 in
+    let at_o = told.on o j (stays_at code i o j first) in
+    let new_is : at_o.0 ≡ j' = grind_qf (at_o.1, new) in
+    let opens' : opener j'.op ≡ true = ap (λ j. opener j.op) (sym new_is) ∙ ap opener at_o.2 ∙ opens in
+    let same_op : j'.op ≡ j.op = ap op_of (sym new_is) ∙ at_o.2 in
+    let far : length E ≡ suc n = length-append code [ i ] ∙ omega in
+    let now : open_at F (length F) ≡ open_at code n =
+        ap (open_at F) told.long ∙ told.ops (length E) ∙ open_last code i ∙ grind_qf (is_else_) in
+    let front : (p : ℕ) → p < n → open_at F p ≡ open_at code p =
+        λ p less. told.ops p ∙ open_front code i p (omega (less)) in
+    -- What a block other than this one says.
+    let other : (o1 : ℕ) (j1 : module-Ins) → o1 ≢ o → opener j1.op ≡ true → get_elem? code o1 ≡ Some j1
+        → (j1' : module-Ins) × (get_elem? F o1 ≡ Some j1') × (j1'.op ≡ j1.op) × (j1'.v ≡ j1.v) × (j1'.x ≡ j1.x) =
+        λ o1 j1 differs is_open there.
+          let one = told.on o1 j1 (stays_at code i o1 j1 there) in
+          (one.0, one.1, one.2, one.4 differs, one.5 differs (λ is_else _. absurd (grind_qf (is_open, is_else)))) in
+    let else_of : (o1 : ℕ) (j1 j1' : module-Ins) (h : ℕ) (k : module-Ins) → o1 ≢ o → j1'.v ≡ j1.v → ElseAt code o1 j1 h k
+        → (k' : module-Ins) × ElseAt F o1 j1' h k' × (k'.x ≡ k.x) =
+        λ o1 j1 j1' h k differs same one.
+          let apart : h ≢ o = λ is. absurd (grind_qf (ap (get_elem? code) is, one.there, first, one.is_else, opens)) in
+          else_told E F o told o1 differs j1 j1' same h k apart (else_stays code i o1 j1 h k one) in
+    let old_at : (p : ℕ) (k' : module-Ins) → get_elem? F p ≡ Some k' → k'.op ≢ 5
+        → (k : module-Ins) × (get_elem? code p ≡ Some k) × (k'.op ≡ k.op) =
+        λ p k' there no_end.
+          let before = told.back p k' there in
+          let after_ = told.on p before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i p before.0 before.1) [
+            | inl way ↦ (before.0, way.1, ap op_of (sym same) ∙ after_.2)
+            | inr way ↦ absurd (no_end (ap op_of (sym same) ∙ after_.2 ∙ ap op_of way.1 ∙ is_else_))
+          ] in
+    record {
+      placed = record {
+        loops = λ p k' there is_loop.
+          let old = old_at p k' there (λ is. absurd (grind_qf (is, is_loop))) in
+          let was = it.placed.loops p old.0 old.1 (sym old.2 ∙ is_loop) in
+          elim (same_or_not p o) [
+            | inl is ↦
+                let was_j : old.0 ≡ j = grind_qf (ap (get_elem? code) is, old.1, first) in
+                absurd (grind_qf (sym old.2 ∙ is_loop, ap op_of was_j ∙ is_if))
+            | inr differs ↦
+                let one = other p old.0 differs (grind_qf (old.2, is_loop)) old.1 in
+                let is_one : one.0 ≡ k' = grind_qf (one.1, there) in
+                ap (λ k. k.x) (sym is_one) ∙ one.4 ∙ was
+          ];
+        elses = λ h k' there is_else.
+          let before = told.back h k' there in
+          let after_ = told.on h before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i h before.0 before.1) [
+            | inr way ↦ (o, j', new, same_op ∙ is_if, record {
+                there = there;
+                is_else = is_else;
+                within = (rest, ap (open_at F) way.0 ∙ told.ops n ∙ open_front code i n omega ∙ top);
+                told = arm ∙ ap (λ n. n + 1) (sym way.0);
+              })
+            | inl way ↦
+                let was = it.placed.elses h before.0 way.1 (sym after_.2 ∙ ap op_of same ∙ is_else) in
+                let differs : was.0 ≢ o = λ is.
+                    let was_j : was.1 ≡ j = grind_qf (ap (get_elem? code) is, was.2, first) in
+                    let v : 0 ≡ h + 1 = sym none ∙ ap (λ k. k.v) (sym was_j) ∙ was.4.told in absurd (omega (v)) in
+                let one = other was.0 was.1 differs (grind_qf (was.3)) was.2 in
+                let e = else_of was.0 was.1 one.0 h before.0 differs one.3 was.4 in
+                let is_k : e.0 ≡ k' = grind_qf (e.1.there, there) in
+                (was.0, one.0, one.1, one.2 ∙ was.3, subst (ElseAt F was.0 one.0 h) is_k e.1)
+          ];
+        ends = λ e k' there ends_it.
+          let before = told.back e k' there in
+          let after_ = told.on e before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i e before.0 before.1) [
+            | inr way ↦ absurd (grind_qf (sym ends_it, ap op_of (sym same) ∙ after_.2 ∙ ap op_of way.1 ∙ is_else_))
+            | inl way ↦
+                let was_end : before.0.op ≡ 11 = sym after_.2 ∙ ap op_of same ∙ ends_it in
+                elim (it.placed.ends e before.0 way.1 was_end) [
+                  | inr own ↦ absurd (it.no_end_yet refl e before.0 way.1 was_end own.0)
+                  | inl was ↦
+                      let at = was.1 in
+                      let differs : was.0 ≢ o = λ is.
+                          not_within was.0 (open_at code n)
+                            (gone (map op_of code) was.0 e n at.within.0 (op_at code e before.0 way.1 ∙ was_end) at.within.1 way.0)
+                            (subst (Within was.0) (sym top) (inl is)) in
+                      let one = other was.0 at.closed.0 differs at.closed.2 at.closed.1 in
+                      inl (was.0, record {
+                        within = (at.within.0, front e way.0 ∙ at.within.1);
+                        inner = ap (λ k. k.a) (sym same) ∙ after_.3 ∙ at.inner;
+                        closed = (one.0, one.1, ap opener one.2 ∙ at.closed.2, record {
+                          to_end = λ not_loop. one.4 ∙ at.closed.3.to_end (λ is. not_loop (one.2 ∙ is));
+                          false_arm = λ is_if. elim (at.closed.3.false_arm (sym one.2 ∙ is_if)) [
+                            | inl past ↦ inl (one.3 ∙ past)
+                            | inr arm ↦
+                                let e' = else_of was.0 at.closed.0 one.0 arm.0 arm.1 differs one.3 arm.2 in
+                                inr (arm.0, e'.0, e'.1, e'.2 ∙ arm.3)
+                          ];
+                        });
+                      })
+                ]
+          ];
+      };
+      open_now = it.open_now ∙ ap outward (sym now);
+      waiting = λ o1 within.
+          let inside : Within o1 (open_at code n) = subst (Within o1) now within in
+          elim (same_or_not o1 o) [
+            | inl is ↦
+                let last = told.on n i (at_last code i) in
+                (j', ap (get_elem? F) is ∙ new, opens', inr (n, last.0, record {
+                  there = last.1;
+                  is_else = last.2 ∙ is_else_;
+                  within = (rest, told.ops n ∙ open_front code i n omega ∙ top ∙ ap (λ o. o ∷ rest) (sym is));
+                  told = arm;
+                }))
+            | inr differs ↦
+                let old = it.waiting o1 inside in
+                let one = other o1 old.0 differs old.2 old.1 in
+                (one.0, one.1, ap opener one.2 ∙ old.2, elim old.3 [
+                  | inl none ↦ inl (one.3 ∙ none)
+                  | inr arm ↦ let e = else_of o1 old.0 one.0 arm.0 arm.1 differs one.3 arm.2 in inr (arm.0, e.0, e.1)
+                ])
+          ];
+      no_end_yet = λ _ e k' there ends_it empty.
+          let before = told.back e k' there in
+          let after_ = told.on e before.0 before.1 in
+          let same : after_.0 ≡ k' = grind_qf (after_.1, there) in
+          elim (which code i e before.0 before.1) [
+            | inl way ↦ it.no_end_yet refl e before.0 way.1 (sym after_.2 ∙ ap op_of same ∙ ends_it) (sym (front e way.0) ∙ empty)
+            | inr way ↦ absurd (grind_qf (sym ends_it, ap op_of (sym same) ∙ after_.2 ∙ ap op_of way.1 ∙ is_else_))
+          ];
+      at_end = λ is. absurd (grind_qf (is));
+    }

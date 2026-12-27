@@ -1,0 +1,113 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! CosmWasm's regions: 12 bytes in a contract's memory (offset, capacity and length, each a little-endian
+//! u32) that say where some data is. The checks are those of cosmwasm-vm 2.3.7's memory.rs.
+
+use crate::exec::{HOST, OUT_OF_BOUNDS};
+use crate::gas;
+use crate::gas::Meter;
+use crate::memory::Memory;
+
+ghost { from native.List use length };
+ghost { from Rattle.wasm.specs.Gas use region_price };
+ghost { from Rattle.wasm.specs.Region use Fills, Holds, Valid, capacity, offset, size, word, word_bytes };
+
+#[derive(Clone, Copy)]
+pub struct Region {
+    pub offset: u32,
+    pub capacity: u32,
+    pub length: u32,
+}
+
+#[total]
+pub fn u32_at(b: &[u8], i: usize) -> u32
+    ensures { i + 4 ≤ length b.now → result ≡ word b.now i }
+{
+    if b.len() < 4 || i > b.len() - 4 {
+        return 0;
+    }
+    b[i] as u32 + 256 * (b[i + 1] as u32) + 65536 * (b[i + 2] as u32) + 16777216 * (b[i + 3] as u32)
+}
+
+/// The region that these 12 bytes describe, if they are valid.
+#[total]
+pub fn described(b: &[u8]) -> Result<Region, u8>
+    requires { length b.now ≡ 12 }
+    ensures {
+        (r : _) → result ≡ Ok r → (r.offset ≡ word b.now 0) × (r.capacity ≡ word b.now 4) × (r.length ≡ word b.now 8)
+        × (r.offset ≢ 0) × (r.length ≤ r.capacity) × (r.offset + r.capacity < 4294967296)
+    }
+{
+    let r = Region { offset: u32_at(b, 0), capacity: u32_at(b, 4), length: u32_at(b, 8) };
+    if r.offset == 0 || r.length > r.capacity || r.capacity > u32::MAX - r.offset {
+        return Err(HOST);
+    }
+    Ok(r)
+}
+
+/// Pays for reading the region, and refuses one with more than `max` bytes.
+#[total]
+pub fn pay(r: Region, max: u32, gas: &mut Meter) -> Result<(), u8>
+    ensures paid { result ≡ Ok tt → gas.new.left + region_price r.length ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures { result ≡ Ok tt → r.length ≤ max }
+{
+    gas::region(gas, r.length)?;
+    if r.length > max {
+        return Err(HOST);
+    }
+    Ok(())
+}
+
+/// The bytes of the length of `data`, which goes at the region's address + 8, if the region has room for it.
+#[total]
+pub fn length_for(r: Region, data: &[u8]) -> Result<[u8; 4], u8>
+    ensures { (l : _) → result ≡ Ok l → (length data.now ≤ r.capacity) × (l ≡ word_bytes (length data.now)) }
+{
+    if data.len() > r.capacity as usize {
+        return Err(HOST);
+    }
+    let n = data.len() as u32;
+    Ok([(n % 256) as u8, (n / 256 % 256) as u8, (n / 65536 % 256) as u8, (n / 16777216) as u8])
+}
+
+#[total]
+fn region(memory: &Memory, ptr: u32) -> Result<Region, u8>
+    ensures {
+        (r : _) → result ≡ Ok r → Valid memory.now ptr × (r.offset ≡ offset memory.now ptr)
+        × (r.capacity ≡ capacity memory.now ptr) × (r.length ≡ size memory.now ptr)
+    }
+{
+    let Some(b) = memory.read(ptr, 0, 12) else { return Err(OUT_OF_BOUNDS) };
+    described(b)
+}
+
+/// The data of the region at ptr, if it has at most `max` bytes. It is paid for in any case.
+#[total]
+pub fn read<'a>(memory: &'a Memory, ptr: u32, max: u32, gas: &mut Meter) -> Result<&'a [u8], u8>
+    ensures paid { (d : _) → result ≡ Ok d → gas.new.left + region_price (length d.now) ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures { (d : _) → result ≡ Ok d → Holds memory.now ptr d.now × (length d.now ≤ max) }
+{
+    let r = region(memory, ptr)?;
+    pay(r, max, gas)?;
+    match memory.read(r.offset, 0, r.length as usize) {
+        Some(data) => Ok(data),
+        None => Err(OUT_OF_BOUNDS),
+    }
+}
+
+/// Fills the region at ptr with data, if it has room, and sets its length. Otherwise it changes nothing.
+#[total]
+pub fn write(memory: &mut Memory, ptr: u32, data: &[u8]) -> Result<(), u8>
+    ensures done { result ≡ Ok tt → Fills ptr data.now memory.old memory.new }
+    ensures refused { (code : _) → result ≡ Err code → memory.new ≡ memory.old }
+{
+    let r = region(memory, ptr)?;
+    let length = length_for(r, data)?;
+    if !memory.write(r.offset, 0, data) || !memory.write(ptr, 8, &length) {
+        return Err(OUT_OF_BOUNDS);
+    }
+    Ok(())
+}

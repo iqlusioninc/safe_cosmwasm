@@ -1,0 +1,241 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor's signed division is WebAssembly's, where the quotient fits.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.crate.proofs.Numbers use shrinks
+from Rattle.wasmc.specs.Pieces use bits_of, least
+from Rattle.x64.specs.Values use spread_val
+from Rattle.x64.specs.Wide use divided
+from Rattle.x64_theory.specs.Lemmas.Quotient use divided_signed
+from Rattle.x64_theory.specs.Lemmas.Unary use spread_is
+from RattleIntegers.Integer use
+    difference, ltb_ℤ, magnitude, modulo, neg_ℤ, negative, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleLemmas.Integers use extent
+from RattleLemmas.Proofs.Tests use by_order
+from RattleLemmas.Widths use Width, bits, of_ℤ, sign_place, to_ℤ, w32, w64
+from RattleLemmas.Words use divide_signed, twice
+from X86.Syntax.General use Sign
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-add-mod, div-lt_self, mod-eq_of_lt, mod-lt
+from std.Bool use cond, false, true
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev width_of : Size → Width
+width_of Size.S32 = w32
+width_of Size.S64 = w64
+
+-- ---- What is left
+
+up_up : (n q : ℕ) → pos n *ℤ negative q ≡ negative (n * q)
+up_up n zero = let none : n * 0 ≡ 0 = omega in rw none refl
+up_up n (suc q) = refl
+
+down_down : (n q : ℕ) → negsuc n *ℤ negative q ≡ pos (suc n * q)
+down_down n zero = let none : suc n * 0 ≡ 0 = omega in rw none refl
+down_down n (suc q) = refl
+
+less : (m k r : ℕ) → k + r ≡ m → pos m -ℤ pos k ≡ pos r
+less m zero r is = ap pos omega
+less m (suc k) r is =
+    let enough : suc k ≤ m = omega in
+    let fits : leb (suc k) m ≡ true = grind_qf only enough in
+    rw fits (ap pos omega)
+
+more : (m k r : ℕ) → k + r ≡ suc m → negsuc m -ℤ negative k ≡ negative r
+more m zero zero is = absurd omega
+more m zero (suc r) is = grind_qf only is
+more m (suc k) zero is = grind_qf only is
+more m (suc k) (suc r) is =
+    let above : suc k < suc m = omega in
+    grind_qf only (is, above)
+
+pub left_over : (a b : ℤ) → a -ℤ b *ℤ (a /ℤ b) ≡ a %ℤ b
+left_over (pos m) (pos n) = less m (n * (m / n)) (m % n) (div-add-mod m n)
+left_over (pos m) (negsuc n) =
+    rw (down_down n (m / suc n)) (less m (suc n * (m / suc n)) (m % suc n) (div-add-mod m (suc n)))
+left_over (negsuc m) (pos n) =
+    rw (up_up n (suc m / n)) (more m (n * (suc m / n)) (suc m % n) (div-add-mod (suc m) n))
+left_over (negsuc m) (negsuc n) =
+    more m (suc n * (suc m / suc n)) (suc m % suc n) (div-add-mod (suc m) (suc n))
+
+pub remainder_is : (n a b : ℕ)
+    → N.irem_s n a b ≡ cond (eqb b 0) none (some (N.inv_signed_ n (N.signed_ n a %ℤ N.signed_ n b)))
+remainder_is n a b =
+    ap (λ r. cond (eqb b 0) none (some (N.inv_signed_ n r))) (left_over (N.signed_ n a) (N.signed_ n b))
+
+-- ---- What fits
+
+negative_fits : (n H : ℕ) → 0 < H → n ≤ H → extent (negative n) < H
+negative_fits zero H some_there small = some_there
+negative_fits (suc n) H some_there small = omega
+
+-- Only the least number by -1 has a quotient that doesn't fit.
+quotient_fits : (H : ℕ) (a b : ℤ) → extent a < H → extent b < H → b ≢ pos 0 → (a ≡ negsuc (H - 1) → b ≡ negsuc 0 → ⊥)
+    → extent (a /ℤ b) < H
+quotient_fits H (pos m) (pos n) small few some_b fine = omega (shrinks m n (positive n some_b))
+  where
+    positive : (n : ℕ) → pos n ≢ pos 0 → 0 < n
+    positive zero differs = absurd (differs refl)
+    positive (suc n) differs = omega
+quotient_fits H (pos m) (negsuc n) small few some_b fine =
+    negative_fits (m / suc n) H omega (omega (shrinks m (suc n) omega))
+quotient_fits H (negsuc m) (pos zero) small few some_b fine = absurd (some_b refl)
+quotient_fits H (negsuc m) (pos (suc n)) small few some_b fine =
+    negative_fits (suc m / suc n) H omega (omega (shrinks (suc m) (suc n) omega))
+quotient_fits H (negsuc m) (negsuc (suc n)) small few some_b fine =
+    let half : suc m / suc (suc n) < suc m = div-lt_self omega omega in omega
+quotient_fits H (negsuc m) (negsuc zero) small few some_b fine =
+    let other : m ≢ H - 1 = λ is. fine (ap negsuc is) refl in
+    omega (other, shrinks (suc m) 1 omega)
+
+remainder_fits : (H : ℕ) (a b : ℤ) → extent a < H → extent b < H → b ≢ pos 0 → extent (a %ℤ b) ≤ H
+remainder_fits H a (pos zero) small few some_b = absurd (some_b refl)
+remainder_fits H (pos m) (pos (suc n)) small few some_b = omega (mod-lt m {m = suc n} omega)
+remainder_fits H (pos m) (negsuc n) small few some_b = omega (mod-lt m {m = suc n} omega)
+remainder_fits H (negsuc m) (pos (suc n)) small few some_b =
+    omega (negative_fits (suc m % suc n) (suc H) omega (omega (mod-lt (suc m) {m = suc n} omega)))
+remainder_fits H (negsuc m) (negsuc n) small few some_b =
+    omega (negative_fits (suc m % suc n) (suc H) omega (omega (mod-lt (suc m) {m = suc n} omega)))
+
+wraps : (w : Width) (x : ℤ) → extent x < 2 ^ bits w → modulo x (2 ^ bits w) ≡ of_ℤ w x
+wraps w (pos n) small = mod-eq_of_lt small
+wraps w (negsuc n) small = ap (λ m. 2 ^ bits w - suc m) (mod-eq_of_lt small)
+
+pattern_fits : (w : Width) (x : ℤ) → extent x < 2 ^ bits w → of_ℤ w x < 2 ^ bits w
+pattern_fits w (pos n) small = small
+pattern_fits w (negsuc n) small = omega
+
+below : (x : ℤ) (H : ℕ) → extent x < H → ltb_ℤ x (pos H) ≡ true
+below (pos n) H small = let l : n + 0 < H + 0 = omega in grind_qf only l
+below (negsuc n) H small = let l : 0 < H + suc n = omega in grind_qf only l
+
+-- ---- The same numbers on both sides
+
+signed_fits : (s : Size) (a : ℕ) → a < 2 ^ bits_of s → extent (N.signed_ (bits_of s) a) < 2 ^ sign_place (width_of s)
+signed_fits Size.S32 a small = by_order a (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high, small)
+signed_fits Size.S64 a small = by_order a (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high, small)
+
+divisor_is : (s : Size) (b : ℕ) → b < 2 ^ bits_of s → to_ℤ (width_of s) b ≡ N.signed_ (bits_of s) b
+divisor_is Size.S32 b few = by_order b (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high, few)
+divisor_is Size.S64 b few = by_order b (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high, few)
+
+dividend_is : (s : Size) (a : ℕ) → a < 2 ^ bits_of s
+    → to_ℤ (twice (width_of s)) (spread_val (width_of s) a * 2 ^ bits_of s + a) ≡ N.signed_ (bits_of s) a
+dividend_is Size.S32 a small = rw (spread_is w32 a small)
+    (by_order a (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high, small))
+dividend_is Size.S64 a small = rw (spread_is w64 a small)
+    (by_order a (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high, small))
+
+some_divisor : (s : Size) (b : ℕ) → b < 2 ^ bits_of s → b ≢ 0 → N.signed_ (bits_of s) b ≢ pos 0
+some_divisor Size.S32 b few differs is = by_order b (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high, few)
+some_divisor Size.S64 b few differs is = by_order b (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high, few)
+
+is_least : (s : Size) (a : ℕ) → a < 2 ^ bits_of s
+    → N.signed_ (bits_of s) a ≡ negsuc (2 ^ sign_place (width_of s) - 1) → a ≡ least s
+is_least Size.S32 a small is = by_order a (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high, small)
+is_least Size.S64 a small is = by_order a (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high, small)
+
+is_minus_one : (s : Size) (b : ℕ) → b < 2 ^ bits_of s
+    → N.signed_ (bits_of s) b ≡ negsuc 0 → b ≡ 2 ^ bits_of s - 1
+is_minus_one Size.S32 b few is = by_order b (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high, few)
+is_minus_one Size.S64 b few is = by_order b (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high, few)
+
+both : (w : Width) (dividend divisor : ℕ) (x y : ℤ)
+    → to_ℤ (twice w) dividend ≡ x
+    → to_ℤ w divisor ≡ y
+    → 0 < divisor
+    → extent (x /ℤ y) < 2 ^ sign_place w
+    → divide_signed w dividend divisor ≡ some (of_ℤ w (x /ℤ y), of_ℤ w (x %ℤ y))
+unfolding divide_signed
+both w dividend divisor x y x_is y_is some_there small =
+    let first : ltb 0 divisor ≡ true = grind_qf only some_there in
+    let second : ltb (extent (x /ℤ y)) (2 ^ sign_place w) ≡ true = grind_qf only small in
+    rw (x_is, y_is, first, second) refl
+
+same_bits : (s : Size) → bits (width_of s) ≡ bits_of s
+same_bits Size.S32 = refl
+same_bits Size.S64 = refl
+
+pub record Divides (s : Size) (a b : ℕ) : Type 0 where
+  pub q : ℕ
+  pub r : ℕ
+  pub is : divided Sign.signed (bits_of s) (spread_val (width_of s) a) a b ≡ some (q, r)
+  pub quotient : N.idiv_s (bits_of s) a b ≡ some q
+  pub remainder : N.irem_s (bits_of s) a b ≡ some r
+  pub few_q : q < 2 ^ bits_of s
+  pub few_r : r < 2 ^ bits_of s
+
+pub signed_quotient : (s : Size) (a b : ℕ) → a < 2 ^ bits_of s → b < 2 ^ bits_of s → b ≢ 0
+    → (a ≡ least s → b ≡ 2 ^ bits_of s - 1 → ⊥)
+    → Divides s a b
+signed_quotient s a b small few some_b fine = by_size s a b small few some_b
+    (quotient_fits (2 ^ sign_place (width_of s)) (N.signed_ (bits_of s) a) (N.signed_ (bits_of s) b)
+      (signed_fits s a small) (signed_fits s b few) (some_divisor s b few some_b)
+      λ a_is b_is. fine (is_least s a small a_is) (is_minus_one s b few b_is))
+    (remainder_fits (2 ^ sign_place (width_of s)) (N.signed_ (bits_of s) a) (N.signed_ (bits_of s) b)
+      (signed_fits s a small) (signed_fits s b few) (some_divisor s b few some_b))
+  where
+    by_size : (s : Size) (a b : ℕ) → a < 2 ^ bits_of s → b < 2 ^ bits_of s → b ≢ 0
+        → extent (N.signed_ (bits_of s) a /ℤ N.signed_ (bits_of s) b) < 2 ^ sign_place (width_of s)
+        → extent (N.signed_ (bits_of s) a %ℤ N.signed_ (bits_of s) b) ≤ 2 ^ sign_place (width_of s)
+        → Divides s a b
+    by_size Size.S32 a b small few some_b q_fits r_fits =
+        let x = N.signed_ 32 a in
+        let y = N.signed_ 32 b in
+        let other : eqb b 0 ≡ false = grind_qf only some_b in
+        let q_word : extent (x /ℤ y) < 2 ^ 32 = omega in
+        let r_word : extent (x %ℤ y) < 2 ^ 32 = omega in
+        let hi : spread_val w32 a < 2 ^ 32 = rw (spread_is w32 a small) (by_order a (2 ^ 31) (λ low. grind_qf (low)) λ high. grind_qf (high)) in
+        record {
+          q = of_ℤ w32 (x /ℤ y);
+          r = of_ℤ w32 (x %ℤ y);
+          is = divided_signed w32 refl (spread_val w32 a) a b (of_ℤ w32 (x /ℤ y), of_ℤ w32 (x %ℤ y))
+            (rw (mod-eq_of_lt hi, mod-eq_of_lt small, mod-eq_of_lt few)
+              (both w32 _ b x y (dividend_is Size.S32 a small) (divisor_is Size.S32 b few) omega q_fits));
+          quotient = rw (other, below (x /ℤ y) (2 ^ 31) q_fits) (ap some (wraps w32 (x /ℤ y) q_word));
+          remainder = remainder_is 32 a b ∙ rw other (ap some (wraps w32 (x %ℤ y) r_word));
+          few_q = pattern_fits w32 (x /ℤ y) q_word;
+          few_r = pattern_fits w32 (x %ℤ y) r_word;
+        }
+    by_size Size.S64 a b small few some_b q_fits r_fits =
+        let x = N.signed_ 64 a in
+        let y = N.signed_ 64 b in
+        let other : eqb b 0 ≡ false = grind_qf only some_b in
+        let q_word : extent (x /ℤ y) < 2 ^ 64 = omega in
+        let r_word : extent (x %ℤ y) < 2 ^ 64 = omega in
+        let hi : spread_val w64 a < 2 ^ 64 = rw (spread_is w64 a small) (by_order a (2 ^ 63) (λ low. grind_qf (low)) λ high. grind_qf (high)) in
+        record {
+          q = of_ℤ w64 (x /ℤ y);
+          r = of_ℤ w64 (x %ℤ y);
+          is = divided_signed w64 refl (spread_val w64 a) a b (of_ℤ w64 (x /ℤ y), of_ℤ w64 (x %ℤ y))
+            (rw (mod-eq_of_lt hi, mod-eq_of_lt small, mod-eq_of_lt few)
+              (both w64 _ b x y (dividend_is Size.S64 a small) (divisor_is Size.S64 b few) omega q_fits));
+          quotient = rw (other, below (x /ℤ y) (2 ^ 63) q_fits) (ap some (wraps w64 (x /ℤ y) q_word));
+          remainder = remainder_is 64 a b ∙ rw other (ap some (wraps w64 (x %ℤ y) r_word));
+          few_q = pattern_fits w64 (x /ℤ y) q_word;
+          few_r = pattern_fits w64 (x %ℤ y) r_word;
+        }
+
+-- Dividing by -1 leaves what dividing by 1 does.
+pub by_one : (s : Size) (a : ℕ) → N.irem_s (bits_of s) a (2 ^ bits_of s - 1) ≡ N.irem_s (bits_of s) a 1
+by_one Size.S32 a = remainder_is 32 a (2 ^ 32 - 1) ∙ same (N.signed_ 32 a) ∙ sym (remainder_is 32 a 1)
+  where
+    same : (x : ℤ) → some (N.inv_signed_ 32 (x %ℤ negsuc 0)) ≡ some (N.inv_signed_ 32 (x %ℤ pos 1))
+    same (pos m) = refl
+    same (negsuc m) = refl
+by_one Size.S64 a = remainder_is 64 a (2 ^ 64 - 1) ∙ same (N.signed_ 64 a) ∙ sym (remainder_is 64 a 1)
+  where
+    same : (x : ℤ) → some (N.inv_signed_ 64 (x %ℤ negsuc 0)) ≡ some (N.inv_signed_ 64 (x %ℤ pos 1))
+    same (pos m) = refl
+    same (negsuc m) = refl
+
+-- The least number by -1 traps.
+pub too_large : (s : Size) → N.idiv_s (bits_of s) (least s) (2 ^ bits_of s - 1) ≡ none
+too_large Size.S32 = refl
+too_large Size.S64 = refl

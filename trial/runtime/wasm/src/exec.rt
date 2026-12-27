@@ -1,0 +1,1751 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! The interpreter. It runs a plugin's code on explicit stacks (never recursing on the host's own
+//! stack), checks at run time everything that a valid module would guarantee, and stops after `fuel`
+//! instructions' worth of fuel. Every function here is `#[total]`: Rattle proves that each call ends and never panics.
+//! A plugin's memory is reached only through `Memory`'s methods.
+
+use crate::float;
+use crate::gas;
+use crate::gas::Meter;
+use crate::host;
+use crate::host::Host;
+use crate::memory::Memory;
+use crate::module::{I32, Ins, Module};
+use crate::region;
+
+ghost { from std.Logic use ◌⊎◌ };
+ghost { from Rattle.wasm.specs.Blocks use AllWhole, opener };
+ghost { from Rattle.wasm.specs.Frames use Ran, Runs };
+ghost { from native.List use drop, get_elem?, length, replicate, set, take };
+ghost { from Rattle.wasm.specs.Database use Reads };
+ghost { from std.List use map };
+ghost { from Rattle.wasm.specs.Gas use AllPriced, bare, due };
+ghost { from Rattle.wasm.specs.Numerics use Gives, Leaves, Plain, is_plain as known_plain, bool, binop, binop_i32, binop_i64, extend_s as sign_extend, iclz_, ictz_, ipopcnt_, irotl_, irotr_, is_floating, on_i32, on_i64, on_top, plain_one, plain_unop, wrap__ };
+ghost { from Rattle.wasm.specs.Machine use Branches, Calls, Chooses, Closes, Goes, Indirect, Opens, Returned, Returns, Same, Unawaited, is_branch, past, stopped };
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian };
+ghost { from Rattle.wasm.specs.Access use Floats, Globals, Loads, Or_stops, Stores, Wholes, is_global, is_whole, loaded, size, slice, with_mem };
+ghost { from Rattle.wasm.specs.Region use Fills };
+ghost { from Rattle.wasm.specs.Iterator use item, shown };
+
+/// How many values, calls and open blocks a run may hold at once.
+pub const MAX_STACK: usize = 1 << 20;
+pub const MAX_FRAMES: usize = 20_000;
+pub const MAX_LABELS: usize = 1 << 20;
+
+/// Why a run stopped early.
+pub const UNREACHABLE: u8 = 1;
+pub const DIVIDE_BY_ZERO: u8 = 2;
+pub const OVERFLOW: u8 = 3;
+pub const OUT_OF_BOUNDS: u8 = 4;
+pub const UNDEFINED_ELEMENT: u8 = 5;
+pub const UNINITIALIZED: u8 = 6;
+pub const SIGNATURE: u8 = 7;
+pub const CALL_STACK: u8 = 8;
+pub const VALUE_STACK: u8 = 9;
+pub const INVALID_CODE: u8 = 10;
+pub const FUEL: u8 = 11;
+pub const TABLE_BOUNDS: u8 = 12;
+pub const OUTPUT_LIMIT: u8 = 13;
+/// A host function refused what the contract gave it.
+pub const HOST: u8 = 18;
+/// A host function that we don't have yet.
+pub const NOT_YET: u8 = 15;
+/// The contract asked the chain something that the job has no answer to.
+pub const QUERY: u8 = 16;
+/// The call has no gas left.
+pub const GAS: u8 = 17;
+
+/// An empty slot of the table.
+pub const NULL: usize = usize::MAX;
+
+#[derive(Drop)]
+pub struct Instance {
+    pub module: Module,
+    pub memory: Memory,
+    pub globals: Vec<u64>,
+    pub table: Vec<usize>,
+    /// Which data segments have been dropped, by `data.drop` or by being active.
+    pub dropped: Vec<bool>,
+    /// The contract's export `allocate`, if it has one of the right type, and otherwise NULL.
+    pub allocate: usize,
+}
+
+/// A `db_read`, or another host function that gives the contract bytes, that waits for the contract's `allocate` to give it a region for them.
+#[derive(Drop)]
+struct Waiting {
+    /// How many frames there are once `allocate` has returned.
+    depth: usize,
+    value: Vec<u8>,
+}
+
+/// A caller's place, kept while it waits.
+#[derive(Clone, Copy)]
+struct Frame {
+    fi: usize,
+    pc: usize,
+    locals: usize,
+    nlocals: usize,
+    labels: usize,
+}
+
+/// An open block: where a branch to it goes, the stack's height under it, and how many values a
+/// branch carries.
+#[derive(Clone, Copy)]
+struct Label {
+    cont: usize,
+    height: usize,
+    arity: usize,
+    /// Whether a branch to it keeps it open, as for a loop.
+    again: bool,
+}
+
+#[derive(Drop)]
+struct Machine {
+    stack: Vec<u64>,
+    frames: Vec<Frame>,
+    labels: Vec<Label>,
+    /// The function that runs (an index of the module's own functions), and the next instruction.
+    fi: usize,
+    pc: usize,
+    /// Where the function's locals start on the stack, and how many it has.
+    locals: usize,
+    nlocals: usize,
+    /// The first of its labels.
+    label_base: usize,
+    near: Near,
+    waiting: Vec<Waiting>,
+}
+
+#[total]
+#[inline(always)]
+fn lo(v: u64) -> u32
+    ensures { result ≡ v % 4294967296 }
+{
+    (v & 0xffff_ffff) as u32
+}
+
+#[total]
+#[inline(always)]
+fn flag(b: bool) -> u64
+    ensures least { result ≤ 1 }
+    ensures { result ≡ bool b }
+{
+    if b { 1 } else { 0 }
+}
+
+/// How many bytes one unit of fuel pays for, when an instruction or a host function moves, fills or
+/// zeroes memory. Every instruction costs one unit, and such work costs one more per this many bytes,
+/// paid before the work is done, so that fuel bounds a call's work and not only its instructions.
+pub const BYTES_PER_FUEL: u64 = 64;
+
+/// Takes `n` units of fuel, or stops the call if there aren't that many left.
+#[total]
+pub fn charge(fuel: &mut u64, n: u64) -> Result<(), u8>
+    ensures stops { (code : _) → result ≡ Err code → code ≡ 11 }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    if *fuel < n {
+        *fuel = 0;
+        return Err(FUEL);
+    }
+    *fuel -= n;
+    Ok(())
+}
+
+/// What reaching a far place costs. The host's processor waits for its main memory then, which takes as
+/// long as tens of ordinary instructions, so without this a plugin that jumps around a big memory could
+/// make its fuel last many times longer than any other.
+pub const FAR: u64 = 16;
+
+/// How many places count as near, in each of the two lists below.
+const NEAR: usize = 256;
+
+/// What a plugin used lately, which the processor's caches most likely still hold: `pages`, the 4 KiB
+/// pages of its memory, and `places`, everything else that it can pick by number (functions, stretches of
+/// code, table slots, globals, segments, input). Each has one slot to be in, so a look is quick.
+#[derive(Drop)]
+pub struct Near {
+    pages: Vec<u32>,
+    places: Vec<u64>,
+}
+
+/// The kinds of place, in a place's top bits.
+pub const FUNCTION: u64 = 1 << 56;
+pub const CODE: u64 = 2 << 56;
+pub const SLOT: u64 = 3 << 56;
+pub const GLOBAL: u64 = 4 << 56;
+pub const TARGET: u64 = 5 << 56;
+pub const SEGMENT: u64 = 6 << 56;
+pub const INPUT: u64 = 7 << 56;
+
+impl Near {
+    #[total]
+    pub fn new() -> Near {
+        Near { pages: vec![u32::MAX; NEAR], places: vec![0; NEAR] }
+    }
+
+    /// Reaches the byte at `addr + offset` of the plugin's memory: costs `FAR` unless its page is near.
+    #[total]
+    pub fn page(&mut self, addr: u32, offset: u32, fuel: &mut u64) -> Result<(), u8>
+        ensures stops { (code : _) → result ≡ Err code → code ≡ 11 }
+        ensures fuel { fuel.new ≤ fuel.old }
+    {
+        let page = ((addr as u64 + offset as u64) >> 12) as u32;
+        let slot = ((page ^ (page >> 8)) & 255) as usize;
+        if slot < self.pages.len() && self.pages[slot] != page {
+            self.pages[slot] = page;
+            return charge(fuel, FAR);
+        }
+        Ok(())
+    }
+
+    /// Reaches place `n` of this kind: costs `cost` unless it is near.
+    #[total]
+    pub fn place(&mut self, kind: u64, n: u64, cost: u64, fuel: &mut u64) -> Result<(), u8>
+        ensures stops { (code : _) → result ≡ Err code → code ≡ 11 }
+        ensures fuel { fuel.new ≤ fuel.old }
+    {
+        let place = kind | n;
+        let slot = ((n ^ (n >> 8) ^ (n >> 20) ^ (kind >> 51)) & 255) as usize;
+        if slot < self.places.len() && self.places[slot] != place {
+            self.places[slot] = place;
+            return charge(fuel, cost);
+        }
+        Ok(())
+    }
+}
+
+/// The fuel for moving `bytes` bytes.
+#[total]
+pub fn for_bytes(bytes: u64) -> u64
+    ensures { result ≡ bytes / 64 }
+{
+    bytes / BYTES_PER_FUEL
+}
+
+#[total]
+#[inline(always)]
+fn push(stack: &mut Vec<u64>, v: u64) -> Result<(), u8>
+    ensures value { result ≡ Ok tt → stack.new ≡ stack.old ++ [ v ] }
+    ensures full { (code : _) → result ≡ Err code → code ≡ 9 }
+{
+    if stack.len() >= MAX_STACK {
+        return Err(VALUE_STACK);
+    }
+    stack.push(v);
+    Ok(())
+}
+
+#[total]
+#[inline(always)]
+pub fn pop(stack: &mut Vec<u64>) -> Result<u64, u8>
+    ensures { (s : _) (x : _) → stack.old ≡ s ++ [ x ] → (result ≡ Ok x) × (stack.new ≡ s) }
+{
+    match stack.pop() {
+        Some(v) => Ok(v),
+        None => Err(INVALID_CODE),
+    }
+}
+
+#[total]
+#[inline(always)]
+fn rotl32(a: u32, b: u32) -> u32
+    ensures { result ≡ irotl_ 32 a b }
+{
+    a.rotate_left(b % 32)
+}
+
+#[total]
+#[inline(always)]
+fn rotr32(a: u32, b: u32) -> u32
+    ensures { result ≡ irotr_ 32 a b }
+{
+    a.rotate_right(b % 32)
+}
+
+#[total]
+#[inline(always)]
+fn clz32(x: u32) -> u32
+    ensures { result ≡ iclz_ 32 x }
+{
+    x.leading_zeros()
+}
+
+#[total]
+#[inline(always)]
+fn ctz32(x: u32) -> u32
+    ensures { result ≡ ictz_ 32 x }
+{
+    x.trailing_zeros()
+}
+
+#[total]
+#[inline(always)]
+fn popcnt32(x: u32) -> u32
+    ensures { result ≡ ipopcnt_ 32 x }
+{
+    x.count_ones()
+}
+
+/// The low 8 bits of x, as a signed number of 32 bits.
+#[total]
+#[inline(always)]
+fn sign8_32(x: u32) -> u32
+    ensures { result ≡ sign_extend 8 32 (wrap__ 32 8 x) }
+{
+    (((x & 0xff) as u8).cast_signed() as i32).cast_unsigned()
+}
+
+/// The low 16 bits of x, as a signed number of 32 bits.
+#[total]
+#[inline(always)]
+fn sign16_32(x: u32) -> u32
+    ensures { result ≡ sign_extend 16 32 (wrap__ 32 16 x) }
+{
+    (((x & 0xffff) as u16).cast_signed() as i32).cast_unsigned()
+}
+
+#[total]
+#[inline(always)]
+fn rotl64(a: u64, b: u64) -> u64
+    ensures { result ≡ irotl_ 64 a b }
+{
+    a.rotate_left((b % 64) as u32)
+}
+
+#[total]
+#[inline(always)]
+fn rotr64(a: u64, b: u64) -> u64
+    ensures { result ≡ irotr_ 64 a b }
+{
+    a.rotate_right((b % 64) as u32)
+}
+
+#[total]
+#[inline(always)]
+fn clz64(x: u64) -> u64
+    ensures { result ≡ iclz_ 64 x }
+{
+    x.leading_zeros() as u64
+}
+
+#[total]
+#[inline(always)]
+fn ctz64(x: u64) -> u64
+    ensures { result ≡ ictz_ 64 x }
+{
+    x.trailing_zeros() as u64
+}
+
+#[total]
+#[inline(always)]
+fn popcnt64(x: u64) -> u64
+    ensures { result ≡ ipopcnt_ 64 x }
+{
+    x.count_ones() as u64
+}
+
+/// The low 8 bits of x, as a signed number of 64 bits.
+#[total]
+#[inline(always)]
+fn sign8_64(x: u64) -> u64
+    ensures { result ≡ sign_extend 8 64 (wrap__ 64 8 x) }
+{
+    (((x & 0xff) as u8).cast_signed() as i64).cast_unsigned()
+}
+
+/// The low 16 bits of x, as a signed number of 64 bits.
+#[total]
+#[inline(always)]
+fn sign16_64(x: u64) -> u64
+    ensures { result ≡ sign_extend 16 64 (wrap__ 64 16 x) }
+{
+    (((x & 0xffff) as u16).cast_signed() as i64).cast_unsigned()
+}
+
+#[total]
+#[inline(always)]
+fn unary(op: u8, x: u64) -> Result<u64, u8>
+    ensures { plain_one op ≡ true → Gives result (plain_unop op x) }
+{
+    let r = match op {
+        0x45 => { flag(lo(x) == 0) }
+        0x50 => { flag(x == 0) }
+        0x67 => { clz32(lo(x)) as u64 }
+        0x68 => { ctz32(lo(x)) as u64 }
+        0x69 => { popcnt32(lo(x)) as u64 }
+        0x79 => { clz64(x) }
+        0x7a => { ctz64(x) }
+        0x7b => { popcnt64(x) }
+        0xa7 => { lo(x) as u64 }
+        0xac => { (lo(x).cast_signed() as i64).cast_unsigned() }
+        0xad => { lo(x) as u64 }
+        0xc0 => { sign8_32(lo(x)) as u64 }
+        0xc1 => { sign16_32(lo(x)) as u64 }
+        0xc2 => { sign8_64(x) }
+        0xc3 => { sign16_64(x) }
+        0xc4 => { (lo(x).cast_signed() as i64).cast_unsigned() }
+        // The sign of a float, on its bits, so that a NaN keeps its payload.
+        0x8b => { (lo(x) % 0x8000_0000) as u64 }
+        0x8c => { lo(x).wrapping_add(0x8000_0000) as u64 }
+        0x99 => { x % 0x8000_0000_0000_0000 }
+        0x9a => { x.wrapping_add(0x8000_0000_0000_0000) }
+        0xbc | 0xbe => { lo(x) as u64 }
+        0xbd | 0xbf => { x }
+        _ => return Err(INVALID_CODE),
+    };
+    Ok(r)
+}
+
+#[total]
+#[inline(always)]
+fn binary32(op: u8, a: u32, b: u32) -> Result<u32, u8>
+    ensures { on_i32 op ≡ true → Gives result (binop_i32 op a b) }
+{
+    let sa = a.cast_signed();
+    let sb = b.cast_signed();
+    let r = match op {
+        0x46 => { flag(a == b) as u32 }
+        0x47 => { flag(a != b) as u32 }
+        0x48 => { flag(sa < sb) as u32 }
+        0x49 => { flag(a < b) as u32 }
+        0x4a => { flag(sa > sb) as u32 }
+        0x4b => { flag(a > b) as u32 }
+        0x4c => { flag(sa <= sb) as u32 }
+        0x4d => { flag(a <= b) as u32 }
+        0x4e => { flag(sa >= sb) as u32 }
+        0x4f => { flag(a >= b) as u32 }
+        0x6a => { a.wrapping_add(b) }
+        0x6b => { a.wrapping_sub(b) }
+        0x6c => { a.wrapping_mul(b) }
+        0x6d => {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_div(sb) { Some(q) => q.cast_unsigned(), None => return Err(OVERFLOW) }
+    }
+        0x6e => {
+        match a.checked_div(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+        0x6f => {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_rem(sb) { Some(q) => q.cast_unsigned(), None => 0 }
+    }
+        0x70 => {
+        match a.checked_rem(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+        0x71 => { a & b }
+        0x72 => { a | b }
+        0x73 => { a ^ b }
+        0x74 => { a.wrapping_shl(b) }
+        0x75 => { sa.wrapping_shr(b).cast_unsigned() }
+        0x76 => { a.wrapping_shr(b) }
+        0x77 => { rotl32(a, b) }
+        0x78 => { rotr32(a, b) }
+        0x98 => { a % 0x8000_0000 + b / 0x8000_0000 * 0x8000_0000 }
+        _ => return Err(INVALID_CODE),
+    };
+    Ok(r)
+}
+
+#[total]
+#[inline(always)]
+fn binary64(op: u8, a: u64, b: u64) -> Result<u64, u8>
+    ensures { on_i64 op ≡ true → Gives result (binop_i64 op a b) }
+{
+    let sa = a.cast_signed();
+    let sb = b.cast_signed();
+    let k = (b % 64) as u32;
+    let r = match op {
+        0x51 => { flag(a == b) }
+        0x52 => { flag(a != b) }
+        0x53 => { flag(sa < sb) }
+        0x54 => { flag(a < b) }
+        0x55 => { flag(sa > sb) }
+        0x56 => { flag(a > b) }
+        0x57 => { flag(sa <= sb) }
+        0x58 => { flag(a <= b) }
+        0x59 => { flag(sa >= sb) }
+        0x5a => { flag(a >= b) }
+        0x7c => { a.wrapping_add(b) }
+        0x7d => { a.wrapping_sub(b) }
+        0x7e => { a.wrapping_mul(b) }
+        0x7f => {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_div(sb) { Some(q) => q.cast_unsigned(), None => return Err(OVERFLOW) }
+    }
+        0x80 => {
+        match a.checked_div(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+        0x81 => {
+        if b == 0 { return Err(DIVIDE_BY_ZERO) }
+        match sa.checked_rem(sb) { Some(q) => q.cast_unsigned(), None => 0 }
+    }
+        0x82 => {
+        match a.checked_rem(b) { Some(q) => q, None => return Err(DIVIDE_BY_ZERO) }
+    }
+        0x83 => { a & b }
+        0x84 => { a | b }
+        0x85 => { a ^ b }
+        0x86 => { a.wrapping_shl(k) }
+        0x87 => { sa.wrapping_shr(k).cast_unsigned() }
+        0x88 => { a.wrapping_shr(k) }
+        0x89 => { rotl64(a, b) }
+        0x8a => { rotr64(a, b) }
+        0xa6 => { a % 0x8000_0000_0000_0000 + b / 0x8000_0000_0000_0000 * 0x8000_0000_0000_0000 }
+        _ => return Err(INVALID_CODE),
+    };
+    Ok(r)
+}
+
+#[total]
+#[inline(always)]
+fn one_operand(stack: &mut Vec<u64>, op: u8) -> Result<(), u8>
+    ensures {
+        (s : _) (x : _) → plain_one op ≡ true → stack.old ≡ s ++ [ x ] → Leaves result stack.new (on_top s (plain_unop op x))
+    }
+{
+    let x = pop(stack)?;
+    let r = unary(op, x)?;
+    push(stack, r)
+}
+
+#[total]
+#[inline(always)]
+fn binary(op: u8, a: u64, b: u64) -> Result<u64, u8>
+    ensures { (on_i32 op ≡ true) ⊎ (on_i64 op ≡ true) → Gives result (binop op a b) }
+{
+    match op {
+        0x46..=0x4f | 0x6a..=0x78 | 0x98 => Ok(binary32(op, lo(a), lo(b))? as u64),
+        _ => binary64(op, a, b),
+    }
+}
+
+#[total]
+#[inline(always)]
+fn two_operands(stack: &mut Vec<u64>, op: u8) -> Result<(), u8>
+    ensures {
+        (s : _) (a : _) (b : _) → (on_i32 op ≡ true) ⊎ (on_i64 op ≡ true) → stack.old ≡ s ++ [ a ] ++ [ b ]
+        → Leaves result stack.new (on_top s (binop op a b))
+    }
+{
+    let b = pop(stack)?;
+    let a = pop(stack)?;
+    let r = binary(op, a, b)?;
+    push(stack, r)
+}
+
+/// `local.get`, `local.set` and `local.tee`, on the place of the local in the stack.
+#[total]
+#[inline(always)]
+fn variable(stack: &mut Vec<u64>, op: u8, at: usize) -> Result<(), u8>
+    ensures get {
+        (v : _) → op ≡ 32 → get_elem? stack.old at ≡ Some v → Leaves result stack.new (Some (stack.old ++ [ v ]))
+    }
+    ensures put {
+        (s : _) (v : _) → op ≡ 33 → stack.old ≡ s ++ [ v ] → at < length s → Leaves result stack.new (Some (set s at v))
+    }
+    ensures tee {
+        (s : _) (v : _) → op ≡ 34 → stack.old ≡ s ++ [ v ] → at < length s
+        → Leaves result stack.new (Some (set s at v ++ [ v ]))
+    }
+{
+    if op == 0x20 {
+        if at >= stack.len() {
+            return Err(INVALID_CODE);
+        }
+        let v = stack[at];
+        return push(stack, v);
+    }
+    let v = pop(stack)?;
+    if at >= stack.len() {
+        return Err(INVALID_CODE);
+    }
+    stack[at] = v;
+    if op == 0x22 { push(stack, v) } else { Ok(()) }
+}
+
+#[total]
+#[inline(always)]
+fn drop_one(stack: &mut Vec<u64>) -> Result<(), u8>
+    ensures { (s : _) (x : _) → stack.old ≡ s ++ [ x ] → Leaves result stack.new (Some s) }
+{
+    pop(stack)?;
+    Ok(())
+}
+
+#[total]
+#[inline(always)]
+fn select(stack: &mut Vec<u64>) -> Result<(), u8>
+    ensures {
+        (s : _) (a : _) (b : _) (c : _) → stack.old ≡ s ++ [ a ] ++ [ b ] ++ [ c ]
+        → Leaves result stack.new (Some (s ++ [ cond (eqb (c % 4294967296) 0) b a ]))
+    }
+{
+    let c = pop(stack)?;
+    let b = pop(stack)?;
+    let a = pop(stack)?;
+    push(stack, if lo(c) != 0 { a } else { b })
+}
+
+/// How many bytes a load or store moves.
+#[total]
+#[inline(always)]
+fn width(op: u8) -> usize
+    ensures { (result ≡ size op) × (1 ≤ result) × (result ≤ 8) }
+{
+    if op == 0x29 || op == 0x37 || op == 0x2b || op == 0x39 { 8 }
+    else if op == 0x28 || op == 0x2a || op == 0x38 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { 4 }
+    else if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d { 2 }
+    else { 1 }
+}
+
+/// The number that these bytes say, the lowest first.
+#[total]
+#[inline(always)]
+fn number(bytes: &[u8]) -> u64
+    requires { length bytes.now ≤ 8 }
+    ensures { result ≡ of_little_endian bytes.now }
+{
+    let mut v: u64 = 0;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        v = v.wrapping_mul(256).wrapping_add(bytes[i] as u64);
+    }
+    v
+}
+
+/// What a load gives for such a number.
+#[total]
+#[inline(always)]
+fn widen(op: u8, v: u64) -> u64
+    ensures { v < 2 ^ (8 * size op) → result ≡ loaded op v }
+{
+    if op == 0x2c { sign8_32(lo(v)) as u64 }
+    else if op == 0x2e { sign16_32(lo(v)) as u64 }
+    else if op == 0x30 { sign8_64(v) }
+    else if op == 0x32 { sign16_64(v) }
+    else if op == 0x34 { (lo(v).cast_signed() as i64).cast_unsigned() }
+    else { v }
+}
+
+/// A load: the bytes come from `Memory::read`, which gives only bytes inside the memory.
+#[total]
+#[inline(always)]
+fn load(mem: &Memory, op: u8, offset: u32, addr: u32) -> Result<u64, u8>
+    ensures inside {
+        addr + offset + size op ≤ length mem.now
+        → result ≡ Ok (loaded op (of_little_endian (slice mem.now (addr + offset) (size op))))
+    }
+    ensures outside { length mem.now < addr + offset + size op → result ≡ Err 4 }
+{
+    let n = width(op);
+    let Some(bytes) = mem.read(addr, offset, n) else { return Err(OUT_OF_BOUNDS) };
+    let v = number(bytes);
+    Ok(widen(op, v))
+}
+
+/// A store: the bytes go through `Memory::write`, which changes only bytes inside the memory.
+#[total]
+#[inline(always)]
+fn store(mem: &mut Memory, op: u8, offset: u32, addr: u32, value: u64) -> Result<(), u8>
+    ensures inside {
+        addr + offset + size op ≤ length mem.old
+        → (result ≡ Ok tt) × (mem.new ≡ with_mem mem.old (addr + offset) (little_endian (size op) value))
+    }
+    ensures outside { length mem.old < addr + offset + size op → (result ≡ Err 4) × (mem.new ≡ mem.old) }
+{
+    let bytes = value.to_le_bytes();
+    let n = width(op);
+    if mem.write(addr, offset, &bytes[..n]) { Ok(()) } else { Err(OUT_OF_BOUNDS) }
+}
+
+#[total]
+#[inline(always)]
+fn load_op(stack: &mut Vec<u64>, mem: &Memory, near: &mut Near, ins: Ins, fuel: &mut u64) -> Result<(), u8>
+    ensures loads { Loads ins mem.now stack.old stack.new result }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let addr = lo(pop(stack)?);
+    let v = load(mem, ins.op, ins.a, addr)?;
+    near.page(addr, ins.a, fuel)?;
+    push(stack, v)
+}
+
+#[total]
+#[inline(always)]
+fn store_op(stack: &mut Vec<u64>, mem: &mut Memory, near: &mut Near, ins: Ins, fuel: &mut u64) -> Result<(), u8>
+    ensures stores { Stores ins mem.old mem.new stack.old stack.new result }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let v = pop(stack)?;
+    let addr = lo(pop(stack)?);
+    store(mem, ins.op, ins.a, addr, v)?;
+    near.page(addr, ins.a, fuel)
+}
+
+#[total]
+fn grow(stack: &mut Vec<u64>, mem: &mut Memory, fuel: &mut u64) -> Result<(), u8>
+    ensures value {
+        (s : _) (n : _) → stack.old ≡ s ++ [ n ]
+        → Or_stops result (
+            ((stack.new ≡ s ++ [ length mem.old / 65536 ]) × (mem.new ≡ mem.old ++ replicate (n % 4294967296 * 65536) 0))
+            ⊎ ((stack.new ≡ s ++ [ 4294967295 ]) × (mem.new ≡ mem.old)))
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let delta = lo(pop(stack)?);
+    // New pages are zeroed: 64 KiB each. A grow that fails does no work, and costs nothing more.
+    if delta as usize <= mem.room() {
+        charge(fuel, for_bytes(delta as u64 * 65536))?;
+    }
+    let r = match mem.grow(delta) {
+        Some(old) => old as u64,
+        None => 0xffff_ffff,
+    };
+    push(stack, r)
+}
+
+#[total]
+fn copy(stack: &mut Vec<u64>, mem: &mut Memory, near: &mut Near, fuel: &mut u64) -> Result<(), u8>
+    ensures inside {
+        (s : _) (d : _) (p : _) (n : _) → stack.old ≡ s ++ [ d ] ++ [ p ] ++ [ n ]
+        → d % 4294967296 + n % 4294967296 ≤ length mem.old → p % 4294967296 + n % 4294967296 ≤ length mem.old
+        → Or_stops result ((stack.new ≡ s) × (mem.new ≡ take (d % 4294967296) mem.old
+            ++ (take (n % 4294967296) (drop (p % 4294967296) mem.old) ++ drop (d % 4294967296 + n % 4294967296) mem.old)))
+    }
+    ensures outside {
+        (s : _) (d : _) (p : _) (n : _) → stack.old ≡ s ++ [ d ] ++ [ p ] ++ [ n ]
+        → (length mem.old < d % 4294967296 + n % 4294967296) ⊎ (length mem.old < p % 4294967296 + n % 4294967296)
+        → (result ≡ Err 4) × (mem.new ≡ mem.old)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let n = lo(pop(stack)?);
+    let src = lo(pop(stack)?);
+    let d = lo(pop(stack)?);
+    // Out of bounds traps before any fuel is taken, as it would with fuel counted per instruction.
+    let len = mem.len() as u64;
+    if d as u64 + n as u64 > len || src as u64 + n as u64 > len {
+        return Err(OUT_OF_BOUNDS);
+    }
+    charge(fuel, for_bytes(n as u64))?;
+    near.page(d, 0, fuel)?;
+    near.page(src, 0, fuel)?;
+    if mem.copy(d, src, n) { Ok(()) } else { Err(OUT_OF_BOUNDS) }
+}
+
+#[total]
+fn fill(stack: &mut Vec<u64>, mem: &mut Memory, near: &mut Near, fuel: &mut u64) -> Result<(), u8>
+    ensures inside {
+        (s : _) (d : _) (v : _) (n : _) → stack.old ≡ s ++ [ d ] ++ [ v ] ++ [ n ]
+        → d % 4294967296 + n % 4294967296 ≤ length mem.old
+        → Or_stops result ((stack.new ≡ s) × (mem.new ≡ take (d % 4294967296) mem.old
+            ++ replicate (n % 4294967296) (v % 256) ++ drop (d % 4294967296 + n % 4294967296) mem.old))
+    }
+    ensures outside {
+        (s : _) (d : _) (v : _) (n : _) → stack.old ≡ s ++ [ d ] ++ [ v ] ++ [ n ]
+        → length mem.old < d % 4294967296 + n % 4294967296 → (result ≡ Err 4) × (mem.new ≡ mem.old)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let n = lo(pop(stack)?);
+    let v = pop(stack)?;
+    let d = lo(pop(stack)?);
+    let len = mem.len() as u64;
+    if d as u64 + n as u64 > len {
+        return Err(OUT_OF_BOUNDS);
+    }
+    charge(fuel, for_bytes(n as u64))?;
+    near.page(d, 0, fuel)?;
+    if mem.fill(d, (v % 256) as u8, n) { Ok(()) } else { Err(OUT_OF_BOUNDS) }
+}
+
+/// Instructions on memory as a whole.
+#[total]
+fn memory_op(stack: &mut Vec<u64>, mem: &mut Memory, near: &mut Near, ins: Ins, fuel: &mut u64) -> Result<(), u8>
+    ensures wholes { Wholes ins mem.old mem.new stack.old stack.new result }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let op = ins.op;
+    if op == 0x3f {
+        push(stack, mem.pages() as u64)
+    } else if op == 0x40 {
+        grow(stack, mem, fuel)
+    } else if op == 0xF0 {
+        copy(stack, mem, near, fuel)
+    } else {
+        fill(stack, mem, near, fuel)
+    }
+}
+
+/// `global.get` and `global.set`.
+#[total]
+fn global_op(stack: &mut Vec<u64>, globals: &mut Vec<u64>, near: &mut Near, ins: Ins, fuel: &mut u64) -> Result<(), u8>
+    ensures globals { is_global ins.op → Globals ins globals.old globals.new stack.old stack.new result }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let a = ins.a as usize;
+    if ins.op == 0x23 {
+        if a >= globals.len() {
+            return Err(INVALID_CODE);
+        }
+        near.place(GLOBAL, a as u64 >> 9, FAR, fuel)?;
+        let v = globals[a];
+        push(stack, v)
+    } else {
+        let v = pop(stack)?;
+        if a >= globals.len() {
+            return Err(INVALID_CODE);
+        }
+        near.place(GLOBAL, a as u64 >> 9, FAR, fuel)?;
+        globals[a] = v;
+        Ok(())
+    }
+}
+
+/// Moves the top `arity` values down to `height`, dropping what lay between.
+#[total]
+fn keep(stack: &mut Vec<u64>, height: usize, arity: usize) -> Result<(), u8>
+    ensures {
+        height + arity ≤ length stack.old
+        → (result ≡ Ok tt) × (stack.new ≡ take height stack.old ++ drop (length stack.old - arity) stack.old)
+    }
+{
+    let len = stack.len();
+    if arity > len || height > len - arity {
+        return Err(INVALID_CODE);
+    }
+    let from = len - arity;
+    if from != height {
+        let mut i = 0;
+        while i < arity {
+            let at = from + i;
+            let to = height + i;
+            if at >= stack.len() || to >= stack.len() {
+                return Err(INVALID_CODE);
+            }
+            stack[to] = stack[at];
+            i += 1;
+        }
+        stack.truncate(height + arity);
+    }
+    Ok(())
+}
+
+/// Whether an instruction changes nothing but the stack, and no float is computed.
+#[total]
+#[inline(always)]
+fn is_plain(op: u8) -> bool
+    ensures { result ≡ known_plain op }
+{
+    match op {
+        0x01 | 0x1a | 0x1b | 0x20..=0x22 | 0x41..=0x5a | 0x67..=0x8c | 0x98..=0x9a | 0xa6 | 0xa7 | 0xac | 0xad | 0xbc..=0xc4 => true,
+        _ => false,
+    }
+}
+
+/// Runs such an instruction.
+#[total]
+#[inline(always)]
+fn plain(stack: &mut Vec<u64>, base: usize, count: usize, ins: Ins) -> Result<(), u8>
+    ensures { Plain ins base count stack.old stack.new result }
+{
+    let op = ins.op;
+    match op {
+        0x20..=0x22 => {
+            let a = ins.a as usize;
+            let len = stack.len();
+            if a >= count || a >= len || base >= len - a {
+                return Err(INVALID_CODE);
+            }
+            variable(stack, op, base + a)
+        }
+        0x41..=0x44 => push(stack, ins.v),
+        0x1a => drop_one(stack),
+        0x1b => select(stack),
+        0x01 => Ok(()),
+        0x45 | 0x50 | 0x67..=0x69 | 0x79..=0x7b | 0x8b | 0x8c | 0x99 | 0x9a | 0xa7 | 0xac | 0xad | 0xbc..=0xc4 => one_operand(stack, op),
+        _ => two_operands(stack, op),
+    }
+}
+
+/// Goes on at instruction `to` of the running function. Code is read in order, so only a jump out of
+/// a stretch of 128 instructions (4 KiB) can reach a far one.
+#[total]
+fn jump(m: &mut Machine, to: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures goes {
+        (m.new.stack ≡ m.old.stack) × (m.new.labels ≡ m.old.labels) × (m.new.frames ≡ m.old.frames)
+        × (m.new.fi ≡ m.old.fi) × (m.new.locals ≡ m.old.locals) × (m.new.nlocals ≡ m.old.nlocals)
+        × (m.new.label_base ≡ m.old.label_base) × (m.new.waiting ≡ m.old.waiting)
+        × elim result [ Ok _ ↦ m.new.pc ≡ to | Err code ↦ code ≡ 11 ]
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    if (to ^ m.pc) >> 7 != 0 {
+        m.near.place(CODE, ((m.fi as u64) << 20) ^ (to as u64 >> 7), FAR, fuel)?;
+    }
+    m.pc = to;
+    Ok(())
+}
+
+#[total]
+fn push_label(m: &mut Machine, label: Label) -> Result<(), u8>
+    ensures full { (code : _) → result ≡ Err code → code ≡ 8 }
+    ensures pushes {
+        result ≡ Ok tt → (m.new.labels ≡ m.old.labels ++ [ label ]) × (m.new.stack ≡ m.old.stack) × (m.new.frames ≡ m.old.frames)
+        × (m.new.fi ≡ m.old.fi) × (m.new.pc ≡ m.old.pc) × (m.new.locals ≡ m.old.locals) × (m.new.nlocals ≡ m.old.nlocals)
+        × (m.new.label_base ≡ m.old.label_base) × (m.new.waiting ≡ m.old.waiting)
+    }
+{
+    if m.labels.len() >= MAX_LABELS {
+        return Err(CALL_STACK);
+    }
+    m.labels.push(label);
+    Ok(())
+}
+
+/// A branch to the block `depth` levels out.
+#[total]
+fn branch(m: &mut Machine, depth: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures branches { Branches depth m.old m.new result }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures runs {
+        (funcs : _) → m.old.label_base + depth + 1 ≢ length m.old.labels → Runs funcs m.old → result ≡ Ok tt → Runs funcs m.new
+    }
+{
+    let n = m.labels.len();
+    if m.label_base > n || depth >= n - m.label_base {
+        return Err(INVALID_CODE);
+    }
+    let at = n - 1 - depth;
+    let label = m.labels[at];
+    charge(fuel, label.arity as u64 / 8)?;
+    keep(&mut m.stack, label.height, label.arity)?;
+    // A loop stays open.
+    m.labels.truncate(if label.again { at + 1 } else { at });
+    jump(m, label.cont, fuel)
+}
+
+/// How many values function `fi` (one the module defines) gives back.
+#[total]
+fn results_of(module: &Module, fi: usize) -> Result<usize, u8>
+    ensures {
+        (f : _) (ty : _) → get_elem? module.now.funcs fi ≡ Some f → get_elem? module.now.types f.ty ≡ Some ty
+        → result ≡ Ok (length ty.results)
+    }
+{
+    if fi >= module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let ty = module.funcs[fi].ty;
+    if ty >= module.types.len() {
+        return Err(INVALID_CODE);
+    }
+    Ok(module.types[ty].results.len())
+}
+
+/// Returns from the running function. Gives true if that was the outermost call.
+#[total]
+fn ret(m: &mut Machine, module: &Module, fuel: &mut u64) -> Result<bool, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures runs { (funcs : _) → Runs funcs m.old → result ≡ Ok false → Runs funcs m.new }
+    ensures returned { Returned module.now m.old m.new result }
+{
+    let nr = results_of(module, m.fi)?;
+    charge(fuel, nr as u64 / 8)?;
+    keep(&mut m.stack, m.locals, nr)?;
+    m.labels.truncate(m.label_base);
+    let Some(f) = m.frames.pop() else { return Err(INVALID_CODE) };
+    m.fi = f.fi;
+    m.pc = f.pc;
+    m.locals = f.locals;
+    m.nlocals = f.nlocals;
+    m.label_base = f.labels;
+    Ok(m.frames.is_empty())
+}
+
+/// Calls the module's own function k, whose arguments are on the stack.
+#[total]
+fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures waiting { m.new.waiting ≡ m.old.waiting }
+    ensures runs { Runs module.now.funcs m.old → result ≡ Ok tt → Runs module.now.funcs m.new }
+    ensures first { m.old.frames ≡ [] → m.old.labels ≡ [] → result ≡ Ok tt → Runs module.now.funcs m.new }
+    ensures calls { Calls module.now k m.old m.new result }
+{
+    if k >= module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let func = &module.funcs[k];
+    if func.ty >= module.types.len() || func.code.is_empty() {
+        return Err(INVALID_CODE);
+    }
+    let ty = &module.types[func.ty];
+    let np = ty.params.len();
+    let nr = ty.results.len();
+    let len = m.stack.len();
+    if len < np {
+        return Err(INVALID_CODE);
+    }
+    if m.frames.len() >= MAX_FRAMES || m.labels.len() >= MAX_LABELS {
+        return Err(CALL_STACK);
+    }
+    if len > MAX_STACK || func.locals > MAX_STACK - len {
+        return Err(CALL_STACK);
+    }
+    // Its record, its type and its code are apart.
+    m.near.place(FUNCTION, k as u64, 2 * FAR, fuel)?;
+    // A call is more work than other instructions, and each local is zeroed: 8 bytes.
+    charge(fuel, 1)?;
+    charge(fuel, for_bytes(func.locals as u64 * 8))?;
+    let mut i = 0;
+    while i < func.locals {
+        m.stack.push(0);
+        i += 1;
+    }
+    m.frames.push(Frame { fi: m.fi, pc: m.pc, locals: m.locals, nlocals: m.nlocals, labels: m.label_base });
+    m.label_base = m.labels.len();
+    m.labels.push(Label { cont: func.code.len() - 1, height: m.stack.len(), arity: nr, again: false });
+    m.fi = k;
+    m.pc = 0;
+    m.locals = len - np;
+    m.nlocals = np + func.locals;
+    Ok(())
+}
+
+/// How many values a type lists, as bytes.
+#[total]
+fn type_size(module: &Module, t: usize) -> u64 {
+    if t >= module.types.len() {
+        return 0;
+    }
+    let ty = &module.types[t];
+    ty.params.len() as u64 + ty.results.len() as u64
+}
+
+/// Whether two types are the same.
+#[total]
+fn same_type(module: &Module, a: usize, b: usize) -> bool
+    ensures yes {
+        (ty : _) → get_elem? module.now.types a ≡ Some ty → get_elem? module.now.types b ≡ Some ty → result ≡ true
+    }
+    ensures no {
+        (ty wanted : _) → get_elem? module.now.types a ≡ Some ty → get_elem? module.now.types b ≡ Some wanted
+        → ty ≢ wanted → result ≡ false
+    }
+{
+    if a >= module.types.len() || b >= module.types.len() {
+        return false;
+    }
+    let ta = &module.types[a];
+    let tb = &module.types[b];
+    crate::module::same(&ta.params, &tb.params) && crate::module::same(&ta.results, &tb.results)
+}
+
+/// Starts CosmWasm's `db_read`. If the key has a value, this enters the contract's `allocate` like any
+/// other call, and `finish_read` does the rest once that returns. So it doesn't recurse.
+#[total]
+fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures starts {
+        (s : _) (p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
+        → (found : _) × Reads (p % 4294967296) inst.now.memory h.now.store found
+        × elim found [
+            None ↦ (m.new.stack ≡ s ++ [ 0 ]) × (m.new.waiting ≡ m.old.waiting)
+          | Some v ↦ m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = v } ]
+          ]
+    }
+    ensures runs { Runs inst.now.module.funcs m.old → result ≡ Ok tt → Runs inst.now.module.funcs m.new }
+{
+    let ptr = lo(pop(&mut m.stack)?);
+    let Some(value) = host::db_look_up(h, &inst.memory, ptr, fuel, gas)? else { return push(&mut m.stack, 0) };
+    give(m, inst, value, fuel)
+}
+
+/// Starts to give the contract these bytes, in a region that its `allocate` makes.
+#[total]
+fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures waits {
+        result ≡ Ok tt → m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = value } ]
+    }
+    ensures runs { Runs inst.now.module.funcs m.old → result ≡ Ok tt → Runs inst.now.module.funcs m.new }
+{
+    let nimports = inst.module.imports.len();
+    if inst.allocate == NULL || inst.allocate < nimports {
+        return Err(HOST);
+    }
+    push(&mut m.stack, value.len() as u64)?;
+    m.waiting.push(Waiting { depth: m.frames.len(), value });
+    enter(m, &inst.module, inst.allocate - nimports, fuel)
+}
+
+/// Starts CosmWasm's `query_chain`, as `db_read` does.
+#[total]
+fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures starts {
+        (s : _) (p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
+        → (v : _) × Reads (p % 4294967296) inst.now.memory h.old.answers (Some v)
+        × (m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = v } ])
+    }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures runs { Runs inst.now.module.funcs m.old → result ≡ Ok tt → Runs inst.now.module.funcs m.new }
+{
+    let ptr = lo(pop(&mut m.stack)?);
+    let answer = host::query_chain(h, &inst.memory, ptr, fuel, gas)?;
+    give(m, inst, answer, fuel)
+}
+
+/// Starts CosmWasm's `db_next`, `db_next_key` or `db_next_value`, as `db_read` does.
+#[total]
+fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures starts {
+        (s : _) (p : ℕ) (it : _) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
+        → get_elem? h.old.iterators (p % 4294967296 - 1) ≡ Some it
+        → elim (shown what (item it.entries it.back it.at)) [
+            None ↦ (m.new.stack ≡ s ++ [ 0 ]) × (m.new.waiting ≡ m.old.waiting)
+          | Some v ↦ m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = v } ]
+          ]
+    }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures runs { Runs inst.now.module.funcs m.old → result ≡ Ok tt → Runs inst.now.module.funcs m.new }
+{
+    let id = lo(pop(&mut m.stack)?);
+    match host::db_next(h, id, what, fuel, gas)? {
+        None => push(&mut m.stack, 0),
+        Some(value) => give(m, inst, value, fuel),
+    }
+}
+
+/// CosmWasm's functions on addresses, which give 0, or a region with what is wrong.
+#[total]
+fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures runs { Runs inst.old.module.funcs m.old → result ≡ Ok tt → Runs inst.old.module.funcs m.new }
+{
+    match host::address(h, &mut inst.memory, id, &mut m.stack, fuel, gas)? {
+        None => push(&mut m.stack, 0),
+        Some(why) => give(m, inst, host::copied(why), fuel),
+    }
+}
+
+/// After a return: if that was `allocate` for a host function, fills its region with the value. The region's
+/// address stays on the stack, as what that function gives.
+#[total]
+fn finish_read(m: &mut Machine, memory: &mut Memory) -> Result<(), u8>
+    ensures finishes {
+        (rest : _) (w : _) (s : _) (p : ℕ) → result ≡ Ok tt → m.old.waiting ≡ rest ++ [ w ]
+        → w.depth ≡ length m.old.frames → m.old.stack ≡ s ++ [ p ]
+        → Fills (p % 4294967296) w.value memory.old memory.new
+        × (m.new.waiting ≡ rest) × (m.new.stack ≡ s ++ [ p % 4294967296 ])
+    }
+    ensures idle { m.new.waiting ≡ m.old.waiting → memory.new ≡ memory.old }
+    ensures runs { (funcs : _) → Runs funcs m.old → result ≡ Ok tt → Runs funcs m.new }
+    ensures quiet { Unawaited m.old.waiting (length m.old.frames) → (result ≡ Ok tt) × (m.new ≡ m.old) }
+{
+    let n = m.waiting.len();
+    if n == 0 || m.waiting[n - 1].depth != m.frames.len() {
+        return Ok(());
+    }
+    let Some(w) = m.waiting.pop() else { return Ok(()) };
+    let ptr = lo(pop(&mut m.stack)?);
+    if ptr == 0 {
+        return Err(HOST);
+    }
+    region::write(memory, ptr, &w.value)?;
+    push(&mut m.stack, ptr as u64)
+}
+
+/// Returns from the running function, and finishes the `db_read` that called it, if one did. Gives true if
+/// that was the outermost call.
+#[total]
+fn leave(m: &mut Machine, inst: &mut Instance, fuel: &mut u64) -> Result<bool, u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures runs { (funcs : _) → Runs funcs m.old → result ≡ Ok false → Runs funcs m.new }
+    ensures returns { Returns inst.old.module m.old m.new result }
+{
+    if ret(m, &inst.module, fuel)? {
+        return Ok(true);
+    }
+    finish_read(m, &mut inst.memory)?;
+    Ok(false)
+}
+
+/// A branch, which returns if it goes out of the function's own block.
+#[total]
+fn go_out(m: &mut Machine, inst: &mut Instance, depth: usize, fuel: &mut u64) -> Result<bool, u8>
+    ensures goes { Goes inst.old.module depth m.old m.new result }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures runs { (funcs : _) → Runs funcs m.old → result ≡ Ok false → Runs funcs m.new }
+{
+    if m.labels.len() > m.label_base && depth == m.labels.len() - m.label_base - 1 {
+        return leave(m, inst, fuel);
+    }
+    branch(m, depth, fuel)?;
+    Ok(false)
+}
+
+/// Calls function f, imported or defined.
+#[total]
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures own { length inst.old.module.imports ≤ f → gas.new ≡ gas.old }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+    ensures runs { Runs inst.old.module.funcs m.old → result ≡ Ok tt → Runs inst.old.module.funcs m.new }
+    ensures calls { length inst.old.module.imports ≤ f → Calls inst.old.module (f - length inst.old.module.imports) m.old m.new result }
+{
+    let nimports = inst.module.imports.len();
+    if f < nimports {
+        let imp = inst.module.imports[f];
+        if imp.ty >= inst.module.types.len() {
+            return Err(INVALID_CODE);
+        }
+        let np = inst.module.types[imp.ty].params.len();
+        if imp.host >= host::DB_READ {
+            gas::take(gas, gas::HOST_CALL)?;
+        }
+        if imp.host == host::DB_READ {
+            return db_read(m, inst, h, fuel, gas);
+        }
+        if imp.host == host::QUERY_CHAIN {
+            return query_chain(m, inst, h, fuel, gas);
+        }
+        if imp.host == host::DB_NEXT || imp.host == host::DB_NEXT_KEY || imp.host == host::DB_NEXT_VALUE {
+            return db_next(m, inst, h, imp.host, fuel, gas);
+        }
+        if imp.host == host::ADDR_VALIDATE || imp.host == host::ADDR_CANONICALIZE || imp.host == host::ADDR_HUMANIZE {
+            return address(m, inst, h, imp.host, fuel, gas);
+        }
+        return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel, gas);
+    }
+    enter(m, &inst.module, f - nimports, fuel)
+}
+
+/// One instruction. Gives true when the outermost call has returned.
+#[total]
+#[inline(always)]
+fn step(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<bool, u8>
+    requires { AllPriced inst.old.module.funcs }
+    ensures pays {
+        (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
+        → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≡ Ok done → ins.op ≢ 16 → ins.op ≢ 17
+        → gas.new.left + due (map bare f.code) f.locals m.old.pc ins.op ≡ gas.old.left
+    }
+    ensures plain {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → known_plain ins.op ≡ true → result ≢ Err 17
+        → Plain ins m.old.locals m.old.nlocals m.old.stack m.new.stack (stopped result)
+    }
+    ensures still {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → known_plain ins.op ≡ true → result ≢ Err 17
+        → Same m.old m.new × (inst.new ≡ inst.old) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc + 1) × (result ≢ Ok true)
+    }
+    ensures loads {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → ltb 39 ins.op ≡ true → ltb ins.op 54 ≡ true → Loads ins inst.old.memory m.old.stack m.new.stack (stopped result) }
+    ensures loaded {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → ltb 39 ins.op ≡ true → ltb ins.op 54 ≡ true → Same m.old m.new × (inst.new ≡ inst.old) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc + 1) × (result ≢ Ok true) }
+    ensures stores {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → ltb 53 ins.op ≡ true → ltb ins.op 63 ≡ true → Stores ins inst.old.memory inst.new.memory m.old.stack m.new.stack (stopped result) }
+    ensures stored {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → ltb 53 ins.op ≡ true → ltb ins.op 63 ≡ true → Same m.old m.new × (inst.new.globals ≡ inst.old.globals) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc + 1) × (result ≢ Ok true) }
+    ensures wholes {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → is_whole ins.op → Wholes ins inst.old.memory inst.new.memory m.old.stack m.new.stack (stopped result) }
+    ensures whole {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → is_whole ins.op → Same m.old m.new × (inst.new.globals ≡ inst.old.globals) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc + 1) × (result ≢ Ok true) }
+    ensures globals {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → is_global ins.op → Globals ins inst.old.globals inst.new.globals m.old.stack m.new.stack (stopped result) }
+    ensures global {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → is_global ins.op → Same m.old m.new × (inst.new.memory ≡ inst.old.memory) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc + 1) × (result ≢ Ok true) }
+    ensures chooses {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → is_branch ins.op → Chooses inst.old.module ins f.targets (past m.old) m.new result
+    }
+    ensures calls {
+        (f : _) (ins : _) (done : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f
+        → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≡ Ok done → ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a
+        → gas.new.left + due (map bare f.code) f.locals m.old.pc ins.op ≡ gas.old.left
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+    ensures runs {
+        AllWhole inst.old.module.funcs → Runs inst.old.module.funcs m.old → result ≡ Ok false → Runs inst.old.module.funcs m.new
+    }
+    ensures opens {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → opener ins.op ≡ true → Opens ins (past m.old) m.new (stopped result) × (result ≢ Ok true)
+    }
+    ensures closes {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → (ins.op ≡ 5) ⊎ ((ins.op ≡ 11) × (ins.a ≢ 1)) → Closes ins (past m.old) m.new (stopped result) × (result ≢ Ok true)
+    }
+    ensures returns {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → (ins.op ≡ 15) ⊎ ((ins.op ≡ 11) × (ins.a ≡ 1)) → Returns inst.old.module (past m.old) m.new result
+    }
+    ensures enters {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a → Calls inst.old.module (ins.a - length inst.old.module.imports) (past m.old) m.new (stopped result) × (result ≢ Ok true)
+    }
+    ensures indirect {
+        (f : _) (ins : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → get_elem? f.code m.old.pc ≡ Some ins
+        → result ≢ Err 17 → ins.op ≡ 17 → Indirect ins inst.old.module inst.old.table (past m.old) m.new (stopped result) × (result ≢ Ok true)
+    }
+{
+    if m.fi >= inst.module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let code = &inst.module.funcs[m.fi].code;
+    if m.pc >= code.len() {
+        return Err(INVALID_CODE);
+    }
+    let ins: Ins = code[m.pc];
+    if ins.cost != 0 {
+        gas::take(gas, ins.cost as u64)?;
+    }
+    m.pc += 1;
+    act(m, inst, h, ins, fuel, gas)
+}
+
+/// `br`, `br_if` and `br_table`.
+#[total]
+fn choose(m: &mut Machine, inst: &mut Instance, ins: Ins, fuel: &mut u64) -> Result<bool, u8>
+    ensures chooses {
+        (f : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → Chooses inst.old.module ins f.targets m.old m.new result
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures runs { (funcs : _) → Runs funcs m.old → result ≡ Ok false → Runs funcs m.new }
+{
+    if ins.op == 0x0c {
+        return go_out(m, inst, ins.a as usize, fuel);
+    }
+    let c = lo(pop(&mut m.stack)?);
+    if ins.op == 0x0d {
+        if c != 0 {
+            return go_out(m, inst, ins.a as usize, fuel);
+        }
+        return Ok(false);
+    }
+    let pick = if c < ins.a { c as usize } else { ins.a as usize };
+    if m.fi >= inst.module.funcs.len() {
+        return Err(INVALID_CODE);
+    }
+    let targets = &inst.module.funcs[m.fi].targets;
+    if ins.x > usize::MAX - pick {
+        return Err(INVALID_CODE);
+    }
+    let at = ins.x + pick;
+    if at >= targets.len() {
+        return Err(INVALID_CODE);
+    }
+    let depth = targets[at] as usize;
+    m.near.place(TARGET, ((m.fi as u64) << 24) ^ (at as u64 >> 10), FAR, fuel)?;
+    go_out(m, inst, depth, fuel)
+}
+
+/// `block`, `loop` and `if`.
+#[total]
+#[inline(always)]
+fn open_block(m: &mut Machine, ins: Ins, fuel: &mut u64) -> Result<(), u8>
+    ensures runs {
+        (funcs : _) → opener ins.op ≡ true → AllWhole funcs → Ran funcs m.old ins → result ≡ Ok tt → Runs funcs m.new
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures opens { Opens ins m.old m.new result }
+{
+    let go = if ins.op == 0x04 { lo(pop(&mut m.stack)?) != 0 } else { true };
+    let np = ins.a as usize;
+    let len = m.stack.len();
+    if np > len {
+        return Err(INVALID_CODE);
+    }
+    // Without an else, a false `if` goes on after its end.
+    if !go && ins.v > ins.x as u64 {
+        return jump(m, ins.v as usize, fuel);
+    }
+    let again = ins.op == 0x03;
+    let arity = if again { np } else { ins.b as usize };
+    let Some(cont) = ins.x.checked_add(1) else { return Err(INVALID_CODE) };
+    push_label(m, Label { cont, height: len - np, arity, again })?;
+    if !go {
+        return jump(m, ins.v as usize, fuel);
+    }
+    Ok(())
+}
+
+/// `else`, which the true arm of an `if` comes to: on past the `end`.
+#[total]
+#[inline(always)]
+fn skip_else(m: &mut Machine, ins: Ins, fuel: &mut u64) -> Result<(), u8>
+    ensures runs { (funcs : _) → ins.op ≡ 5 → AllWhole funcs → Ran funcs m.old ins → result ≡ Ok tt → Runs funcs m.new }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures closes { ins.op ≡ 5 → Closes ins m.old m.new result }
+{
+    if m.labels.len() <= m.label_base {
+        return Err(INVALID_CODE);
+    }
+    let Some(next) = ins.x.checked_add(1) else { return Err(INVALID_CODE) };
+    m.labels.pop();
+    jump(m, next, fuel)
+}
+
+/// The `end` of a block.
+#[total]
+#[inline(always)]
+fn close_block(m: &mut Machine, ins: Ins) -> Result<(), u8>
+    ensures runs {
+        (funcs : _) → ins.op ≡ 11 → ins.a ≢ 1 → AllWhole funcs → Ran funcs m.old ins → result ≡ Ok tt → Runs funcs m.new
+    }
+    ensures closes { ins.op ≡ 11 → Closes ins m.old m.new result }
+{
+    if m.labels.len() <= m.label_base {
+        return Err(INVALID_CODE);
+    }
+    m.labels.pop();
+    Ok(())
+}
+
+/// Runs an instruction that is paid for.
+#[total]
+#[inline(always)]
+fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &mut u64, gas: &mut Meter) -> Result<bool, u8>
+    ensures rest { ins.op ≢ 16 → ins.op ≢ 17 → gas.new ≡ gas.old }
+    ensures plain { known_plain ins.op ≡ true → Plain ins m.old.locals m.old.nlocals m.old.stack m.new.stack (stopped result) }
+    ensures still { known_plain ins.op ≡ true → Same m.old m.new × (inst.new ≡ inst.old) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures loads { ltb 39 ins.op ≡ true → ltb ins.op 54 ≡ true → Loads ins inst.old.memory m.old.stack m.new.stack (stopped result) }
+    ensures loaded { ltb 39 ins.op ≡ true → ltb ins.op 54 ≡ true → Same m.old m.new × (inst.new ≡ inst.old) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures floats { is_floating ins.op ≡ true → Floats ins m.old.stack m.new.stack (stopped result) }
+    ensures floated { is_floating ins.op ≡ true → Same m.old m.new × (inst.new ≡ inst.old) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures stores { ltb 53 ins.op ≡ true → ltb ins.op 63 ≡ true → Stores ins inst.old.memory inst.new.memory m.old.stack m.new.stack (stopped result) }
+    ensures stored { ltb 53 ins.op ≡ true → ltb ins.op 63 ≡ true → Same m.old m.new × (inst.new.globals ≡ inst.old.globals) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures wholes { is_whole ins.op → Wholes ins inst.old.memory inst.new.memory m.old.stack m.new.stack (stopped result) }
+    ensures whole { is_whole ins.op → Same m.old m.new × (inst.new.globals ≡ inst.old.globals) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures globals { is_global ins.op → Globals ins inst.old.globals inst.new.globals m.old.stack m.new.stack (stopped result) }
+    ensures global { is_global ins.op → Same m.old m.new × (inst.new.memory ≡ inst.old.memory) × (h.new ≡ h.old) × (m.new.pc ≡ m.old.pc) × (result ≢ Ok true) }
+    ensures chooses {
+        (f : _) → get_elem? inst.old.module.funcs m.old.fi ≡ Some f → is_branch ins.op → Chooses inst.old.module ins f.targets m.old m.new result
+    }
+    ensures own { ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a → gas.new ≡ gas.old }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+    ensures runs {
+        AllWhole inst.old.module.funcs → Ran inst.old.module.funcs m.old ins → result ≡ Ok false → Runs inst.old.module.funcs m.new
+    }
+    ensures opens { opener ins.op ≡ true → Opens ins m.old m.new (stopped result) × (result ≢ Ok true) }
+    ensures closes { (ins.op ≡ 5) ⊎ ((ins.op ≡ 11) × (ins.a ≢ 1)) → Closes ins m.old m.new (stopped result) × (result ≢ Ok true) }
+    ensures returns { (ins.op ≡ 15) ⊎ ((ins.op ≡ 11) × (ins.a ≡ 1)) → Returns inst.old.module m.old m.new result }
+    ensures enters { ins.op ≡ 16 → length inst.old.module.imports ≤ ins.a → Calls inst.old.module (ins.a - length inst.old.module.imports) m.old m.new (stopped result) × (result ≢ Ok true) }
+    ensures indirect { ins.op ≡ 17 → Indirect ins inst.old.module inst.old.table m.old m.new (stopped result) × (result ≢ Ok true) }
+{
+    let op = ins.op;
+    if is_plain(op) {
+        plain(&mut m.stack, m.locals, m.nlocals, ins)?;
+        return Ok(false);
+    } else if op >= 0x28 && op <= 0x35 {
+        load_op(&mut m.stack, &inst.memory, &mut m.near, ins, fuel)?;
+        return Ok(false);
+    } else if op >= 0x36 && op <= 0x3e {
+        store_op(&mut m.stack, &mut inst.memory, &mut m.near, ins, fuel)?;
+        return Ok(false);
+    } else {
+        match op {
+            0x5b..=0x66 | 0x8d..=0x97 | 0x9b..=0xa5 | 0xa8..=0xab | 0xae..=0xbb | 0xE0..=0xE7 => {
+                float::run(&mut m.stack, op, fuel)?;
+                return Ok(false);
+            }
+            0x3f | 0x40 | 0xF0 | 0xF1 => {
+                memory_op(&mut m.stack, &mut inst.memory, &mut m.near, ins, fuel)?;
+                return Ok(false);
+            }
+            0xF2 => {
+                let n = lo(pop(&mut m.stack)?) as usize;
+                let from = lo(pop(&mut m.stack)?) as usize;
+                let d = lo(pop(&mut m.stack)?);
+                let k = ins.a as usize;
+                if k >= inst.module.datas.len() || k >= inst.dropped.len() {
+                    return Err(INVALID_CODE);
+                }
+                let bytes = &inst.module.datas[k].bytes;
+                let have = if inst.dropped[k] { 0 } else { bytes.len() };
+                if from > have || n > have - from || d as u64 + n as u64 > inst.memory.len() as u64 {
+                    return Err(OUT_OF_BOUNDS);
+                }
+                charge(fuel, for_bytes(n as u64))?;
+                m.near.page(d, 0, fuel)?;
+                m.near.place(SEGMENT, ((k as u64) << 20) ^ (from as u64 >> 12), 2 * FAR, fuel)?;
+                // The bytes go in through `Memory::write`, like any store.
+                if !inst.memory.write(d, 0, &bytes[from..from + n]) {
+                    return Err(OUT_OF_BOUNDS);
+                }
+            }
+            0xF3 => {
+                let k = ins.a as usize;
+                if k >= inst.dropped.len() {
+                    return Err(INVALID_CODE);
+                }
+                m.near.place(SEGMENT, (k as u64) << 20, 2 * FAR, fuel)?;
+                inst.dropped[k] = true;
+            }
+            0x23 | 0x24 => {
+                global_op(&mut m.stack, &mut inst.globals, &mut m.near, ins, fuel)?;
+                return Ok(false);
+            }
+            0x00 => {
+                return Err(UNREACHABLE);
+            }
+            0x02 | 0x03 | 0x04 => {
+                open_block(m, ins, fuel)?;
+                return Ok(false);
+            }
+            0x05 => {
+                skip_else(m, ins, fuel)?;
+                return Ok(false);
+            }
+            0x0b => {
+                if ins.a == 1 {
+                    return leave(m, inst, fuel);
+                }
+                close_block(m, ins)?;
+                return Ok(false);
+            }
+            0x0c..=0x0e => {
+                return choose(m, inst, ins, fuel);
+            }
+            0x0f => {
+                return leave(m, inst, fuel);
+            }
+            0x10 => {
+                call(m, inst, h, ins.a as usize, fuel, gas)?;
+                return Ok(false);
+            }
+            0x11 => {
+                let i = lo(pop(&mut m.stack)?) as usize;
+                if i >= inst.table.len() {
+                    return Err(UNDEFINED_ELEMENT);
+                }
+                let f = inst.table[i];
+                m.near.place(SLOT, i as u64, 2 * FAR, fuel)?;
+                if f == NULL {
+                    return Err(UNINITIALIZED);
+                }
+                let Some(t) = inst.module.type_of(f) else { return Err(INVALID_CODE) };
+                // Comparing the types reads their lists of values, one by one.
+                charge(fuel, type_size(&inst.module, t) / 16)?;
+                if !same_type(&inst.module, t, ins.a as usize) {
+                    return Err(SIGNATURE);
+                }
+                call(m, inst, h, f, fuel, gas)?;
+                return Ok(false);
+            }
+            _ => {
+                return Err(INVALID_CODE);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Calls function f with these arguments, and runs at most `fuel` instructions. On success, gives
+/// the function's results.
+#[total]
+pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], fuel: u64, gas: &mut Meter) -> Result<Vec<u64>, u8>
+    requires { AllPriced inst.old.module.funcs }
+    requires whole { AllWhole inst.old.module.funcs }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures code { inst.new.module ≡ inst.old.module }
+    ensures table { inst.new.table ≡ inst.old.table }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures query { h.old.read_only ≡ true → h.new.store ≡ h.old.store }
+{
+    let mut m = Machine {
+        stack: Vec::new(),
+        frames: Vec::new(),
+        labels: Vec::new(),
+        fi: 0,
+        pc: 0,
+        locals: 0,
+        nlocals: 0,
+        label_base: 0,
+        near: Near::new(),
+        waiting: Vec::new(),
+    };
+    let mut i = 0;
+    while i < values.len() {
+        push(&mut m.stack, values[i])?;
+        i += 1;
+    }
+    let nimports = inst.module.imports.len();
+    let mut left = fuel;
+    if f < nimports {
+        call(&mut m, inst, h, f, &mut left, gas)?;
+        // A `db_read` that isn't called from the contract's code has nothing to return to.
+        if !m.frames.is_empty() {
+            return Err(HOST);
+        }
+        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
+        return Ok(stack);
+    }
+    enter(&mut m, &inst.module, f - nimports, &mut left)?;
+    while left > 0 {
+        left -= 1;
+        if step(&mut m, inst, h, &mut left, gas)? {
+            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
+            return Ok(stack);
+        }
+    }
+    Err(FUEL)
+}
+
+/// Builds an instance: globals, memory (at most `cap` pages), table, and the active segments.
+/// It doesn't run the start function.
+#[total]
+pub fn instantiate(module: Module, cap: u32) -> Result<Instance, u8>
+    ensures code { (inst : _) → result ≡ Ok inst → inst.module ≡ «module» }
+{
+    let mut globals: Vec<u64> = Vec::with_capacity(module.globals.len());
+    let mut i = 0;
+    while i < module.globals.len() {
+        let g = module.globals[i];
+        let v = if g.init.global {
+            let k = g.init.value as usize;
+            if k >= globals.len() { return Err(INVALID_CODE) }
+            globals[k]
+        } else {
+            g.init.value
+        };
+        globals.push(v);
+        i += 1;
+    }
+    let memory = match module.memory {
+        Some(l) => {
+            let declared = if l.has_max { l.max } else { 65536 };
+            let max = if declared < cap { declared } else { cap };
+            if l.min > max {
+                return Err(OUT_OF_BOUNDS);
+            }
+            match Memory::new(l.min, max) {
+                Some(mem) => mem,
+                None => return Err(OUT_OF_BOUNDS),
+            }
+        }
+        None => match Memory::new(0, 0) {
+            Some(mem) => mem,
+            None => return Err(OUT_OF_BOUNDS),
+        },
+    };
+    let size = match module.table {
+        Some(l) => l.min as usize,
+        None => 0,
+    };
+    let mut table: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < size && k < crate::module::MAX_TABLE {
+        table.push(NULL);
+        k += 1;
+    }
+    let mut dropped: Vec<bool> = Vec::with_capacity(module.datas.len());
+    let mut s = 0;
+    while s < module.datas.len() {
+        dropped.push(module.datas[s].active);
+        s += 1;
+    }
+    let allocate = match module.find_export(b"allocate", 0) {
+        Some(f) => if module.has_type(f, &[I32], &[I32]) { f } else { NULL },
+        None => NULL,
+    };
+    let mut inst = Instance { module, memory, globals, table, dropped, allocate };
+    // Element segments: checked whole before any write.
+    let mut e = 0;
+    while e < inst.module.elems.len() {
+        let seg = &inst.module.elems[e];
+        let off = value_of(&inst.globals, seg.offset) as usize;
+        let n = seg.items.len();
+        if off > inst.table.len() || n > inst.table.len() - off {
+            return Err(TABLE_BOUNDS);
+        }
+        let mut j = 0;
+        while j < n {
+            if off + j < inst.table.len() {
+                let item = seg.items[j];
+                inst.table[off + j] = if item == crate::module::NULL_ITEM { NULL } else { item as usize };
+            }
+            j += 1;
+        }
+        e += 1;
+    }
+    // Data segments go in through `Memory::write`.
+    let mut d = 0;
+    while d < inst.module.datas.len() {
+        let seg = &inst.module.datas[d];
+        if seg.active {
+            let off = lo(value_of(&inst.globals, seg.offset));
+            if !inst.memory.write(off, 0, &seg.bytes) {
+                return Err(OUT_OF_BOUNDS);
+            }
+        }
+        d += 1;
+    }
+    Ok(inst)
+}
+
+#[total]
+fn value_of(globals: &[u64], it: crate::module::Init) -> u64 {
+    if it.global {
+        let k = it.value as usize;
+        if k < globals.len() { globals[k] } else { 0 }
+    } else {
+        it.value & 0xffff_ffff
+    }
+}

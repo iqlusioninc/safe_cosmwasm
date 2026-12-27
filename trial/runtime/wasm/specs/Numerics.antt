@@ -1,0 +1,562 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What WebAssembly's integer instructions compute, after the standard: `specification/wasm-2.0/3-numerics.spectec`
+-- of github.com/WebAssembly/spec, with its names. Where that file says `builtin`, this follows the text of
+-- `document/core/exec/numerics.rst`. Nothing here is taken from the interpreter.
+-- `N` is the width in bits, and an `iN` is a number below 2 ^ N. `None` is a trap.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length, set
+from std.Bool use ◌||◌
+from std.Logic use ◌⊎◌
+from Rattle.wasm.types use module-Ins
+from RattleIeee.Arithmetic use
+    Rounding, add, div, mul, sqrt, sub, ties_even, to_whole, toward_negative, toward_positive, toward_zero
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, is_nan, nan, up
+from RattleIntegers.Integer use difference, floor_div, ltb_ℤ, modulo, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+
+abbrev pub bool : Bool → ℕ
+bool b = cond b 1 0
+
+-- Two's complement.
+abbrev pub signed_ : (N i : ℕ) → ℤ
+signed_ N i = cond (ltb i (2 ^ (N - 1))) (pos i) (difference i (2 ^ N))
+
+abbrev pub inv_signed_ : (N : ℕ) → ℤ → ℕ
+inv_signed_ N i = modulo i (2 ^ N)
+
+-- What a function that may trap gives: just this number, or some error.
+abbrev pub Gives : Result ℕ ℕ → Option ℕ → Type 0
+Gives result it = elim it [ Some n ↦ result ≡ Ok n | None ↦ (n : ℕ) → result ≢ Ok n ]
+
+-- ---- Arithmetic
+
+abbrev pub iadd_ : (N a b : ℕ) → ℕ
+iadd_ N a b = (a + b) % 2 ^ N
+
+abbrev pub isub_ : (N a b : ℕ) → ℕ
+isub_ N a b = (2 ^ N + a - b) % 2 ^ N
+
+abbrev pub imul_ : (N a b : ℕ) → ℕ
+imul_ N a b = (a * b) % 2 ^ N
+
+abbrev pub idiv_u : (N a b : ℕ) → Option ℕ
+idiv_u _ a b = cond (eqb b 0) None (Some (a / b))
+
+-- `◌/ℤ◌` rounds toward zero, as `$truncz` does. The one quotient that doesn't fit is 2 ^ (N - 1).
+abbrev pub idiv_s : (N a b : ℕ) → Option ℕ
+idiv_s N a b =
+    let q = signed_ N a /ℤ signed_ N b in
+    cond (eqb b 0) None (cond (ltb_ℤ q (pos (2 ^ (N - 1)))) (Some (inv_signed_ N q)) None)
+
+abbrev pub irem_u : (N a b : ℕ) → Option ℕ
+irem_u _ a b = cond (eqb b 0) None (Some (a - b * (a / b)))
+
+abbrev pub irem_s : (N a b : ℕ) → Option ℕ
+irem_s N a b =
+    let j = signed_ N a in
+    let k = signed_ N b in
+    cond (eqb b 0) None (Some (inv_signed_ N (j -ℤ k *ℤ (j /ℤ k))))
+
+-- ---- Bits
+
+abbrev pub iand_ : (N a b : ℕ) → ℕ
+iand_ _ a b = bit_and a b
+
+abbrev pub ior_ : (N a b : ℕ) → ℕ
+ior_ _ a b = bit_or a b
+
+abbrev pub ixor_ : (N a b : ℕ) → ℕ
+ixor_ _ a b = bit_xor a b
+
+abbrev pub ishl_ : (N a b : ℕ) → ℕ
+ishl_ N a b = (a * 2 ^ (b % N)) % 2 ^ N
+
+abbrev pub ishr_u : (N a b : ℕ) → ℕ
+ishr_u N a b = a / 2 ^ (b % N)
+
+abbrev pub ishr_s : (N a b : ℕ) → ℕ
+ishr_s N a b = inv_signed_ N (floor_div (signed_ N a) (2 ^ (b % N)))
+
+-- The high bits that a shift would drop come back at the other end.
+abbrev pub irotl_ : (N a b : ℕ) → ℕ
+irotl_ N a b = (a * 2 ^ (b % N)) % 2 ^ N + a / 2 ^ (N - b % N)
+
+abbrev pub irotr_ : (N a b : ℕ) → ℕ
+irotr_ N a b = a / 2 ^ (b % N) + (a * 2 ^ (N - b % N)) % 2 ^ N
+
+-- These three go through the N bits one at a time: `iclz_` from the highest, the others from the lowest.
+abbrev pub iclz_ : (N a : ℕ) → ℕ
+iclz_ zero _ = 0
+iclz_ (suc n) a = cond (eqb (a / 2 ^ n % 2) 1) 0 (1 + iclz_ n a)
+
+abbrev pub ictz_ : (N a : ℕ) → ℕ
+ictz_ zero _ = 0
+ictz_ (suc n) a = cond (eqb (a % 2) 1) 0 (1 + ictz_ n (a / 2))
+
+abbrev pub ipopcnt_ : (N a : ℕ) → ℕ
+ipopcnt_ zero _ = 0
+ipopcnt_ (suc n) a = a % 2 + ipopcnt_ n (a / 2)
+
+-- ---- Tests
+
+abbrev pub ieqz_ : (N a : ℕ) → ℕ
+ieqz_ _ a = bool (eqb a 0)
+
+abbrev pub ieq_ : (N a b : ℕ) → ℕ
+ieq_ _ a b = bool (eqb a b)
+
+abbrev pub ine_ : (N a b : ℕ) → ℕ
+ine_ _ a b = cond (eqb a b) 0 1
+
+abbrev pub ilt_u : (N a b : ℕ) → ℕ
+ilt_u _ a b = bool (ltb a b)
+
+abbrev pub ilt_s : (N a b : ℕ) → ℕ
+ilt_s N a b = bool (ltb_ℤ (signed_ N a) (signed_ N b))
+
+abbrev pub igt_u : (N a b : ℕ) → ℕ
+igt_u N a b = ilt_u N b a
+
+abbrev pub igt_s : (N a b : ℕ) → ℕ
+igt_s N a b = ilt_s N b a
+
+abbrev pub ile_u : (N a b : ℕ) → ℕ
+ile_u _ a b = cond (ltb b a) 0 1
+
+abbrev pub ile_s : (N a b : ℕ) → ℕ
+ile_s N a b = cond (ltb_ℤ (signed_ N b) (signed_ N a)) 0 1
+
+abbrev pub ige_u : (N a b : ℕ) → ℕ
+ige_u N a b = ile_u N b a
+
+abbrev pub ige_s : (N a b : ℕ) → ℕ
+ige_s N a b = ile_s N b a
+
+-- ---- Conversions
+
+abbrev pub wrap__ : (M N a : ℕ) → ℕ
+wrap__ _ N a = a % 2 ^ N
+
+abbrev pub extend_u : (M N a : ℕ) → ℕ
+extend_u _ _ a = a
+
+abbrev pub extend_s : (M N a : ℕ) → ℕ
+extend_s M N a = inv_signed_ N (signed_ M a)
+
+-- ---- The sign of a float, on its bits: the standard has these three keep all other bits, a NaN's too.
+
+abbrev pub fabs_ : (N a : ℕ) → ℕ
+fabs_ N a = a % 2 ^ (N - 1)
+
+abbrev pub fneg_ : (N a : ℕ) → ℕ
+fneg_ N a = (a + 2 ^ (N - 1)) % 2 ^ N
+
+-- The first with the sign of the second
+abbrev pub fcopysign_ : (N a b : ℕ) → ℕ
+fcopysign_ N a b = a % 2 ^ (N - 1) + b / 2 ^ (N - 1) * 2 ^ (N - 1)
+
+-- ---- Arithmetic on floats, from their bits to those of the result. It is exact and then rounded once, to the
+-- nearest and to even. The standard lets any NaN with a quiet payload come out. This is always the same one, the
+-- positive one that has nothing else in it, so that every machine gets the same bits.
+
+abbrev pub one_nan : Format → ℕ
+one_nan binary32 = 2143289344
+one_nan binary64 = 9221120237041090560
+
+unfoldable pub float_bits : Format → Float → ℕ
+float_bits f r = cond (is_nan r) (one_nan f) (to_bits f r)
+
+unfoldable pub fadd_ : Format → (a b : ℕ) → ℕ
+fadd_ f a b = float_bits f (add f (of_bits f a) (of_bits f b))
+
+unfoldable pub fsub_ : Format → (a b : ℕ) → ℕ
+fsub_ f a b = float_bits f (sub f (of_bits f a) (of_bits f b))
+
+unfoldable pub fmul_ : Format → (a b : ℕ) → ℕ
+fmul_ f a b = float_bits f (mul f (of_bits f a) (of_bits f b))
+
+unfoldable pub fdiv_ : Format → (a b : ℕ) → ℕ
+fdiv_ f a b = float_bits f (div f (of_bits f a) (of_bits f b))
+
+-- The whole numbers next to a float: above, below, toward zero, and the nearest, the even one of two as near
+unfoldable pub fwhole_ : Rounding → Format → (a : ℕ) → ℕ
+fwhole_ way f a = float_bits f (to_whole way f (of_bits f a))
+
+abbrev pub fceil_ : Format → (a : ℕ) → ℕ
+fceil_ = fwhole_ toward_positive
+
+abbrev pub ffloor_ : Format → (a : ℕ) → ℕ
+ffloor_ = fwhole_ toward_negative
+
+abbrev pub ftrunc_ : Format → (a : ℕ) → ℕ
+ftrunc_ = fwhole_ toward_zero
+
+abbrev pub fnearest_ : Format → (a : ℕ) → ℕ
+fnearest_ = fwhole_ ties_even
+
+unfoldable pub fsqrt_ : Format → (a : ℕ) → ℕ
+fsqrt_ f a = float_bits f (sqrt f (of_bits f a))
+
+-- Numbers that are equal have the same bits, but for the two zeros: there min gives the negative one, and max the other.
+unfoldable pub fmin_ : Format → (a b : ℕ) → ℕ
+fmin_ f a b =
+    let x = of_bits f a in
+    let y = of_bits f b in
+    cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) a (cond (lt y x) b (cond (ltb a (top f)) b a)))
+
+unfoldable pub fmax_ : Format → (a b : ℕ) → ℕ
+fmax_ f a b =
+    let x = of_bits f a in
+    let y = of_bits f b in
+    cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) b (cond (lt y x) a (cond (ltb a (top f)) a b)))
+
+-- ---- Comparisons of floats. With a NaN only `ne` is true, and the two zeros are equal.
+
+unfoldable pub fcompare_ : (Float → Float → Bool) → Format → (a b : ℕ) → ℕ
+fcompare_ test f a b = bool (test (of_bits f a) (of_bits f b))
+
+abbrev pub feq_ : Format → (a b : ℕ) → ℕ
+feq_ = fcompare_ eq
+
+abbrev pub fne_ : Format → (a b : ℕ) → ℕ
+fne_ = fcompare_ ne
+
+abbrev pub flt_ : Format → (a b : ℕ) → ℕ
+flt_ = fcompare_ lt
+
+abbrev pub fgt_ : Format → (a b : ℕ) → ℕ
+fgt_ f a b = fcompare_ lt f b a
+
+abbrev pub fle_ : Format → (a b : ℕ) → ℕ
+fle_ = fcompare_ le
+
+abbrev pub fge_ : Format → (a b : ℕ) → ℕ
+fge_ f a b = fcompare_ le f b a
+
+-- ---- Conversions of floats. An integer becomes the nearest float.
+
+unfoldable pub fconvert_ : Format → ℤ → ℕ
+fconvert_ f i = float_bits f (of_int f i)
+
+-- Between the formats, a NaN keeps its sign and as much of its payload as there is room for, from the top, and becomes
+-- quiet. The standard allows any payload, unless the NaN is a canonical one. This is what processors do.
+unfoldable pub fpromote_ : (a : ℕ) → ℕ
+fpromote_ a = cond (nan_bits binary32 a)
+    (a / 2147483648 * 9223372036854775808 + 9221120237041090560 + a % 4194304 * 536870912)
+    (to_bits binary64 (rounded binary64 (of_bits binary32 a)))
+
+unfoldable pub fdemote_ : (a : ℕ) → ℕ
+fdemote_ a = cond (nan_bits binary64 a)
+    (a / 9223372036854775808 * 2147483648 + 2143289344 + a % 2251799813685248 / 536870912)
+    (to_bits binary32 (rounded binary32 (of_bits binary64 a)))
+
+-- To an integer, toward zero. It traps for a NaN, for an infinity and where the integer doesn't fit.
+unfoldable pub itrunc_u : (N : ℕ) → Float → Option ℕ
+itrunc_u N (nan _ _ _) = None
+itrunc_u N (inf _) = None
+itrunc_u N (fin s m e) =
+    let t = m * up e / down e in cond (cond s (eqb t 0) (ltb t (2 ^ N))) (Some t) None
+
+unfoldable pub itrunc_s : (N : ℕ) → Float → Option ℕ
+itrunc_s N (nan _ _ _) = None
+itrunc_s N (inf _) = None
+itrunc_s N (fin s m e) =
+    let t = m * up e / down e in
+    cond s (cond (ltb (2 ^ (N - 1)) t) None (Some ((2 ^ N - t) % 2 ^ N))) (cond (ltb t (2 ^ (N - 1))) (Some t) None)
+
+-- These give the nearest integer that fits in place of a trap, and 0 for a NaN.
+unfoldable pub itrunc_sat_u : (N : ℕ) → Float → ℕ
+itrunc_sat_u N (nan _ _ _) = 0
+itrunc_sat_u N (inf s) = cond s 0 (2 ^ N - 1)
+itrunc_sat_u N (fin s m e) = cond s 0 (min (m * up e / down e) (2 ^ N - 1))
+
+unfoldable pub itrunc_sat_s : (N : ℕ) → Float → ℕ
+itrunc_sat_s N (nan _ _ _) = 0
+itrunc_sat_s N (inf s) = cond s (2 ^ (N - 1)) (2 ^ (N - 1) - 1)
+itrunc_sat_s N (fin s m e) =
+    let t = m * up e / down e in cond s ((2 ^ N - min t (2 ^ (N - 1))) % 2 ^ N) (min t (2 ^ (N - 1) - 1))
+
+abbrev pub itrunc : (sat signed : Bool) → (N : ℕ) → Float → Option ℕ
+itrunc false false = itrunc_u
+itrunc false true = itrunc_s
+itrunc true false = λ N x. Some (itrunc_sat_u N x)
+itrunc true true = λ N x. Some (itrunc_sat_s N x)
+
+-- ---- Which instruction on floats does what. `on_float` are those that take two numbers, but `copysign`.
+
+abbrev pub on_float : ℕ → Bool
+on_float op =
+    cond (ltb op 91) false (cond (ltb op 103) true (cond (ltb op 146) false (cond (ltb op 152) true
+      (cond (ltb op 160) false (ltb op 166)))))
+
+abbrev pub fcomparison : (op a b : ℕ) → ℕ
+fcomparison op a b =
+    cond (eqb op 91) (feq_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 92) (fne_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 93) (flt_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 94) (fgt_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 95) (fle_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 96) (fge_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 97) (feq_ binary64 a b) (
+    cond (eqb op 98) (fne_ binary64 a b) (
+    cond (eqb op 99) (flt_ binary64 a b) (
+    cond (eqb op 100) (fgt_ binary64 a b) (
+    cond (eqb op 101) (fle_ binary64 a b) (
+    fge_ binary64 a b)))))))))))
+
+abbrev pub farith : (op a b : ℕ) → ℕ
+farith op a b = cond (ltb op 103) (fcomparison op a b) (
+    cond (eqb op 146) (fadd_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 147) (fsub_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 148) (fmul_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 149) (fdiv_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 150) (fmin_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 151) (fmax_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 160) (fadd_ binary64 a b) (
+    cond (eqb op 161) (fsub_ binary64 a b) (
+    cond (eqb op 162) (fmul_ binary64 a b) (
+    cond (eqb op 163) (fdiv_ binary64 a b) (
+    cond (eqb op 164) (fmin_ binary64 a b) (
+    fmax_ binary64 a b))))))))))))
+
+-- Those that take one, but `abs`, `neg` and `reinterpret`
+abbrev pub one_float : ℕ → Bool
+one_float op =
+    cond (ltb op 141) false (cond (ltb op 146) true (cond (ltb op 155) false (cond (ltb op 160) true
+      (cond (ltb op 168) false (cond (ltb op 172) true (cond (ltb op 174) false (cond (ltb op 188) true
+        (cond (ltb op 224) false (ltb op 232)))))))))
+
+abbrev pub frounding : (op x : ℕ) → Option ℕ
+frounding op x =
+    cond (eqb op 141) (Some (fceil_ binary32 (x % 4294967296))) (
+    cond (eqb op 142) (Some (ffloor_ binary32 (x % 4294967296))) (
+    cond (eqb op 143) (Some (ftrunc_ binary32 (x % 4294967296))) (
+    cond (eqb op 144) (Some (fnearest_ binary32 (x % 4294967296))) (
+    cond (eqb op 145) (Some (fsqrt_ binary32 (x % 4294967296))) (
+    cond (eqb op 155) (Some (fceil_ binary64 x)) (
+    cond (eqb op 156) (Some (ffloor_ binary64 x)) (
+    cond (eqb op 157) (Some (ftrunc_ binary64 x)) (
+    cond (eqb op 158) (Some (fnearest_ binary64 x)) (
+    Some (fsqrt_ binary64 x))))))))))
+
+abbrev pub ftruncation : (op x : ℕ) → Option ℕ
+ftruncation op x =
+    cond (eqb op 168) (itrunc_s 32 (of_bits binary32 (x % 4294967296))) (
+    cond (eqb op 169) (itrunc_u 32 (of_bits binary32 (x % 4294967296))) (
+    cond (eqb op 170) (itrunc_s 32 (of_bits binary64 x)) (
+    cond (eqb op 171) (itrunc_u 32 (of_bits binary64 x)) (
+    cond (eqb op 174) (itrunc_s 64 (of_bits binary32 (x % 4294967296))) (
+    cond (eqb op 175) (itrunc_u 64 (of_bits binary32 (x % 4294967296))) (
+    cond (eqb op 176) (itrunc_s 64 (of_bits binary64 x)) (
+    cond (eqb op 177) (itrunc_u 64 (of_bits binary64 x)) (
+    cond (eqb op 224) (Some (itrunc_sat_s 32 (of_bits binary32 (x % 4294967296)))) (
+    cond (eqb op 225) (Some (itrunc_sat_u 32 (of_bits binary32 (x % 4294967296)))) (
+    cond (eqb op 226) (Some (itrunc_sat_s 32 (of_bits binary64 x))) (
+    cond (eqb op 227) (Some (itrunc_sat_u 32 (of_bits binary64 x))) (
+    cond (eqb op 228) (Some (itrunc_sat_s 64 (of_bits binary32 (x % 4294967296)))) (
+    cond (eqb op 229) (Some (itrunc_sat_u 64 (of_bits binary32 (x % 4294967296)))) (
+    cond (eqb op 230) (Some (itrunc_sat_s 64 (of_bits binary64 x))) (
+    Some (itrunc_sat_u 64 (of_bits binary64 x)))))))))))))))))
+
+abbrev pub fconversion : (op x : ℕ) → Option ℕ
+fconversion op x =
+    cond (eqb op 178) (Some (fconvert_ binary32 (signed_ 32 (x % 4294967296)))) (
+    cond (eqb op 179) (Some (fconvert_ binary32 (pos (x % 4294967296)))) (
+    cond (eqb op 180) (Some (fconvert_ binary32 (signed_ 64 x))) (
+    cond (eqb op 181) (Some (fconvert_ binary32 (pos x))) (
+    cond (eqb op 182) (Some (fdemote_ x)) (
+    cond (eqb op 183) (Some (fconvert_ binary64 (signed_ 32 (x % 4294967296)))) (
+    cond (eqb op 184) (Some (fconvert_ binary64 (pos (x % 4294967296)))) (
+    cond (eqb op 185) (Some (fconvert_ binary64 (signed_ 64 x))) (
+    cond (eqb op 186) (Some (fconvert_ binary64 (pos x))) (
+    Some (fpromote_ (x % 4294967296)))))))))))
+
+abbrev pub funop : (op x : ℕ) → Option ℕ
+funop op x =
+    cond (ltb op 160) (frounding op x) (cond (ltb op 178) (ftruncation op x) (cond (ltb op 224) (fconversion op x) (ftruncation op x)))
+
+-- All on floats that the runtime does in `float.rt`
+abbrev pub is_floating : ℕ → Bool
+is_floating op = cond (on_float op) true (one_float op)
+
+-- ---- Opcodes, as in `A-binary.spectec`
+
+-- An i32 is kept as a u64 below 2 ^ 32, and a float as its bits. Instructions on 32 bits read the low half.
+-- `on_i32` and `on_i64` are those that take two numbers of so many bits, with `copysign`.
+abbrev pub plain_one : ℕ → Bool
+plain_one op =
+    cond (eqb op 69) (true) (
+    cond (eqb op 80) (true) (
+    cond (eqb op 103) (true) (
+    cond (eqb op 104) (true) (
+    cond (eqb op 105) (true) (
+    cond (eqb op 121) (true) (
+    cond (eqb op 122) (true) (
+    cond (eqb op 123) (true) (
+    cond (eqb op 167) (true) (
+    cond (eqb op 172) (true) (
+    cond (eqb op 173) (true) (
+    cond (eqb op 192) (true) (
+    cond (eqb op 193) (true) (
+    cond (eqb op 194) (true) (
+    cond (eqb op 195) (true) (
+    cond (eqb op 196) (true) (
+    cond (eqb op 139) (true) (
+    cond (eqb op 140) (true) (
+    cond (eqb op 153) (true) (
+    cond (eqb op 154) (true) (
+    cond (eqb op 188) (true) (
+    cond (eqb op 189) (true) (
+    cond (eqb op 190) (true) (
+    cond (eqb op 191) (true) (false))))))))))))))))))))))))
+
+-- All that take one number
+abbrev pub takes_one : ℕ → Bool
+takes_one op = cond (one_float op) true (plain_one op)
+
+abbrev pub on_i32 : ℕ → Bool
+on_i32 op = cond (ltb op 70) false (cond (ltb op 80) true (cond (ltb op 106) false (cond (ltb op 121) true (eqb op 152))))
+
+abbrev pub on_i64 : ℕ → Bool
+on_i64 op = cond (ltb op 81) false (cond (ltb op 91) true (cond (ltb op 124) false (cond (ltb op 139) true (eqb op 166))))
+
+-- All that take two numbers
+abbrev pub takes_two : ℕ → Bool
+takes_two op = cond (on_i32 op) true (cond (on_i64 op) true (on_float op))
+
+abbrev pub plain_unop : (op x : ℕ) → Option ℕ
+plain_unop op x =
+    cond (eqb op 69) (Some (ieqz_ 32 (x % 4294967296))) (
+    cond (eqb op 80) (Some (ieqz_ 64 x)) (
+    cond (eqb op 103) (Some (iclz_ 32 (x % 4294967296))) (
+    cond (eqb op 104) (Some (ictz_ 32 (x % 4294967296))) (
+    cond (eqb op 105) (Some (ipopcnt_ 32 (x % 4294967296))) (
+    cond (eqb op 121) (Some (iclz_ 64 x)) (
+    cond (eqb op 122) (Some (ictz_ 64 x)) (
+    cond (eqb op 123) (Some (ipopcnt_ 64 x)) (
+    cond (eqb op 167) (Some (wrap__ 64 32 x)) (
+    cond (eqb op 172) (Some (extend_s 32 64 (x % 4294967296))) (
+    cond (eqb op 173) (Some (extend_u 32 64 (x % 4294967296))) (
+    cond (eqb op 192) (Some (extend_s 8 32 (wrap__ 32 8 (x % 4294967296)))) (
+    cond (eqb op 193) (Some (extend_s 16 32 (wrap__ 32 16 (x % 4294967296)))) (
+    cond (eqb op 194) (Some (extend_s 8 64 (wrap__ 64 8 x))) (
+    cond (eqb op 195) (Some (extend_s 16 64 (wrap__ 64 16 x))) (
+    cond (eqb op 196) (Some (extend_s 32 64 (wrap__ 64 32 x))) (
+    cond (eqb op 139) (Some (fabs_ 32 (x % 4294967296))) (
+    cond (eqb op 140) (Some (fneg_ 32 (x % 4294967296))) (
+    cond (eqb op 153) (Some (fabs_ 64 x)) (
+    cond (eqb op 154) (Some (fneg_ 64 x)) (
+    cond (eqb op 188) (Some (x % 4294967296)) (
+    cond (eqb op 189) (Some x) (
+    cond (eqb op 190) (Some (x % 4294967296)) (
+    cond (eqb op 191) (Some x) (None))))))))))))))))))))))))
+
+abbrev pub unop : (op x : ℕ) → Option ℕ
+unop op x = cond (one_float op) (funop op x) (plain_unop op x)
+
+abbrev pub binop_i32 : (op a b : ℕ) → Option ℕ
+binop_i32 op a b =
+    cond (eqb op 70) (Some (ieq_ 32 a b)) (
+    cond (eqb op 71) (Some (ine_ 32 a b)) (
+    cond (eqb op 72) (Some (ilt_s 32 a b)) (
+    cond (eqb op 73) (Some (ilt_u 32 a b)) (
+    cond (eqb op 74) (Some (igt_s 32 a b)) (
+    cond (eqb op 75) (Some (igt_u 32 a b)) (
+    cond (eqb op 76) (Some (ile_s 32 a b)) (
+    cond (eqb op 77) (Some (ile_u 32 a b)) (
+    cond (eqb op 78) (Some (ige_s 32 a b)) (
+    cond (eqb op 79) (Some (ige_u 32 a b)) (
+    cond (eqb op 106) (Some (iadd_ 32 a b)) (
+    cond (eqb op 107) (Some (isub_ 32 a b)) (
+    cond (eqb op 108) (Some (imul_ 32 a b)) (
+    cond (eqb op 109) (idiv_s 32 a b) (
+    cond (eqb op 110) (idiv_u 32 a b) (
+    cond (eqb op 111) (irem_s 32 a b) (
+    cond (eqb op 112) (irem_u 32 a b) (
+    cond (eqb op 113) (Some (iand_ 32 a b)) (
+    cond (eqb op 114) (Some (ior_ 32 a b)) (
+    cond (eqb op 115) (Some (ixor_ 32 a b)) (
+    cond (eqb op 116) (Some (ishl_ 32 a b)) (
+    cond (eqb op 117) (Some (ishr_s 32 a b)) (
+    cond (eqb op 118) (Some (ishr_u 32 a b)) (
+    cond (eqb op 119) (Some (irotl_ 32 a b)) (
+    cond (eqb op 120) (Some (irotr_ 32 a b)) (
+    cond (eqb op 152) (Some (fcopysign_ 32 a b)) (None))))))))))))))))))))))))))
+
+abbrev pub binop_i64 : (op a b : ℕ) → Option ℕ
+binop_i64 op a b =
+    cond (eqb op 81) (Some (ieq_ 64 a b)) (
+    cond (eqb op 82) (Some (ine_ 64 a b)) (
+    cond (eqb op 83) (Some (ilt_s 64 a b)) (
+    cond (eqb op 84) (Some (ilt_u 64 a b)) (
+    cond (eqb op 85) (Some (igt_s 64 a b)) (
+    cond (eqb op 86) (Some (igt_u 64 a b)) (
+    cond (eqb op 87) (Some (ile_s 64 a b)) (
+    cond (eqb op 88) (Some (ile_u 64 a b)) (
+    cond (eqb op 89) (Some (ige_s 64 a b)) (
+    cond (eqb op 90) (Some (ige_u 64 a b)) (
+    cond (eqb op 124) (Some (iadd_ 64 a b)) (
+    cond (eqb op 125) (Some (isub_ 64 a b)) (
+    cond (eqb op 126) (Some (imul_ 64 a b)) (
+    cond (eqb op 127) (idiv_s 64 a b) (
+    cond (eqb op 128) (idiv_u 64 a b) (
+    cond (eqb op 129) (irem_s 64 a b) (
+    cond (eqb op 130) (irem_u 64 a b) (
+    cond (eqb op 131) (Some (iand_ 64 a b)) (
+    cond (eqb op 132) (Some (ior_ 64 a b)) (
+    cond (eqb op 133) (Some (ixor_ 64 a b)) (
+    cond (eqb op 134) (Some (ishl_ 64 a b)) (
+    cond (eqb op 135) (Some (ishr_s 64 a b)) (
+    cond (eqb op 136) (Some (ishr_u 64 a b)) (
+    cond (eqb op 137) (Some (irotl_ 64 a b)) (
+    cond (eqb op 138) (Some (irotr_ 64 a b)) (
+    cond (eqb op 166) (Some (fcopysign_ 64 a b)) (None))))))))))))))))))))))))))
+
+abbrev pub binop : (op a b : ℕ) → Option ℕ
+binop op a b =
+    cond (on_i32 op) (binop_i32 op (a % 4294967296) (b % 4294967296))
+      (cond (on_float op) (Some (farith op a b)) (binop_i64 op a b))
+
+-- What an instruction does to the stack: it leaves just this one, or traps when there is none. Besides, the
+-- runtime may stop where the stack is full, with error 9.
+abbrev pub Leaves : Result ⊤ ℕ → List ℕ → Option (List ℕ) → Type 0
+Leaves result after it = elim result [ Ok _ ↦ it ≡ Some after | Err code ↦ (code ≡ 9) ⊎ (it ≡ None) ]
+
+abbrev pub is_integer : ℕ → Bool
+is_integer op = cond (plain_one op) true (cond (on_i32 op) true (on_i64 op))
+
+abbrev pub is_plain : ℕ → Bool
+is_plain op = cond (ltb op 128) (
+        cond (ltb op 69) (cond (eqb op 1) true (cond (eqb op 26) true (cond (eqb op 27) true
+            (cond (ltb op 32) false (cond (ltb op 35) true (ltb 64 op))))))
+        (is_integer op))
+    (is_integer op)
+
+abbrev pub on_top : List ℕ → Option ℕ → Option (List ℕ)
+on_top s it = elim it [ Some r ↦ Some (s ++ [ r ]) | None ↦ None ]
+
+-- The rules of `8-reduction.spectec` for the instructions that change nothing but the stack. The runtime keeps
+-- a function's locals on the stack too, `count` of them from `base` on.
+pub record Plain (i : module-Ins) (base count : ℕ) (before after : List ℕ) (result : Result ⊤ ℕ) : Type 0 where
+  pub one : (s : List ℕ) (x : ℕ) → plain_one i.op ≡ true → before ≡ s ++ [ x ]
+      → Leaves result after (on_top s (plain_unop i.op x))
+  pub two : (s : List ℕ) (a b : ℕ) → (on_i32 i.op ≡ true) ⊎ (on_i64 i.op ≡ true) → before ≡ s ++ [ a ] ++ [ b ]
+      → Leaves result after (on_top s (binop i.op a b))
+  -- The four `const` instructions, by the bits of their number.
+  pub constant : ltb 64 i.op ≡ true → ltb i.op 69 ≡ true → Leaves result after (Some (before ++ [ i.v ]))
+  pub nop : i.op ≡ 1 → Leaves result after (Some before)
+  pub drops : (s : List ℕ) (x : ℕ) → i.op ≡ 26 → before ≡ s ++ [ x ] → Leaves result after (Some s)
+  pub select : (s : List ℕ) (a b c : ℕ) → i.op ≡ 27 → before ≡ s ++ [ a ] ++ [ b ] ++ [ c ]
+      → Leaves result after (Some (s ++ [ cond (eqb (c % 4294967296) 0) b a ]))
+  pub get : (v : ℕ) → i.op ≡ 32 → i.a < count → get_elem? before (base + i.a) ≡ Some v
+      → Leaves result after (Some (before ++ [ v ]))
+  pub put : (s : List ℕ) (v : ℕ) → i.op ≡ 33 → i.a < count → before ≡ s ++ [ v ] → base + i.a < length s
+      → Leaves result after (Some (set s (base + i.a) v))
+  pub tee : (s : List ℕ) (v : ℕ) → i.op ≡ 34 → i.a < count → before ≡ s ++ [ v ] → base + i.a < length s
+      → Leaves result after (Some (set s (base + i.a) v ++ [ v ]))

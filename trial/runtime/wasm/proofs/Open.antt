@@ -1,0 +1,115 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas on which blocks are open where.
+from RattleGenerated.Prelude use ThisTarget
+mod Open {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, [], cond, eqb, false, inl, inr, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_or, length
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Blocks use Within, after, blocks_at, opener, outer
+
+-- Each is above those around it, and below n.
+abbrev pub Falling : ℕ → List ℕ → Type 0
+Falling n [] = ⊤
+Falling n (o ∷ rest) = (o < n) × Falling o rest
+
+rise : (m n : ℕ) (l : List ℕ) → m ≤ n → Falling m l → Falling n l
+rise m n [] up low = tt
+rise m n (o ∷ rest) up low = (omega (up, low.0), low.1)
+
+outer_falls : (n : ℕ) (l : List ℕ) → Falling n l → Falling n (outer l)
+outer_falls n [] low = tt
+outer_falls n (o ∷ rest) low = rise o n rest (omega (low.0)) low.1
+
+-- The three things that an opcode can do to the open blocks.
+pub after_is : (op p : ℕ) (l : List ℕ)
+    → ((opener op ≡ true) × (after op p l ≡ p ∷ l))
+      ⊎ ((op ≡ 11) × (after op p l ≡ outer l))
+      ⊎ ((opener op ≡ false) × (op ≢ 11) × (after op p l ≡ l))
+after_is op p l = grind_qf
+
+after_falls : (op p : ℕ) (l : List ℕ) → Falling p l → Falling (suc p) (after op p l)
+after_falls op p l low = elim (after_is op p l) [
+  | inl way ↦ subst (Falling (suc p)) (sym way.1) (omega, low)
+  | inr (inl way) ↦ subst (Falling (suc p)) (sym way.1) (rise p (suc p) (outer l) omega (outer_falls p l low))
+  | inr (inr way) ↦ subst (Falling (suc p)) (sym way.2) (rise p (suc p) l omega low)
+]
+
+pub falls : (ops : List ℕ) (p : ℕ) → Falling p (blocks_at ops p)
+falls ops zero = tt
+falls ops (suc p) = after_falls (get_or ops p 1) p (blocks_at ops p) (falls ops p)
+
+abbrev pub Absent : ℕ → List ℕ → Type 0
+Absent o [] = ⊤
+Absent o (x ∷ rest) = (x ≢ o) × Absent o rest
+
+absent_below : (o n : ℕ) (l : List ℕ) → n ≤ o → Falling n l → Absent o l
+absent_below o n [] up low = tt
+absent_below o n (x ∷ rest) up low = (omega (up, low.0), absent_below o x rest (omega (up, low.0)) low.1)
+
+absent_outer : (o : ℕ) (l : List ℕ) → Absent o l → Absent o (outer l)
+absent_outer o [] not_in = tt
+absent_outer o (x ∷ rest) not_in = not_in.1
+
+absent_after : (o op p : ℕ) (l : List ℕ) → o < p → Absent o l → Absent o (after op p l)
+absent_after o op p l past not_in = elim (after_is op p l) [
+  | inl way ↦ subst (Absent o) (sym way.1) (omega (past), not_in)
+  | inr (inl way) ↦ subst (Absent o) (sym way.1) (absent_outer o l not_in)
+  | inr (inr way) ↦ subst (Absent o) (sym way.2) not_in
+]
+
+-- A block that has ended is never open again.
+later : (ops : List ℕ) (o e k : ℕ) → o < suc e → Absent o (blocks_at ops (suc e)) → Absent o (blocks_at ops (k + suc e))
+later ops o e zero past now = let same : suc e ≡ zero + suc e = omega in subst (λ n. Absent o (blocks_at ops n)) same now
+later ops o e (suc k) past now =
+    let step : suc (k + suc e) ≡ suc k + suc e = omega in
+    subst (λ n. Absent o (blocks_at ops n)) step
+        (absent_after o (get_or ops (k + suc e) 1) (k + suc e) (blocks_at ops (k + suc e)) (omega (past))
+            (later ops o e k past now))
+
+pub gone : (ops : List ℕ) (o e q : ℕ) (rest : List ℕ) → get_or ops e 1 ≡ 11 → blocks_at ops e ≡ o ∷ rest → e < q
+    → Absent o (blocks_at ops q)
+gone ops o e q rest is_end «open» past =
+    let low : Falling e (o ∷ rest) = subst (Falling e) «open» (falls ops e) in
+    let next : blocks_at ops (suc e) ≡ rest =
+        ap (λ op. after op e (blocks_at ops e)) is_end ∙ ap outer «open» in
+    let now = subst (Absent o) (sym next) (absent_below o o rest omega low.1) in
+    let far : (q - suc e) + suc e ≡ q = omega (past) in
+    subst (λ n. Absent o (blocks_at ops n)) far (later ops o e (q - suc e) (omega (low.0)) now)
+
+-- Where a block starts, just those around it are open.
+abbrev pub Stacked : (ops l : List ℕ) → Type 0
+Stacked ops [] = ⊤
+Stacked ops (o ∷ rest) = (blocks_at ops o ≡ rest) × Stacked ops rest
+
+stacked_outer : (ops l : List ℕ) → Stacked ops l → Stacked ops (outer l)
+stacked_outer ops [] so = tt
+stacked_outer ops (o ∷ rest) so = so.1
+
+pub stacked : (ops : List ℕ) (p : ℕ) → Stacked ops (blocks_at ops p)
+stacked ops zero = tt
+stacked ops (suc p) =
+    let l = blocks_at ops p in
+    elim (after_is (get_or ops p 1) p l) [
+      | inl way ↦ subst (Stacked ops) (sym way.1) (refl, stacked ops p)
+      | inr (inl way) ↦ subst (Stacked ops) (sym way.1) (stacked_outer ops l (stacked ops p))
+      | inr (inr way) ↦ subst (Stacked ops) (sym way.2) (stacked ops p)
+    ]
+
+-- So at a block's `end` it is the innermost, and leaving it leaves what was open where it starts.
+pub around : (ops : List ℕ) (o e : ℕ) (rest : List ℕ) → blocks_at ops e ≡ o ∷ rest → blocks_at ops o ≡ rest
+around ops o e rest «open» = (subst (Stacked ops) «open» (stacked ops e)).0
+
+-- The places depend on the opcodes before them only.
+pub blocks_same : (xs ys : List ℕ) (n : ℕ) → ((k : ℕ) → k < n → get_or xs k 1 ≡ get_or ys k 1) → blocks_at xs n ≡ blocks_at ys n
+blocks_same xs ys zero same = refl
+blocks_same xs ys (suc n) same =
+    ap (λ op. after op n (blocks_at xs n)) (same n omega)
+    ∙ ap (after (get_or ys n 1) n) (blocks_same xs ys n (λ k low. same k (omega (low))))
+
+pub below_top : (ops : List ℕ) (p o : ℕ) (rest : List ℕ) → blocks_at ops p ≡ o ∷ rest → (o < p) × Absent o rest
+below_top ops p o rest is =
+    let low : Falling p (o ∷ rest) = subst (Falling p) is (falls ops p) in (low.0, absent_below o o rest omega low.1)

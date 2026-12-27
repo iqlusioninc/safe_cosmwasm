@@ -1,0 +1,137 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The digits of floats, as far as converting integers of 64 bits needs them. No machine code is here.
+
+from Prim.Native.Nat use bit_or, compare, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use fconvert_, float_bits
+from RattleIeee.Arithmetic use closest
+from RattleIeee.Bits use hid, of_bits, ones, to_bits, top
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, Format, binary32, binary64, down, emax, fin, inf, low, nan, prec, up
+from RattleIeee.Round use nearest, round, size, units
+from RattleIntegers.Integer use pos
+from RattleSep.Proofs.Ieee.Digits use size_exact
+from RattleSep.Proofs.Ieee.Exact use HasValue, units_val
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Kept use drop, kept, round_is
+from RattleSep.Proofs.Ieee.Nan use is_nan-round
+from RattleSep.Proofs.Ieee.Nearest use closest_mono, closest_same, closest_whole
+from RattleSep.Proofs.Ieee.Numbers use pow-add, pow-lt, pow_mono, pow_pos, shl_lt
+from native.Bits use bit_or-zero, bit_or_step
+from native.Nat use div-eq_of_eq-mul_left, mul-div_cancel, div-one, lt_of_lt_of_le, mul-le-mul_right, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- An integer from 2^63 on, by its half
+
+pattern : (f : Format) (v : Float) (q k : ℕ) → hid f ≤ q → q ≤ 2 * hid f
+    → HasValue v false (q * 2 ^ k) (2 ^ low f) → to_bits f v ≡ k * hid f + q
+pattern f (nan _ _ _) q k least most never = absurd never
+pattern f (inf _) q k least most never = absurd never
+pattern f (fin s m e) q k least most (sign, value) =
+    rw (sign, div-eq_of_eq-mul_left (down_pos e) value) (omega (by f least most))
+  where
+    last_or : (f : Format) → hid f ≤ q → q ≤ 2 * hid f → (q < 2 * hid f) ⊎ (q ≡ 2 * hid f)
+    last_or f least most = omega
+
+    short : (f : Format) → hid f ≤ q → q < 2 * hid f → size (q * 2 ^ k) - prec f ≡ k
+    short binary32 least less = omega (size_exact (q * 2 ^ k) (23 + k) (omega (pow-add 2 23 k, mul-le-mul_right (2 ^ k) least)) (omega (pow-add 2 24 k, shl_lt 24 k less)))
+    short binary64 least less = omega (size_exact (q * 2 ^ k) (52 + k) (omega (pow-add 2 52 k, mul-le-mul_right (2 ^ k) least)) (omega (pow-add 2 53 k, shl_lt 53 k less)))
+
+    long : (f : Format) → q ≡ 2 * hid f → size (q * 2 ^ k) - prec f ≡ suc k
+    long binary32 same = rw same (omega (size_exact (16777216 * 2 ^ k) (24 + k) (omega (pow-add 2 24 k)) (omega (pow-add 2 25 k, pow_pos k))))
+    long binary64 same = rw same (omega (size_exact (9007199254740992 * 2 ^ k) (53 + k) (omega (pow-add 2 53 k)) (omega (pow-add 2 54 k, pow_pos k))))
+
+    -- The digits are those of the greatest float below the next power of two, or one of them more.
+    by : (f : Format) → hid f ≤ q → q ≤ 2 * hid f
+        → (size (q * 2 ^ k) - prec f) * hid f + q * 2 ^ k / 2 ^ (size (q * 2 ^ k) - prec f) ≡ k * hid f + q
+    by f least most = elim (last_or f least most) [
+      | inl less ↦
+          let digits : size (q * 2 ^ k) - prec f ≡ k = short f least less in
+          rw (digits, mul-div_cancel q (pow_pos k)) refl
+      | inr same ↦
+          let digits : size (q * 2 ^ k) - prec f ≡ suc k = long f same in
+          let twice : q * 2 ^ k ≡ hid f * 2 ^ suc k = rw same (omega (pow-suc 2 k)) in
+          rw (digits, twice, mul-div_cancel (hid f) (pow_pos (suc k)), same) omega
+    ]
+
+to_units : (f : Format) (q k : ℕ) → hid f ≤ q → q ≤ 2 * hid f → q * 2 ^ k < 2 ^ (low f + suc (emax f))
+    → to_bits f (units f false q k) ≡ k * hid f + q
+to_units f q k least most room = pattern f (units f false q k) q k least most (units_val f false q k room)
+
+-- The half with the lowest bit set if it isn't exact
+abbrev pub sticky : ℕ → ℕ
+sticky a = bit_or (a / 2) (a % 2)
+
+pub sticky_is : (a : ℕ) → sticky a ≡ a / 4 * 2 + max (a / 2 % 2) (a % 2)
+sticky_is a =
+    let quarter : a / 2 / 2 ≡ a / 4 = omega in
+    let none_there : a % 2 / 2 ≡ 0 = omega in
+    let same : a % 2 % 2 ≡ a % 2 = omega in
+    bit_or_step (a / 2) (a % 2) ∙ rw (quarter, none_there, same, bit_or-zero (a / 4)) refl
+
+same_half : (f : Format) (a : ℕ) → closest a (2 ^ (64 - prec f)) ≡ closest (sticky a) (2 ^ (63 - prec f))
+same_half binary32 a = rw (sticky_is a) grind_qf
+same_half binary64 a = rw (sticky_is a) grind_qf
+
+-- A number whose highest bit is `prec f` places above `d`
+above : (f : Format) (n d : ℕ) → 2 ^ (d + (prec f - 1)) ≤ n → n < 2 ^ (d + prec f) → d + prec f ≤ emax f
+    → to_bits f (round f false n 1) ≡ (d + low f) * hid f + closest n (2 ^ d)
+above f n d reaches within room =
+    let k = d + low f in
+    let digits : drop (prec f) (n * 2 ^ low f) 1 ≡ k = dropped f reaches within in
+    let same : closest (n * 2 ^ low f) (1 * 2 ^ k) ≡ closest n (2 ^ d) =
+      closest_same (n * 2 ^ low f) (1 * 2 ^ k) n (2 ^ d) (omega (pow_pos k)) (pow_pos d) (rearranged (low f)) in
+    let q = closest n (2 ^ d) in
+    let least : hid f ≤ q =
+      rw (closest_whole (hid f) (2 ^ d) (pow_pos d)) at (closest_mono (hid f * 2 ^ d) (2 ^ d) n (2 ^ d) (pow_pos d) (pow_pos d)
+        (mul-le-mul_right (2 ^ d) (at_least f reaches))) in
+    let most : q ≤ 2 * hid f =
+      rw (closest_whole (2 * hid f) (2 ^ d) (pow_pos d)) at (closest_mono n (2 ^ d) (2 * hid f * 2 ^ d) (2 ^ d) (pow_pos d) (pow_pos d)
+        (mul-le-mul_right (2 ^ d) (at_most f within))) in
+    ap (to_bits f) (round_is f false n 1 ∙ rw (digits, same) refl) ∙ to_units f q k least most (fits_in f most room)
+  where
+    rearranged : (l : ℕ) → n * 2 ^ l * 2 ^ d ≡ n * (1 * 2 ^ (d + l))
+    rearranged l = rw (pow-add 2 d l) (grind_qf)
+
+    at_least : (f : Format) → 2 ^ (d + (prec f - 1)) ≤ n → hid f * 2 ^ d ≤ n
+    at_least binary32 reaches = omega (pow-add 2 d 23)
+    at_least binary64 reaches = omega (pow-add 2 d 52)
+
+    at_most : (f : Format) → n < 2 ^ (d + prec f) → n ≤ 2 * hid f * 2 ^ d
+    at_most binary32 within = omega (pow-add 2 d 24)
+    at_most binary64 within = omega (pow-add 2 d 53)
+
+    shl_in : {q : ℕ} (j k l : ℕ) → q < 2 ^ j → j + k ≤ l → q * 2 ^ k < 2 ^ l
+    shl_in {q} j k l small fits = lt_of_lt_of_le (shl_lt j k small) (pow_mono fits)
+
+    dropped : (f : Format) → 2 ^ (d + (prec f - 1)) ≤ n → n < 2 ^ (d + prec f) → drop (prec f) (n * 2 ^ low f) 1 ≡ d + low f
+    dropped binary32 reaches within =
+        let size_is = size_exact (n * 2 ^ 149) (d + 23 + 149) (omega (pow-add 2 (d + 23) 149, mul-le-mul_right (2 ^ 149) reaches))
+          (shl_in (d + 24) 149 (suc (d + 23 + 149)) within omega) in
+        rw (div-one (n * 2 ^ 149)) (omega size_is)
+    dropped binary64 reaches within =
+        let size_is = size_exact (n * 2 ^ 1074) (d + 52 + 1074) (omega (pow-add 2 (d + 52) 1074, mul-le-mul_right (2 ^ 1074) reaches))
+          (shl_in (d + 53) 1074 (suc (d + 52 + 1074)) within omega) in
+        rw (div-one (n * 2 ^ 1074)) (omega size_is)
+
+    fits_in : (f : Format) {q : ℕ} → q ≤ 2 * hid f → d + prec f ≤ emax f → q * 2 ^ (d + low f) < 2 ^ (low f + suc (emax f))
+    fits_in binary32 {q} most room = shl_in 25 (d + 149) 277 (omega most) (omega room)
+    fits_in binary64 {q} most room = shl_in 54 (d + 1074) 2098 (omega most) (omega room)
+
+pub by_half : (f : Format) (a : ℕ) → 2 ^ 63 ≤ a → a < 2 ^ 64
+    → fconvert_ f (pos (sticky a)) + hid f ≡ fconvert_ f (pos a)
+unfolding fconvert_ float_bits
+by_half f a reaches within = rw (is_nan-round f false (sticky a) 1, is_nan-round f false a 1) (by f)
+  where
+    least : 2 ^ 62 ≤ sticky a
+    least = rw (sticky_is a) omega
+
+    most : sticky a < 2 ^ 63
+    most = rw (sticky_is a) omega
+
+    by : (f : Format) → to_bits f (round f false (sticky a) 1) + hid f ≡ to_bits f (round f false a 1)
+    by binary32 = rw (above binary32 (sticky a) 39 least most omega, above binary32 a 40 reaches within omega, same_half binary32 a) omega
+    by binary64 = rw (above binary64 (sticky a) 10 least most omega, above binary64 a 11 reaches within omega, same_half binary64 a) omega

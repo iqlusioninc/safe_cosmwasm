@@ -1,0 +1,263 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pieces of a line do to a core that has the gas in slot 0 and the body's slots after it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size, Width
+from Rattle.wasm.specs.Access use loaded, size
+from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasmc.crate.proofs.Far use far_is, far_kept, near_with
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Calculations use zero_answer, zero_test
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop
+from Rattle.wasmc.crate.proofs.Machine.Operations use Leaves, fetch, one
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, flagged, held, in_register, number
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
+from Rattle.wasmc.specs.Emitted use comparing, giving, pay, testing, up
+from Rattle.wasmc.specs.Pieces use Codes, act, cut, load, rcx, reg
+from Rattle.wasmc.specs.Slots use FAR, Slots, copied, does, far, filled, global_at, reached, with, with_far, word_at
+from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64.types use AluOp, Coding, Cond, Imm, Inst, Op-Type as Does_op, Rm
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_cut, sub_is
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use load_bytes, store_bytes, update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLemmas.Widths use w32, w64
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- f is e with the gas before it, as far as the frame goes. The bytes above the stack are where they were.
+pub record Over (f : Slots) (gas : ℕ) (e : Slots) : Type 0 where
+  pub first : f 0 ≡ gas
+  pub others : (k : ℕ) → k + 1 < FAR → f (k + 1) ≡ e k
+  pub beyond : far f ≡ far e
+
+abbrev OverAll : Option Slots → (gas : ℕ) → Option Slots → Type 0
+OverAll (some f) gas (some e) = Over f gas e
+OverAll none gas none = Unit {0}
+OverAll _ gas _ = ⊥
+
+pub over_with : (f : Slots) (gas : ℕ) (e : Slots) (to v : ℕ) → to + 1 < FAR → Over f gas e → Over (with f (to + 1) v) gas (with e to v)
+over_with f gas e to v near over = record {
+  first = with_other f (to + 1) v 0 (λ same. omega) ∙ over.first;
+  others = λ k below. by_equality k to
+    (λ same. rw same (with_same f (to + 1) v ∙ sym (with_same e to v)))
+    λ differs. with_other f (to + 1) v (k + 1) (λ same. differs omega) ∙ over.others k below ∙ sym (with_other e to v k differs);
+  beyond = far_kept f (to + 1) v near ∙ over.beyond ∙ sym (far_kept e to v omega);
+}
+
+pub over_far : (f : Slots) (gas : ℕ) (e : Slots) (bytes : ℕ → ℕ) → Over f gas e → Over (with_far f bytes) gas (with_far e bytes)
+over_far f gas e bytes over = record {
+  first = near_with f bytes 0 omega ∙ over.first;
+  others = λ k below. near_with f bytes (k + 1) below ∙ over.others k below ∙ sym (near_with e bytes k omega);
+  beyond = far_is f bytes ∙ sym (far_is e bytes);
+}
+
+over_given : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (it : Option ℕ) → to + 1 < FAR → Over f gas e
+    → OverAll (elim it [ some r ↦ some (with f (to + 1) r) | none ↦ none ]) gas (elim it [ some r ↦ some (with e to r) | none ↦ none ])
+over_given f gas e to none near over = tt
+over_given f gas e to (some r) near over = over_with f gas e to r near over
+
+over_unless : (b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e → OverAll (cond b none (some f)) gas (cond b none (some e))
+over_unless true f gas e over = tt
+over_unless false f gas e over = over
+
+over_twice : (a b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e
+    → OverAll (cond a none (cond b none (some f))) gas (cond a none (cond b none (some e)))
+over_twice true b f gas e over = tt
+over_twice false b f gas e over = over_unless b f gas e over
+
+over_either : (b : Bool) (f f' : Slots) (gas : ℕ) (e e' : Slots) → Over f gas e → Over f' gas e' → Over (cond b f f') gas (cond b e e')
+over_either true f f' gas e e' first second = first
+over_either false f f' gas e e' first second = second
+
+over_does : (limit : ℕ) → limit ≤ 1000000 → (op : Op) (ps : List Piece) (f : Slots) (gas : ℕ) (e : Slots)
+    → Codes limit (up op) ps → Over f gas e → OverAll (does (up op) f) gas (does op e)
+over_does limit few Op.Keep ps f gas e codes over = over
+over_does limit few (Op.Const to v) ps f gas e (near, _, _) over = over_with f gas e to v omega over
+over_does limit few (Op.Move to from) ps f gas e (near, near_from, _) over =
+    rw (over.others from omega) (over_with f gas e to (e from) omega over)
+over_does limit few (Op.Un op to from) ps f gas e (near, near_from, _, _, _) over =
+    rw (over.others from omega) (over_given f gas e to (unop op (e from)) omega over)
+over_does limit few (Op.Bin op to a b) ps f gas e (near, near_a, near_b, _, _, _, _) over =
+    rw (over.others a omega, over.others b omega) (over_given f gas e to (binop op (e a) (e b)) omega over)
+over_does limit few (Op.Imm op to a v) ps f gas e (near, near_a, _, _, _, _, _) over =
+    rw (over.others a omega) (over_given f gas e to (binop op (e a) v) omega over)
+over_does limit few (Op.Select to a b c) ps f gas e (near, near_a, near_b, near_c, _) over =
+    rw (over.others a omega, over.others b omega, over.others c omega)
+      (over_with f gas e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)) omega over)
+over_does limit few (Op.Load op to from offset) ps f gas e (near, near_from, _, _, _, _, _) over =
+    let p = reached e from offset in
+    rw (over.others from omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (p + size op)) _ gas _
+        (over_with f gas e to (loaded op (load_bytes (far e) (size op) p)) omega over))
+over_does limit few (Op.Store op at from offset) ps f gas e (near, near_from, _, _, _, _) over =
+    let p = reached e at offset in
+    rw (over.others at omega, over.others from omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (p + size op)) _ gas _
+        (over_far f gas e (store_bytes (far e) (size op) p (e from)) over))
+over_does limit few (Op.Size to) ps f gas e (near, _) over =
+    rw over.beyond (over_with f gas e to (word_at e elf-ROOM / 65536) omega over)
+over_does limit few (Op.Grow to from most) ps f gas e (near, near_from, _, _) over =
+    let S = word_at e elf-ROOM in
+    let P = e from % 4294967296 in
+    let bytes = store_bytes (far e) 8 elf-ROOM (S + P * 65536) in
+    rw (over.others from omega, over.beyond)
+      (over_either (ltb most (S / 65536 + P)) _ _ gas _ _
+        (over_with f gas e to 4294967295 omega over)
+        (over_with (with_far f bytes) gas (with_far e bytes) to (S / 65536) omega (over_far f gas e bytes over)))
+over_does limit few (Op.Get to global) ps f gas e (near, _, _) over =
+    rw over.beyond (over_with f gas e to (word_at e (global_at global)) omega over)
+over_does limit few (Op.Put global from) ps f gas e (near, _, _) over =
+    rw (over.others from omega, over.beyond)
+      (over_far f gas e (store_bytes (far e) 8 (global_at global) (e from)) over)
+over_does limit few (Op.Copy to from count) ps f gas e (near, near_from, near_count, _) over =
+    let d = e to % 4294967296 in
+    let p = e from % 4294967296 in
+    let n = e count % 4294967296 in
+    rw (over.others to omega, over.others from omega, over.others count omega, over.beyond)
+      (over_twice (ltb (word_at e elf-ROOM) (d + n)) (ltb (word_at e elf-ROOM) (p + n)) _ gas _
+        (over_far f gas e (copied (far e) d p n) over))
+over_does limit few (Op.Fill to value count) ps f gas e (near, near_value, near_count, _) over =
+    let d = e to % 4294967296 in
+    let n = e count % 4294967296 in
+    rw (over.others to omega, over.others value omega, over.others count omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (d + n)) _ gas _ (over_far f gas e (filled (far e) d (e value) n) over))
+over_does limit few (Op.Word at v) ps f gas e codes over =
+    rw over.beyond (over_far f gas e (store_bytes (far e) 8 at v) over)
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : elf-BASE + size.file + elf-STACK < elf-STACK_TOP) where
+  -- The core has this gas and these slots.
+  pub record Has (gas : ℕ) (e : Slots) (c : Core) : Type 0 where
+    pub slots : Slots
+    pub holds : Holds limit size slots c
+    pub over : Over slots gas e
+
+  pub gas_is_there : (gas : ℕ) (e : Slots) (c : Core) → 1 ≤ limit → Has gas e c → c.gpr 3 ≡ gas
+  unfolding held
+  gas_is_there gas e c some_slots has = has.holds.values 0 some_slots ∙ has.over.first
+
+  abbrev pub Then : List Piece → Core → (gas : ℕ) → Option Slots → Type 0
+  Then ps c gas (some e) = (d : Core) × Acts ps c (some d) × Has gas e d
+  Then ps c gas none = Acts ps c none
+
+  pub operates : (op : Op) (ps : List Piece) (gas : ℕ) (e : Slots) (c : Core)
+      → Codes limit (up op) ps → Has gas e c → Then ps c gas (does op e)
+  operates op ps gas e c codes has =
+      pair (does (up op) has.slots) (does op e) (one limit size few room fits (up op) ps has.slots c codes has.holds)
+        (over_does limit few op ps has.slots gas e codes has.over)
+    where
+      pair : (a b : Option Slots) → Leaves limit size few room fits ps c a → OverAll a gas b → Then ps c gas b
+      pair none none leaves over = leaves
+      pair none (some e) leaves over = absurd over
+      pair (some f) none leaves over = absurd over
+      pair (some f) (some e) (d, acts, holds) over = (d, acts, record { slots = f; holds = holds; over = over })
+
+  -- After the test, `E` holds if the slot is 0 as an i32.
+  pub tests : (at gas : ℕ) (e : Slots) (c : Core) → at + 1 < limit → Has gas e c
+      → (d : Core) × Acts (testing at) c (some d) × Has gas e d
+        × (Rattle.x64.specs.Flags.holds Cond.E d.flags ≡ some (eqb (e at % 4294967296) 0))
+  tests at gas e c inside has =
+      let f = has.slots in
+      let (acts, held₁, small) = fetch limit size few room fits 1 (at + 1) f c has.holds omega inside in
+      let c₁ = set_gpr c 1 (f (at + 1)) in
+      let one_is : c₁.gpr 1 ≡ f (at + 1) = update_same c.gpr 1 (f (at + 1)) in
+      let flags = alu_flags AluOp.And 0 w32 (cut Size.S32 (c₁.gpr 1)) (cut Size.S32 (c₁.gpr 1)) in
+      (set_flags c₁ flags,
+        acts_then [ load (reg 1) (at + 1) ] [ act (Does_op.Test Width.W32 rcx (reg 1)) ] c c₁ _ acts
+          (_, zero_test c₁ Size.S32 1, refl),
+        record { slots = f; holds = flagged limit size few room fits f c₁ flags held₁; over = has.over },
+        holds_is Cond.E flags ∙ zero_answer Size.S32 1 c₁ (rw one_is small)
+          ∙ ap (λ n. some (eqb (n % 4294967296) 0)) (one_is ∙ has.over.others at omega))
+
+  -- The slot is in `rcx`.
+  pub reads : (at gas : ℕ) (e : Slots) (c : Core) → at + 1 < limit → Has gas e c
+      → (d : Core) × Acts [ load (reg 1) (at + 1) ] c (some d) × Has gas e d × (d.gpr 1 ≡ e at)
+  reads at gas e c inside has =
+      let f = has.slots in
+      let (acts, held₁, small) = fetch limit size few room fits 1 (at + 1) f c has.holds omega inside in
+      (set_gpr c 1 (f (at + 1)), acts, record { slots = f; holds = held₁; over = has.over },
+        update_same c.gpr 1 (f (at + 1)) ∙ has.over.others at omega)
+
+  -- After the comparison, `Ne` holds if the low half of `rcx` isn't k.
+  pub compared : (k v gas : ℕ) (e : Slots) (c : Core) → k < 4294967296 → Has gas e c → c.gpr 1 ≡ v
+      → (d : Core) × Acts [ comparing k ] c (some d) × Has gas e d × (d.gpr 1 ≡ v)
+        × (Rattle.x64.specs.Flags.holds Cond.Ne d.flags ≡ some (not (eqb (v % 4294967296) k)))
+  unfolding exec meaning perform
+  compared k v gas e c small has there =
+      let flags = alu_flags AluOp.Cmp 0 w32 (cut Size.S32 (c.gpr 1)) (k % 4294967296) in
+      let k_is : k % 4294967296 ≡ k = omega in
+      let whole : c.gpr 1 % 4294967296 % 2 ^ 32 ≡ c.gpr 1 % 4294967296 = omega in
+      let zf : flags.zf ≡ some (eqb (v % 4294967296) k) =
+        ap (λ f. f.zf) (alu_flags_cut AluOp.Cmp false w32 (cut Size.S32 (c.gpr 1)) (k % 4294967296))
+        ∙ rw (k_is, k_is, whole, there) (level (v % 4294967296) omega) in
+      (set_flags c flags, (set_flags c flags, record { baseline = inl refl; legacy = refl; ran = λ next. refl }, refl),
+        record { slots = has.slots; holds = flagged limit size few room fits has.slots c flags has.holds; over = has.over },
+        there, holds_is Cond.Ne flags ∙ rw zf refl)
+    where
+      level : (a : ℕ) → a < 4294967296 → some (eqb ((a + 4294967296 - k) % 4294967296) 0) ≡ some (eqb a k)
+      level a low = by_equality a k
+        (λ same.
+          let none_left : (a + 4294967296 - k) % 4294967296 ≡ 0 = omega (same, small) in
+          let yes : eqb a k ≡ true = grind_qf only same in rw (none_left, yes) refl)
+        λ differs.
+          let some_left : (a + 4294967296 - k) % 4294967296 ≢ 0 = λ is. differs (omega (is, low, small)) in
+          let no₁ : eqb ((a + 4294967296 - k) % 4294967296) 0 ≡ false = grind_qf only some_left in
+          let no₂ : eqb a k ≡ false = grind_qf only differs in rw (no₁, no₂) refl
+
+  -- What the function gives is in `rax`.
+  pub gives : (from gas : ℕ) (e : Slots) (c : Core) → from + 1 < limit → Has gas e c
+      → (d : Core) × Acts (giving from) c (some d) × Has gas e d × (d.gpr 0 ≡ e from)
+  gives from gas e c inside has =
+      let (acts, held₁, small) = fetch limit size few room fits 0 (from + 1) has.slots c has.holds omega inside in
+      (set_gpr c 0 (has.slots (from + 1)), acts, record { slots = has.slots; holds = held₁; over = has.over },
+        update_same c.gpr 0 (has.slots (from + 1)) ∙ has.over.others from omega)
+
+  pub pays : (cost gas : ℕ) (e : Slots) (c : Core) → cost < 2147483648 → 1 ≤ limit → Has gas e c
+      → (d : Core) × Acts [ pay cost ] c (some d) × AtTop d
+        × (Rattle.x64.specs.Flags.holds Cond.B d.flags ≡ some (ltb gas cost))
+        × (ltb gas cost ≡ false → Has (gas - cost) e d)
+  unfolding held number exec meaning perform update
+  pays cost gas e c small inside has =
+      let gas_is : c.gpr 3 ≡ gas = has.holds.values 0 inside ∙ has.over.first in
+      let word : gas < 2 ^ 64 = subst (λ n. n < 2 ^ 64) gas_is (has.holds.formed.0 3) in
+      let flags = alu_flags AluOp.Sub 0 w64 (c.gpr 3) (cost % 2 ^ 64) in
+      let v = alu_val AluOp.Sub 0 w64 (c.gpr 3) (cost % 2 ^ 64) in
+      let d = set_gpr (set_flags c flags) 3 v in
+      let cost_is : cost % 2 ^ 64 ≡ cost = omega in
+      let carry : flags.cf ≡ some (ltb gas cost) =
+        ap (λ f. f.cf) (alu_flags_cut AluOp.Sub false w64 (c.gpr 3) (cost % 2 ^ 64))
+        ∙ rw (gas_is, cost_is, cost_is, mod-eq_of_lt word) refl in
+      (d, (d, record { baseline = inl refl; legacy = refl; ran = λ next. refl }, refl),
+        (has.holds.top.0, has.holds.top.1, update_other c.gpr 3 v 4 (λ same. omega) ∙ has.holds.top.2),
+        holds_is Cond.B flags ∙ carry,
+        λ enough.
+          let less : cost ≤ gas = grind_qf only enough in
+          let v_is : v ≡ gas - cost =
+            sub_is w64 (c.gpr 3) (cost % 2 ^ 64) omega ∙ rw (gas_is, cost_is) omega in
+          record {
+            slots = with has.slots 0 v;
+            holds = in_register limit size few room fits has.slots (set_flags c flags) 0 v
+              (flagged limit size few room fits has.slots c flags has.holds) omega (rw v_is omega);
+            over = record {
+              first = with_same has.slots 0 v ∙ v_is;
+              others = λ k below. with_other has.slots 0 v (k + 1) (λ same. omega) ∙ has.over.others k below;
+              beyond = far_kept has.slots 0 v omega ∙ has.over.beyond;
+            };
+          })

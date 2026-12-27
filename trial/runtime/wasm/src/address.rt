@@ -1,0 +1,200 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! A chain's addresses: 1 to 255 bytes, written in bech32 (BIP 173) after the chain's prefix. This does what
+//! cosmwasm-vm 2.3.7's `MockApi` does with version 0.11.1 of the crate `bech32`, down to the messages, which
+//! a contract can see. No theorem says that it is bech32: `tools/chain.py` compares it with `MockApi`.
+
+use crate::module::same;
+
+const CHARS: [u8; 32] = *b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+/// The most characters in a prefix.
+const MAX_PREFIX: usize = 83;
+/// How many characters of checksum there are.
+const CHECKSUM: usize = 6;
+
+/// Whether a chain can have this prefix.
+#[total]
+pub fn is_prefix(p: &[u8]) -> bool {
+    for &c in p {
+        if c < 33 || c > 126 || c.is_ascii_uppercase() {
+            return false;
+        }
+    }
+    !p.is_empty() && p.len() <= MAX_PREFIX
+}
+
+/// One step of the checksum.
+#[total]
+fn step(sum: u32, v: u8) -> u32 {
+    let top = sum >> 25;
+    let mut s = ((sum & 0x1ff_ffff) << 5) ^ (v as u32);
+    if top & 1 != 0 { s = s ^ 0x3b6a_57b2; }
+    if top & 2 != 0 { s = s ^ 0x2650_8e6d; }
+    if top & 4 != 0 { s = s ^ 0x1ea1_19fa; }
+    if top & 8 != 0 { s = s ^ 0x3d42_33dd; }
+    if top & 16 != 0 { s = s ^ 0x2a14_62b3; }
+    s
+}
+
+/// The checksum after a prefix, whose letters count as small ones.
+#[total]
+fn start(prefix: &[u8]) -> u32 {
+    let mut sum = 1;
+    for &c in prefix {
+        sum = step(sum, c.to_ascii_lowercase() >> 5);
+    }
+    sum = step(sum, 0);
+    for &c in prefix {
+        sum = step(sum, c.to_ascii_lowercase() & 31);
+    }
+    sum
+}
+
+/// The five bits that a character stands for, or 32 if it stands for none.
+#[total]
+fn bits_of(c: u8) -> u8 {
+    let c = c.to_ascii_lowercase();
+    for i in 0..32u8 {
+        if CHARS[i as usize] == c {
+            return i;
+        }
+    }
+    32
+}
+
+/// Where the last `1` is, which ends the prefix.
+#[total]
+fn separator(s: &[u8]) -> Option<usize> {
+    let mut at = None;
+    for i in 0..s.len() {
+        if s[i] == b'1' {
+            at = Some(i);
+        }
+    }
+    at
+}
+
+/// The bytes of the address s, or what is wrong with it.
+#[total]
+pub fn canonical(prefix: &[u8], s: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+    if s.is_empty() {
+        return Err(b"Input is empty");
+    }
+    if core::str::from_utf8(s).is_err() {
+        return Err(b"Input is not valid UTF-8");
+    }
+    let bad: &'static [u8] = b"Error decoding bech32";
+    let Some(at) = separator(s) else { return Err(bad) };
+    if at >= s.len() || at == 0 || at > MAX_PREFIX {
+        return Err(bad);
+    }
+    let given = &s[..at];
+    let rest = &s[at + 1..];
+    let mut upper = false;
+    let mut lower = false;
+    for &c in s {
+        upper = upper || c.is_ascii_uppercase();
+        lower = lower || c.is_ascii_lowercase();
+    }
+    if (upper && lower) || rest.len() < CHECKSUM {
+        return Err(bad);
+    }
+    let mut small: Vec<u8> = Vec::new();
+    for &c in given {
+        if c < 33 || c > 126 {
+            return Err(bad);
+        }
+        small.push(c.to_ascii_lowercase());
+    }
+    let mut sum = start(given);
+    // Each character adds 5 bits, and each 8 make a byte. `more` says how many are over, and is below 8. As
+    // in the crate, the bits that are over at the end can be anything: `wrong` finds those.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut held = 0u32;
+    let mut more = 0u32;
+    for i in 0..rest.len() {
+        let v = bits_of(rest[i]);
+        if v > 31 {
+            return Err(bad);
+        }
+        sum = step(sum, v);
+        if i < rest.len() - CHECKSUM {
+            held = ((held & 0xff) << 5) | (v as u32);
+            if more >= 3 {
+                more -= 3;
+                bytes.push(((held >> (more & 7)) & 255) as u8);
+            } else {
+                more += 5;
+            }
+        }
+    }
+    if sum != 1 {
+        return Err(bad);
+    }
+    if !same(&small, prefix) {
+        return Err(b"Wrong bech32 prefix");
+    }
+    if bytes.is_empty() || bytes.len() > 255 {
+        return Err(b"Invalid canonical address length");
+    }
+    Ok(bytes)
+}
+
+/// The address of these bytes, or what is wrong with them.
+#[total]
+pub fn human(prefix: &[u8], bytes: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+    if bytes.is_empty() || bytes.len() > 255 {
+        return Err(b"Invalid canonical address length");
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for &c in prefix {
+        out.push(c);
+    }
+    out.push(b'1');
+    let mut sum = start(prefix);
+    let mut held = 0u32;
+    // How many bits are over, which is below 5.
+    let mut more = 0u32;
+    for &b in bytes {
+        held = ((held & 0xff) << 8) | (b as u32);
+        sum = put(&mut out, sum, held >> ((more & 7) + 3));
+        if more >= 2 {
+            more -= 2;
+            sum = put(&mut out, sum, held >> (more & 7));
+        } else {
+            more += 3;
+        }
+    }
+    if more > 0 && more < 5 {
+        sum = put(&mut out, sum, held << (5 - more));
+    }
+    for _ in 0..CHECKSUM {
+        sum = step(sum, 0);
+    }
+    sum = sum ^ 1;
+    for i in 0..6u32 {
+        out.push(CHARS[((sum >> (5 * (5 - i))) & 31) as usize]);
+    }
+    Ok(out)
+}
+
+/// Writes the character for the low 5 bits of v, and gives the checksum after it.
+#[total]
+fn put(out: &mut Vec<u8>, sum: u32, v: u32) -> u32 {
+    out.push(CHARS[(v & 31) as usize]);
+    step(sum, (v & 31) as u8)
+}
+
+/// What is wrong with the address s, if anything is. It has to be just what `human` gives for its bytes.
+#[total]
+pub fn wrong(prefix: &[u8], s: &[u8]) -> Option<&'static [u8]> {
+    let bytes = match canonical(prefix, s) {
+        Ok(bytes) => bytes,
+        Err(why) => return Some(why),
+    };
+    match human(prefix, &bytes) {
+        Ok(again) => if same(&again, s) { None } else { Some(b"Invalid input: address not normalized") },
+        Err(why) => Some(why),
+    }
+}

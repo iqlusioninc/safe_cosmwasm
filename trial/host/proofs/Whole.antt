@@ -1,0 +1,168 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a whole host call comes to. `talk.rt` works in steps, and each asks for one more part of the program's memory and
+-- starts the function again. Here the steps are put together: if the program answers every `Take` from its memory m, then the
+-- host ends the run, or does what the interpreter's contract for that function says for m.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use List, Some, [], inl, inr, refl, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use drop, get_elem?, length, lengths, take
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_front
+from Rattle.wasm.specs.Access use slice
+from Rattle.wasm.specs.Region use Bytes, Fills, Holds, Valid, capacity, offset, splice, word_bytes
+from Rattle.host.specs.Calls use Does
+from Rattle.host.specs.Memory use Applies, Known
+from Rattle.host.specs.Messages use Says, Tells, said
+from Rattle.host.specs.Talk use
+    Achieves, Does_step, Ends, Enters, Goes_on, Like, Next, Not_waiting, Outcome, Resumes, Runs, Same, Serves, Takes_up, U64, Waits, filling, no_more, one_more
+from Rattle.host.types use
+    calls-Given as Given, known-Piece as Piece, talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step,
+    talk-Task as Task, talk-Waiting as Waiting
+
+known_none : (m : Bytes) → Known m []
+known_none m i x at = absurd (grind_qf (at))
+
+known_more : (m : Bytes) (pieces : List Piece) (at n : ℕ) → Known m pieces → at + n ≤ length m → Known m (pieces ++ [ record { at = at; bytes = slice m at n } ])
+known_more m pieces at n known fits i x found = let way = split i (length pieces) in elim way [
+    inl before ↦ known i x (sym (at_front pieces [ new ] i before) ∙ found)
+    | inr (j, after) ↦ last j (sym (at_back pieces [ new ] i j after) ∙ found) ]
+  where
+    new : Piece
+    new = record { at = at; bytes = slice m at n }
+    split : (i k : ℕ) → (i < k) ⊎ ((j : ℕ) × (i ≡ k + j))
+    split i zero = inr (i, omega)
+    split zero (suc k) = inl omega
+    split (suc i) (suc k) = let way = split i k in elim way [ inl less ↦ inl (omega less) | inr (j, is) ↦ inr (j, omega is) ]
+    long : length (slice m at n) ≡ n
+    long = grind (lengths)
+    last : (j : ℕ) → get_elem? [ new ] j ≡ Some x → (x.at + length x.bytes ≤ length m) × (x.bytes ≡ slice m x.at (length x.bytes))
+    last zero is =
+        let same : new ≡ x = grind_qf (is) in
+        subst (λ (x : Piece). (x.at + length x.bytes ≤ length m) × (x.bytes ≡ slice m x.at (length x.bytes))) same
+            (subst (λ k. at + k ≤ length m) (sym long) fits, ap (slice m at) (sym long))
+    last (suc j) is = absurd (grind_qf (is))
+
+-- ---- A step that waits is no other
+
+ends_not : (s s' : Session) (step : Step) → Ends s s' step → Not_waiting s'
+ends_not s s' step (code, now, _, _, _) task pieces at n is = grind_qf (now, is)
+
+runs_not : {s s' : Session} {step : Step} {says : List Tells} → Runs s s' step says → Not_waiting s'
+runs_not runs task pieces at n is = let now = runs.now in grind_qf (now, is)
+
+goes_not : (given : Given) (s s' : Session) (step : Step) → Goes_on given s s' step → Not_waiting s'
+goes_not (Given.Number r) s s' step (runs, _) = runs_not runs
+goes_not (Given.Bytes value) s s' step (inl (runs, _)) = runs_not runs
+goes_not (Given.Bytes value) s s' step (inr ends) = ends_not s s' step ends
+goes_not (Given.Put at bytes r) s s' step (runs, _) = runs_not runs
+goes_not (Given.Fill ptr at bytes size) s s' step (runs, _) = runs_not runs
+
+achieves_not : (task : Task) (m : Bytes) (s s' : Session) (step : Step) → Achieves task m s s' step → Not_waiting s'
+achieves_not (Task.Call id a b c) m s s' step (t, given, _, _, _, _, _, goes) = goes_not given t s' step goes
+achieves_not (Task.Give ptr value) m s s' step (_, runs, _, _) = runs_not runs
+achieves_not (Task.Argument ptr) m s s' step (_, _, inl (inl (_, (runs, _)))) = runs_not runs
+achieves_not (Task.Argument ptr) m s s' step (_, _, inl (inr (_, (runs, _)))) = runs_not runs
+achieves_not (Task.Argument ptr) m s s' step (_, _, inr (code, now, _, _, _)) = λ task pieces at n is. grind_qf (now, is)
+achieves_not (Task.Reply ptr) m s s' step (t, _, _, _, _, _, _, inl (runs, _)) = runs_not runs
+achieves_not (Task.Reply ptr) m s s' step (t, _, _, _, _, _, _, inr ends) = ends_not s s' step ends
+
+-- ---- The theorem
+
+ends_stay : {m : Bytes} (u s s' : Session) (first step : Step) → Ends u s first → Serves m s first s' step → Ends u s' step
+ends_stay u s s' first step ends (no_more _ _ _) = ends
+ends_stay u s s' first step ends (one_more _ _ _ _ _ _ task pieces at n is _ _ _) = absurd (ends_not u s first ends task pieces at n is)
+
+like_wait : {begun s s1 : Session} {first : Step} {task : Task} {pieces : List Piece} {at n : ℕ} → Like begun s → Same s s1
+    → Waits task pieces s s1 first at n → Like begun s1
+like_wait like same waits = record {
+    args = same.args ∙ like.args; allocates = same.allocates ∙ like.allocates; frees = same.frees ∙ like.frees; fits = same.fits ∙ like.fits;
+    host = waits.host ∙ like.host; gas = waits.gas ∙ like.gas; ptrs = waits.ptrs ∙ like.ptrs; waiting = waits.waiting ∙ like.waiting }
+
+like_take : {begun s u : Session} {left : ℕ} → Like begun s → Takes_up s u left s.gas → u.waiting ≡ s.waiting → Like begun u
+like_take like takes waiting = record {
+    args = takes.args ∙ like.args; allocates = takes.allocates ∙ like.allocates; frees = takes.frees ∙ like.frees; fits = takes.fits ∙ like.fits;
+    host = takes.host ∙ like.host; gas = takes.gas_is ∙ like.gas; ptrs = takes.ptrs ∙ like.ptrs; waiting = waiting ∙ like.waiting }
+
+zero_or : (n : ℕ) → (n ≡ 0) ⊎ (n ≢ 0)
+zero_or zero = inl refl
+zero_or (suc n) = inr (λ is. absurd (omega is))
+
+slice_length : (m : Bytes) (at n : ℕ) → at + n ≤ length m → length (slice m at n) ≡ n
+slice_length m at n fits = grind (lengths)
+
+-- `begun` is the state in which the task began, and s the one before the step to s1.
+whole_from : (m : Bytes) (task : Task) (begun s s1 s' : Session) (first step : Step) (pieces : List Piece) → Like begun s → Known m pieces
+    → Does_step task pieces s s1 first → Serves m s1 first s' step → Outcome task m begun s' step
+whole_from m task begun s s1 s' first step pieces like known (same, inr (inl ends)) (no_more _ _ _) = (s, like, inl ends)
+whole_from m task begun s s1 s' first step pieces like known (same, inr (inr done)) (no_more _ _ _) = (s, like, inr (done m known))
+whole_from m task begun s s1 s' first step pieces like known (same, inl (at, n, waits)) (no_more _ _ not) = absurd (not task pieces at n waits.now)
+whole_from m task begun s s1 s' first step pieces like known (same, inr (inl ends)) (one_more _ _ _ _ _ _ task' pieces' at n is _ _ _) =
+    absurd (ends_not s s1 first ends task' pieces' at n is)
+whole_from m task begun s s1 s' first step pieces like known (same, inr (inr done)) (one_more _ _ _ _ _ _ task' pieces' at n is _ _ _) =
+    absurd (achieves_not task m s s1 first (done m known) task' pieces' at n is)
+whole_from m task begun s s1 s' first step pieces like known (same, inl (at, n, waits)) (one_more _ t _ _ second _ task' pieces' at' n' is fits next rest) =
+    let same_task : task' ≡ task = grind_qf (is, waits.now) in
+    let same_pieces : pieces ≡ pieces' = grind_qf (is, waits.now) in
+    let now = like_wait like same waits in
+    let way = zero_or s1.left in
+    subst (λ task. Outcome task m begun s' step) same_task (elim way [
+        inl none ↦ (s1, now, inl (ends_stay s1 t s' second step (next.spent none) rest))
+        | inr some ↦
+            let (u, takes, waiting, does) = next.sends task' pieces' at' n' (slice m at' n') is some (slice_length m at' n' fits) refl in
+            whole_from m task' begun u t s' second step (pieces' ++ [ record { at = at'; bytes = slice m at' n' } ]) (like_take now takes waiting)
+                (known_more m pieces' at' n' (subst (Known m) same_pieces known) fits) does rest ])
+
+like_self : (s : Session) → Like s s
+like_self s = record { args = refl; allocates = refl; frees = refl; fits = refl; host = refl; gas = refl; ptrs = refl; waiting = refl }
+
+-- Any task, from its first step on
+pub whole_task : (task : Task) (m : Bytes) (s s1 s' : Session) (first step : Step) → Does_step task [] s s1 first → Serves m s1 first s' step
+    → Outcome task m s s' step
+whole_task task m s s1 s' first step does serves = whole_from m task s s s1 s' first step [] (like_self s) (known_none m) does serves
+
+-- A host call. The program says that its code calls host function `id` with these arguments and so much gas, and answers from
+-- its memory m until the host has what it needs. In the end the host ends the run and leaves the storage alone, or `Does`
+-- holds, which is what the interpreter's contracts say of this function on m, and the host gives what the function gives.
+pub host_call : (id a b c d gas : ℕ) (m : Bytes) (s s1 s' : Session) (first step : Step)
+    → s.now ≡ Now.Runs → s.left ≢ 0 → (1 ≤ id) × (id ≤ 19) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.gas)
+    → Next s s1 (said (Says.Asks id a b c d gas)) first → Serves m s1 first s' step
+    → (t : Session) × (t.host ≡ s.host) × (t.gas ≡ gas) × (t.waiting ≡ s.waiting)
+        × (Ends t s' step
+            ⊎ ((after : Session) × (given : Given) × Does id a b c m s.host after.host gas after.gas given × Goes_on given after s' step))
+host_call id a b c d gas m s s1 s' first step now left fine next serves =
+    let (t, takes, waiting, does) = next.asks id a b c d gas now left fine refl in
+    let (u, like, rest) = whole_task (Task.Call id a b c) m t s1 s' first step does serves in
+    let host : u.host ≡ s.host = like.host ∙ takes.host in
+    let paid : u.gas ≡ gas = like.gas ∙ takes.gas_is in
+    (u, host, paid, like.waiting ∙ waiting, elim rest [
+        inl ends ↦ inl ends
+        | inr (after, given, _, _, _, _, does, goes) ↦
+            inr (after, given, subst (λ h. Does id a b c m h after.host gas after.gas given) host
+                (subst (λ g. Does id a b c m u.host after.host g after.gas given) paid does), goes) ])
+
+-- The two messages that fill a region do to the memory what the interpreter's `write` does.
+pub filled : (m m' : Bytes) (p : ℕ) (d : Bytes) → Valid m p → length d ≤ capacity m p → Applies (filling m p d) m m' → Fills p d m m'
+filled m m' p d valid fits (inside, (_, is)) = (valid, fits, inside, is)
+
+-- `allocate` returned r for a host function that gives `value`. In the end the host ends the run, or it has sent the two messages
+-- that fill the region at r of memory m with the value, and gives r.
+pub gives_region : (r gas : ℕ) (value m m' : Bytes) (before : List Waiting) (s s1 s' : Session) (first step : Step)
+    → s.now ≡ Now.Runs → s.left ≢ 0 → U64 r × U64 gas × (gas ≤ s.gas) → s.waiting ≡ before ++ [ Waiting.Value value ]
+    → Next s s1 (said (Says.Returns r gas)) first → Serves m s1 first s' step
+    → Applies (filling m (r % 4294967296) value) m m'
+    → (t : Session) × (t.host ≡ s.host) × (t.gas ≡ gas) × (t.waiting ≡ before)
+        × (Ends t s' step
+            ⊎ (Fills (r % 4294967296) value m m' × Runs t s' step (filling m (r % 4294967296) value ++ [ Tells.Gives (r % 4294967296) t.gas ])
+                × (s'.waiting ≡ before)))
+gives_region r gas value m m' before s s1 s' first step now left fine waits next serves applied =
+    let p = r % 4294967296 in
+    let (t, takes, front, rest) = next.returns r gas before (Waiting.Value value) now left fine waits refl in
+    elim rest [
+        inr (_, ends) ↦ (t, takes.host, takes.gas_is, front, inl (ends_stay t s1 s' first step ends serves))
+        | inl does ↦
+            let (u, like, done) = whole_task (Task.Give p value) m t s1 s' first step does serves in
+            (u, like.host ∙ takes.host, like.gas ∙ takes.gas_is, like.waiting ∙ front, elim done [
+                inl ends ↦ inl ends
+                | inr ((valid, fits), runs, waiting, _) ↦ inr (filled m m' p value valid fits applied, runs, waiting ∙ like.waiting ∙ front) ]) ]

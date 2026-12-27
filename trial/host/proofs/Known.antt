@@ -1,0 +1,61 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `known.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Known {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.host.crate.needs {𝓁} as needs
+from RattleGenerated.Prelude use [], drop, length, refl, take, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌≢◌
+from native.List use drop_of_length-le, get_or, get_or-drop, get_or-take, length-take
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Access use slice
+from Rattle.wasm.specs.Region use Bytes, Holds, Valid, capacity, offset, size, word
+
+-- Two memories have the same u32 where they have the same four bytes.
+word_same : (m n : Bytes) (i j : ℕ) → ((k : ℕ) → k < 4 → get_or m (i + k) 0 ≡ get_or n (j + k) 0) → word m i ≡ word n j
+word_same m n i j same =
+    let s0 = same 0 omega in
+    let s1 = same 1 omega in
+    let s2 = same 2 omega in
+    let s3 = same 3 omega in
+    grind_qf (s0, s1, s2, s3)
+
+-- A u32 inside the 12 bytes at p.
+inside : (m : Bytes) (p i j : ℕ) → i + 4 ≤ 12 → p + i ≡ j → word (slice m p 12) i ≡ word m j
+inside m p i j fits at = word_same (slice m p 12) m i j λ k lt.
+    let same : p + (i + k) ≡ j + k = omega in
+    get_or-drop p (take (p + 12) m) (i + k) 0 ∙ get_or-take (p + 12) m (p + (i + k)) 0 omega ∙ ap (λ j. get_or m j 0) same
+
+pub known-region-returns : needs.known-region-returns-goal
+known-region-returns it r m is known =
+    let p = it.args.ptr in
+    let b = it.in_ok-b.field-0.now in
+    let (fits, bytes) = it.piece-b.ensures.there it.in_ok-b.field-0 m it.in_ok-b.is known in
+    let (at, room, long, some, short, small) = it.described.ensures.value r (it.or_ends.ensures.ok r is) in
+    let w0 : r.offset ≡ word m p = at ∙ ap (λ l. word l 0) bytes ∙ inside m p 0 p omega omega in
+    let w4 : r.capacity ≡ word m (p + 4) = room ∙ ap (λ l. word l 4) bytes ∙ inside m p 4 (p + 4) omega omega in
+    let w8 : r.length ≡ word m (p + 8) = long ∙ ap (λ l. word l 8) bytes ∙ inside m p 8 (p + 8) omega omega in
+    ((fits, (λ z. some (w0 ∙ z)), grind_qf (w4, w8, short), grind_qf (w0, w4, small)), w0, w4, w8)
+
+-- What the region says of its data, and what is there.
+holds : (m d : Bytes) (p at n : ℕ) → Valid m p → at ≡ offset m p → n ≡ size m p → at + n ≤ length m → d ≡ slice m at n → Holds m p d
+holds m d p at n valid o s fits bytes =
+    (valid, subst (λ n. offset m p + n ≤ length m) s (subst (λ at. at + n ≤ length m) o fits),
+     subst (λ n. d ≡ slice m (offset m p) n) s (subst (λ at. d ≡ slice m at n) o bytes))
+
+pub known-read-returns-then-length-eq0-clause-holds : needs.known-read-returns-then-length-eq0-clause-holds-goal
+known-read-returns-then-length-eq0-clause-holds it d m is known =
+    let r = it.in_ok-r.field-0 in
+    let (valid, o, c, s) = it.region-r.ensures.value r m it.in_ok-r.is known in
+    let fits = it.reaches.ensures.value m it.in_ok-reaches.is known in
+    let short : length (take (r.offset + 0) m) ≤ r.offset = grind_qf (length-take (r.offset + 0) m) in
+    let none : slice m r.offset 0 ≡ [] = drop_of_length-le (take (r.offset + 0) m) short in
+    let empty : d.now ≡ [] = grind_qf (is) in
+    holds m d.now it.args.ptr r.offset 0 valid o (sym it.if-length-eq0.is ∙ s) (grind_qf (fits)) (empty ∙ sym none)
+
+pub known-read-returns-clause-holds : needs.known-read-returns-clause-holds-goal
+known-read-returns-clause-holds it d m is known =
+    let r = it.in_ok-r.field-0 in
+    let (valid, o, c, s) = it.region-r.ensures.value r m it.in_ok-r.is known in
+    let (fits, bytes) = it.piece.ensures.there d m is known in
+    holds m d.now it.args.ptr r.offset r.length valid o s fits bytes

@@ -1,0 +1,109 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `wire.rt`: the bytes of six words.
+from RattleGenerated.Prelude use ThisTarget
+mod Wire {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.host.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ◌<◌, List, Some, [], drop, length, refl, take, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use drop-drop, get_elem?, get_or, drop_of_length-le, take-append-drop
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.host.specs.Messages use words
+
+drop_byte : (l : List ℕ) (i j : ℕ) {x : ℕ} → get_elem? l i ≡ Some x → i + 1 ≡ j → drop i l ≡ x ∷ drop j l
+drop_byte l i j {x} at next = drop_next l i at ∙ ap (λ j. x ∷ drop j l) next
+
+grouped : (o a b c d e f : List ℕ) → o ++ a ++ b ++ c ++ d ++ e ++ f ≡ o ++ (a ++ (b ++ (c ++ (d ++ (e ++ f)))))
+grouped o a b c d e f = grind (append_assoc)
+
+pub wire-push_words-returns : needs.wire-push_words-returns-goal
+wire-push_words-returns it =
+    let a = it.args in
+    let joined : a.out.new ≡ a.out.old ++ words [ a.a ] ++ words [ a.b ] ++ words [ a.c ] ++ words [ a.d ] ++ words [ a.e ] ++ words [ a.f ] =
+        it.push_word-6.ensures.value ∙ ap (λ l. l ++ words [ a.f ]) (it.push_word-5.ensures.value
+        ∙ ap (λ l. l ++ words [ a.e ]) (it.push_word-4.ensures.value ∙ ap (λ l. l ++ words [ a.d ]) (it.push_word-3.ensures.value
+        ∙ ap (λ l. l ++ words [ a.c ]) (it.push_word-2.ensures.value ∙ ap (λ l. l ++ words [ a.b ]) it.push_word.ensures.value)))) in
+    joined ∙ grouped a.out.old (words [ a.a ]) (words [ a.b ]) (words [ a.c ]) (words [ a.d ]) (words [ a.e ]) (words [ a.f ])
+
+pub wire-put-returns : needs.wire-put-returns-goal
+wire-put-returns it =
+    let head = words [ 2, it.args.p, length it.args.bytes.now, 0, 0, 0 ] in
+    let written : it.borrow-push_words.new ≡ it.args.out.old ++ head = it.push_words.ensures.value
+        ∙ ap (λ n. it.args.out.old ++ words [ 2, it.args.p, n, 0, 0, 0 ]) it.len.ensures.value in
+    let all : it.args.out.new ≡ it.borrow-push_words.new ++ it.args.bytes.now = equal_appends it.extend_from_slice.ensures.value in
+    all ∙ ap (λ l. l ++ it.args.bytes.now) written ∙ append_assoc it.args.out.old head it.args.bytes.now
+
+pub wire-read_word-returns : needs.wire-read_word-returns-goal
+wire-read_word-returns it =
+    let m = it.args.message.now in
+    let i = it.args.at in
+    let d0 = drop_byte m i (i + 1) it.element-message.is omega in
+    let d1 = drop_byte m (i + 1) (i + 2) it.element-message-2.is omega in
+    let d2 = drop_byte m (i + 2) (i + 3) it.element-message-3.is omega in
+    let d3 = drop_byte m (i + 3) (i + 4) it.element-message-4.is omega in
+    let d4 = drop_byte m (i + 4) (i + 5) it.element-message-5.is omega in
+    let d5 = drop_byte m (i + 5) (i + 6) it.element-message-6.is omega in
+    let d6 = drop_byte m (i + 6) (i + 7) it.element-message-7.is omega in
+    let d7 = drop_byte m (i + 7) (i + 8) it.element-message-8.is omega in
+    ap (take 8) (d0 ∙ ap (λ l. it.element-message.value ∷ l) (d1 ∙ ap (λ l. it.element-message-2.value ∷ l)
+        (d2 ∙ ap (λ l. it.element-message-3.value ∷ l) (d3 ∙ ap (λ l. it.element-message-4.value ∷ l)
+        (d4 ∙ ap (λ l. it.element-message-5.value ∷ l) (d5 ∙ ap (λ l. it.element-message-6.value ∷ l)
+        (d6 ∙ ap (λ l. it.element-message-7.value ∷ l) d7)))))))
+    ∙ sym it.from_le_bytes.ensures.value.1
+
+next_word : (m : List ℕ) (i w : ℕ) → take 8 (drop i m) ≡ words [ w ] → drop i m ≡ words [ w ] ++ drop (i + 8) m
+next_word m i w is = sym (take-append-drop 8 (drop i m)) ∙ ap (λ l. l ++ drop 8 (drop i m)) is ∙ ap (λ l. words [ w ] ++ l) (drop-drop 8 i m)
+
+pub wire-read_words-returns : needs.wire-read_words-returns-goal
+wire-read_words-returns it =
+    let m = it.args.message.now in
+    let long = it.requires in
+    let end : drop 48 m ≡ [] = drop_of_length-le m {i = 48} omega in
+    next_word m 0 _ it.read_word.ensures.value ∙ ap (λ l. words [ it.read_word.result ] ++ l)
+        (next_word m 8 _ it.read_word-2.ensures.value ∙ ap (λ l. words [ it.read_word-2.result ] ++ l)
+        (next_word m 16 _ it.read_word-3.ensures.value ∙ ap (λ l. words [ it.read_word-3.result ] ++ l)
+        (next_word m 24 _ it.read_word-4.ensures.value ∙ ap (λ l. words [ it.read_word-4.result ] ++ l)
+        (next_word m 32 _ it.read_word-5.ensures.value ∙ ap (λ l. words [ it.read_word-5.result ] ++ l)
+        (next_word m 40 _ it.read_word-6.ensures.value ∙ ap (λ l. words [ it.read_word-6.result ] ++ l) end)))))
+
+-- ---- Different words have different bytes
+
+as_byte : (k : ℕ) {l m : List ℕ} → l ≡ m → get_or l k 0 ≡ get_or m k 0
+as_byte k same = ap (λ l. get_or l k 0) same
+
+first_word : (x y : ℕ) (xs ys : List ℕ) → x < 18446744073709551616 → y < 18446744073709551616 → words (x ∷ xs) ≡ words (y ∷ ys)
+    → (x ≡ y) × (words xs ≡ words ys)
+first_word x y xs ys small small' same =
+    (omega (small, small', as_byte 0 same, as_byte 1 same, as_byte 2 same, as_byte 3 same, as_byte 4 same, as_byte 5 same, as_byte 6 same, as_byte 7 same),
+     ap (drop 8) same)
+
+abbrev pub Small : List ℕ → Type 0
+Small xs = (i x : ℕ) → get_elem? xs i ≡ Some x → x < 18446744073709551616
+
+pub same_words : (xs ys : List ℕ) → length xs ≡ length ys → Small xs → Small ys → words xs ≡ words ys → xs ≡ ys
+same_words [] [] _ _ _ _ = refl
+same_words [] (_ ∷ _) long _ _ _ = absurd (omega long)
+same_words (_ ∷ _) [] long _ _ _ = absurd (omega long)
+same_words (x ∷ xs) (y ∷ ys) long small small' same =
+    let (one, rest) = first_word x y xs ys (small 0 x refl) (small' 0 y refl) same in
+    let more = same_words xs ys (omega long) (λ i. small (suc i)) (λ i. small' (suc i)) rest in
+    ap (λ x. x ∷ xs) one ∙ ap (λ l. y ∷ l) more
+
+pub six_words : (r : List ℕ) (a b c d e f : ℕ) → length r ≡ 6 → Small r
+    → (a < 18446744073709551616) × (b < 18446744073709551616) × (c < 18446744073709551616)
+        × (d < 18446744073709551616) × (e < 18446744073709551616) × (f < 18446744073709551616)
+    → words [ a, b, c, d, e, f ] ≡ words r → r ≡ [ a, b, c, d, e, f ]
+six_words r a b c d e f long small (la, lb, lc, ld, le, lf) same = sym (same_words [ a, b, c, d, e, f ] r (sym long) each small same)
+  where
+    each : Small [ a, b, c, d, e, f ]
+    each zero x at = grind_qf (la, at)
+    each (suc zero) x at = grind_qf (lb, at)
+    each (suc (suc zero)) x at = grind_qf (lc, at)
+    each (suc (suc (suc zero))) x at = grind_qf (ld, at)
+    each (suc (suc (suc (suc zero)))) x at = grind_qf (le, at)
+    each (suc (suc (suc (suc (suc zero))))) x at = grind_qf (lf, at)
+    each (suc (suc (suc (suc (suc (suc _)))))) x at = absurd (grind_qf (at))

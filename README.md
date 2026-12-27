@@ -6,14 +6,14 @@ An experiment in running [CosmWasm](https://github.com/CosmWasm/cosmwasm) contra
 
 ## Where the code is
 
-The work is on the [`rattle-trial`](https://github.com/iqlusioninc/safe_cosmwasm/tree/rattle-trial/trial) branch. `main` has only an empty Cargo workspace so far.
+The work is in [`trial/`](trial). The Cargo workspace in `crates/` is still empty.
 
 | Part | What it does |
 |---|---|
-| [`trial/runtime`](https://github.com/iqlusioninc/safe_cosmwasm/tree/rattle-trial/trial/runtime) | An interpreter for contracts, with storage, iterators, chain queries, addresses and gas |
-| [`trial/compiler`](https://github.com/iqlusioninc/safe_cosmwasm/tree/rattle-trial/trial/compiler) | `wasmc`, which compiles a contract to a Linux program for x86-64 |
-| [`trial/host`](https://github.com/iqlusioninc/safe_cosmwasm/tree/rattle-trial/trial/host) | The process that holds the storage and answers a compiled contract's host calls |
-| [`trial/tools`](https://github.com/iqlusioninc/safe_cosmwasm/tree/rattle-trial/trial/tools), [`trial/harness`](https://github.com/iqlusioninc/safe_cosmwasm/tree/rattle-trial/trial/harness) | Comparisons with `cosmwasm-vm`, and deliberate bugs that the proofs have to refuse |
+| [`trial/runtime`](trial/runtime) | An interpreter for contracts, with storage, iterators, chain queries, addresses and gas |
+| [`trial/compiler`](trial/compiler) | `wasmc`, which compiles a contract to a Linux program for x86-64 |
+| [`trial/host`](trial/host) | The process that holds the storage and answers a compiled contract's host calls |
+| [`trial/tools`](trial/tools), [`trial/harness`](trial/harness) | Comparisons with `cosmwasm-vm`, and deliberate bugs that the proofs have to refuse |
 
 All three programs are written in Rattle, with contracts and proofs that Rattle's proof assistant, AnTT, checks. A compiled contract and its host are two separate processes that talk over a socket.
 

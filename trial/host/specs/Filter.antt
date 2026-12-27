@@ -1,0 +1,75 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The host's system calls: it reads the job from standard input, then talks to the program on descriptor 3, and writes
+-- the outcome to standard output.
+
+from Prim.Native.Nat use ℕ
+from Rattle.std.specs.System.Io use Exchange, bytes_gathered, bytes_in, bytes_out, is_transfer, is_vectored, joined
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], foldl, map, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- The call returned 0.
+abbrev pub gave_zero : Exchange → Bool
+gave_zero it = elim it.result [ pos count ↦ eqb count 0 | negsuc _ ↦ false ]
+
+abbrev pub is_no_error : Exchange → Bool
+is_no_error it = elim it.result [ pos _ ↦ true | negsuc _ ↦ false ]
+
+-- A call on the socket to the program: `read` or `sendmsg` on descriptor 3
+abbrev pub is_talk : Exchange → Bool
+is_talk it = is_transfer "read" 3 it || is_vectored "sendmsg" 3 it
+
+-- The bytes that a call sent to the program, and those of all calls. `bytes_in 3` has what came from it.
+abbrev pub sent_by : Exchange → List ℕ
+sent_by it = cond (is_vectored "sendmsg" 3 it) (bytes_gathered it) []
+
+abbrev pub sent_out : List Exchange → List ℕ
+sent_out calls = joined (map sent_by calls)
+
+mod _ (calls : List Exchange) where
+  -- Every call reads standard input or the socket, sends on the socket, or writes standard output.
+  abbrev pub OnlyHost : Type 0
+  OnlyHost = all (λ it. (is_transfer "read" 0 it || is_transfer "write" 1 it) || is_talk it) calls ≡ true
+
+  -- Every call reads standard input.
+  abbrev pub OnlyReads : Type 0
+  OnlyReads = all (is_transfer "read" 0) calls ≡ true
+
+  -- No call on standard input or output returned an error. One on the socket does if the program ends first.
+  abbrev pub NoneFailed : Type 0
+  NoneFailed = all (λ it. is_no_error it || is_talk it) calls ≡ true
+
+  -- The last read of standard input found its end.
+  abbrev pub ReadAll : Type 0
+  ReadAll = foldl (λ ended it. cond (is_transfer "read" 0 it) (gave_zero it) ended) false calls ≡ true
+
+  -- At any time: it has only read its input, or it has read all of that.
+  abbrev pub OnCourse : Type 0
+  OnCourse = OnlyHost × (OnlyReads ⊎ ReadAll)
+
+  -- At the end the status is 0 and it has read all its input, unless a call on standard input or output failed. Then it is 1.
+  abbrev pub Exits : (status : ℕ) → Type 0
+  Exits status = (NoneFailed → ReadAll × (status ≡ 0)) × (¬ NoneFailed → status ≡ 1)
+
+-- For the functions of `io.rt`. All went well so far, and these bytes came in and went out.
+pub record Reading (calls : List Exchange) (input : List ℕ) : Type 0 where
+  pub only : OnlyReads calls
+  pub host : OnlyHost calls
+  pub well : NoneFailed calls
+  pub read : bytes_in 0 calls ≡ input
+  pub wrote : bytes_out 1 calls ≡ []
+  pub heard : bytes_in 3 calls ≡ []
+  pub sent : sent_out calls ≡ []
+
+pub record Moved (calls : List Exchange) (input output : List ℕ) : Type 0 where
+  pub only : OnlyHost calls
+  pub well : NoneFailed calls
+  pub ended : ReadAll calls
+  pub read : bytes_in 0 calls ≡ input
+  pub wrote : bytes_out 1 calls ≡ output

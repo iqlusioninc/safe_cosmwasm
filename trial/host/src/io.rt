@@ -1,0 +1,117 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// `read_input` and `write_output` are adapted from Rattle's examples/zlib/cli, by way of the interpreter's cli.rt.
+
+//! All system calls of the host.
+
+use std::io;
+use std::io::IoSlice;
+
+ghost { from native.List use length };
+ghost { from Rattle.host.specs.Filter use Exits, Moved, NoneFailed, OnCourse, Reading, ReadAll, sent_out };
+ghost { from Rattle.std.specs.System.Io use Own, bytes_in, bytes_out };
+
+/// The exit statuses.
+pub const DONE: u8 = 0;
+pub const CALL_FAILED: u8 = 1;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+/// The socket to the program.
+const PROGRAM: u32 = 3;
+
+/// Each read has so much room, since a pipe or a socket of packets drops what doesn't fit.
+const ROOM: usize = 1 << 18;
+/// The input's buffer grows at least so much, since growing copies it.
+const LEAST_GROWTH: usize = 1 << 28;
+
+/// Without this a program that is gone would end the host by a signal.
+const MSG_NOSIGNAL: u32 = 0x4000;
+
+pub fn read_input() -> Option<Vec<u8>>
+    requires io { [] ≡ io.old }
+    always io { Own OnCourse io.log }
+    ensures io {
+        elim result [ Some input ↦ Moved io.new input [] | None ↦ ¬ NoneFailed io.new ]
+        × (bytes_in 3 io.new ≡ []) × (sent_out io.new ≡ [])
+    }
+{
+    let mut buffer = Vec::zeroed(2 * ROOM);
+    let mut filled = 0;
+    loop {
+        if buffer.len() - filled < ROOM {
+            buffer.extend_zeroed(filled.max(LEAST_GROWTH));
+            continue;
+        }
+        let Ok(count) = io::read(INPUT, &mut buffer[filled..]) else {
+            return None
+        };
+        if count == 0 {
+            buffer.truncate(filled);
+            return Some(buffer);
+        }
+        filled += count;
+    }
+}
+
+/// Gives the exit status. A write may take only some of the bytes.
+pub fn write_output(output: &[u8]) -> u8
+    requires io { (input : _) × Moved io.old input [] }
+    always io { Own OnCourse io.log }
+    ensures io { Exits io.new result × (NoneFailed io.new → bytes_out 1 io.new ≡ output.now) × (sent_out io.new ≡ sent_out io.old) × (bytes_in 3 io.new ≡ bytes_in 3 io.old) }
+{
+    let mut waiting = output;
+    while waiting.len() > 0 {
+        let Ok(count) = io::write(OUTPUT, waiting) else {
+            return CALL_FAILED
+        };
+        waiting = &waiting[count..];
+    }
+    DONE
+}
+
+/// The next n bytes from the program, or nothing if it has ended.
+pub fn receive(n: usize) -> Option<Vec<u8>>
+    requires io { Moved io.old (bytes_in 0 io.old) [] }
+    always io { Own OnCourse io.log }
+    ensures { (message : _) → result ≡ Some message → length message ≡ n }
+    ensures io {
+        Moved io.new (bytes_in 0 io.old) [] × (sent_out io.new ≡ sent_out io.old)
+        × ((more : _) × (bytes_in 3 io.new ≡ bytes_in 3 io.old ++ more) × ((message : _) → result ≡ Some message → more ≡ message))
+    }
+{
+    let mut buffer = Vec::zeroed(n);
+    let mut filled = 0;
+    while filled < n {
+        let Ok(count) = io::read(PROGRAM, &mut buffer[filled..]) else {
+            return None
+        };
+        if count == 0 {
+            return None;
+        }
+        filled += count;
+    }
+    Some(buffer)
+}
+
+/// Sends the bytes to the program. Gives false if it has ended.
+pub fn send(bytes: &[u8]) -> bool
+    requires io { Moved io.old (bytes_in 0 io.old) [] }
+    always io { Own OnCourse io.log }
+    ensures io {
+        Moved io.new (bytes_in 0 io.old) [] × (bytes_in 3 io.new ≡ bytes_in 3 io.old)
+        × ((rest : _) × (sent_out io.new ++ rest ≡ sent_out io.old ++ bytes.now) × (result ≡ true → rest ≡ []))
+    }
+{
+    let mut waiting = bytes;
+    while waiting.len() > 0 {
+        let Ok(count) = io::send_message(PROGRAM, &[IoSlice::new(waiting)], &[], MSG_NOSIGNAL) else {
+            return false
+        };
+        if count == 0 {
+            return false;
+        }
+        waiting = &waiting[count..];
+    }
+    true
+}

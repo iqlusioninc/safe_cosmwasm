@@ -1,0 +1,406 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What comparing a float with two bounds and taking its whole part as a signed number gives. No machine code is here.
+
+from Prim.Native.Nat use compare, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.specs.Pieces use bits_of, bounds, cut, digits_up, format_of
+from RattleIeee.Bits use hid, of_bits, of_fields, ones, top
+from RattleIeee.Compare use below, eq, lt
+from RattleIeee.Float use Float, Format, binary32, binary64, down, emax, fin, inf, is_nan, low, nan, prec, up
+from RattleIeee.Round use odd
+from RattleIntegers.Integer use leb_ℤ, neg_ℤ, negsuc, pos, ℤ
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from RattleSep.Proofs.Ieee.Class use Proper, fits, fits→Proper
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Nearest use div_same
+from RattleSep.Proofs.Ieee.Numbers use lt_of_pow-lt, pow-add, pow_mono, pow_pos, shl_lt
+from RattleTriples.Tests use T
+from RattleX86Floats.Results use truncate_value
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-lt_iff_lt-mul, lt_of_le_of_lt, lt_of_lt_of_le, mul-div_cancel, mul-le-mul_left, mul-le-mul_right, mul-pos, le-div_iff_mul-le, mul_assoc, mul-one, div-one, mod-lt, zero-mul, zero-div
+from std.Bool use beq, ◌&&◌, ◌||◌
+from std.Logic use ◌↔◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the machine code finds
+
+abbrev pub too_low : (from_ : Size) (signed : Bool) (to : Size) → Float → Bool
+too_low from_ signed to v =
+    let (least, strict, _, _, _) = bounds from_ signed to in
+    lt v (of_bits (format_of from_) least) || (strict && eq v (of_bits (format_of from_) least))
+
+abbrev pub within : (from_ : Size) (signed : Bool) (to : Size) → Float → Bool
+within from_ signed to v = let (_, _, high, _, _) = bounds from_ signed to in lt v (of_bits (format_of from_) high)
+
+-- `x` is the whole register, of which only the low part is the float.
+abbrev pub shifted : Size → (x : ℕ) → ℕ
+shifted from_ x = (x * 2 ^ digits_up from_ % 2 ^ 64 + 2 ^ 63) % 2 ^ 64
+
+abbrev pub part : (from_ : Size) (signed : Bool) (to : Size) → Float → (x : ℕ) → ℕ
+part from_ signed Size.S32 v x = truncate_value w64 v % 2 ^ 32
+part from_ true Size.S64 v x = truncate_value w64 v
+part from_ false Size.S64 v x = let t = truncate_value w64 v in cond (leb (2 ^ 63) t) (shifted from_ x) t
+
+abbrev pub found : (from_ : Size) (signed : Bool) (to : Size) (sat : Bool) → Float → (x : ℕ) → Option ℕ
+found from_ signed to true v x =
+    let (_, _, _, least, most) = bounds from_ signed to in
+    Some (cond (is_nan v) 0 (cond (within from_ signed to v) (cond (too_low from_ signed to v) least (part from_ signed to v x)) most))
+found from_ signed to false v x =
+    cond (is_nan v || too_low from_ signed to v) None (cond (within from_ signed to v) (Some (part from_ signed to v x)) None)
+
+-- ---- The digits from 2^63 on
+
+-- A float this large has no digits after the point.
+no_fraction : (f : Format) (s : Bool) (m : ℕ) (e : ℤ) → T (fits f (fin s m e)) → 2 ^ prec f * down e ≤ m * up e → down e ≡ 1
+no_fraction f s m (pos k) fine large = refl
+no_fraction f s zero (negsuc k) fine large = absurd (omega (pow_pos (prec f), pow_pos (suc k), large, mul-pos (pow_pos (prec f)) (pow_pos (suc k))))
+no_fraction f s (suc m) (negsuc k) fine large =
+    let small : suc m < 2 ^ prec f = (fits→Proper f s m (negsuc k) fine).1 in
+    let one_there : 2 ^ prec f * 1 ≤ 2 ^ prec f * 2 ^ suc k = mul-le-mul_left (2 ^ prec f) (pow_pos (suc k)) in
+    absurd (omega (small, one_there, large))
+
+-- Between these there is just one exponent.
+one_exponent : (p l q k : ℕ) → 2 ^ p ≤ q → q < 2 ^ suc p → 2 ^ 63 * 2 ^ l ≤ q * 2 ^ k → q * 2 ^ k < 2 ^ 64 * 2 ^ l → k + p ≡ 63 + l
+one_exponent p l q k least most reaches below =
+    let up_to : 2 ^ (63 + l) < 2 ^ (suc p + k) =
+      omega only (pow-add 2 63 l, reaches, shl_lt (suc p) k most) in
+    let from_there : 2 ^ (p + k) < 2 ^ (64 + l) =
+      omega only (pow-add 2 p k, mul-le-mul_right (2 ^ k) least, pow-add 2 64 l, below) in
+    omega (lt_of_pow-lt _ _ up_to, lt_of_pow-lt _ _ from_there)
+
+value : (f : Format) (m : ℕ) (e : ℤ) (q k : ℕ) → HasValue (fin false m e) false (q * 2 ^ k) (2 ^ low f)
+    → m * up e / down e ≡ q * 2 ^ k / 2 ^ low f
+value f m e q k (_, same) = div_same (m * up e) (down e) (q * 2 ^ k) (2 ^ low f) (down_pos e) (pow_pos (low f)) same
+
+-- The fields of a float from 2^63 to 2^64
+large_fields : (f : Format) (field frac m : ℕ) (e : ℤ) → frac < hid f → of_fields f false field frac ≡ fin false m e
+    → 2 ^ 63 ≤ m * up e / down e → m * up e / down e < 2 ^ 64
+    → (field + prec f ≡ 65 + low f) × (m * up e / down e ≡ (hid f + frac) * 2 ^ (64 - prec f))
+large_fields f zero frac m e inside is reaches below = absurd (too_small f inside (rw is_value at reaches))
+  where
+    is_value : m * up e / down e ≡ frac * 2 ^ 0 / 2 ^ low f
+    is_value = value f m e frac 0 (subst (λ v. HasValue v false (frac * 2 ^ 0) (2 ^ low f)) is (odd_sign (prec f) false frac 0 (low f)))
+
+    too_small : (f : Format) → frac < hid f → 2 ^ 63 ≤ frac * 2 ^ 0 / 2 ^ low f → ⊥
+    too_small binary32 inside large = omega
+    too_small binary64 inside large = omega
+large_fields f (suc k) frac m e inside is reaches below = by (eqb (suc k) (ones f)) refl
+  where
+    q : ℕ
+    q = hid f + frac
+
+    at_last : (none_there : Bool) → cond none_there (inf false) (nan false (leb (2 ^ (prec f - 2)) frac) (frac % 2 ^ (prec f - 2))) ≡ fin false m e → ⊥
+    at_last true never = cc
+    at_last false never = cc
+
+    in_range : (f : Format) → frac < hid f → (2 ^ (prec f - 1) ≤ hid f + frac) × (hid f + frac < 2 ^ suc (prec f - 1))
+    in_range binary32 inside = (omega, omega)
+    in_range binary64 inside = (omega, omega)
+
+    added : (f : Format) → k + (prec f - 1) ≡ 63 + low f → (suc k + prec f ≡ 65 + low f) × (k ≡ 64 - prec f + low f)
+    added binary32 same = (omega, omega)
+    added binary64 same = (omega, omega)
+
+    by : (last : Bool) → eqb (suc k) (ones f) ≡ last
+        → (suc k + prec f ≡ 65 + low f) × (m * up e / down e ≡ (hid f + frac) * 2 ^ (64 - prec f))
+    by true last = absurd (at_last (eqb frac 0) (rw last at is))
+    by false last =
+        let is_value : m * up e / down e ≡ q * 2 ^ k / 2 ^ low f =
+          value f m e q k (subst (λ v. HasValue v false (q * 2 ^ k) (2 ^ low f)) (rw last at is) (odd_sign (prec f) false q k (low f))) in
+        let (least, most) = in_range f inside in
+        let low_side : 2 ^ 63 * 2 ^ low f ≤ q * 2 ^ k = (le-div_iff_mul-le (pow_pos (low f))).0 (rw is_value at reaches) in
+        let high_side : q * 2 ^ k < 2 ^ 64 * 2 ^ low f = (div-lt_iff_lt-mul (pow_pos (low f))).0 (rw is_value at below) in
+        let (first, k_is) = added f (one_exponent (prec f - 1) (low f) q k least most low_side high_side) in
+        let split : q * 2 ^ k ≡ q * 2 ^ (64 - prec f) * 2 ^ low f = rw (k_is, pow-add 2 (64 - prec f) (low f)) (sym (mul_assoc q _ _)) in
+        (first, is_value ∙ ap (λ n. n / 2 ^ low f) split ∙ mul-div_cancel _ (pow_pos (low f)))
+
+-- The digits shifted to the top, with the highest one put there, are the number.
+large_bits : (f : Format) (a m : ℕ) (e : ℤ) → a < 2 * top f → of_bits f a ≡ fin false m e
+    → 2 ^ 63 ≤ m * up e / down e → m * up e / down e < 2 ^ 64
+    → (a * 2 ^ (64 - prec f) % 2 ^ 64 + 2 ^ 63) % 2 ^ 64 ≡ m * up e / down e
+large_bits f a m e small is reaches below = by (leb (top f) a) refl
+  where
+    signed : (s : Bool) (field frac : ℕ) → of_fields f s field frac ≡ fin false m e → 0 < m → s ≡ false
+    signed s zero zero is some_there = grind_qf
+    signed s zero (suc frac) is some_there = cc
+    signed s (suc k) frac is some_there = by_last (eqb (suc k) (ones f)) refl (hid f + frac) refl
+      where
+        by_last : (last : Bool) → eqb (suc k) (ones f) ≡ last → (q : ℕ) → hid f + frac ≡ q → s ≡ false
+        by_last true last q q_is = absurd (at_last (eqb frac 0) (rw last at is))
+          where
+            at_last : (none_there : Bool) → cond none_there (inf s) (nan s (leb (2 ^ (prec f - 2)) frac) (frac % 2 ^ (prec f - 2))) ≡ fin false m e → ⊥
+            at_last true never = cc
+            at_last false never = cc
+        by_last false last zero q_is = absurd (omega (pow_pos (prec f - 1)))
+        by_last false last (suc q) q_is = let is' = rw (last, q_is) at is in cc
+
+    fields : (f : Format) → a < top f → (a % top f / hid f) + prec f ≡ 65 + low f
+        → (a * 2 ^ (64 - prec f) % 2 ^ 64 + 2 ^ 63) % 2 ^ 64 ≡ (hid f + a % hid f) * 2 ^ (64 - prec f)
+    fields binary32 positive field = omega
+    fields binary64 positive field = omega
+
+    not_zero : 0 < m
+    not_zero = some m reaches
+      where
+        some : (m : ℕ) → 2 ^ 63 ≤ m * up e / down e → 0 < m
+        some zero large = absurd (omega (rw (zero-mul (up e), zero-div (down e)) at large))
+        some (suc m) large = omega
+
+    by : (s : Bool) → leb (top f) a ≡ s → (a * 2 ^ (64 - prec f) % 2 ^ 64 + 2 ^ 63) % 2 ^ 64 ≡ m * up e / down e
+    by true negative = absurd (true_not_false (sym negative ∙ signed (leb (top f) a) _ _ is not_zero))
+      where
+        true_not_false : true ≡ false → ⊥
+        true_not_false never = cc
+    by false positive =
+        let (field, is_value) = large_fields f (a % top f / hid f) (a % hid f) m e (mod-lt a (pow_pos (prec f - 1)))
+          (rw positive at is) reaches below in
+        fields f (grind_qf only positive) field ∙ sym is_value
+
+-- ---- The comparisons, on a finite float
+
+abbrev too_far : (signed : Bool) (to : Size) → ℕ
+too_far false to = 1
+too_far true Size.S32 = 2147483649
+too_far true Size.S64 = 9223372036854775809
+
+abbrev too_large : (signed : Bool) (to : Size) → ℕ
+too_large false Size.S32 = 4294967296
+too_large false Size.S64 = 18446744073709551616
+too_large true Size.S32 = 2147483648
+too_large true Size.S64 = 9223372036854775808
+
+nor_that : (v : Bool) → (v || false) ≡ v
+nor_that true = refl
+nor_that false = refl
+
+-- A float is `a / b`, with the sign `s`.
+below_is : (a b k : ℕ) → 0 < b → ltb (a / b) k ≡ ltb a (k * b)
+below_is a b k some = let (to, back) = div-lt_iff_lt-mul {k = b} {x = a} {y = k} some in grind_qf only (to, back)
+
+mod _ (a b : ℕ) (some : 0 < b) (k : ℕ) where
+  from_is : leb k (a / b) ≡ leb (k * b) a
+  from_is = let less = below_is a b k some in grind_qf only less
+
+  strict_low : (s : Bool) → 0 < k
+      → (below s (a * 1) true (k * b) || (eqb (a * 1) (k * b) && (beq s true || eqb (a * 1) 0))) ≡ (s && leb k (a / b))
+  strict_low true positive = let reaches = from_is in rw (mul-one a, reaches) grind_qf
+  strict_low false positive = let large : 0 < k * b = mul-pos positive some in rw (mul-one a) (grind_qf only large)
+
+  -- The bound itself still fits. A float above it has no digits after the point, so its whole part is above the bound too.
+  weak_low : (s : Bool) (p : ℕ) → (p * b ≤ a → b ≡ 1) → p ≤ k
+      → below s (a * 1) true (k * b) ≡ (s && leb (suc k) (a / b))
+  weak_low false p whole enough = refl
+  weak_low true p whole enough = rw (mul-one a) (by (leb (p * b) a) refl)
+    where
+      by : (large : Bool) → leb (p * b) a ≡ large → ltb (k * b) a ≡ leb (suc k) (a / b)
+      by true large = rw (whole (grind_qf only large)) (rw (div-one a, mul-one k) grind_qf)
+      by false small =
+          let less : a < p * b = grind_qf only small in
+          let under : p * b ≤ k * b = mul-le-mul_right b enough in
+          let part_less : a / b < p = (div-lt_iff_lt-mul some).1 less in
+          let first : ltb (k * b) a ≡ false = grind_qf only (less, under) in
+          let second : leb (suc k) (a / b) ≡ false = grind_qf only (part_less, enough) in
+          first ∙ sym second
+
+  high_part : (s : Bool) → 0 < k → below s (a * 1) false (k * b) ≡ (s || ltb (a / b) k)
+  high_part false enough = rw (mul-one a) (sym (below_is a b k some))
+  high_part true enough = let large : 0 < k * b = mul-pos enough some in grind_qf only large
+
+mod _ (s : Bool) (m : ℕ) (e : ℤ) where
+  low_is : (from_ : Size) (signed : Bool) (to : Size) → (2 ^ prec (format_of from_) * down e ≤ m * up e → down e ≡ 1)
+      → too_low from_ signed to (fin s m e) ≡ (s && leb (too_far signed to) (m * up e / down e))
+  low_is Size.S32 false Size.S32 whole = strict_low _ _ (down_pos e) 1 s omega
+  low_is Size.S32 true Size.S32 whole = nor_that _ ∙ weak_low _ _ (down_pos e) 2147483648 s 16777216 whole omega
+  low_is Size.S64 false Size.S32 whole = strict_low _ _ (down_pos e) 1 s omega
+  low_is Size.S64 true Size.S32 whole = strict_low _ _ (down_pos e) 2147483649 s omega
+  low_is Size.S32 false Size.S64 whole = strict_low _ _ (down_pos e) 1 s omega
+  low_is Size.S32 true Size.S64 whole = nor_that _ ∙ weak_low _ _ (down_pos e) 9223372036854775808 s 16777216 whole omega
+  low_is Size.S64 false Size.S64 whole = strict_low _ _ (down_pos e) 1 s omega
+  low_is Size.S64 true Size.S64 whole = nor_that _ ∙ weak_low _ _ (down_pos e) 9223372036854775808 s 9007199254740992 whole omega
+
+  high_is : (from_ : Size) (signed : Bool) (to : Size)
+      → within from_ signed to (fin s m e) ≡ (s || ltb (m * up e / down e) (too_large signed to))
+  high_is Size.S32 false Size.S32 = high_part _ _ (down_pos e) 4294967296 s omega
+  high_is Size.S32 true Size.S32 = high_part _ _ (down_pos e) 2147483648 s omega
+  high_is Size.S64 false Size.S32 = high_part _ _ (down_pos e) 4294967296 s omega
+  high_is Size.S64 true Size.S32 = high_part _ _ (down_pos e) 2147483648 s omega
+  high_is Size.S32 false Size.S64 = high_part _ _ (down_pos e) 18446744073709551616 s omega
+  high_is Size.S32 true Size.S64 = high_part _ _ (down_pos e) 9223372036854775808 s omega
+  high_is Size.S64 false Size.S64 = high_part _ _ (down_pos e) 18446744073709551616 s omega
+  high_is Size.S64 true Size.S64 = high_part _ _ (down_pos e) 9223372036854775808 s omega
+
+-- ---- The whole part, and what the instruction gives
+
+abbrev signed_part : (s : Bool) (t : ℕ) → ℕ
+signed_part s t = cond s ((2 ^ 64 - min t (2 ^ 63)) % 2 ^ 64) (cond (leb (2 ^ 63) t) (2 ^ 63) t)
+
+truncates : (s : Bool) (m : ℕ) (e : ℤ) → truncate_value w64 (fin s m e) ≡ signed_part s (m * up e / down e)
+truncates s m e = by s (m * up e / down e)
+  where
+    by : (s : Bool) (t : ℕ)
+        → cond (leb_ℤ (pos (2 ^ 63)) (cond s (neg_ℤ (pos (min t (2 ^ 64)))) (pos (min t (2 ^ 64 - 1))))) (2 ^ 63)
+            (of_ℤ w64 (cond s (neg_ℤ (pos (min t (2 ^ 63)))) (pos (min t (2 ^ 63 - 1)))))
+          ≡ signed_part s t
+    by true zero = refl
+    by true (suc t) = grind_qf
+    by false t = grind_qf
+
+-- The whole part is `t`, and `big` is what the digits shifted to the top give.
+abbrev part_of : (signed : Bool) (to : Size) (s : Bool) (t big : ℕ) → ℕ
+part_of signed Size.S32 s t big = signed_part s t % 2 ^ 32
+part_of true Size.S64 s t big = signed_part s t
+part_of false Size.S64 s t big = cond (leb (2 ^ 63) (signed_part s t)) big (signed_part s t)
+
+abbrev least_of : (signed : Bool) (to : Size) → ℕ
+least_of false to = 0
+least_of true Size.S32 = 2 ^ 31
+least_of true Size.S64 = 2 ^ 63
+
+abbrev whole_result : (signed : Bool) (to : Size) (sat : Bool) (s : Bool) (t : ℕ) → Option ℕ
+whole_result false to false s t = cond (cond s (eqb t 0) (ltb t (2 ^ bits_of to))) (Some t) None
+whole_result true to false s t =
+    cond s (cond (ltb (2 ^ (bits_of to - 1)) t) None (Some ((2 ^ bits_of to - t) % 2 ^ bits_of to)))
+      (cond (ltb t (2 ^ (bits_of to - 1))) (Some t) None)
+whole_result false to true s t = Some (cond s 0 (min t (2 ^ bits_of to - 1)))
+whole_result true to true s t =
+    Some (cond s ((2 ^ bits_of to - min t (2 ^ (bits_of to - 1))) % 2 ^ bits_of to) (min t (2 ^ (bits_of to - 1) - 1)))
+
+abbrev whole_found : (signed : Bool) (to : Size) (sat : Bool) (s : Bool) (t big : ℕ) → Option ℕ
+whole_found signed to true s t big =
+    Some (cond (s || ltb t (too_large signed to))
+      (cond (s && leb (too_far signed to) t) (least_of signed to) (part_of signed to s t big)) (too_large signed to - 1))
+whole_found signed to false s t big =
+    cond (s && leb (too_far signed to) t) None (cond (s || ltb t (too_large signed to)) (Some (part_of signed to s t big)) None)
+
+agree : (signed : Bool) (to : Size) (sat : Bool) (s : Bool) (t big : ℕ)
+    → (s ≡ false → 2 ^ 63 ≤ t → t < 2 ^ 64 → big ≡ t)
+    → whole_result signed to sat s t ≡ whole_found signed to sat s t big
+agree false Size.S32 false false t big large = grind_qf
+agree false Size.S32 false true t big large = grind_qf
+agree false Size.S32 true false t big large = grind_qf
+agree false Size.S32 true true t big large = grind_qf
+agree false Size.S64 false false t big large = grind_qf
+agree false Size.S64 false true t big large = grind_qf
+agree false Size.S64 true false t big large = grind_qf
+agree false Size.S64 true true t big large = grind_qf
+agree true Size.S32 false false t big large = grind_qf
+agree true Size.S32 false true t big large = grind_qf
+agree true Size.S32 true false t big large = grind_qf
+agree true Size.S32 true true t big large = grind_qf
+agree true Size.S64 false false t big large = grind_qf
+agree true Size.S64 false true t big large = grind_qf
+agree true Size.S64 true false t big large = grind_qf
+agree true Size.S64 true true t big large = grind_qf
+
+result : (from_ : Size) (signed : Bool) (to : Size) (sat : Bool) → Float → Option ℕ
+result from_ signed to sat v = N.itrunc sat signed (bits_of to) v
+
+no_number : (from_ : Size) (signed : Bool) (to : Size) (sat : Bool) (s q : Bool) (p x : ℕ)
+    → (result from_ signed to sat (nan s q p) ≡ found from_ signed to sat (nan s q p) x)
+      × (result from_ signed to sat (inf true) ≡ found from_ signed to sat (inf true) x)
+      × (result from_ signed to sat (inf false) ≡ found from_ signed to sat (inf false) x)
+unfolding result N.itrunc_u N.itrunc_s N.itrunc_sat_u N.itrunc_sat_s
+no_number Size.S32 false Size.S32 false s q p x = (refl, refl, refl)
+no_number Size.S32 false Size.S32 true s q p x = (refl, refl, refl)
+no_number Size.S32 true Size.S32 false s q p x = (refl, refl, refl)
+no_number Size.S32 true Size.S32 true s q p x = (refl, refl, refl)
+no_number Size.S64 false Size.S32 false s q p x = (refl, refl, refl)
+no_number Size.S64 false Size.S32 true s q p x = (refl, refl, refl)
+no_number Size.S64 true Size.S32 false s q p x = (refl, refl, refl)
+no_number Size.S64 true Size.S32 true s q p x = (refl, refl, refl)
+no_number Size.S32 false Size.S64 false s q p x = (refl, refl, refl)
+no_number Size.S32 false Size.S64 true s q p x = (refl, refl, refl)
+no_number Size.S32 true Size.S64 false s q p x = (refl, refl, refl)
+no_number Size.S32 true Size.S64 true s q p x = (refl, refl, refl)
+no_number Size.S64 false Size.S64 false s q p x = (refl, refl, refl)
+no_number Size.S64 false Size.S64 true s q p x = (refl, refl, refl)
+no_number Size.S64 true Size.S64 false s q p x = (refl, refl, refl)
+no_number Size.S64 true Size.S64 true s q p x = (refl, refl, refl)
+
+number : (from_ : Size) (signed : Bool) (to : Size) (sat : Bool) (s : Bool) (m : ℕ) (e : ℤ) (x : ℕ)
+    → (2 ^ prec (format_of from_) * down e ≤ m * up e → down e ≡ 1)
+    → (s ≡ false → 2 ^ 63 ≤ m * up e / down e → m * up e / down e < 2 ^ 64 → shifted from_ x ≡ m * up e / down e)
+    → result from_ signed to sat (fin s m e) ≡ found from_ signed to sat (fin s m e) x
+unfolding result N.itrunc_u N.itrunc_s N.itrunc_sat_u N.itrunc_sat_s
+number Size.S32 false Size.S32 false s m e x whole large =
+    rw (low_is s m e Size.S32 false Size.S32 whole, high_is s m e Size.S32 false Size.S32, truncates s m e)
+      (agree false Size.S32 false s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S32 false Size.S32 true s m e x whole large =
+    rw (low_is s m e Size.S32 false Size.S32 whole, high_is s m e Size.S32 false Size.S32, truncates s m e)
+      (agree false Size.S32 true s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S32 true Size.S32 false s m e x whole large =
+    rw (low_is s m e Size.S32 true Size.S32 whole, high_is s m e Size.S32 true Size.S32, truncates s m e)
+      (agree true Size.S32 false s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S32 true Size.S32 true s m e x whole large =
+    rw (low_is s m e Size.S32 true Size.S32 whole, high_is s m e Size.S32 true Size.S32, truncates s m e)
+      (agree true Size.S32 true s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S64 false Size.S32 false s m e x whole large =
+    rw (low_is s m e Size.S64 false Size.S32 whole, high_is s m e Size.S64 false Size.S32, truncates s m e)
+      (agree false Size.S32 false s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S64 false Size.S32 true s m e x whole large =
+    rw (low_is s m e Size.S64 false Size.S32 whole, high_is s m e Size.S64 false Size.S32, truncates s m e)
+      (agree false Size.S32 true s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S64 true Size.S32 false s m e x whole large =
+    rw (low_is s m e Size.S64 true Size.S32 whole, high_is s m e Size.S64 true Size.S32, truncates s m e)
+      (agree true Size.S32 false s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S64 true Size.S32 true s m e x whole large =
+    rw (low_is s m e Size.S64 true Size.S32 whole, high_is s m e Size.S64 true Size.S32, truncates s m e)
+      (agree true Size.S32 true s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S32 false Size.S64 false s m e x whole large =
+    rw (low_is s m e Size.S32 false Size.S64 whole, high_is s m e Size.S32 false Size.S64, truncates s m e)
+      (agree false Size.S64 false s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S32 false Size.S64 true s m e x whole large =
+    rw (low_is s m e Size.S32 false Size.S64 whole, high_is s m e Size.S32 false Size.S64, truncates s m e)
+      (agree false Size.S64 true s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S32 true Size.S64 false s m e x whole large =
+    rw (low_is s m e Size.S32 true Size.S64 whole, high_is s m e Size.S32 true Size.S64, truncates s m e)
+      (agree true Size.S64 false s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S32 true Size.S64 true s m e x whole large =
+    rw (low_is s m e Size.S32 true Size.S64 whole, high_is s m e Size.S32 true Size.S64, truncates s m e)
+      (agree true Size.S64 true s (m * up e / down e) (shifted Size.S32 x) large)
+number Size.S64 false Size.S64 false s m e x whole large =
+    rw (low_is s m e Size.S64 false Size.S64 whole, high_is s m e Size.S64 false Size.S64, truncates s m e)
+      (agree false Size.S64 false s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S64 false Size.S64 true s m e x whole large =
+    rw (low_is s m e Size.S64 false Size.S64 whole, high_is s m e Size.S64 false Size.S64, truncates s m e)
+      (agree false Size.S64 true s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S64 true Size.S64 false s m e x whole large =
+    rw (low_is s m e Size.S64 true Size.S64 whole, high_is s m e Size.S64 true Size.S64, truncates s m e)
+      (agree true Size.S64 false s (m * up e / down e) (shifted Size.S64 x) large)
+number Size.S64 true Size.S64 true s m e x whole large =
+    rw (low_is s m e Size.S64 true Size.S64 whole, high_is s m e Size.S64 true Size.S64, truncates s m e)
+      (agree true Size.S64 true s (m * up e / down e) (shifted Size.S64 x) large)
+
+low_part : (from_ : Size) (x : ℕ) → shifted from_ x ≡ (cut from_ x * 2 ^ (64 - prec (format_of from_)) % 2 ^ 64 + 2 ^ 63) % 2 ^ 64
+low_part Size.S32 x = omega
+low_part Size.S64 x = refl
+
+word : (from_ : Size) (x : ℕ) → x < 2 ^ 64 → cut from_ x < 2 * top (format_of from_)
+word Size.S32 x small = omega
+word Size.S64 x small = small
+
+pub cast_is : (from_ : Size) (signed : Bool) (to : Size) (sat : Bool) (x : ℕ) → x < 2 ^ 64
+    → N.itrunc sat signed (bits_of to) (of_bits (format_of from_) (cut from_ x))
+      ≡ found from_ signed to sat (of_bits (format_of from_) (cut from_ x)) x
+unfolding result
+cast_is from_ signed to sat x small = by (of_bits f a) refl
+  where
+    f : Format
+    f = format_of from_
+
+    a : ℕ
+    a = cut from_ x
+
+    by : (v : Float) → of_bits f a ≡ v → result from_ signed to sat v ≡ found from_ signed to sat v x
+    by (nan s q p) is = (no_number from_ signed to sat s q p x).0
+    by (inf true) is = (no_number from_ signed to sat true true 0 x).1
+    by (inf false) is = (no_number from_ signed to sat true true 0 x).2
+    by (fin s m e) is = number from_ signed to sat s m e x
+        (no_fraction f s m e (subst (λ v. T (fits f v)) is (of_bits-fits f a)))
+        (λ plus reaches below. low_part from_ x ∙ large_bits f a m e (word from_ x small) (is ∙ ap (λ s. fin s m e) plus) reaches below)

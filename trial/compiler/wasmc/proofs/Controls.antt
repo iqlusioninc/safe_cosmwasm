@@ -1,0 +1,359 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler and the interpreter are proved against the same rules, also for blocks, branches and returns. `Opens`,
+-- `Closes`, `Chooses` and `Returns` are what the interpreter's theorems say of these instructions, and `acts` is what the
+-- compiler's say. For the outermost function they agree. The interpreter may stop besides, when too much is open or its
+-- fuel is gone.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Machine use Branches, Chooses, Closes, Opens, Or_full, Returned, Returns, Unawaited, stopped, with_stack
+from Rattle.wasm.types use exec-Frame, exec-Label, exec-Machine, module-Func, module-FuncType, module-Ins, module-Module
+from Rattle.wasmc.crate.proofs.Agrees use ends
+from Rattle.wasmc.specs.Flow use At, End, Label, Next, acts, branch, label
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length, length-append, length-take_of_le, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The interpreter's label for a block
+abbrev pub there : Label → exec-Label
+there l = record { cont = l.cont; height = l.height; arity = l.arity; again = l.again }
+
+-- It has the innermost last, and the function's own first.
+abbrev pub laid : exec-Label → List Label → List exec-Label
+laid home [] = [ home ]
+laid home (l ∷ rest) = laid home rest ++ [ there l ]
+
+pub record Alike (home : exec-Label) (m : At) (it : exec-Machine) : Type 0 where
+  pub stack : it.stack ≡ m.s
+  pub labels : it.labels ≡ laid home m.labels
+  pub pc : it.pc ≡ m.pc
+
+-- It goes on alike.
+abbrev pub Goes_on : exec-Label → Next → exec-Machine → Type 0
+Goes_on home next after = (m : At) × (next ≡ Next.Goes m) × Alike home m after
+
+-- The function returns, and this was the outermost call.
+abbrev pub Gave : Next → (gas r : ℕ) → exec-Machine → Result Bool ℕ → Type 0
+Gave next gas r after result = elim result [
+  | Ok done ↦ (next ≡ Next.Ends (End.Gives r gas)) × (after.stack ≡ [ r ]) × (done ≡ true)
+  | Err code ↦ code ≡ 11
+]
+
+so : {P Q : Type 0} (result : Result ⊤ ℕ) → (P → Q) → Or_full result P → Or_full result Q
+so (Ok _) f it = f it
+so (Err code) f it = it
+
+split : (s : List ℕ) (n : ℕ) → s ≡ take n s ++ drop n s
+split [] zero = refl
+split [] (suc n) = refl
+split (x ∷ s) zero = refl
+split (x ∷ s) (suc n) = ap (x ∷◌) (split s n)
+
+long_laid : (home : exec-Label) (labels : List Label) → length (laid home labels) ≡ length labels + 1
+long_laid home [] = refl
+long_laid home (l ∷ rest) = omega (length-append (laid home rest) [ there l ], long_laid home rest)
+
+long_drop : (s : List ℕ) (n : ℕ) → length (drop n s) ≡ length s - n
+long_drop [] zero = refl
+long_drop [] (suc n) = omega
+long_drop (x ∷ s) zero = omega
+long_drop (x ∷ s) (suc n) = omega (long_drop s n)
+
+-- ---- Blocks begin
+
+pub opens : (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) (home : exec-Label)
+    (before after : exec-Machine) (result : Result ⊤ ℕ)
+    → Opens i before after result
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.pc ≡ pc + 1
+    → i.x + 1 < 18446744073709551616
+    → ((i.op ≡ 2) ⊎ (i.op ≡ 3)) × (i.a ≤ length s) ⊎ (i.op ≡ 4) × (i.a + 1 ≤ length s)
+    → Or_full result (Goes_on home (acts targets i pc s w labels gas) after)
+opens targets i pc s w labels gas home before after result it stack_is labels_is pc_is fits ready = elim ready [
+    | inl (inl is, enough) ↦
+        so result (λ (stack, at, _, named). rw is (_, refl, record {
+            stack = stack ∙ sym (parts s);
+            labels = named ∙ rw (labels_is, below s enough) refl;
+            pc = at ∙ pc_is;
+          })) (it.block (front s) (back s) is (stack_is ∙ parts s) (kept s enough) fits)
+    | inl (inr is, enough) ↦
+        so result (λ (stack, at, _, named). rw is (_, refl, record {
+            stack = stack ∙ sym (parts s);
+            labels = named ∙ rw (labels_is, below s enough) refl;
+            pc = at ∙ pc_is;
+          })) (it.loop (front s) (back s) is (stack_is ∙ parts s) (kept s enough) fits)
+    | inr (is, enough) ↦ chooses is enough (eqb (top 0 s % 4294967296) 0) refl (ltb i.x i.v) refl
+  ]
+  where
+    front : List ℕ → List ℕ
+    front s = take (length s - i.a) s
+
+    back : List ℕ → List ℕ
+    back s = drop (length s - i.a) s
+
+    parts : (s : List ℕ) → s ≡ front s ++ back s
+    parts s = split s (length s - i.a)
+
+    kept : (s : List ℕ) → i.a ≤ length s → length (back s) ≡ i.a
+    kept s enough = omega (long_drop s (length s - i.a))
+
+    below : (s : List ℕ) → i.a ≤ length s → length (front s) ≡ length s - i.a
+    below s enough = length-take_of_le (length s - i.a) s omega
+
+    chooses : i.op ≡ 4 → i.a + 1 ≤ length s
+        → (zeroed : Bool) → eqb (top 0 s % 4294967296) 0 ≡ zeroed
+        → (past : Bool) → ltb i.x i.v ≡ past
+        → Or_full result (Goes_on home (acts targets i pc s w labels gas) after)
+    chooses is enough zeroed zeroed_is past past_is = arms zeroed zeroed_is past past_is
+      where
+        u : List ℕ
+        u = under 1 s
+
+        room : i.a ≤ length u
+        room = omega (length-take_of_le (length s - 1) s omega, enough)
+
+        whole : before.stack ≡ front u ++ back u ++ [ top 0 s ]
+        whole = stack_is ∙ ends s omega ∙ ap (◌++ [ top 0 s ]) (parts u)
+
+        arms : (zeroed : Bool) → eqb (top 0 s % 4294967296) 0 ≡ zeroed
+            → (past : Bool) → ltb i.x i.v ≡ past
+            → Or_full result (Goes_on home (acts targets i pc s w labels gas) after)
+        arms true zeroed_is true past_is =
+            so result (λ (stack, at, _, named). rw (is, zeroed_is, past_is) (_, refl, record {
+                stack = stack ∙ sym (parts u);
+                labels = named ∙ labels_is;
+                pc = at;
+              })) (it.if_none (front u) (back u) (top 0 s) is whole (kept u room) (grind_qf only zeroed_is) (grind_qf only past_is))
+        arms true zeroed_is false past_is =
+            so result (λ (stack, at, _, named). rw (is, zeroed_is, past_is) (_, refl, record {
+                stack = stack ∙ sym (parts u);
+                labels = named ∙ rw (labels_is, below u room) refl;
+                pc = at;
+              })) (it.if_false (front u) (back u) (top 0 s) is whole (kept u room) fits (grind_qf only zeroed_is) (grind_qf only past_is))
+        arms false zeroed_is _ _ =
+            so result (λ (stack, at, _, named). rw (is, zeroed_is) (_, refl, record {
+                stack = stack ∙ sym (parts u);
+                labels = named ∙ rw (labels_is, below u room) refl;
+                pc = at ∙ pc_is;
+              })) (it.if_true (front u) (back u) (top 0 s) is whole (kept u room) fits (grind_qf only zeroed_is))
+
+-- ---- Blocks end
+
+pub closes : (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World) (l : Label) (labels : List Label) (gas : ℕ) (home : exec-Label)
+    (before after : exec-Machine) (result : Result ⊤ ℕ)
+    → Closes i before after result
+    → before.stack ≡ s → before.labels ≡ laid home (l ∷ labels) → before.pc ≡ pc + 1 → before.label_base ≡ 0
+    → i.x + 1 < 18446744073709551616
+    → (i.op ≡ 5) ⊎ (i.op ≡ 11)
+    → Or_full result (Goes_on home (acts targets i pc s w (l ∷ labels) gas) after)
+closes targets i pc s w l labels gas home before after result it stack_is labels_is pc_is first fits (inl is) =
+    so result (λ (stack, at, _, named). rw is (_, refl, record { stack = stack ∙ stack_is; labels = named; pc = at }))
+      (it.at_else (laid home labels) (there l) is labels_is omega fits)
+closes targets i pc s w l labels gas home before after result it stack_is labels_is pc_is first fits (inr is) =
+    let (fine, stack, at, _, named) = it.at_end (laid home labels) (there l) is labels_is omega in
+    subst (λ r. Or_full r (Goes_on home (acts targets i pc s w (l ∷ labels) gas) after)) (sym fine)
+      (rw is (_, refl, record { stack = stack ∙ stack_is; labels = named; pc = at ∙ pc_is }))
+
+-- ---- The function ends
+
+pub gives : (m : module-Module) (f : module-Func) (ty : module-FuncType) (caller : exec-Frame) (next : Next)
+    (s : List ℕ) (gas : ℕ) (before after : exec-Machine) (result : Result Bool ℕ)
+    → Returns m before after result
+    → before.stack ≡ s → 1 ≤ length s
+    → before.waiting ≡ [] → before.frames ≡ [ caller ] → before.locals ≡ 0
+    → get_elem? m.funcs before.fi ≡ some f → get_elem? m.types f.ty ≡ some ty → length ty.results ≡ 1
+    → next ≡ Next.Ends (End.Gives (top 0 s) gas)
+    → Gave next gas (top 0 s) after result
+gives m f ty caller next s gas before after result it stack_is some_there quiet one bottom f_is ty_is single next_is =
+    named result (it (λ rest w is. absurd (nothing rest w (sym quiet ∙ is)))
+      [] caller [] (under 1 s) [ top 0 s ] f ty one f_is ty_is (stack_is ∙ ends s some_there) (sym bottom) (sym single))
+  where
+    nothing : {A : Type 0} (rest : List A) (w : A) → [] ≡ rest ++ [ w ] → ⊥
+    nothing [] w is = cc
+    nothing (x ∷ rest) w is = cc
+
+    named : (result : Result Bool ℕ) → elim result [
+        | Ok done ↦ (done ≡ true) × (after.stack ≡ [ top 0 s ]) × (after.frames ≡ [])
+            × (after.labels ≡ take before.label_base before.labels) × (after.fi ≡ caller.fi) × (after.pc ≡ caller.pc)
+            × (after.locals ≡ caller.locals) × (after.nlocals ≡ caller.nlocals) × (after.label_base ≡ caller.labels)
+            × (after.waiting ≡ before.waiting)
+        | Err code ↦ code ≡ 11
+      ] → Gave next gas (top 0 s) after result
+    named (Ok done) (fine, stack, _, _, _, _, _, _, _, _) = (next_is, stack, fine)
+    named (Err code) it = it
+
+-- `return`, and the last `end`.
+pub returns : (targets : List ℕ) (i : module-Ins) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ)
+    → (i.op ≡ 15) ⊎ (i.op ≡ 11) × (labels ≡ [])
+    → acts targets i pc s w labels gas ≡ Next.Ends (End.Gives (top 0 s) gas)
+returns targets i pc s w labels gas (inl is) = rw is refl
+returns targets i pc s w labels gas (inr (is, none_open)) = rw (is, none_open) refl
+
+-- ---- Branches
+
+-- The labels around the one that a branch goes to, and those that it leaves
+around : (home : exec-Label) (labels : List Label) (depth : ℕ) (l : Label) (outer : List Label)
+    → drop depth labels ≡ l ∷ outer
+    → (inner : List exec-Label) × (laid home labels ≡ laid home outer ++ [ there l ] ++ inner) × (length inner ≡ depth)
+around home [] zero l outer is = absurd cc
+around home [] (suc depth) l outer is = absurd cc
+around home (x ∷ labels) zero l outer is =
+    let same_label : x ≡ l = cc in
+    let same_rest : labels ≡ outer = cc in
+    ([], rw (same_label, same_rest) (sym (append-nil _)), refl)
+around home (x ∷ labels) (suc depth) l outer is =
+    let (inner, all, long) = around home labels depth l outer is in
+    (inner ++ [ there x ], rw all (append_assoc (laid home outer ++ [ there l ]) inner [ there x ]),
+      omega (length-append inner [ there x ], long))
+
+pub branches : (depth : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ) (home : exec-Label)
+    (l : Label) (outer : List Label)
+    (before after : exec-Machine) (result : Result ⊤ ℕ)
+    → Branches depth before after result
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.label_base ≡ 0
+    → drop depth labels ≡ l ∷ outer
+    → l.height + l.arity ≤ length s
+    → Or_full result (Goes_on home (branch depth s w labels gas) after)
+branches depth s w labels gas home l outer before after result it stack_is labels_is first to enough =
+    let (inner, all, long) = around home labels depth l outer to in
+    ending result (it (laid home outer) (there l) inner (take l.height s) middle (drop (length s - l.arity) s)
+      (labels_is ∙ all) long omega (stack_is ∙ whole)
+      (length-take_of_le l.height s omega) (omega (long_drop s (length s - l.arity), enough)))
+  where
+    middle : List ℕ
+    middle = drop l.height (take (length s - l.arity) s)
+
+    take_take : (s : List ℕ) (a b : ℕ) → a ≤ b → take a (take b s) ≡ take a s
+    take_take s zero b low = refl
+    take_take [] (suc a) zero low = absurd omega
+    take_take [] (suc a) (suc b) low = refl
+    take_take (x ∷ s) (suc a) zero low = absurd omega
+    take_take (x ∷ s) (suc a) (suc b) low = ap (x ∷◌) (take_take s a b omega)
+
+    whole : s ≡ take l.height s ++ middle ++ drop (length s - l.arity) s
+    whole =
+        let first : take (length s - l.arity) s ≡ take l.height s ++ middle =
+          split (take (length s - l.arity) s) l.height ∙ ap (◌++ middle) (take_take s l.height (length s - l.arity) omega) in
+        split s (length s - l.arity) ∙ ap (◌++ drop (length s - l.arity) s) first
+
+    keeps : (again : Bool) → laid home outer ++ cond again [ there l ] [] ≡ laid home (cond again (l ∷ outer) outer)
+    keeps true = refl
+    keeps false = append-nil _
+
+    ending : (result : Result ⊤ ℕ) → elim result [
+        | Ok _ ↦ (after.stack ≡ take l.height s ++ drop (length s - l.arity) s)
+            × (after.labels ≡ laid home outer ++ cond l.again [ there l ] []) × (after.pc ≡ l.cont)
+            × (after.frames ≡ before.frames) × (after.fi ≡ before.fi) × (after.locals ≡ before.locals)
+            × (after.nlocals ≡ before.nlocals) × (after.label_base ≡ before.label_base)
+        | Err code ↦ code ≡ 11
+      ] → Or_full result (Goes_on home (branch depth s w labels gas) after)
+    ending (Ok _) (stack, named, at, _, _, _, _, _) = rw to (_, refl, record { stack = stack; labels = named ∙ keeps l.again; pc = at })
+    ending (Err code) it = inr it
+
+deep : (l : Label) (outer : List Label) (n : ℕ) (labels : List Label) → drop n labels ≡ l ∷ outer → n < length labels
+deep l outer zero [] is = absurd cc
+deep l outer zero (x ∷ labels) is = omega
+deep l outer (suc n) [] is = absurd cc
+deep l outer (suc n) (x ∷ labels) is = omega (deep l outer n labels is)
+
+past : (labels : List Label) → drop (length labels) labels ≡ []
+past [] = refl
+past (x ∷ labels) = past labels
+
+-- `br`, and `br_if` when it branches, to a block of this function. s is the frame without `br_if`'s condition.
+pub br : (m : module-Module) (i : module-Ins) (targets : List ℕ) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ)
+    (home : exec-Label) (l : Label) (outer : List Label)
+    (before after : exec-Machine) (result : Result Bool ℕ)
+    → Chooses m i targets before after result
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.label_base ≡ 0
+    → drop i.a labels ≡ l ∷ outer
+    → (i.op ≡ 12) × (l.height + l.arity ≤ length s)
+      ⊎ (i.op ≡ 13) × (l.height + l.arity + 1 ≤ length s) × (eqb (top 0 s % 4294967296) 0 ≡ false)
+    → Or_full (stopped result) (Goes_on home (acts targets i pc s w labels gas) after) × (result ≢ Ok true)
+br m i targets pc s w labels gas home l outer before after result it stack_is labels_is first to ready = elim ready [
+    | inl (is, enough) ↦
+        let (goes, not_done) = (it.br is).inside inner in
+        (rw is (branches i.a s w labels gas home l outer before after (stopped result) goes stack_is labels_is first to enough), not_done)
+    | inr (is, enough, taken) ↦
+        let (goes, not_done) =
+          (it.br_if (under 1 s) (top 0 s) is (stack_is ∙ ends s omega) (grind_qf only taken)).inside inner in
+        (rw (is, taken) (branches i.a (under 1 s) w labels gas home l outer (with_stack before (under 1 s)) after (stopped result)
+          goes refl labels_is first to (omega (length-take_of_le (length s - 1) s omega, enough))), not_done)
+  ]
+  where
+    inner : before.label_base + i.a + 1 < length before.labels
+    inner = omega (first, deep l outer i.a labels to, ap length labels_is, long_laid home labels)
+
+-- `br_if` when it doesn't branch.
+pub stays : (m : module-Module) (i : module-Ins) (targets : List ℕ) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ)
+    (home : exec-Label) (before after : exec-Machine) (result : Result Bool ℕ)
+    → Chooses m i targets before after result
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.pc ≡ pc + 1
+    → i.op ≡ 13 → 1 ≤ length s → eqb (top 0 s % 4294967296) 0 ≡ true
+    → Goes_on home (acts targets i pc s w labels gas) after × (result ≡ Ok false)
+stays m i targets pc s w labels gas home before after result it stack_is labels_is pc_is is some_there zeroed =
+    let (after_is, done) = it.stays (under 1 s) (top 0 s) is (stack_is ∙ ends s some_there) (grind_qf only zeroed) in
+    (rw (is, zeroed, after_is) (_, refl, record { stack = refl; labels = labels_is; pc = pc_is }), done)
+
+-- A branch out of the function: it returns, with what is on top.
+pub out : (m : module-Module) (i : module-Ins) (targets : List ℕ) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ)
+    (home : exec-Label) (before after : exec-Machine) (result : Result Bool ℕ)
+    → Chooses m i targets before after result
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.label_base ≡ 0
+    → i.a ≡ length labels
+    → (i.op ≡ 12)
+      ⊎ (i.op ≡ 13) × (1 ≤ length s) × (eqb (top 0 s % 4294967296) 0 ≡ false)
+    → (t : List ℕ) × Returns m (with_stack before t) after result
+      × (acts targets i pc s w labels gas ≡ Next.Ends (End.Gives (top 0 t) gas))
+out m i targets pc s w labels gas home before after result it stack_is labels_is first all ready = elim ready [
+    | inl is ↦ (s, rw stack_is at ((it.br is).home at_home), rw (is, over) refl)
+    | inr (is, some_there, taken) ↦
+        (under 1 s, (it.br_if (under 1 s) (top 0 s) is (stack_is ∙ ends s some_there) (grind_qf only taken)).home at_home,
+          rw (is, taken, over) refl)
+  ]
+  where
+    at_home : before.label_base + i.a + 1 ≡ length before.labels
+    at_home = omega (first, all, ap length labels_is, long_laid home labels)
+
+    over : drop i.a labels ≡ []
+    over = rw all (past labels)
+
+-- `br_table`, to a block of this function.
+pub br_table : (m : module-Module) (i : module-Ins) (targets : List ℕ) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ)
+    (home : exec-Label) (depth : ℕ) (l : Label) (outer : List Label)
+    (before after : exec-Machine) (result : Result Bool ℕ)
+    → Chooses m i targets before after result → result ≢ Err 11
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.label_base ≡ 0
+    → i.op ≡ 14 → get_elem? targets (i.x + min (top 0 s % 4294967296) i.a) ≡ some depth
+    → drop depth labels ≡ l ∷ outer
+    → l.height + l.arity + 1 ≤ length s
+    → Or_full (stopped result) (Goes_on home (acts targets i pc s w labels gas) after) × (result ≢ Ok true)
+br_table m i targets pc s w labels gas home depth l outer before after result it goes_well stack_is labels_is first is found to enough =
+    let inner : before.label_base + depth + 1 < length before.labels =
+      omega (first, deep l outer depth labels to, ap length labels_is, long_laid home labels) in
+    let (goes, not_done) =
+      (it.br_table (under 1 s) (top 0 s) depth is (stack_is ∙ ends s omega) found goes_well).inside inner in
+    (rw (is, found) (branches depth (under 1 s) w labels gas home l outer (with_stack before (under 1 s)) after (stopped result)
+      goes refl labels_is first to (omega (length-take_of_le (length s - 1) s omega, enough))), not_done)
+
+-- `br_table`, out of the function.
+pub table_out : (m : module-Module) (i : module-Ins) (targets : List ℕ) (pc : ℕ) (s : List ℕ) (w : World) (labels : List Label) (gas : ℕ)
+    (home : exec-Label) (before after : exec-Machine) (result : Result Bool ℕ)
+    → Chooses m i targets before after result → result ≢ Err 11
+    → before.stack ≡ s → before.labels ≡ laid home labels → before.label_base ≡ 0
+    → i.op ≡ 14 → get_elem? targets (i.x + min (top 0 s % 4294967296) i.a) ≡ some (length labels)
+    → 1 ≤ length s
+    → Returns m (with_stack before (under 1 s)) after result
+      × (acts targets i pc s w labels gas ≡ Next.Ends (End.Gives (top 0 (under 1 s)) gas))
+table_out m i targets pc s w labels gas home before after result it goes_well stack_is labels_is first is found some_there =
+    let at_home : before.label_base + length labels + 1 ≡ length before.labels =
+      omega (first, ap length labels_is, long_laid home labels) in
+    ((it.br_table (under 1 s) (top 0 s) (length labels) is (stack_is ∙ ends s some_there) found goes_well).home at_home,
+      rw (is, found, past labels) refl)

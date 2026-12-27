@@ -1,0 +1,85 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler and the interpreter call and return by the same rules: `Calls` and `Returned` are what the interpreter's theorems say,
+-- and `entering` and `returned` are what the compiler's say.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Machine use Calls, Returned
+from Rattle.wasm.types use exec-Frame, exec-Machine, module-Func, module-FuncType, module-Module
+from Rattle.wasmc.crate.proofs.Agrees use ends
+from Rattle.wasmc.specs.Flow use At
+from Rattle.wasmc.specs.Module use Func, Part, entering, returned
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World
+from RattleGenerated.Prelude use Bool, List, Result, Some, [], cond, eqb, false, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use drop, get_elem?, length, replicate, take
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+parts : (n : ℕ) (s : List ℕ) → s ≡ take n s ++ drop n s
+parts zero s = refl
+parts (suc n) [] = refl
+parts (suc n) (x ∷ s) = ap (x ∷◌) (parts n s)
+
+rest_size : (n : ℕ) (s : List ℕ) → length (drop n s) ≡ length s - n
+rest_size zero s = omega
+rest_size (suc n) [] = omega
+rest_size (suc n) (x ∷ s) = omega (rest_size n s)
+
+abbrev func : module-Func → module-FuncType → (words : ℕ) → Func
+func f ty words = record {
+  code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = words;
+}
+
+-- The interpreter has the frames of all calls on one stack. `below` is what is under the caller's.
+pub calls_agree : (m : module-Module) (k : ℕ) (before after : exec-Machine) → Calls m k before after (Result.Ok tt)
+    → (f : module-Func) (ty : module-FuncType) (words : ℕ)
+    → get_elem? m.funcs k ≡ Some f → get_elem? m.types f.ty ≡ Some ty → f.code ≢ []
+    → (below frame : List ℕ) → before.stack ≡ below ++ frame → length ty.params ≤ length frame
+    → (w : World) (gas : ℕ)
+    → let inner = entering (func f ty words) frame w gas in
+      (after.stack ≡ (below ++ under (length ty.params) frame) ++ inner.s) × (after.pc ≡ inner.pc) × (after.fi ≡ k)
+      × (after.locals ≡ length (below ++ under (length ty.params) frame))
+calls_agree m k before after calls f ty words there typed some_code below frame stack enough w gas =
+    let n = length frame - length ty.params in
+    let split : before.stack ≡ (below ++ take n frame) ++ drop n frame =
+      stack ∙ ap (λ t. below ++ t) (parts n frame) ∙ sym (append_assoc below (take n frame) (drop n frame)) in
+    let many : length (drop n frame) ≡ length ty.params = omega (rest_size n frame, enough) in
+    let (stack_is, fi_is, pc_is, locals_is, _, _, _, _, _) = calls (below ++ take n frame) (drop n frame) f ty there typed some_code split many in
+    (stack_is ∙ append_assoc (below ++ take n frame) (drop n frame) (replicate f.locals 0), pc_is, fi_is, locals_is)
+
+-- The callee's frame ends with its result, if it gives one, and what it leaves under that is dropped.
+pub returns_agree : (m : module-Module) (before after : exec-Machine) (done : Bool) → Returned m before after (Result.Ok done)
+    → (frames : List exec-Frame) (caller : exec-Frame) (f : module-Func) (ty : module-FuncType) (words : ℕ)
+    → before.frames ≡ frames ++ [ caller ] → get_elem? m.funcs before.fi ≡ Some f → get_elem? m.types f.ty ≡ Some ty
+    → length ty.results ≤ 1
+    → (below : List ℕ) (outer : At) (inner : List ℕ) → length ty.results ≤ length inner
+    → before.stack ≡ (below ++ under (length ty.params) outer.s) ++ inner
+    → length (below ++ under (length ty.params) outer.s) ≡ before.locals
+    → caller.pc ≡ outer.pc + 1
+    → (w : World) (gas : ℕ)
+    → let next = returned (Part.Code (func f ty words)) (top 0 inner) w gas outer in
+      (after.stack ≡ below ++ next.s) × (after.pc ≡ next.pc) × (after.locals ≡ caller.locals)
+returns_agree m before after done returns frames caller f ty words frames_are there typed few below outer inner some_there stack low pc_is w gas =
+    which (length ty.results) refl
+  where
+    base : List ℕ
+    base = below ++ under (length ty.params) outer.s
+
+    split : (dropped kept : List ℕ) → inner ≡ dropped ++ kept → before.stack ≡ base ++ dropped ++ kept
+    split dropped kept is = stack ∙ ap (λ t. base ++ t) is ∙ sym (append_assoc base dropped kept)
+
+    which : (n : ℕ) → length ty.results ≡ n
+        → (after.stack ≡ below ++ (returned (Part.Code (func f ty words)) (top 0 inner) w gas outer).s)
+          × (after.pc ≡ outer.pc + 1) × (after.locals ≡ caller.locals)
+    which zero none_given =
+        let (_, stack_is, _, _, _, pc', locals_is, _, _, _) =
+          returns frames caller base inner [] f ty frames_are there typed (split inner [] (sym (append-nil inner))) low (sym none_given) in
+        (rw none_given (stack_is ∙ append_assoc below (under (length ty.params) outer.s) []), pc' ∙ pc_is, locals_is)
+    which (suc zero) one_given =
+        let (_, stack_is, _, _, _, pc', locals_is, _, _, _) =
+          returns frames caller base (under 1 inner) [ top 0 inner ] f ty frames_are there typed
+            (split (under 1 inner) [ top 0 inner ] (ends inner (omega (some_there, one_given)))) low (sym one_given) in
+        (rw one_given (stack_is ∙ append_assoc below (under (length ty.params) outer.s) [ top 0 inner ]), pc' ∙ pc_is, locals_is)
+    which (suc (suc n)) more = absurd (omega (few, more))

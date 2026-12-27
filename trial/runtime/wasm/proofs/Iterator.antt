@@ -1,0 +1,75 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas on the entries within bounds. No lemma here cites a goal.
+from RattleGenerated.Prelude use ThisTarget
+mod Iterator ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌
+from Rattle.wasm.specs.Iterator use select, within
+from Rattle.wasm.specs.Storage use Above, Bytes, Sorted, Storage, below, lookup
+from Rattle.wasm.types use store-Entry
+from Rattle.wasm.crate.proofs.Storage use decide, here, past
+
+pub select_next : (s e : Bytes) (ends : Bool) (l : List store-Entry) (x : store-Entry)
+    → select s e ends (l ++ [ x ]) ≡ select s e ends l ++ cond (within s e ends x.key) [ x ] []
+select_next s e ends [] x = go (within s e ends x.key) refl
+  where
+    go : (it : Bool) → within s e ends x.key ≡ it
+        → select s e ends [ x ] ≡ [] ++ cond (within s e ends x.key) [ x ] []
+    go true is = ap (λ b. cond b [ x ] []) refl
+    go false is = ap (λ b. cond b [ x ] []) refl
+select_next s e ends (y ∷ l) x = go (select_next s e ends l x) (within s e ends y.key)
+  where
+    more : List store-Entry
+    more = cond (within s e ends x.key) [ x ] []
+    go : select s e ends (l ++ [ x ]) ≡ select s e ends l ++ more → (it : Bool)
+        → cond it (y ∷ select s e ends (l ++ [ x ])) (select s e ends (l ++ [ x ]))
+        ≡ cond it (y ∷ select s e ends l) (select s e ends l) ++ more
+    go tail true = ap (λ r. y ∷ r) tail
+    go tail false = tail
+
+above_select : (s e : Bytes) (ends : Bool) (k : Bytes) (l : List store-Entry) → Above k l
+    → Above k (select s e ends l)
+above_select _ _ _ _ [] _ = tt
+above_select s e ends k (x ∷ l) above = go (above_select s e ends k l above.1) (within s e ends x.key)
+  where
+    go : Above k (select s e ends l) → (it : Bool) → Above k (cond it (x ∷ select s e ends l) (select s e ends l))
+    go tail true = (above.0, tail)
+    go tail false = tail
+
+pub sorted_select : (s e : Bytes) (ends : Bool) (l : List store-Entry) → Sorted l → Sorted (select s e ends l)
+sorted_select _ _ _ [] _ = tt
+sorted_select s e ends (x ∷ l) sorted = go (sorted_select s e ends l sorted.1) (within s e ends x.key)
+  where
+    go : Sorted (select s e ends l) → (it : Bool) → Sorted (cond it (x ∷ select s e ends l) (select s e ends l))
+    go tail true = (above_select s e ends x.key l sorted.0, tail)
+    go tail false = tail
+
+pub lookup_select : (s e : Bytes) (ends : Bool) (k : Bytes) (l : List store-Entry)
+    → lookup k (select s e ends l) ≡ cond (within s e ends k) (lookup k l) None
+lookup_select s e ends k [] = go (within s e ends k)
+  where
+    nothing : Option Bytes
+    nothing = None
+    go : (it : Bool) → nothing ≡ cond it nothing nothing
+    go true = refl
+    go false = refl
+lookup_select s e ends k (x ∷ l) = elim (decide k x.key) [
+    inl same ↦ hit (lookup_select s e ends k l) same (within s e ends x.key) refl
+    | inr apart ↦ miss apart (within s e ends x.key) ∙ lookup_select s e ends k l
+        ∙ ap (λ v. cond (within s e ends k) v None) (sym (past k x l apart)) ]
+  where
+    chosen : Bool → List store-Entry
+    chosen it = cond it (x ∷ select s e ends l) (select s e ends l)
+    miss : k ≢ x.key → (it : Bool) → lookup k (chosen it) ≡ lookup k (select s e ends l)
+    miss apart true = past k x (select s e ends l) apart
+    miss _ false = refl
+    hit : lookup k (select s e ends l) ≡ cond (within s e ends k) (lookup k l) None → k ≡ x.key → (it : Bool) → within s e ends x.key ≡ it
+        → lookup k (chosen (within s e ends x.key)) ≡ cond (within s e ends k) (lookup k (x ∷ l)) None
+    hit _ same true is = ap (λ b. lookup k (chosen b)) is ∙ here k x (select s e ends l) (sym same)
+        ∙ sym (ap (λ b. cond b (lookup k (x ∷ l)) None) (ap (within s e ends) same ∙ is) ∙ here k x l (sym same))
+    hit tail same false is = ap (λ b. lookup k (chosen b)) is ∙ tail
+        ∙ ap (λ b. cond b (lookup k l) None) (ap (within s e ends) same ∙ is)
+        ∙ sym (ap (λ b. cond b (lookup k (x ∷ l)) None) (ap (within s e ends) same ∙ is))

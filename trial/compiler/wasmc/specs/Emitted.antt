@@ -1,0 +1,324 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code of the functions' lines, where each begins, and how a function is called.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.machine.types use Size, Width
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
+from Rattle.wasmc.specs.Machine use Exits
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, acts, bounding, keep, load, rcx, reg
+from Rattle.wasmc.specs.Speech use all_went, at_bytes, at_words, from_host, hushing, to_host, too_much
+from Rattle.wasmc.types use elf-STACK, elf-STACK_TOP, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.types use AluOp, Cond, Imm, Inst, Mem-Type as Mem, Op-Type as Does, Rel, Rm
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
+
+-- ---- One slot further on: slot 0 has the gas
+
+abbrev pub up : Op → Op
+up Op.Keep = Op.Keep
+up (Op.Const to v) = Op.Const (to + 1) v
+up (Op.Move to from) = Op.Move (to + 1) (from + 1)
+up (Op.Un op to from) = Op.Un op (to + 1) (from + 1)
+up (Op.Bin op to a b) = Op.Bin op (to + 1) (a + 1) (b + 1)
+up (Op.Imm op to a v) = Op.Imm op (to + 1) (a + 1) v
+up (Op.Select to a b c) = Op.Select (to + 1) (a + 1) (b + 1) (c + 1)
+up (Op.Load op to from offset) = Op.Load op (to + 1) (from + 1) offset
+up (Op.Store op at from offset) = Op.Store op (at + 1) (from + 1) offset
+up (Op.Size to) = Op.Size (to + 1)
+up (Op.Grow to from most) = Op.Grow (to + 1) (from + 1) most
+up (Op.Get to global) = Op.Get (to + 1) global
+up (Op.Put global from) = Op.Put global (from + 1)
+up (Op.Copy to from count) = Op.Copy (to + 1) (from + 1) (count + 1)
+up (Op.Fill to value count) = Op.Fill (to + 1) (value + 1) (count + 1)
+up (Op.Word at v) = Op.Word at v
+
+abbrev pub carrying : Carry → Op
+carrying Carry.Nothing = Op.Keep
+carrying (Carry.One to from) = Op.Move to from
+
+-- ---- Pieces that only lines have
+
+abbrev pub pay : ℕ → Piece
+pay cost = act (Does.AluImm AluOp.Sub (Rm.Reg (reg 3)) (Imm.I64 (pos cost)))
+
+abbrev pub low_test : Piece
+low_test = act (Does.Test Width.W32 rcx (reg 1))
+
+-- Whether the low half of `rcx` is k
+abbrev pub comparing : ℕ → Piece
+comparing k = act (Does.AluImm AluOp.Cmp rcx (Imm.I32 k))
+
+abbrev pub testing : ℕ → List Piece
+testing c = [ load (reg 1) (c + 1), low_test ]
+
+abbrev pub giving : ℕ → List Piece
+giving from = [ load (reg 0) (from + 1) ]
+
+-- ---- Calls
+
+-- What the compiler checks of a frame's size: it has the slots in memory, and after them ten words, where the slots in
+-- registers go at a call.
+abbrev pub Fair : Body → Type 0
+Fair b = (10 ≤ b.words) × (b.words ≤ 400000) × (b.limit ≤ b.words + 1)
+
+-- Slot t of the function that is called, as a slot of the one that calls it from a frame of so many words. Between the
+-- two there is the return address.
+abbrev pub target : (words t : ℕ) → ℕ
+target words t = cond (ltb t 11) t (words + 1 + t)
+
+-- So many slots in registers go to the end of the frame, and come back.
+abbrev pub saves : (words count : ℕ) → List Op
+saves words zero = []
+saves words (suc k) = Op.Move (words + 10 - k) (suc k) ∷ saves words k
+
+abbrev pub restores : (words count : ℕ) → List Op
+restores words zero = []
+restores words (suc k) = Op.Move (suc k) (words + 10 - k) ∷ restores words k
+
+-- The arguments from number i on, and then the zeros
+abbrev pub passes : (words first i count : ℕ) → List Op
+passes words first i zero = []
+passes words first i (suc n) = Op.Move (target words (i + 1)) (first + 1 + i) ∷ passes words first (i + 1) n
+
+abbrev pub clears : (words i count : ℕ) → List Op
+clears words i zero = []
+clears words i (suc n) = Op.Const (target words (i + 1)) 0 ∷ clears words (i + 1) n
+
+-- The slots below the arguments that are in registers
+abbrev pub live : (first : ℕ) → ℕ
+live first = cond (ltb first 10) first 10
+
+abbrev pub calling : (words first params locals : ℕ) → List Op
+calling words first params locals = saves words (live first) ++ (passes words first 0 params ++ clears words params locals)
+
+-- Whether there are fewer words of the stack left than these two frames and the return address need
+abbrev pub checking : (words inner : ℕ) → List Piece
+checking words inner =
+    [ act (Does.Const (reg 0) (elf-STACK_TOP - elf-STACK + 8 * (words + 1 + inner))),
+      act (Does.Alu AluOp.Cmp Width.W64 (reg 4) (Rm.Reg (reg 0))) ]
+
+abbrev pub lowering : (words : ℕ) → Piece
+lowering words = act (Does.Lea Size.S64 (reg 4) (Mem.Base (reg 4) (neg_ℤ (pos (8 * words)))))
+
+abbrev pub raising : (words : ℕ) → Piece
+raising words = act (Does.Lea Size.S64 (reg 4) (Mem.Base (reg 4) (pos (8 * words))))
+
+abbrev pub taking : Bool → (first : ℕ) → List Piece
+taking gives first = cond gives [ keep (first + 1) ] []
+
+-- ---- Jumps
+
+abbrev pub jump : Option Cond → ℤ → Inst
+jump None by = Inst.Jmp (Rel.Near by)
+jump (Some k) by = Inst.Jcc k (Rel.Near by)
+
+abbrev pub near_call : ℤ → Inst
+near_call by = Inst.Call by
+
+-- These bytes, so far into the text, are such an instruction, and it goes where entry `to` says.
+abbrev pub Aims : (offsets : List ℕ) (at : ℕ) → (make : ℤ → Inst) → (to : ℕ) (bytes : List ℕ) → Type 0
+Aims offsets at make to bytes =
+    (by : ℤ) × (aim : ℕ) × (bytes ≡ bytes_of (make by)) × (Fit (make by) × Encodable (make by))
+    × (get_elem? offsets to ≡ Some aim) × (pos (at + length bytes) +ℤ by ≡ pos aim)
+
+-- These bytes, so far into the text, are a jump to the line `to`, on this condition if there is one.
+abbrev pub Aimed : (offsets : List ℕ) (at : ℕ) → Option Cond → (to : ℕ) (bytes : List ℕ) → Type 0
+Aimed offsets at how to bytes = Aims offsets at (jump how) to bytes
+
+pub data Part : Type 0 where
+  Straight : List Piece → Part
+  Jump : Option Cond → (to : ℕ) → Part
+  -- After a comparison that finds the two equal: these pieces, and a jump. Otherwise it goes on after them.
+  Skip : List Piece → (to : ℕ) → Part
+  -- A call of this function. It goes on after it when that returns.
+  Call : (f : ℕ) → Part
+  -- A system call
+  Syscall : Part
+
+abbrev pub Written : (offsets starts : List ℕ) (at : ℕ) (bytes : List ℕ) → List Part → Type 0
+Written offsets starts at bytes [] = bytes ≡ []
+Written offsets starts at bytes (Part.Straight ps ∷ rest) =
+    (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Spells first ps
+    × Written offsets starts (at + length first) after rest
+Written offsets starts at bytes (Part.Jump how to ∷ rest) =
+    (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Aimed offsets at how to first
+    × Written offsets starts (at + length first) after rest
+Written offsets starts at bytes (Part.Skip ps to ∷ rest) =
+    (over : List ℕ) × (inner : List ℕ) × (leap : List ℕ) × (after : List ℕ) × (bytes ≡ over ++ (inner ++ (leap ++ after)))
+    × Aimed [ at + length over + length inner + length leap ] at (Some Cond.Ne) 0 over
+    × Spells inner ps × Aimed offsets (at + length over + length inner) None to leap
+    × Written offsets starts (at + length over + length inner + length leap) after rest
+
+Written offsets starts at bytes (Part.Call f ∷ rest) =
+    (first : List ℕ) × (after : List ℕ) × (bytes ≡ first ++ after) × Aims starts at near_call f first
+    × Written offsets starts (at + length first) after rest
+Written offsets starts at bytes (Part.Syscall ∷ rest) =
+    (after : List ℕ) × (bytes ≡ 15 ∷ 5 ∷ after) × Written offsets starts (at + 2) after rest
+
+-- ---- What a line is made of. Line `count` is the way out for a trap, the next is the one for spent gas, and the one
+-- after that returns. Then there are those for a stack that is too deep, for a function that isn't compiled, and for a host that is gone.
+
+abbrev pub Pays : (count cost : ℕ) → List Part → Type 0
+Pays count cost parts =
+    ((cost ≡ 0) × (parts ≡ []))
+    ⊎ ((cost < 2147483648) × (parts ≡ [ Part.Straight [ pay cost ], Part.Jump (Some Cond.B) (count + 1) ]))
+
+-- One branch of a table
+abbrev pub Way : (limit count from : ℕ) → Exit → List Piece → (to : ℕ) → Type 0
+Way limit count from Exit.Home ps to = (from + 1 < limit) × (ps ≡ giving from) × (to ≡ count + 2)
+Way limit count from (Exit.To aim carry) ps to = Codes limit (up (carrying carry)) ps × (aim ≤ count) × (to ≡ aim)
+
+-- The branches from number k on, and the default
+abbrev pub Tabled : (limit count from : ℕ) (other : Exit) (k : ℕ) → List Exit → List Part → Type 0
+Tabled limit count from other k [] parts =
+    (ps : List Piece) × (to : ℕ) × Way limit count from other ps to × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
+Tabled limit count from other k (way ∷ rest) parts =
+    (ps : List Piece) × (to : ℕ) × (more : List Part) × (k < 4294967296) × Way limit count from way ps to
+    × (parts ≡ Part.Straight [ comparing k ] ∷ Part.Skip ps to ∷ more) × Tabled limit count from other (k + 1) rest more
+
+-- A call: it checks the stack, saves the slots in registers, passes the arguments, and afterwards takes the result.
+abbrev pub Passes : (words limit count f first : ℕ) → Body → List Part → Type 0
+Passes words limit count f first g parts =
+    (first + g.params < limit) × (g.gives ≡ true → first + 1 < limit) × (g.params + g.locals < g.limit)
+    × (before : List Piece) × CodesAll (words + 12 + g.words) (calling words first g.params g.locals) before
+    × (after : List Piece) × CodesAll (words + 11) (restores words (live first)) after
+    × (parts ≡ [ Part.Straight (checking words g.words), Part.Jump (Some Cond.B) (count + 3),
+                 Part.Straight (before ++ [ lowering words ]), Part.Call f,
+                 Part.Straight (raising words ∷ (taking g.gives first ++ after)) ])
+
+-- A message to the host or from it, after the code `ps` that says which. If not all of it went, the program ends.
+abbrev pub speaking : (count : ℕ) → List Piece → List Part
+speaking count ps =
+    [ Part.Straight ps, Part.Syscall, Part.Straight [ all_went ], Part.Jump (Some Cond.Ne) (count + 5), Part.Straight hushing ]
+
+-- So many bytes of the memory. If there are none, it goes on at the next line.
+abbrev pub sharing : (count pc at size : ℕ) → List Does → List Part
+sharing count pc at size call =
+    Part.Straight (bounding (at + 1) (size + 1) ++ testing size) ∷ Part.Jump (Some Cond.E) (pc + 1)
+    ∷ speaking count (acts (at_bytes at size ++ call))
+
+abbrev pub Saying : (host : Bool) (limit count from : ℕ) → List Part → Type 0
+Saying host limit count from parts =
+    (host ≡ true) × (10 ≤ from) × (from + 6 < limit) × (ps : List Piece) × Codes limit (Op.Move (from + 1) 0) ps
+    × (parts ≡ speaking count (ps ++ acts (at_words from ++ to_host)))
+
+abbrev pub Hearing : (host : Bool) (limit count to : ℕ) → List Part → Type 0
+Hearing host limit count to parts =
+    (host ≡ true) × (10 ≤ to) × (to + 6 < limit) × (parts ≡ speaking count (acts (at_words to ++ from_host)))
+
+-- The gas is what a slot says, unless that is more.
+abbrev pub Settling : (limit count from : ℕ) → List Part → Type 0
+Settling limit count from parts =
+    (from + 1 < limit) × (ps : List Piece) × Codes limit (Op.Move 0 (from + 1)) ps
+    × (parts ≡ [ Part.Straight [ load (reg 1) (from + 1), too_much ], Part.Jump (Some Cond.B) (count + 5), Part.Straight ps ])
+
+-- `host` says whether the program has one.
+abbrev pub Steps : (host : Bool) (bodies : List (Option Body)) (words limit count pc : ℕ) → Step → List Part → Type 0
+Steps host bodies words limit count pc Step.Dead parts = parts ≡ [ Part.Jump None count ]
+Steps host bodies words limit count pc Step.Trap parts = parts ≡ [ Part.Jump None count ]
+Steps host bodies words limit count pc (Step.Plain op) parts =
+    (ps : List Piece) × Codes limit (up op) ps × (parts ≡ [ Part.Straight ps ])
+Steps host bodies words limit count pc (Step.Goto to carry) parts =
+    (ps : List Piece) × Codes limit (up (carrying carry)) ps × (to ≤ count)
+    × (parts ≡ [ Part.Straight ps, Part.Jump None to ])
+Steps host bodies words limit count pc (Step.Unless c to) parts =
+    (c + 1 < limit) × (to ≤ count) × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) to ])
+Steps host bodies words limit count pc (Step.When c to carry) parts =
+    (ps : List Piece) × Codes limit (up (carrying carry)) ps × (c + 1 < limit) × (to ≤ count)
+    × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1), Part.Straight ps, Part.Jump None to ])
+Steps host bodies words limit count pc (Step.Table c from ways other) parts =
+    (more : List Part) × (c + 1 < limit) × (parts ≡ Part.Straight [ load (reg 1) (c + 1) ] ∷ more)
+    × Tabled limit count from other 0 ways more
+Steps host bodies words limit count pc (Step.Return from) parts =
+    (from + 1 < limit) × (parts ≡ [ Part.Straight (giving from), Part.Jump None (count + 2) ])
+Steps host bodies words limit count pc (Step.Call f first) parts =
+    (g : Body) × (get_elem? bodies f ≡ Some (Some g)) × Passes words limit count f first g parts
+Steps host bodies words limit count pc Step.Outside parts = parts ≡ [ Part.Jump None (count + 4) ]
+Steps host bodies words limit count pc (Step.Say from) parts = Saying host limit count from parts
+Steps host bodies words limit count pc (Step.Hear to) parts = Hearing host limit count to parts
+Steps host bodies words limit count pc (Step.Send at size) parts =
+    (host ≡ true) × (10 ≤ at) × (at + 1 < limit) × (10 ≤ size) × (size + 1 < limit) × (parts ≡ sharing count pc at size to_host)
+Steps host bodies words limit count pc (Step.Fetch at size) parts =
+    (host ≡ true) × (10 ≤ at) × (at + 1 < limit) × (10 ≤ size) × (size + 1 < limit) × (parts ≡ sharing count pc at size from_host)
+Steps host bodies words limit count pc (Step.Settle from) parts = Settling limit count from parts
+Steps host bodies words limit count pc Step.Spent parts = parts ≡ [ Part.Jump None (count + 1) ]
+Steps host bodies words limit count pc Step.Lost parts = parts ≡ [ Part.Jump None (count + 5) ]
+Steps host bodies words limit count pc (Step.ReturnWhen c from) parts =
+    (c + 1 < limit) × (from + 1 < limit)
+    × (parts ≡ [ Part.Straight (testing c), Part.Jump (Some Cond.E) (pc + 1),
+                 Part.Straight (giving from), Part.Jump None (count + 2) ])
+
+-- ---- A body
+
+abbrev pub SpentStatus : ℕ
+SpentStatus = 3
+
+abbrev pub DeepStatus : ℕ
+DeepStatus = 4
+
+abbrev pub OutsideStatus : ℕ
+OutsideStatus = 5
+
+abbrev pub BrokenStatus : ℕ
+BrokenStatus = 6
+
+-- In `code`, these bytes are line k, where `offsets` says. What follows them begins at a place of this kind.
+abbrev pub Within : (offsets code : List ℕ) (k : ℕ) (bytes : List ℕ) (Stop : ℕ → Type 0) → Type 0
+Within offsets code k bytes Stop =
+    (before : List ℕ) × (after : List ℕ) × (code ≡ before ++ (bytes ++ after))
+    × (get_elem? offsets k ≡ Some (length before))
+    × Stop (length before + length bytes)
+
+-- The next line begins there.
+abbrev pub Next : (offsets : List ℕ) (k at : ℕ) → Type 0
+Next offsets k at = get_elem? offsets (k + 1) ≡ Some at
+
+abbrev pub LineIn : (host : Bool) (bodies : List (Option Body)) (words limit count : ℕ) (offsets starts code : List ℕ) (k : ℕ) → Line → (Stop : ℕ → Type 0) → Type 0
+LineIn host bodies words limit count offsets starts code k l Stop =
+    (at : ℕ) × (get_elem? offsets k ≡ Some at)
+    × (paying : List ℕ) × (doing : List ℕ) × Within offsets code k (paying ++ doing) Stop
+    × (first : List Part) × (then : List Part)
+    × Written offsets starts at paying first × Pays count l.cost first
+    × Written offsets starts (at + length paying) doing then × Steps host bodies words limit count k l.step then
+
+-- A way out of the program from line k
+abbrev pub Way_out : (offsets code : List ℕ) (k status : ℕ) → Type 0
+Way_out offsets code k status = (out : List ℕ) × Within offsets code k out (λ _. ⊤) × Exits out status
+
+-- The body's code is somewhere in `code`.
+abbrev pub Emitted : (host : Bool) (bodies : List (Option Body)) (words limit : ℕ) → List Line → (offsets starts code : List ℕ) → Type 0
+Emitted host bodies words limit lines offsets starts code =
+    ((k : ℕ) (l : Line) → get_elem? lines k ≡ Some l
+      → LineIn host bodies words limit (length lines) offsets starts code k l (Next offsets k))
+    × Way_out offsets code (length lines) TrapStatus
+    × Way_out offsets code (length lines + 1) SpentStatus
+    × (Within offsets code (length lines + 2) (bytes_of Inst.Ret) (λ _. ⊤) × (Fit Inst.Ret × Encodable Inst.Ret))
+    × Way_out offsets code (length lines + 3) DeepStatus
+    × Way_out offsets code (length lines + 4) OutsideStatus
+    × Way_out offsets code (length lines + 5) BrokenStatus
+
+-- ---- A program
+
+-- The start-up code has left the stack pointer a word too low. After main's return, the number to print goes to `rax`.
+abbrev pub entering : (left : Bool) (main : ℕ) → List Part
+entering left main =
+    [ Part.Straight [ raising 1 ], Part.Call main,
+      Part.Straight (cond left [ load (reg 0) 0 ] []), Part.Jump None 0 ]
+
+-- Function f begins where `starts` says.
+abbrev pub Placed : (host : Bool) (bodies : List (Option Body)) (starts code : List ℕ) (f : ℕ) → Body → Type 0
+Placed host bodies starts code f b =
+    Fair b × (offsets : List ℕ) × Emitted host bodies b.words b.limit b.lines offsets starts code
+    × (get_elem? offsets 0 ≡ get_elem? starts f)
+
+abbrev pub Program : (host : Bool) (bodies : List (Option Body)) (main : ℕ) (left : Bool) (text : List ℕ) → Type 0
+Program host bodies main left text =
+    (starts : List ℕ)
+    × ((f : ℕ) (b : Body) → get_elem? bodies f ≡ Some (Some b) → Placed host bodies starts text f b)
+    × (head : List ℕ) × (tail : List ℕ) × (text ≡ head ++ tail) × Written [ length text ] starts 0 head (entering left main)

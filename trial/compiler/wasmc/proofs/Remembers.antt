@@ -7,9 +7,12 @@
 -- the memory.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.wasm.specs.Access use Globals, Loads, Or_stops, Stores, Wholes, size
+from Rattle.wasm.specs.Access use Floats, Globals, Loads, Or_stops, Stores, Wholes, size
+from Rattle.wasm.specs.Numerics use on_float, on_i32, takes_one, takes_two
 from Rattle.wasm.types use module-Ins
 from Rattle.wasmc.crate.proofs.Agrees use ends, ends_three, ends_two, found, three
+from Rattle.wasmc.crate.proofs.Frames use step_binary
+from Rattle.wasmc.crate.proofs.Worlds use plain_two, step_plain
 from Rattle.wasmc.specs.Straight use top, under
 from Rattle.wasmc.specs.World use World, is_load, is_store, step_in, with_memory
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
@@ -42,6 +45,17 @@ loads i w s after result it is some_there =
     rw is (chosen (λ (x : List ℕ × World). Or_stops result (after ≡ x.0) × (x.1 ≡ w)) (ltb (length w.memory) (top 0 s % 4294967296 + i.a + size i.op)) _
       (λ past. it.outside (under 1 s) (top 0 s) (ends s some_there) (grind_qf only past))
       (λ past. (it.inside (under 1 s) (top 0 s) (ends s some_there) (grind_qf only past), refl)))
+
+-- Arithmetic on floats: both have the same bits, a NaN's too.
+pub floats : (i : module-Ins) (w : World) (s after : List ℕ) (result : Result ⊤ ℕ)
+    → Floats i s after result → on_float i.op ≡ true → 2 ≤ length s
+    → elim (step_in i w s) [ some (s', w') ↦ Or_stops result (after ≡ s') × (w' ≡ w) | none ↦ ⊥ ]
+floats i w s after result it is enough =
+    let two : takes_two i.op ≡ true = grind_qf only is in
+    let one : takes_one i.op ≡ false = grind_qf only is in
+    let narrow : on_i32 i.op ≡ false = grind_qf only is in
+    rw (step_plain i w s (plain_two two), step_binary i s one two, narrow, is)
+      (it.gives (under 2 s) (top 1 s) (top 0 s) (ends_two s enough ∙ sym (append_assoc (under 2 s) [ top 1 s ] [ top 0 s ])), refl)
 
 pub stores : (i : module-Ins) (w : World) (memory' s after : List ℕ) (result : Result ⊤ ℕ)
     → Stores i w.memory memory' s after result → is_store i.op ≡ true → 2 ≤ length s

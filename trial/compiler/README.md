@@ -56,7 +56,7 @@ write up to 32 MiB for the price of an addition, and the program has nothing els
 **Only tested:** that `job.rt` finds the function that was named, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** imported functions, which are what a contract needs its host for ([HOST.md](HOST.md) has the design, and what is proved for it), tables that change, functions with more results than one, branches that carry more than one number, and floats.
+**Not done:** imported functions, which are what a contract needs its host for ([HOST.md](HOST.md) has the design, and what is proved for it), tables that change, functions with more results than one, branches that carry more than one number, and floats except `add`, `sub`, `mul`, `div`, `abs`, `neg`, `copysign`, `reinterpret`, constants, loads and stores.
 A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
 400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
@@ -90,6 +90,9 @@ memory always traps, so any such offset is made the same one.
 `memory.copy` has two loops, one from the last byte down and one from the first byte up, and `rcx` begins so that only one of them has
 work: down if the target is above the source, so that no byte is written before it is read. A loop is one piece (`Piece::Loop`) with a short
 jump out and a short jump back.
+
+Floats are kept as their bits. `add`, `sub`, `mul` and `div` use the processor's instructions, and then a comparison of the result with itself
+tells whether it is a NaN: x86 makes a negative one, and it is replaced by the one that the rules fix.
 
 `br_table` compares its index with each number in turn. The theorem assumes a processor without `lzcnt`, `tzcnt` and `popcnt`, so
 `clz` and `ctz` halve the number in steps, and `popcnt` adds up the bits one at a time, which is slow.
@@ -134,7 +137,9 @@ its slot, and in the mixing most slots are in memory.
   stop with less gas. It runs WebAssembly's own tests for the integer instructions too.
 - `../tools/official.py` runs its tests for the memory, control flow and calls, as far as they call functions that `wasmc` takes. Where a test first calls
   other functions, the program makes these calls too.
-- `../tools/compiler_bugs.py` puts 177 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own floats and with singlepass, and
+  runs WebAssembly's own tests for floats.
+- `../tools/compiler_bugs.py` puts 194 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names.
 - `../tools/talk_bugs.py` puts 9 errors into what the proofs say of messages to and from the host. The compiler doesn't use these rules yet either.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

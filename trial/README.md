@@ -120,6 +120,9 @@ place, the class `Compiled` in `tools/runners.py`, whose docstring says what it 
   standard says, in one step of the interpreter: the values left on the stack, or a trap, and nothing else changed.
   So do loads and stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill`, `global.get` and `global.set`.
   A step may instead stop where the stack is full or the fuel or gas is gone.
+- So do `add`, `sub`, `mul` and `div` on floats, bit for bit: the exact result, rounded once to the nearest. Where it is a NaN, the standard
+  allows several, and this is always the positive one with nothing else in it, `7ff8000000000000` or `7fc00000`. So do `abs`, `neg`, `copysign` and
+  `reinterpret`, which keep a NaN's other bits.
 - A branch to a label keeps the values that the label takes, drops what lay under them, closes the blocks up to the
   label, and goes on where the label says. `br`, `br_if` and `br_table` choose the label that the standard says. A branch
   to the function's own label returns.
@@ -148,8 +151,12 @@ the integer definitions, in `proofs/Standard.antt`.
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
 - That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
-  floats, `memory.init` and `data.drop`, and filling the table. That the decoder reads each block's type right, and gives
+  floats other than `add`, `sub`, `mul`, `div`, `abs`, `neg`, `copysign`, `reinterpret`, constants, loads and stores, `memory.init` and `data.drop`, and filling the table. Of the floats that
+  aren't proved, all but `promote` and `demote` give that same NaN. That the decoder reads each block's type right, and gives
   each function the type that its module declares.
+
+One difference from `cosmwasm-vm` with floats is known: `f64.neg` right after an instruction that made a NaN gives `fff8000000000000` here, as the
+standard asks, and `7ff8000000000000` there. Before, `0/0` differed too: it gave the processor's negative NaN here.
 
 **Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

@@ -11,6 +11,9 @@ from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some
 from native.List use get_elem?, length, set
 from std.Logic use ◌⊎◌
 from Rattle.wasm.types use module-Ins
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, is_nan
 from RattleIntegers.Integer use difference, floor_div, ltb_ℤ, modulo, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
 
 abbrev pub bool : Bool → ℕ
@@ -142,9 +145,58 @@ extend_u _ _ a = a
 abbrev pub extend_s : (M N a : ℕ) → ℕ
 extend_s M N a = inv_signed_ N (signed_ M a)
 
+-- ---- The sign of a float, on its bits: the standard has these three keep all other bits, a NaN's too.
+
+abbrev pub fabs_ : (N a : ℕ) → ℕ
+fabs_ N a = a % 2 ^ (N - 1)
+
+abbrev pub fneg_ : (N a : ℕ) → ℕ
+fneg_ N a = (a + 2 ^ (N - 1)) % 2 ^ N
+
+-- The first with the sign of the second
+abbrev pub fcopysign_ : (N a b : ℕ) → ℕ
+fcopysign_ N a b = a % 2 ^ (N - 1) + b / 2 ^ (N - 1) * 2 ^ (N - 1)
+
+-- ---- Arithmetic on floats, from their bits to those of the result. It is exact and then rounded once, to the
+-- nearest and to even. The standard lets any NaN with a quiet payload come out. This is always the same one, the
+-- positive one that has nothing else in it, so that every machine gets the same bits.
+
+abbrev pub one_nan : Format → ℕ
+one_nan binary32 = 2143289344
+one_nan binary64 = 9221120237041090560
+
+unfoldable pub float_bits : Format → Float → ℕ
+float_bits f r = cond (is_nan r) (one_nan f) (to_bits f r)
+
+unfoldable pub fadd_ : Format → (a b : ℕ) → ℕ
+fadd_ f a b = float_bits f (add f (of_bits f a) (of_bits f b))
+
+unfoldable pub fsub_ : Format → (a b : ℕ) → ℕ
+fsub_ f a b = float_bits f (sub f (of_bits f a) (of_bits f b))
+
+unfoldable pub fmul_ : Format → (a b : ℕ) → ℕ
+fmul_ f a b = float_bits f (mul f (of_bits f a) (of_bits f b))
+
+unfoldable pub fdiv_ : Format → (a b : ℕ) → ℕ
+fdiv_ f a b = float_bits f (div f (of_bits f a) (of_bits f b))
+
+abbrev pub on_float : ℕ → Bool
+on_float op = cond (ltb op 146) false (cond (ltb op 150) true (cond (ltb op 160) false (ltb op 164)))
+
+abbrev pub farith : (op a b : ℕ) → ℕ
+farith op a b =
+    cond (eqb op 146) (fadd_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 147) (fsub_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 148) (fmul_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 149) (fdiv_ binary32 (a % 4294967296) (b % 4294967296)) (
+    cond (eqb op 160) (fadd_ binary64 a b) (
+    cond (eqb op 161) (fsub_ binary64 a b) (
+    cond (eqb op 162) (fmul_ binary64 a b) (fdiv_ binary64 a b)))))))
+
 -- ---- Opcodes, as in `A-binary.spectec`
 
--- An i32 is kept as a u64 below 2 ^ 32. The instructions on them read the low half.
+-- An i32 is kept as a u64 below 2 ^ 32, and a float as its bits. Instructions on 32 bits read the low half.
+-- `on_i32` and `on_i64` are those that take two numbers of so many bits, with `copysign`.
 abbrev pub takes_one : ℕ → Bool
 takes_one op =
     cond (eqb op 69) (true) (
@@ -162,13 +214,25 @@ takes_one op =
     cond (eqb op 193) (true) (
     cond (eqb op 194) (true) (
     cond (eqb op 195) (true) (
-    cond (eqb op 196) (true) (false))))))))))))))))
+    cond (eqb op 196) (true) (
+    cond (eqb op 139) (true) (
+    cond (eqb op 140) (true) (
+    cond (eqb op 153) (true) (
+    cond (eqb op 154) (true) (
+    cond (eqb op 188) (true) (
+    cond (eqb op 189) (true) (
+    cond (eqb op 190) (true) (
+    cond (eqb op 191) (true) (false))))))))))))))))))))))))
 
 abbrev pub on_i32 : ℕ → Bool
-on_i32 op = cond (ltb op 70) false (cond (ltb op 80) true (cond (ltb op 106) false (ltb op 121)))
+on_i32 op = cond (ltb op 70) false (cond (ltb op 80) true (cond (ltb op 106) false (cond (ltb op 121) true (eqb op 152))))
 
 abbrev pub on_i64 : ℕ → Bool
-on_i64 op = cond (ltb op 81) false (cond (ltb op 91) true (cond (ltb op 124) false (ltb op 139)))
+on_i64 op = cond (ltb op 81) false (cond (ltb op 91) true (cond (ltb op 124) false (cond (ltb op 139) true (eqb op 166))))
+
+-- All that take two numbers
+abbrev pub takes_two : ℕ → Bool
+takes_two op = cond (on_i32 op) true (cond (on_i64 op) true (on_float op))
 
 abbrev pub unop : (op x : ℕ) → Option ℕ
 unop op x =
@@ -187,7 +251,15 @@ unop op x =
     cond (eqb op 193) (Some (extend_s 16 32 (wrap__ 32 16 (x % 4294967296)))) (
     cond (eqb op 194) (Some (extend_s 8 64 (wrap__ 64 8 x))) (
     cond (eqb op 195) (Some (extend_s 16 64 (wrap__ 64 16 x))) (
-    cond (eqb op 196) (Some (extend_s 32 64 (wrap__ 64 32 x))) (None))))))))))))))))
+    cond (eqb op 196) (Some (extend_s 32 64 (wrap__ 64 32 x))) (
+    cond (eqb op 139) (Some (fabs_ 32 (x % 4294967296))) (
+    cond (eqb op 140) (Some (fneg_ 32 (x % 4294967296))) (
+    cond (eqb op 153) (Some (fabs_ 64 x)) (
+    cond (eqb op 154) (Some (fneg_ 64 x)) (
+    cond (eqb op 188) (Some (x % 4294967296)) (
+    cond (eqb op 189) (Some x) (
+    cond (eqb op 190) (Some (x % 4294967296)) (
+    cond (eqb op 191) (Some x) (None))))))))))))))))))))))))
 
 abbrev pub binop_i32 : (op a b : ℕ) → Option ℕ
 binop_i32 op a b =
@@ -215,7 +287,8 @@ binop_i32 op a b =
     cond (eqb op 117) (Some (ishr_s 32 a b)) (
     cond (eqb op 118) (Some (ishr_u 32 a b)) (
     cond (eqb op 119) (Some (irotl_ 32 a b)) (
-    cond (eqb op 120) (Some (irotr_ 32 a b)) (None)))))))))))))))))))))))))
+    cond (eqb op 120) (Some (irotr_ 32 a b)) (
+    cond (eqb op 152) (Some (fcopysign_ 32 a b)) (None))))))))))))))))))))))))))
 
 abbrev pub binop_i64 : (op a b : ℕ) → Option ℕ
 binop_i64 op a b =
@@ -243,10 +316,13 @@ binop_i64 op a b =
     cond (eqb op 135) (Some (ishr_s 64 a b)) (
     cond (eqb op 136) (Some (ishr_u 64 a b)) (
     cond (eqb op 137) (Some (irotl_ 64 a b)) (
-    cond (eqb op 138) (Some (irotr_ 64 a b)) (None)))))))))))))))))))))))))
+    cond (eqb op 138) (Some (irotr_ 64 a b)) (
+    cond (eqb op 166) (Some (fcopysign_ 64 a b)) (None))))))))))))))))))))))))))
 
 abbrev pub binop : (op a b : ℕ) → Option ℕ
-binop op a b = cond (on_i32 op) (binop_i32 op (a % 4294967296) (b % 4294967296)) (binop_i64 op a b)
+binop op a b =
+    cond (on_i32 op) (binop_i32 op (a % 4294967296) (b % 4294967296))
+      (cond (on_float op) (Some (farith op a b)) (binop_i64 op a b))
 
 -- What an instruction does to the stack: it leaves just this one, or traps when there is none. Besides, the
 -- runtime may stop where the stack is full, with error 9.

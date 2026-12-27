@@ -6,8 +6,8 @@
 
 use crate::elf::{ROOM, SPACE, STACK, STACK_TOP};
 use crate::slots::Op;
-use machine::{Reg, Scale, Size, Width};
-use x64::{AluOp, Coding, Cond, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp};
+use machine::{Float, Reg, Scale, Size, Vreg, Width};
+use x64::{AluOp, Coding, Cond, FloatOp, Imm, Inst, Mem, Narrow, Op as Does, RAX, RCX, RDX, RSP, Rm, ShiftOp, UnaryOp, WideOp, Xm};
 
 ghost { use Rattle.wasmc.specs.Pieces as model };
 ghost { use Rattle.wasmc.specs.Emitted as emitted };
@@ -74,6 +74,18 @@ pub enum Calc {
     Rem,
     DivSigned,
     RemSigned,
+    /// The first float with the sign of the second
+    CopySign,
+    Float { op: Sum },
+}
+
+/// Arithmetic on floats
+#[derive(Clone, Copy)]
+pub enum Sum {
+    Add,
+    Sub,
+    Mul,
+    Div,
 }
 
 /// And to one.
@@ -86,6 +98,10 @@ pub enum Change {
     /// The zeros above the highest one, or below the lowest
     Zeros { side: Side, s: Size },
     Ones { s: Size },
+    Same,
+    /// A float without its sign, or with the other one
+    Abs { s: Size },
+    Neg { s: Size },
 }
 
 /// How a load gets its bytes
@@ -502,8 +518,8 @@ fn low(reg: Reg) -> Does
 }
 
 /// `rax` and `rcx` are added up.
-fn summed(reg: Reg) -> Does
-    ensures { result ≡ model.summed reg }
+fn added_up(reg: Reg) -> Does
+    ensures { result ≡ model.added_up reg }
 {
     Does::Lea { s: Size::S64, dst: reg, src: Mem::Indexed { base: RAX, index: RCX, scale: Scale::X1, disp: 0 } }
 }
@@ -513,7 +529,7 @@ fn bounding(at: usize, count: usize) -> Vec<Piece>
     requires { (at < 1000000) × (count < 1000000) }
     ensures { result ≡ model.bounding at count }
 {
-    vec![act(taken(RAX, at)), act(low(RAX)), act(taken(RCX, count)), act(low(RCX)), act(summed(RCX)), guard()]
+    vec![act(taken(RAX, at)), act(low(RAX)), act(taken(RCX, count)), act(low(RCX)), act(added_up(RCX)), guard()]
 }
 
 /// `rcx` gets the count if the bytes have to be copied from the last one down, and otherwise 0.
@@ -591,19 +607,19 @@ pub fn turning(round: Round) -> Option<Vec<Does>>
             if to >= MOST_SLOTS || from >= MOST_SLOTS {
                 return None;
             }
-            vec![less, taken(RAX, from), low(RAX), summed(RAX), read, taken(RAX, to), low(RAX), summed(RAX), write]
+            vec![less, taken(RAX, from), low(RAX), added_up(RAX), read, taken(RAX, to), low(RAX), added_up(RAX), write]
         }
         Round::On { to, from, count } => {
             if to >= MOST_SLOTS || from >= MOST_SLOTS {
                 return None;
             }
-            vec![taken(RAX, from), low(RAX), summed(RAX), read, taken(RAX, to), low(RAX), summed(RAX), write, more]
+            vec![taken(RAX, from), low(RAX), added_up(RAX), read, taken(RAX, to), low(RAX), added_up(RAX), write, more]
         }
         Round::Fill { to, value } => {
             if to >= MOST_SLOTS || value >= MOST_SLOTS {
                 return None;
             }
-            vec![less, taken(RDX, value), taken(RAX, to), low(RAX), summed(RAX), write]
+            vec![less, taken(RDX, value), taken(RAX, to), low(RAX), added_up(RAX), write]
         }
     })
 }
@@ -694,7 +710,12 @@ fn change(op: u8) -> Option<Change>
         121 => Change::Zeros { side: Side::High, s: Size::S64 },
         122 => Change::Zeros { side: Side::Low, s: Size::S64 },
         123 => Change::Ones { s: Size::S64 },
-        167 | 173 => Change::Low,
+        139 => Change::Abs { s: Size::S32 },
+        140 => Change::Neg { s: Size::S32 },
+        153 => Change::Abs { s: Size::S64 },
+        154 => Change::Neg { s: Size::S64 },
+        189 | 191 => Change::Same,
+        167 | 173 | 188 | 190 => Change::Low,
         172 | 196 => Change::SignLow,
         192 => Change::Sign { from: Narrow::N8, s: Size::S32 },
         193 => Change::Sign { from: Narrow::N16, s: Size::S32 },
@@ -715,6 +736,16 @@ fn calc(op: u8) -> Option<(Size, Calc)>
         106..=120 => (Size::S32, op - 106 + 10),
         81..=90 => (Size::S64, op - 81),
         124..=138 => (Size::S64, op - 124 + 10),
+        152 => return Some((Size::S32, Calc::CopySign)),
+        166 => return Some((Size::S64, Calc::CopySign)),
+        146 => return Some((Size::S32, Calc::Float { op: Sum::Add })),
+        147 => return Some((Size::S32, Calc::Float { op: Sum::Sub })),
+        148 => return Some((Size::S32, Calc::Float { op: Sum::Mul })),
+        149 => return Some((Size::S32, Calc::Float { op: Sum::Div })),
+        160 => return Some((Size::S64, Calc::Float { op: Sum::Add })),
+        161 => return Some((Size::S64, Calc::Float { op: Sum::Sub })),
+        162 => return Some((Size::S64, Calc::Float { op: Sum::Mul })),
+        163 => return Some((Size::S64, Calc::Float { op: Sum::Div })),
         _ => return None,
     };
     let how = match base {
@@ -808,6 +839,9 @@ fn push_change(out: &mut Vec<Piece>, how: Change)
         Change::SignLow => out.push(act(Does::Movsxd { dst: RAX, src: rax })),
         Change::Zeros { side, s } => push_zeros(out, side, s),
         Change::Ones { s } => push_ones(out, s),
+        Change::Same => {}
+        Change::Abs { s } => push_abs(out, s),
+        Change::Neg { s } => push_neg(out, s),
     }
 }
 
@@ -836,6 +870,102 @@ fn push_calc(out: &mut Vec<Piece>, s: Size, how: Calc)
         }
         Calc::DivSigned => push_divide_signed(out, s),
         Calc::RemSigned => push_remainder_signed(out, s),
+        Calc::CopySign => push_copy_sign(out, s),
+        Calc::Float { op } => push_float(out, s, op),
+    }
+}
+
+/// All bits below the sign are 1.
+fn below_sign(s: Size) -> u64
+    ensures { result ≡ model.below_sign s }
+{
+    match s {
+        Size::S32 => 0x7fff_ffff,
+        Size::S64 => 0x7fff_ffff_ffff_ffff,
+    }
+}
+
+/// `rax` loses its sign, and all above it.
+fn push_abs(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.unsigning s }
+{
+    out.push(act(Does::Const { dst: RCX, value: below_sign(s) }));
+    out.push(act(Does::Alu { op: AluOp::And, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+/// To add the sign's bit is to flip it.
+fn push_neg(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.flipping s }
+{
+    out.push(act(Does::Const { dst: RCX, value: least(s) }));
+    out.push(act(Does::Alu { op: AluOp::Add, w: wide(s), dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+/// Two shifts leave only the sign in `rcx`.
+fn push_copy_sign(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ model.copying_sign s }
+{
+    let rcx = Rm::Reg { reg: RCX };
+    let count = sign_at(s);
+    out.push(act(Does::Shift { op: ShiftOp::Shr, s, dst: rcx, count }));
+    out.push(act(Does::Shift { op: ShiftOp::Shl, s: Size::S64, dst: rcx, count }));
+    out.push(act(Does::Const { dst: RDX, value: below_sign(s) }));
+    out.push(act(Does::Alu { op: AluOp::And, w: Width::W64, dst: RAX, src: Rm::Reg { reg: RDX } }));
+    out.push(act(Does::Lea { s: Size::S64, dst: RAX, src: Mem::Indexed { base: RAX, index: RCX, scale: Scale::X1, disp: 0 } }));
+}
+
+fn as_float(s: Size) -> Float
+    ensures { result ≡ model.as_float s }
+{
+    match s {
+        Size::S32 => Float::F32,
+        Size::S64 => Float::F64,
+    }
+}
+
+/// The NaN that every node gets
+fn one_nan(s: Size) -> u64
+    ensures { result ≡ model.nan_of s }
+{
+    match s {
+        Size::S32 => 0x7fc0_0000,
+        Size::S64 => 0x7ff8_0000_0000_0000,
+    }
+}
+
+fn float_op(op: Sum) -> FloatOp
+    ensures { result ≡ model.float_op op }
+{
+    match op {
+        Sum::Add => FloatOp::Add,
+        Sum::Sub => FloatOp::Sub,
+        Sum::Mul => FloatOp::Mul,
+        Sum::Div => FloatOp::Div,
+    }
+}
+
+/// The processor's result, unless it is a NaN: a comparison with itself tells that.
+fn push_float(out: &mut Vec<Piece>, s: Size, op: Sum)
+    ensures { out.new ≡ out.old ++ model.summing op s }
+{
+    let first = Vreg { n: 0 };
+    let second = Vreg { n: 1 };
+    let f = as_float(s);
+    out.push(act(Does::ToXmm { s, dst: first, src: RAX }));
+    out.push(act(Does::ToXmm { s, dst: second, src: RCX }));
+    out.push(act(Does::FloatArith { op: float_op(op), f, dst: first, first, src: Xm::Xmm { xmm: second } }));
+    out.push(act(Does::Ucomis { f, a: first, b: Xm::Xmm { xmm: first } }));
+    out.push(act(Does::FromXmm { s, dst: RAX, src: first }));
+    out.push(act(Does::Const { dst: RCX, value: one_nan(s) }));
+    out.push(act(Does::Cmov { cond: Cond::P, s: Size::S64, dst: RAX, src: Rm::Reg { reg: RCX } }));
+}
+
+fn sign_at(s: Size) -> u8
+    ensures { result ≡ model.sign_at s }
+{
+    match s {
+        Size::S32 => 31,
+        Size::S64 => 63,
     }
 }
 

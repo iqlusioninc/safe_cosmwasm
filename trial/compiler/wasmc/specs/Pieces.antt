@@ -4,12 +4,13 @@
 -- The machine code of each operation on slots, and what this compiler's calculations give.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.machine.types use Float, Reg, Scale, Size, Vreg, Width
+from RattleIeee.Float use Format, binary32, binary64
 use Rattle.wasm.specs.Numerics as N
 from Rattle.wasmc.types use
-    elf-ROOM, elf-SPACE, elf-STACK_TOP, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Fetch as Fetch, pieces-Piece as Piece, pieces-Round as Round, pieces-Side as Side, pieces-Test as Test, slots-Op as Op
+    elf-ROOM, elf-SPACE, elf-STACK_TOP, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change, pieces-Fetch as Fetch, pieces-Piece as Piece, pieces-Round as Round, pieces-Side as Side, pieces-Sum as Sum, pieces-Test as Test, slots-Op as Op
 from Rattle.x64.types use
-    AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp
+    AluOp, Coding, Cond, FloatOp, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Does, Rm, ShiftOp, UnaryOp, WideOp, Xm
 from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌++◌, ◌∷◌, ◌≡◌, ⊤
 from Rattle.wasm.specs.Access use loaded, size
 from Rattle.wasmc.specs.Slots use global_at
@@ -66,6 +67,16 @@ tested Test.LeU = N.ile_u
 tested Test.GeS = N.ige_s
 tested Test.GeU = N.ige_u
 
+abbrev pub format_of : Size → Format
+format_of Size.S32 = binary32
+format_of Size.S64 = binary64
+
+abbrev pub summed : Sum → Format → (a b : ℕ) → ℕ
+summed Sum.Add = N.fadd_
+summed Sum.Sub = N.fsub_
+summed Sum.Mul = N.fmul_
+summed Sum.Div = N.fdiv_
+
 abbrev pub calculated : Calc → Size → (a b : ℕ) → Option ℕ
 calculated (Calc.Alu Arith.Add) s a b = Some (N.iadd_ (bits_of s) a b)
 calculated (Calc.Alu Arith.Sub) s a b = Some (N.isub_ (bits_of s) a b)
@@ -83,6 +94,8 @@ calculated Calc.Div s a b = N.idiv_u (bits_of s) a b
 calculated Calc.Rem s a b = N.irem_u (bits_of s) a b
 calculated Calc.DivSigned s a b = N.idiv_s (bits_of s) a b
 calculated Calc.RemSigned s a b = N.irem_s (bits_of s) a b
+calculated Calc.CopySign s a b = Some (N.fcopysign_ (bits_of s) a b)
+calculated (Calc.Float op) s a b = Some (summed op (format_of s) a b)
 
 abbrev pub narrow_bits : Narrow → ℕ
 narrow_bits Narrow.N8 = 8
@@ -96,6 +109,9 @@ changed Change.SignLow a = N.extend_s 32 64 (a % 4294967296)
 changed (Change.Zeros Side.High s) a = N.iclz_ (bits_of s) (cut s a)
 changed (Change.Zeros Side.Low s) a = N.ictz_ (bits_of s) (cut s a)
 changed (Change.Ones s) a = N.ipopcnt_ (bits_of s) (cut s a)
+changed Change.Same a = a
+changed (Change.Abs s) a = N.fabs_ (bits_of s) (cut s a)
+changed (Change.Neg s) a = N.fneg_ (bits_of s) (cut s a)
 
 -- ---- The code
 
@@ -170,6 +186,53 @@ abbrev pub ones : Size → List Piece
 ones s = [ act (Does.Mov s (reg 0) rax), act (Does.Const (reg 1) 0) ] ++ repeated (bits_of s) one_bit
     ++ [ act (Does.Mov Size.S64 (reg 0) rcx) ]
 
+abbrev pub below_sign : Size → ℕ
+below_sign Size.S32 = 2147483647
+below_sign Size.S64 = 9223372036854775807
+
+abbrev pub least : Size → ℕ
+least Size.S32 = 2147483648
+least Size.S64 = 9223372036854775808
+
+abbrev pub sign_at : Size → ℕ
+sign_at Size.S32 = 31
+sign_at Size.S64 = 63
+
+abbrev pub unsigning : Size → List Piece
+unsigning s = [ act (Does.Const (reg 1) (below_sign s)), act (Does.Alu AluOp.And Width.W64 (reg 0) rcx) ]
+
+abbrev pub flipping : Size → List Piece
+flipping s = [ act (Does.Const (reg 1) (least s)), act (Does.Alu AluOp.Add (wide s) (reg 0) rcx) ]
+
+abbrev pub xmm : ℕ → Vreg
+xmm n = record { n = n }
+
+abbrev pub as_float : Size → Float
+as_float Size.S32 = Float.F32
+as_float Size.S64 = Float.F64
+
+abbrev pub nan_of : Size → ℕ
+nan_of s = N.one_nan (format_of s)
+
+abbrev pub float_op : Sum → FloatOp
+float_op Sum.Add = FloatOp.Add
+float_op Sum.Sub = FloatOp.Sub
+float_op Sum.Mul = FloatOp.Mul
+float_op Sum.Div = FloatOp.Div
+
+abbrev pub summing : Sum → Size → List Piece
+summing op s =
+    [ act (Does.ToXmm s (xmm 0) (reg 0)), act (Does.ToXmm s (xmm 1) (reg 1)),
+      act (Does.FloatArith (float_op op) (as_float s) (xmm 0) (xmm 0) (Xm.Xmm (xmm 1))),
+      act (Does.Ucomis (as_float s) (xmm 0) (Xm.Xmm (xmm 0))), act (Does.FromXmm s (reg 0) (xmm 0)),
+      act (Does.Const (reg 1) (nan_of s)), act (Does.Cmov Cond.P Size.S64 (reg 0) rcx) ]
+
+abbrev pub copying_sign : Size → List Piece
+copying_sign s =
+    [ act (Does.Shift ShiftOp.Shr s rcx (sign_at s)), act (Does.Shift ShiftOp.Shl Size.S64 rcx (sign_at s)),
+      act (Does.Const (reg 2) (below_sign s)), act (Does.Alu AluOp.And Width.W64 (reg 0) rdx),
+      act (Does.Lea Size.S64 (reg 0) (Mem.Indexed (reg 0) (reg 1) Scale.X1 (pos 0))) ]
+
 abbrev pub changing : Change → List Piece
 changing (Change.IsZero s) = act (Does.Test (wide s) rax (reg 0)) ∷ flag Cond.E
 changing Change.Low = [ act (Does.Mov Size.S32 (reg 0) rax) ]
@@ -177,13 +240,12 @@ changing (Change.Sign n s) = [ act (Does.Movsx n s (reg 0) rax) ]
 changing Change.SignLow = [ act (Does.Movsxd (reg 0) rax) ]
 changing (Change.Zeros side s) = zeros side s
 changing (Change.Ones s) = ones s
+changing Change.Same = []
+changing (Change.Abs s) = unsigning s
+changing (Change.Neg s) = flipping s
 
 abbrev pub dividing : Size → List Piece
 dividing s = [ Piece.NonZero s, act (Does.Const (reg 2) 0), act (Does.Wide WideOp.Div s rcx) ]
-
-abbrev pub least : Size → ℕ
-least Size.S32 = 2147483648
-least Size.S64 = 9223372036854775808
 
 abbrev pub dividing_signed : Size → List Piece
 dividing_signed s =
@@ -209,6 +271,8 @@ calculating Calc.Div s = dividing s
 calculating Calc.Rem s = dividing s ++ [ act (Does.Mov Size.S64 (reg 0) (Rm.Reg (reg 2))) ]
 calculating Calc.DivSigned s = dividing_signed s
 calculating Calc.RemSigned s = remaining_signed s
+calculating Calc.CopySign s = copying_sign s
+calculating (Calc.Float op) s = summing op s
 
 -- ---- The memory and the globals. `r15` has where the memory begins.
 
@@ -315,8 +379,8 @@ abbrev pub low : Reg → Does
 low r = Does.Mov Size.S32 r (Rm.Reg r)
 
 -- `rax` and `rcx` are added up.
-abbrev pub summed : Reg → Does
-summed r = Does.Lea Size.S64 r (Mem.Indexed (reg 0) (reg 1) Scale.X1 (pos 0))
+abbrev pub added_up : Reg → Does
+added_up r = Does.Lea Size.S64 r (Mem.Indexed (reg 0) (reg 1) Scale.X1 (pos 0))
 
 -- The low half of a slot goes to a register.
 abbrev pub halved : (r slot : ℕ) → List Does
@@ -324,7 +388,7 @@ halved r slot = [ taken (reg r) slot, low (reg r) ]
 
 -- The place in `rcx`, counted from the address in this slot, goes to `rax`.
 abbrev pub reaches : (slot : ℕ) → List Does
-reaches slot = halved 0 slot ++ [ summed (reg 0) ]
+reaches slot = halved 0 slot ++ [ added_up (reg 0) ]
 
 abbrev pub taking_byte : (from : ℕ) → List Does
 taking_byte from = reaches from ++ [ Does.Movzx Narrow.N8 (reg 2) (Rm.Mem (reached_mem 0)) ]
@@ -353,7 +417,7 @@ turning (Round.Fill to value) = one_less ∷ (taken (reg 2) value ∷ putting_by
 -- It traps unless so many bytes from the address on are inside the memory.
 abbrev pub bounding : (at count : ℕ) → List Piece
 bounding at count =
-    acts (halved 0 at ++ (halved 1 count ++ [ summed (reg 1) ])) ++ [ guard ]
+    acts (halved 0 at ++ (halved 1 count ++ [ added_up (reg 1) ])) ++ [ guard ]
 
 -- `rcx` gets the count if the target is above the source, and otherwise 0. So of the two loops only one has something to do: the first
 -- goes from the count down to 0, and the second from there up to the count.

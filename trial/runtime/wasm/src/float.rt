@@ -2,39 +2,70 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Float instructions. Values sit on the stack as their bits. Arithmetic goes through `MaybeNan`,
-//! whose operations have no precondition; sign operations (abs, neg, copysign) work on the bits, as
-//! WebAssembly asks, so that they keep a NaN's payload. None of this touches memory.
+//! whose operations have no precondition. Operations on the sign and `reinterpret` are in `exec.rt`, since
+//! they only move bits. None of this touches memory.
 
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
-use crate::exec::{INVALID_CODE, OVERFLOW, charge};
+use crate::exec::{INVALID_CODE, OVERFLOW, charge, pop};
+
+ghost { from RattleIeee.Bits use of_bits };
+ghost { from RattleIeee.Float use binary32, binary64, canonicalize };
+ghost { from Rattle.wasm.specs.Access use Or_stops };
+ghost { from Rattle.wasm.specs.Numerics use farith, float_bits, on_float };
 
 /// An invalid conversion to an integer: the float was a NaN.
 pub const BAD_CONVERSION: u8 = 14;
 
-const SIGN32: u32 = 0x8000_0000;
-const SIGN64: u64 = 0x8000_0000_0000_0000;
 const NAN32: u32 = 0x7fc0_0000;
 const NAN64: u64 = 0x7ff8_0000_0000_0000;
 
 #[total]
-fn f32_of(bits: u64) -> MaybeNan<f32> {
+fn f32_of(bits: u64) -> MaybeNan<f32>
+    ensures { result ≡ canonicalize (of_bits binary32 (bits % 4294967296)) }
+{
     MaybeNan::<f32>::new(f32::from_bits((bits & 0xffff_ffff) as u32))
 }
 
 #[total]
-fn f64_of(bits: u64) -> MaybeNan<f64> {
+fn f64_of(bits: u64) -> MaybeNan<f64>
+    ensures { result ≡ canonicalize (of_bits binary64 bits) }
+{
     MaybeNan::<f64>::new(f64::from_bits(bits))
 }
 
+/// The bits of a result. Every NaN gives the same ones: `to_bits` promises none in particular, and nodes of
+/// a chain must not differ. This is also what cosmwasm-vm asks of its compiler.
 #[total]
-fn b32(x: MaybeNan<f32>) -> u64 {
-    x.to_bits() as u64
+fn b32(x: MaybeNan<f32>) -> u64
+    ensures { result ≡ float_bits binary32 x }
+{
+    if x.is_nan() { NAN32 as u64 } else { x.to_bits() as u64 }
 }
 
 #[total]
-fn b64(x: MaybeNan<f64>) -> u64 {
-    x.to_bits()
+fn b64(x: MaybeNan<f64>) -> u64
+    ensures { result ≡ float_bits binary64 x }
+{
+    if x.is_nan() { NAN64 } else { x.to_bits() }
+}
+
+#[total]
+fn arith32(op: u8, a: u64, b: u64) -> u64
+    ensures { 146 ≤ op → op ≤ 149 → result ≡ farith op a b }
+{
+    let x = f32_of(a);
+    let y = f32_of(b);
+    b32(if op == 0x92 { x + y } else if op == 0x93 { x - y } else if op == 0x94 { x * y } else { x / y })
+}
+
+#[total]
+fn arith64(op: u8, a: u64, b: u64) -> u64
+    ensures { 160 ≤ op → op ≤ 163 → result ≡ farith op a b }
+{
+    let x = f64_of(a);
+    let y = f64_of(b);
+    b64(if op == 0xa0 { x + y } else if op == 0xa1 { x - y } else if op == 0xa2 { x * y } else { x / y })
 }
 
 #[total]
@@ -102,15 +133,11 @@ fn minmax64(a: u64, b: u64, is_min: bool) -> u64 {
 
 #[total]
 fn unary(op: u8, a: u64) -> Result<u64, u8> {
-    let r = if op == 0x8b { a & 0x7fff_ffff }
-    else if op == 0x8c { (a ^ SIGN32 as u64) & 0xffff_ffff }
-    else if op == 0x8d { b32(f32_of(a).ceil()) }
+    let r = if op == 0x8d { b32(f32_of(a).ceil()) }
     else if op == 0x8e { b32(f32_of(a).floor()) }
     else if op == 0x8f { b32(f32_of(a).trunc()) }
     else if op == 0x90 { b32(nearest32(f32_of(a))) }
     else if op == 0x91 { b32(f32_of(a).sqrt()) }
-    else if op == 0x99 { a & !SIGN64 }
-    else if op == 0x9a { a ^ SIGN64 }
     else if op == 0x9b { b64(f64_of(a).ceil()) }
     else if op == 0x9c { b64(f64_of(a).floor()) }
     else if op == 0x9d { b64(f64_of(a).trunc()) }
@@ -120,14 +147,12 @@ fn unary(op: u8, a: u64) -> Result<u64, u8> {
     else if op == 0xb3 { let v: MaybeNan<f32> = FloatCast::cast((a & 0xffff_ffff) as u32); b32(v) }
     else if op == 0xb4 { let v: MaybeNan<f32> = FloatCast::cast(a.cast_signed()); b32(v) }
     else if op == 0xb5 { let v: MaybeNan<f32> = FloatCast::cast(a); b32(v) }
-    else if op == 0xb6 { let v: MaybeNan<f32> = FloatCast::cast(f64_of(a)); b32(v) }
+    else if op == 0xb6 { let v: MaybeNan<f32> = FloatCast::cast(f64_of(a)); v.to_bits() as u64 }
     else if op == 0xb7 { let v: MaybeNan<f64> = FloatCast::cast(((a & 0xffff_ffff) as u32).cast_signed()); b64(v) }
     else if op == 0xb8 { let v: MaybeNan<f64> = FloatCast::cast((a & 0xffff_ffff) as u32); b64(v) }
     else if op == 0xb9 { let v: MaybeNan<f64> = FloatCast::cast(a.cast_signed()); b64(v) }
     else if op == 0xba { let v: MaybeNan<f64> = FloatCast::cast(a); b64(v) }
-    else if op == 0xbb { let v: MaybeNan<f64> = FloatCast::cast(f32_of(a)); b64(v) }
-    else if op == 0xbc || op == 0xbe { a & 0xffff_ffff }
-    else if op == 0xbd || op == 0xbf { a }
+    else if op == 0xbb { let v: MaybeNan<f64> = FloatCast::cast(f32_of(a)); v.to_bits() }
     else { return Err(INVALID_CODE) };
     Ok(r)
 }
@@ -145,20 +170,10 @@ fn binary(op: u8, a: u64, b: u64) -> Result<u64, u8> {
         flag(if op == 0x61 { x == y } else if op == 0x62 { x != y } else if op == 0x63 { x < y }
             else if op == 0x64 { x > y } else if op == 0x65 { x <= y } else { x >= y })
     }
-    else if op == 0x92 { b32(f32_of(a) + f32_of(b)) }
-    else if op == 0x93 { b32(f32_of(a) - f32_of(b)) }
-    else if op == 0x94 { b32(f32_of(a) * f32_of(b)) }
-    else if op == 0x95 { b32(f32_of(a) / f32_of(b)) }
     else if op == 0x96 { minmax32(a, b, true) }
     else if op == 0x97 { minmax32(a, b, false) }
-    else if op == 0x98 { (a & 0x7fff_ffff) | (b & SIGN32 as u64) }
-    else if op == 0xa0 { b64(f64_of(a) + f64_of(b)) }
-    else if op == 0xa1 { b64(f64_of(a) - f64_of(b)) }
-    else if op == 0xa2 { b64(f64_of(a) * f64_of(b)) }
-    else if op == 0xa3 { b64(f64_of(a) / f64_of(b)) }
     else if op == 0xa4 { minmax64(a, b, true) }
     else if op == 0xa5 { minmax64(a, b, false) }
-    else if op == 0xa6 { (a & !SIGN64) | (b & SIGN64) }
     else { return Err(INVALID_CODE) };
     Ok(r)
 }
@@ -214,8 +229,8 @@ fn truncate(op: u8, a: u64) -> Result<u64, u8> {
 pub fn is_float(op: u8) -> bool
     ensures { result ≡ true → 91 ≤ op }
 {
-    (op >= 0x5b && op <= 0x66) || (op >= 0x8b && op <= 0xa6) || (op >= 0xa8 && op <= 0xab)
-        || (op >= 0xae && op <= 0xbf) || (op >= 0xE0 && op <= 0xE7)
+    (op >= 0x5b && op <= 0x66) || (op >= 0x8d && op <= 0x97) || (op >= 0x9b && op <= 0xa5) || (op >= 0xa8 && op <= 0xab)
+        || (op >= 0xae && op <= 0xbb) || (op >= 0xE0 && op <= 0xE7)
 }
 
 /// What an instruction costs more when it meets a subnormal number (one closer to zero than floats of
@@ -232,25 +247,57 @@ fn is_subnormal64(bits: u64) -> bool {
     bits & 0x7ff0_0000_0000_0000 == 0 && bits & 0x000f_ffff_ffff_ffff != 0
 }
 
+/// Whether it is one of the four operations of arithmetic.
+#[total]
+fn is_sum(op: u8) -> bool
+    ensures { result ≡ on_float op }
+{
+    (op >= 0x92 && op <= 0x95) || (op >= 0xa0 && op <= 0xa3)
+}
+
+/// A sum is slow only where its result is subnormal, a product or quotient where any of the three is.
+#[total]
+fn is_slow(op: u8, a: u64, b: u64, r: u64) -> bool {
+    if op == 0xa0 || op == 0xa1 { is_subnormal64(r) }
+    else if op == 0xa2 || op == 0xa3 { is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) }
+    else if op == 0x92 || op == 0x93 { is_subnormal32(r) }
+    else { is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) }
+}
+
+#[total]
+fn arithmetic(stack: &mut Vec<u64>, op: u8, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures sums {
+        (s : _) (a : _) (b : _) → on_float op ≡ true → stack.old ≡ s ++ [ a ] ++ [ b ]
+        → Or_stops result (stack.new ≡ s ++ [ farith op a b ])
+    }
+{
+    let b = pop(stack)?;
+    let a = pop(stack)?;
+    let r = if op <= 0x95 { arith32(op, a, b) } else { arith64(op, a, b) };
+    if is_slow(op, a, b, r) {
+        charge(fuel, SUBNORMAL)?;
+    }
+    stack.push(r);
+    Ok(())
+}
+
 #[total]
 pub fn run(stack: &mut Vec<u64>, op: u8, fuel: &mut u64) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
+    ensures sums {
+        (s : _) (a : _) (b : _) → on_float op ≡ true → stack.old ≡ s ++ [ a ] ++ [ b ]
+        → Or_stops result (stack.new ≡ s ++ [ farith op a b ])
+    }
 {
-    let two = (op >= 0x5b && op <= 0x66) || (op >= 0x92 && op <= 0x98) || (op >= 0xa0 && op <= 0xa6);
+    if is_sum(op) {
+        return arithmetic(stack, op, fuel);
+    }
+    let two = (op >= 0x5b && op <= 0x66) || op == 0x96 || op == 0x97 || op == 0xa4 || op == 0xa5;
     let r = if two {
         let Some(b) = stack.pop() else { return Err(INVALID_CODE) };
         let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
-        let r = binary(op, a, b)?;
-        // A sum is slow only where its result is subnormal, a product or quotient where any of the three is.
-        let slow = if op == 0xa0 || op == 0xa1 { is_subnormal64(r) }
-            else if op == 0xa2 || op == 0xa3 { is_subnormal64(a) || is_subnormal64(b) || is_subnormal64(r) }
-            else if op == 0x92 || op == 0x93 { is_subnormal32(r) }
-            else if op == 0x94 || op == 0x95 { is_subnormal32(a) || is_subnormal32(b) || is_subnormal32(r) }
-            else { false };
-        if slow {
-            charge(fuel, SUBNORMAL)?;
-        }
-        r
+        binary(op, a, b)?
     } else {
         let Some(a) = stack.pop() else { return Err(INVALID_CODE) };
         if (op >= 0xa8 && op <= 0xab) || (op >= 0xae && op <= 0xb1) || op >= 0xE0 {

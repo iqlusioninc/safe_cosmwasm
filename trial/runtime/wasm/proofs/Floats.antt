@@ -1,0 +1,139 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `float.rt`. A `MaybeNan` has no NaN bits, and results don't depend on them.
+from RattleGenerated.Prelude use ThisTarget
+mod Floats {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use fadd_, fdiv_, float_bits, fmul_, fsub_
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, Format, canonicalize, fin, inf, nan
+from RattleIeee.Float use binary32, binary64, is_nan
+from RattleSep.Proofs.Ieee.Bits use to_bits-of_bits
+from RattleIeee.Bits use to_bits, top
+from native.Bits use bit_and-two-pow-sub-one
+from std.Bool use false, true
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+add_forgets : (f : Format) (x y : Float) → add f (canonicalize x) (canonicalize y) ≡ add f x y
+add_forgets f (nan _ _ _) y = refl
+add_forgets f (inf _) (nan _ _ _) = refl
+add_forgets f (inf _) (inf _) = refl
+add_forgets f (inf _) (fin _ _ _) = refl
+add_forgets f (fin _ _ _) (nan _ _ _) = refl
+add_forgets f (fin _ _ _) (inf _) = refl
+add_forgets f (fin _ _ _) (fin _ _ _) = refl
+
+sub_forgets : (f : Format) (x y : Float) → sub f (canonicalize x) (canonicalize y) ≡ sub f x y
+sub_forgets f (nan _ _ _) y = refl
+sub_forgets f (inf _) (nan _ _ _) = refl
+sub_forgets f (inf _) (inf _) = refl
+sub_forgets f (inf _) (fin _ _ _) = refl
+sub_forgets f (fin _ _ _) (nan _ _ _) = refl
+sub_forgets f (fin _ _ _) (inf _) = refl
+sub_forgets f (fin _ _ _) (fin _ _ _) = refl
+
+mul_forgets : (f : Format) (x y : Float) → mul f (canonicalize x) (canonicalize y) ≡ mul f x y
+mul_forgets f (nan _ _ _) y = refl
+mul_forgets f (inf _) (nan _ _ _) = refl
+mul_forgets f (inf _) (inf _) = refl
+mul_forgets f (inf _) (fin _ _ _) = refl
+mul_forgets f (fin _ _ _) (nan _ _ _) = refl
+mul_forgets f (fin _ _ _) (inf _) = refl
+mul_forgets f (fin _ _ _) (fin _ _ _) = refl
+
+div_forgets : (f : Format) (x y : Float) → div f (canonicalize x) (canonicalize y) ≡ div f x y
+div_forgets f (nan _ _ _) y = refl
+div_forgets f (inf _) (nan _ _ _) = refl
+div_forgets f (inf _) (inf _) = refl
+div_forgets f (inf _) (fin _ _ _) = refl
+div_forgets f (fin _ _ _) (nan _ _ _) = refl
+div_forgets f (fin _ _ _) (inf _) = refl
+div_forgets f (fin _ _ _) (fin _ _ _) = refl
+
+pub float-f32_of-returns : needs.float-f32_of-returns-goal
+float-f32_of-returns known =
+    known.new.ensures.value
+    ∙ ap canonicalize (known.from_bits.ensures.value ∙ ap (of_bits binary32) (bit_and-two-pow-sub-one 32 known.args.bits))
+
+-- A number has just one pattern.
+its_bits : (f : Format) (x : Float) (n : ℕ) → n < 2 * top f → canonicalize (of_bits f n) ≡ x → is_nan x ≡ false → n ≡ to_bits f x
+its_bits f x n small same number =
+    sym (to_bits-of_bits f n small) ∙ ap (to_bits f) (keeps (of_bits f n) (ap is_nan same ∙ number) ∙ same)
+  where
+    keeps : (y : Float) → is_nan (canonicalize y) ≡ false → y ≡ canonicalize y
+    keeps (nan _ _ _) is = absurd cc
+    keeps (inf _) is = refl
+    keeps (fin _ _ _) is = refl
+
+pub float-b32-returns : needs.float-b32-returns-goal
+unfolding float_bits
+float-b32-returns known = elim known.if-is_nan.branch [
+  | inl way ↦ way.value-is ∙ rw (sym known.is_nan.ensures.value ∙ way.if-is_nan.is) refl
+  | inr way ↦
+      let number : is_nan known.args.x ≡ false = sym known.is_nan.ensures.value ∙ way.if-is_nan.is in
+      way.value-is ∙ rw number (its_bits binary32 known.args.x _ way.to_bits.range way.to_bits.ensures.value number)
+]
+
+pub float-b64-returns : needs.float-b64-returns-goal
+unfolding float_bits
+float-b64-returns known = elim known.if-is_nan.branch [
+  | inl way ↦ way.value-is ∙ rw (sym known.is_nan.ensures.value ∙ way.if-is_nan.is) refl
+  | inr way ↦
+      let number : is_nan known.args.x ≡ false = sym known.is_nan.ensures.value ∙ way.if-is_nan.is in
+      way.value-is ∙ rw number (its_bits binary64 known.args.x _ way.to_bits.range way.to_bits.ensures.value number)
+]
+
+-- What `farith` says, by the operation
+sum_is : (f : Format) (a b : ℕ) → float_bits f (add f (canonicalize (of_bits f a)) (canonicalize (of_bits f b))) ≡ fadd_ f a b
+unfolding fadd_
+sum_is f a b = ap (float_bits f) (add_forgets f (of_bits f a) (of_bits f b))
+
+difference_is : (f : Format) (a b : ℕ) → float_bits f (sub f (canonicalize (of_bits f a)) (canonicalize (of_bits f b))) ≡ fsub_ f a b
+unfolding fsub_
+difference_is f a b = ap (float_bits f) (sub_forgets f (of_bits f a) (of_bits f b))
+
+product_is : (f : Format) (a b : ℕ) → float_bits f (mul f (canonicalize (of_bits f a)) (canonicalize (of_bits f b))) ≡ fmul_ f a b
+unfolding fmul_
+product_is f a b = ap (float_bits f) (mul_forgets f (of_bits f a) (of_bits f b))
+
+quotient_is : (f : Format) (a b : ℕ) → float_bits f (div f (canonicalize (of_bits f a)) (canonicalize (of_bits f b))) ≡ fdiv_ f a b
+unfolding fdiv_
+quotient_is f a b = ap (float_bits f) (div_forgets f (of_bits f a) (of_bits f b))
+
+pub float-arith32-returns : needs.float-arith32-returns-goal
+float-arith32-returns known low high =
+    let a = known.args.a % 4294967296 in
+    let b = known.args.b % 4294967296 in
+    known.b32.ensures.value ∙ elim known.if-op-eq146.branch [
+      | inl way ↦ rw (way.value-is, known.f32_of-x.ensures.value, known.f32_of-y.ensures.value, way.if-op-eq146.is) (sum_is binary32 a b)
+      | inr way ↦ rw way.value-is (elim way.if-op-eq147.branch [
+          | inl way ↦ rw (way.value-is, known.f32_of-x.ensures.value, known.f32_of-y.ensures.value, way.if-op-eq147.is) (difference_is binary32 a b)
+          | inr more ↦ rw more.value-is (elim more.if-op-eq148.branch [
+              | inl way ↦ rw (way.value-is, known.f32_of-x.ensures.value, known.f32_of-y.ensures.value, way.if-op-eq148.is) (product_is binary32 a b)
+              | inr last ↦
+                  let is : known.args.op ≡ 149 = omega (low, high, way.if-op-eq146.is, more.if-op-eq147.is, last.if-op-eq148.is) in
+                  rw (last.value-is, known.f32_of-x.ensures.value, known.f32_of-y.ensures.value, is) (quotient_is binary32 a b)
+            ])
+        ])
+    ]
+
+pub float-arith64-returns : needs.float-arith64-returns-goal
+float-arith64-returns known low high =
+    let a = known.args.a in
+    let b = known.args.b in
+    known.b64.ensures.value ∙ elim known.if-op-eq160.branch [
+      | inl way ↦ rw (way.value-is, known.f64_of-x.ensures.value, known.f64_of-y.ensures.value, way.if-op-eq160.is) (sum_is binary64 a b)
+      | inr way ↦ rw way.value-is (elim way.if-op-eq161.branch [
+          | inl way ↦ rw (way.value-is, known.f64_of-x.ensures.value, known.f64_of-y.ensures.value, way.if-op-eq161.is) (difference_is binary64 a b)
+          | inr more ↦ rw more.value-is (elim more.if-op-eq162.branch [
+              | inl way ↦ rw (way.value-is, known.f64_of-x.ensures.value, known.f64_of-y.ensures.value, way.if-op-eq162.is) (product_is binary64 a b)
+              | inr last ↦
+                  let is : known.args.op ≡ 163 = omega (low, high, way.if-op-eq160.is, more.if-op-eq161.is, last.if-op-eq162.is) in
+                  rw (last.value-is, known.f64_of-x.ensures.value, known.f64_of-y.ensures.value, is) (quotient_is binary64 a b)
+            ])
+        ])
+    ]

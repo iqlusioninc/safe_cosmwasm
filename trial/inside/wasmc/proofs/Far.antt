@@ -1,0 +1,68 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The slots that are the bytes above the stack, beside those of the frame.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Frames use with_other
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with, with_far
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_order
+from native.Bool use ltb
+from native.Nat use div-div-eq-div-mul, pow-succ'
+from std.Bool use cond, false, true
+from std.Logic use inl, inr
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub far_with : (e : Slots) (bytes : ℕ → ℕ) (a : ℕ) → far (with_far e bytes) a ≡ bytes a
+unfolding far with_far
+far_with e bytes a =
+    let past : ltb (FAR + a) FAR ≡ false = grind_qf in
+    let same : FAR + a - FAR ≡ a = omega in rw (past, same) refl
+
+pub far_is : (e : Slots) (bytes : ℕ → ℕ) → far (with_far e bytes) ≡ bytes
+far_is e bytes = fun_ext (far_with e bytes)
+
+pub near_with : (e : Slots) (bytes : ℕ → ℕ) (k : ℕ) → k < FAR → with_far e bytes k ≡ e k
+unfolding with_far
+near_with e bytes k below = let near : ltb k FAR ≡ true = grind_qf only below in rw near refl
+
+-- A slot of the frame isn't one of the bytes.
+pub far_kept : (e : Slots) (k v : ℕ) → k < FAR → far (with e k v) ≡ far e
+unfolding far
+far_kept e k v near = fun_ext λ a. with_other e k v (FAR + a) (λ same. omega)
+
+pub digits : (memory : ℕ → ℕ) → ((a : ℕ) → memory a < 256) → (n at i : ℕ) → i < n
+    → load_bytes memory n at / 256 ^ i % 256 ≡ memory (at + i)
+unfolding load_bytes
+digits memory bytes zero at i never = absurd omega
+digits memory bytes (suc n) at zero inside =
+    let here : at + 0 ≡ at = omega in rw here (omega (bytes at))
+digits memory bytes (suc n) at (suc i) inside =
+    let place : suc at + i ≡ at + suc i = omega in
+    let rest : (memory at + 256 * load_bytes memory n (suc at)) / 256 ≡ load_bytes memory n (suc at) = omega (bytes at) in
+    rw (pow-succ' 256 i, ← div-div-eq-div-mul (memory at + 256 * load_bytes memory n (suc at)) 256 (256 ^ i), rest)
+      (digits memory bytes n (suc at) i omega ∙ ap memory place)
+
+-- Bytes that are written back change nothing.
+pub unchanged : (e : Slots) (n at : ℕ) → ((a : ℕ) → far e a < 256)
+    → with_far e (store_bytes (far e) n at (load_bytes (far e) n at)) ≡ e
+unfolding with_far far
+unchanged e n at bytes = fun_ext λ k. by_order k FAR
+    (λ near. let is : ltb k FAR ≡ true = grind_qf only near in rw is refl)
+    λ past.
+      let is : ltb k FAR ≡ false = grind_qf only past in
+      let back : FAR + (k - FAR) ≡ k = omega in
+      rw is (same (k - FAR) ∙ ap e back)
+  where
+    same : (a : ℕ) → store_bytes (far e) n at (load_bytes (far e) n at) a ≡ far e a
+    same a = by_order a at
+      (λ low. store_bytes_outside (far e) n at _ a (inl low))
+      λ from. by_order a (at + n)
+        (λ low.
+          let there : a ≡ at + (a - at) = omega in
+          ap (store_bytes (far e) n at (load_bytes (far e) n at)) there
+          ∙ store_bytes_inside (far e) n at _ (a - at) omega ∙ digits (far e) bytes n at (a - at) omega
+          ∙ ap (far e) (sym there))
+        λ high. store_bytes_outside (far e) n at _ a (inr high)

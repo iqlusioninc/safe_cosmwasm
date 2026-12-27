@@ -1,0 +1,58 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code that asks the host, and what slots have afterwards.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.wasmc.specs.Pieces use above, act, acts, in_memory, rcx, reg
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with_far
+from Rattle.wasmc.types use elf-SPACE, pieces-Piece as Piece
+from Rattle.x64.types use AluOp, Op-Type as Does, Rm
+from RattleGenerated.Prelude use List, [], cond, ltb, ◌&&◌, ◌++◌, ◌∷◌
+from RattleLemmas.Memory use load_bytes
+from native.Bool use leb
+from native.List use get_or, length
+
+-- ---- The code
+
+abbrev pub number : Reg → ℕ → Does
+number r v = Does.Const r v
+
+-- `rsi` gets the address of the question. Six words lie in the slots from this one on. The last word is in the first of them, since later slots have lower addresses.
+abbrev pub at_words : (from : ℕ) → List Does
+at_words from = [ Does.Lea Size.S64 (reg 6) (in_memory (from + 6)) ]
+
+-- Where the host waits: the first address in the table above the memory
+abbrev pub to_host : List Does
+to_host = [ Does.Mov Size.S64 (reg 0) (Rm.Mem (above elf-SPACE)) ]
+
+-- The slots that are in registers get 0, since the host has used some of these.
+abbrev pub hushing : List Piece
+hushing = acts [ Does.Const (reg 5) 0, Does.Const (reg 6) 0, Does.Const (reg 7) 0, Does.Const (reg 8) 0, Does.Const (reg 9) 0,
+                 Does.Const (reg 10) 0, Does.Const (reg 11) 0, Does.Const (reg 12) 0, Does.Const (reg 13) 0, Does.Const (reg 14) 0 ]
+
+-- Whether the gas is less than what is in `rcx`
+abbrev pub too_much : Piece
+too_much = act (Does.Alu AluOp.Cmp Width.W64 (reg 3) rcx)
+
+-- ---- The slots
+
+unfoldable pub hushed : Slots → Slots
+hushed e k = cond (ltb k 10) 0 (e k)
+
+-- These bytes, one after another
+unfoldable pub bytes_from : (ℕ → ℕ) → (at n : ℕ) → List ℕ
+bytes_from bytes at zero = []
+bytes_from bytes at (suc n) = bytes at ∷ bytes_from bytes (at + 1) n
+
+unfoldable pub placed_at : (ℕ → ℕ) → (at : ℕ) → List ℕ → ℕ → ℕ
+placed_at bytes at text a = cond (leb at a && ltb a (at + length text)) (get_or text (a - at) 0) (bytes a)
+
+-- Word i of a message
+unfoldable pub word_of : List ℕ → (i : ℕ) → ℕ
+word_of text i = load_bytes (λ a. get_or text a 0) 8 (8 * i)
+
+-- The six words of a message come to the slots from `to` on, the last one first.
+unfoldable pub heard : Slots → (to : ℕ) → List ℕ → Slots
+heard e to text k = cond (leb to k && ltb k (to + 6)) (word_of text (to + 5 - k)) (e k)

@@ -1,0 +1,483 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that reads and writes the bytes above the stack: the memory, its size and the globals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.wasmc.crate.proofs.Far use unchanged
+from Rattle.wasmc.crate.proofs.Machine.Calculations use compares, extends, extends_low
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, far_bytes, fits_word, loads, new_size, read_above, scratch, still_sized, writable_above, writes
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then, acts_trap
+from Rattle.wasmc.crate.proofs.Machine.Scratch use Gives, Has, chooses, constant, copy, here, narrow_width, only_flags, plain, put0, put1, put2, shift, width_of
+from Rattle.wasmc.specs.Pieces use
+    Has_room, above, act, address, bytes_in, cut, ending, fetched, fetching, growing, guard, keep, keep_above, load, load_above, moved,
+    narrow_bits, rax, rcx, rdx, reached_mem, reaching, reg
+from Rattle.wasmc.specs.Slots use Slots, far, global_at, grown, reached, with, with_far, with_word, word_at
+from Rattle.wasmc.specs.Place use Fits
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK, elf-STACK_WORDS, pieces-Fetch as Fetch, pieces-Piece as Piece, pieces-Test as Test
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address as place_of
+from Rattle.x64.specs.Values use alu_flags, alu_val, extend_val
+from Rattle.x64.types use AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, alu_val-lt
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_lt, shift_shl, shift_shr
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_same
+from RattleLemmas.Proofs.Tests use by_order
+from RattleLemmas.Widths use of_bool, w32, w64
+from RattleLemmas.Words use displace
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One instruction
+
+-- What a load makes of its bytes
+abbrev extended : Fetch → ℕ → ℕ
+extended (Fetch.Plain s) a = cut s a
+extended (Fetch.Zeros n) a = a % 2 ^ narrow_bits n
+extended (Fetch.Signs n s) a = extend_val (narrow_width n) (width_of s) (a % 2 ^ narrow_bits n)
+extended Fetch.SignLow a = extend_val w32 w64 (a % 4294967296)
+
+abbrev low_of : Width → ℕ → ℕ
+low_of Width.W8 v = v % 2 ^ 8
+low_of Width.W16 v = v % 2 ^ 16
+low_of Width.W32 v = v % 2 ^ 32
+low_of Width.W64 v = v
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  low_word : Does (plain (Op.Mov Size.S32 (reg 0) rcx)) c (set_gpr c 0 (c.gpr 1 % 4294967296))
+  low_word = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  sums : (z : ℕ) → Does (plain (Op.Lea Size.S64 (reg 1) (Mem.Base (reg 0) (pos z)))) c
+      (set_gpr c 1 (displace (c.gpr 0) (pos z)))
+  sums z = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  compares_there : (m : Mem) → allowed can_read c.perm 8 (place_of c.gpr m) ≡ true
+      → Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem m))) c
+          (set_flags c (alu_flags AluOp.Cmp 0 w64 (c.gpr 1) (load_bytes c.mem 8 (place_of c.gpr m))))
+  compares_there m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+  brings : (how : Fetch) (m : Mem) → allowed can_read c.perm (moved how) (place_of c.gpr m) ≡ true
+      → Acts [ fetching how m ] c (some (set_gpr c 0 (extended how (load_bytes c.mem (moved how) (place_of c.gpr m)))))
+  brings (Fetch.Plain Size.S32) m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+  brings (Fetch.Plain Size.S64) m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+  brings (Fetch.Zeros Narrow.N8) m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+  brings (Fetch.Zeros Narrow.N16) m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+  brings (Fetch.Signs Narrow.N8 s) m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+  brings (Fetch.Signs Narrow.N16 s) m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+  brings Fetch.SignLow m may = (_, record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }, refl)
+
+  brings_word : (r : ℕ) (m : Mem) → allowed can_read c.perm 8 (place_of c.gpr m) ≡ true
+      → Does (plain (Op.Mov Size.S64 (reg r) (Rm.Mem m))) c (set_gpr c r (load_bytes c.mem 8 (place_of c.gpr m)))
+  brings_word r m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+  puts_there : (w : Width) (r : ℕ) (m : Mem) → allowed can_write c.perm (bytes_in w) (place_of c.gpr m) ≡ true
+      → Does (plain (Op.Store w m (reg r))) c
+          (set_mem c (store_bytes c.mem (bytes_in w) (place_of c.gpr m) (low_of w (c.gpr r))))
+  puts_there Width.W8 r m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  puts_there Width.W16 r m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  puts_there Width.W32 r m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+  puts_there Width.W64 r m may = record { baseline = inl refl; legacy = refl; ran = λ next. rw may refl }
+
+  shifts_up : (k : ℕ) → Does (plain (Op.Shift ShiftOp.Shl Size.S64 rax k)) c
+      (set_gpr (set_flags c (shift_flags ShiftOp.Shl w64 (c.gpr 0) (k % 64) c.flags)) 0
+        (shift_val ShiftOp.Shl w64 (c.gpr 0) (k % 64)))
+  shifts_up k = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  adds : Does (plain (Op.Alu AluOp.Add Width.W64 (reg 0) rcx)) c
+      (set_gpr (set_flags c (alu_flags AluOp.Add 0 w64 (c.gpr 0) (c.gpr 1))) 0 (alu_val AluOp.Add 0 w64 (c.gpr 0) (c.gpr 1)))
+  adds = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  compares_with : (k : ℕ) → Does (plain (Op.AluImm AluOp.Cmp rax (Imm.I64 (pos k)))) c
+      (set_flags c (alu_flags AluOp.Cmp 0 w64 (c.gpr 0) (k % 2 ^ 64)))
+  compares_with k = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+-- ---- Numbers
+
+no_bit : (v : Bool) (b : Bool) → of_bool v ≡ cond b 0 1 → b ≡ true → v ≡ false
+no_bit false b is set = refl
+no_bit true b is set = absurd (grind_qf only (is, set))
+
+one_bit : (v : Bool) (b : Bool) → of_bool v ≡ cond b 0 1 → b ≡ false → v ≡ true
+one_bit true b is unset = refl
+one_bit false b is unset = absurd (grind_qf only (is, unset))
+
+same_digits : (w : Width) (v : ℕ) (i : ℕ) → i < bytes_in w → low_of w v / 256 ^ i % 256 ≡ v / 256 ^ i % 256
+same_digits Width.W8 v zero inside = omega
+same_digits Width.W8 v (suc i) inside = absurd omega
+same_digits Width.W16 v zero inside = omega
+same_digits Width.W16 v (suc zero) inside = omega
+same_digits Width.W16 v (suc (suc i)) inside = absurd omega
+same_digits Width.W32 v zero inside = omega
+same_digits Width.W32 v (suc zero) inside = omega
+same_digits Width.W32 v (suc (suc zero)) inside = omega
+same_digits Width.W32 v (suc (suc (suc zero))) inside = omega
+same_digits Width.W32 v (suc (suc (suc (suc i)))) inside = absurd omega
+same_digits Width.W64 v i inside = refl
+
+pub moved_few : (how : Fetch) → moved how ≤ 8
+moved_few (Fetch.Plain Size.S32) = omega
+moved_few (Fetch.Plain Size.S64) = omega
+moved_few (Fetch.Zeros Narrow.N8) = omega
+moved_few (Fetch.Zeros Narrow.N16) = omega
+moved_few (Fetch.Signs Narrow.N8 s) = omega
+moved_few (Fetch.Signs Narrow.N16 s) = omega
+moved_few Fetch.SignLow = omega
+
+pub bytes_few : (w : Width) → bytes_in w ≤ 8
+bytes_few Width.W8 = omega
+bytes_few Width.W16 = omega
+bytes_few Width.W32 = omega
+bytes_few Width.W64 = omega
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : Fits size.place) (e : Slots) where
+  extended_is : (how : Fetch) (a : ℕ) → a < 256 ^ moved how → (extended how a ≡ fetched how a) × (fetched how a < 2 ^ 64)
+  extended_is (Fetch.Plain Size.S32) a small = (omega, omega)
+  extended_is (Fetch.Plain Size.S64) a small = (refl, omega)
+  extended_is (Fetch.Zeros Narrow.N8) a small = (omega, omega)
+  extended_is (Fetch.Zeros Narrow.N16) a small = (omega, omega)
+  extended_is (Fetch.Signs Narrow.N8 s) a small = extends limit size few room fits e Narrow.N8 s a omega
+  extended_is (Fetch.Signs Narrow.N16 s) a small = extends limit size few room fits e Narrow.N16 s a omega
+  extended_is Fetch.SignLow a small = extends_low limit size few room fits e a
+
+  -- Where these bytes are
+  there : (c : Core) (at : ℕ) → Holds limit size e c → at + 8 ≤ elf-SPACE → place_of c.gpr (above at) ≡ size.place.top + at
+  there c at holds inside = rw holds.base omega
+
+  size_there : (c : Core) → Holds limit size e c → (word_at e elf-ROOM ≤ elf-ROOM) × (word_at e elf-ROOM % 65536 ≡ 0)
+  size_there c holds = rw (read_above limit size few room fits e c holds 8 elf-ROOM omega) at holds.sized
+
+  may_read : (c : Core) (n at : ℕ) → Holds limit size e c → at + n ≤ elf-SPACE → allowed can_read c.perm n (size.place.top + at) ≡ true
+  may_read c n at holds inside = rw holds.perm (writable_above limit size few room fits can_read refl n at inside)
+
+  may_write : (c : Core) (n at : ℕ) → Holds limit size e c → at + n ≤ elf-SPACE → allowed can_write c.perm n (size.place.top + at) ≡ true
+  may_write c n at holds inside = rw holds.perm (writable_above limit size few room fits can_write refl n at inside)
+
+  -- A slot goes to a scratch register.
+  takes : (r k : ℕ) (c : Core) → Holds limit size e c → r < 3 → k < limit
+      → Acts [ load (reg r) k ] c (some (set_gpr c r (e k))) × Holds limit size e (set_gpr c r (e k)) × (e k < 2 ^ 64)
+  takes r k c holds low inside =
+      let small = fits_word limit size few room fits k e c holds inside in
+      ((_, loads limit size few room fits (reg r) k e c holds inside, refl), scratch limit size few room fits e c r (e k) holds low small, small)
+
+  -- The word at this place goes to a scratch register.
+  word_there : (r at : ℕ) (c : Core) → Holds limit size e c → at + 8 ≤ elf-SPACE
+      → Does (plain (Op.Mov Size.S64 (reg r) (Rm.Mem (above at)))) c (set_gpr c r (word_at e at)) × (word_at e at < 2 ^ 64)
+  word_there r at c holds inside =
+      let aim = there c at holds inside in
+      let is : load_bytes c.mem 8 (place_of c.gpr (above at)) ≡ word_at e at =
+        ap (load_bytes c.mem 8) aim ∙ read_above limit size few room fits e c holds 8 at inside in
+      (subst (λ v. Does (plain (Op.Mov Size.S64 (reg r) (Rm.Mem (above at)))) c (set_gpr c r v)) is
+          (brings_word c r (above at) (rw aim (may_read c 8 at holds inside))),
+        omega (load_bytes-lt (far e) (far_bytes limit size few room fits e c holds) 8 at))
+
+  -- `rax` goes to the word at this place.
+  word_kept : (at : ℕ) (c : Core) → (holds : Holds limit size e c) → Has_room at (c.gpr 0)
+      → (d : Core) × Acts [ keep_above at ] c (some d) × Holds limit size (with_word e at (c.gpr 0)) d
+        × (d.gpr 2 ≡ c.gpr 2)
+  word_kept at c holds (inside, where_it_is) =
+      let aim = there c at holds inside in
+      let v = c.gpr 0 in
+      (set_mem c (store_bytes c.mem 8 (size.place.top + at) v),
+        (_, subst (λ a. Does (plain (Op.Store Width.W64 (above at) (reg 0))) c (set_mem c (store_bytes c.mem 8 a v))) aim
+            (puts_there c Width.W64 0 (above at) (rw aim (may_write c 8 at holds inside))), refl),
+        writes limit size few room fits e c 8 at v v holds inside (λ i _. refl)
+          (elim where_it_is [
+            | inl low ↦ still_sized limit size few room fits e c 8 at v holds (inl low)
+            | inr (inl high) ↦ still_sized limit size few room fits e c 8 at v holds (inr high)
+            | inr (inr (is, fine, whole)) ↦ rw is (new_size limit size few room fits c v fine whole)
+          ]), refl)
+
+  -- The address goes to `rax`, and the bytes from it on are inside the memory or it traps.
+  reach : (c : Core) (from offset n : ℕ) → Holds limit size e c → from < limit → offset < 2147483584 → n ≤ 8
+      → ((reached e from offset + n ≤ word_at e elf-ROOM)
+          × (d : Core) × Acts (reaching from offset n) c (some d) × Holds limit size e d × (d.gpr 0 ≡ e from % 4294967296))
+        ⊎ ((word_at e elf-ROOM < reached e from offset + n) × Acts (reaching from offset n) c none)
+  reach c from offset n holds near low short =
+      let a = e from in
+      let (acts₁, holds₁, small) = takes 1 from c holds omega near in
+      let c₁ = set_gpr c 1 a in
+      let has₁ : Has limit size few room fits e c₁ (c₁.gpr 0) a (c₁.gpr 2) =
+        record { holds = holds₁; zeroth = refl; first = update_same c.gpr 1 a; second = refl } in
+      let c₂ = set_gpr c₁ 0 (c₁.gpr 1 % 4294967296) in
+      let has₂ : Has limit size few room fits e c₂ (a % 4294967296) a (c₁.gpr 2) =
+        put0 limit size few room fits e c₁ _ _ _ has₁ c₁.flags _ _ (ap (λ n. n % 4294967296) has₁.first) omega in
+      let p = displace (c₂.gpr 0) (pos (offset + n)) in
+      let c₃ = set_gpr c₂ 1 p in
+      let p_is : p ≡ reached e from offset + n = rw has₂.zeroth omega in
+      let has₃ : Has limit size few room fits e c₃ (a % 4294967296) (reached e from offset + n) (c₁.gpr 2) =
+        put1 limit size few room fits e c₂ _ _ _ has₂ c₂.flags p _ p_is omega in
+      let S = word_at e elf-ROOM in
+      let aim = there c₃ elf-ROOM has₃.holds omega in
+      let there_is : load_bytes c₃.mem 8 (place_of c₃.gpr (above elf-ROOM)) ≡ S =
+        ap (load_bytes c₃.mem 8) aim ∙ read_above limit size few room fits e c₃ has₃.holds 8 elf-ROOM omega in
+      let (S_low, _) = size_there c holds in
+      let f = alu_flags AluOp.Cmp 0 w64 (c₃.gpr 1) S in
+      let c₄ = set_flags c₃ f in
+      let test : Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem (above elf-ROOM)))) c₃ c₄ =
+        subst (λ v. Does (plain (Op.Alu AluOp.Cmp Width.W64 (reg 1) (Rm.Mem (above elf-ROOM)))) c₃
+            (set_flags c₃ (alu_flags AluOp.Cmp 0 w64 (c₃.gpr 1) v))) there_is
+          (compares_there c₃ (above elf-ROOM) (rw aim (may_read c₃ 8 elf-ROOM has₃.holds omega))) in
+      let has₄ = only_flags limit size few room fits e c₃ _ _ _ f has₃ in
+      let (v, flag, same) = compares Test.LeU Size.S64 (c₃.gpr 1) S (has₃.holds.formed.0 1) omega in
+      let same : of_bool v ≡ cond (ltb S (reached e from offset + n)) 0 1 = rw has₃.first at same in
+      let begins : (result : Option Core) → Acts [ address, ending offset n, guard ] c₁ result → Acts (reaching from offset n) c result =
+        λ result more. acts_then [ load (reg 1) from ] [ address, ending offset n, guard ] c c₁ result acts₁ more in
+      by_order S (reached e from offset + n)
+        (λ out.
+          let is : v ≡ false = no_bit v _ same (grind_qf only out) in
+          inr (out, begins none
+            (c₂, low_word c₁, (c₃, sums c₂ (offset + n), (c₄, test, v, flag, inl (is, refl, has₄.holds.top))))))
+        λ inside.
+          let is : v ≡ true = one_bit v _ same (grind_qf only inside) in
+          inl (inside, c₄, begins (some c₄)
+            (c₂, low_word c₁, (c₃, sums c₂ (offset + n), (c₄, test, v, flag, inr (is, refl)))), has₄.holds, has₄.zeroth)
+
+  spot_reached : (c : Core) (a offset : ℕ) → Holds limit size e c → c.gpr 0 ≡ a → a + offset ≤ elf-SPACE
+      → place_of c.gpr (reached_mem offset) ≡ size.place.top + (a + offset)
+  spot_reached c a offset holds is inside = rw (holds.base, is) omega
+
+  pub load_gives : (how : Fetch) (c : Core) (from offset : ℕ) → Holds limit size e c → from < limit → offset < 2147483584
+      → Gives limit size e (reaching from offset (moved how) ++ [ fetching how (reached_mem offset) ]) c
+          (cond (ltb (word_at e elf-ROOM) (reached e from offset + moved how)) none
+            (some (fetched how (load_bytes (far e) (moved how) (reached e from offset)))))
+  load_gives how c from offset holds near low =
+      let n = moved how in
+      let p = reached e from offset in
+      elim (reach c from offset n holds near low (moved_few how)) [
+        | inr (out, acts) ↦
+            let is : ltb (word_at e elf-ROOM) (p + n) ≡ true = grind_qf only out in
+            rw is (acts_trap (reaching from offset n) [ fetching how (reached_mem offset) ] c acts)
+        | inl (inside, d, acts, kept, zero_is) ↦
+            let is : ltb (word_at e elf-ROOM) (p + n) ≡ false = grind_qf only inside in
+            let (S_low, _) = size_there c holds in
+            let aim = spot_reached d (e from % 4294967296) offset kept zero_is omega in
+            let L = load_bytes (far e) n p in
+            let L_is : load_bytes d.mem n (place_of d.gpr (reached_mem offset)) ≡ L =
+              ap (load_bytes d.mem n) aim ∙ read_above limit size few room fits e d kept n p omega in
+            let small : L < 256 ^ n = load_bytes-lt (far e) (far_bytes limit size few room fits e c holds) n p in
+            let (same, fine) = extended_is how L small in
+            let got = brings d how (reached_mem offset) (rw aim (may_read d n p kept omega)) in
+            let got : Acts [ fetching how (reached_mem offset) ] d (some (set_gpr d 0 (fetched how L))) =
+              subst (λ v. Acts [ fetching how (reached_mem offset) ] d (some (set_gpr d 0 v))) (ap (extended how) L_is ∙ same) got in
+            rw is (set_gpr d 0 (fetched how L),
+              acts_then (reaching from offset n) [ fetching how (reached_mem offset) ] c d _ acts got,
+              scratch limit size few room fits e d 0 (fetched how L) kept omega fine,
+              update_same d.gpr 0 (fetched how L))
+      ]
+
+  -- After this code the slots are these, or it traps.
+  abbrev pub Turns : List Piece → Core → Option Slots → Type 0
+  Turns ps c (some e') = (d : Core) × Acts ps c (some d) × Holds limit size e' d
+  Turns ps c none = Acts ps c none
+
+  pub store_turns : (w : Width) (c : Core) (at from offset : ℕ) → Holds limit size e c → at < limit → from < limit → offset < 2147483584
+      → Turns (reaching at offset (bytes_in w) ++ [ load (reg 1) from, act (Op.Store w (reached_mem offset) (reg 1)) ]) c
+          (cond (ltb (word_at e elf-ROOM) (reached e at offset + bytes_in w)) none
+            (some (with_far e (store_bytes (far e) (bytes_in w) (reached e at offset) (e from)))))
+  store_turns w c at from offset holds near near_from low =
+      let n = bytes_in w in
+      let p = reached e at offset in
+      let rest = [ load (reg 1) from, act (Op.Store w (reached_mem offset) (reg 1)) ] in
+      elim (reach c at offset n holds near low (bytes_few w)) [
+        | inr (out, acts) ↦
+            let is : ltb (word_at e elf-ROOM) (p + n) ≡ true = grind_qf only out in
+            rw is (acts_trap (reaching at offset n) rest c acts)
+        | inl (inside, d, acts, kept, zero_is) ↦
+            let is : ltb (word_at e elf-ROOM) (p + n) ≡ false = grind_qf only inside in
+            let (S_low, _) = size_there c holds in
+            let v = e from in
+            let (acts₁, holds₁, small) = takes 1 from d kept omega near_from in
+            let d₁ = set_gpr d 1 v in
+            let has₁ = put1 limit size few room fits e d _ _ _ (here limit size few room fits e d kept) d.flags v v refl small in
+            let aim = spot_reached d₁ (e at % 4294967296) offset holds₁ (has₁.zeroth ∙ zero_is) omega in
+            let d₂ = set_mem d₁ (store_bytes d₁.mem n (size.place.top + p) (low_of w v)) in
+            let put : Does (plain (Op.Store w (reached_mem offset) (reg 1))) d₁ d₂ =
+              subst (λ u. Does (plain (Op.Store w (reached_mem offset) (reg 1))) d₁
+                  (set_mem d₁ (store_bytes d₁.mem n (size.place.top + p) (low_of w u)))) has₁.first
+                (subst (λ a. Does (plain (Op.Store w (reached_mem offset) (reg 1))) d₁
+                    (set_mem d₁ (store_bytes d₁.mem n a (low_of w (d₁.gpr 1))))) aim
+                  (puts_there d₁ w 1 (reached_mem offset) (rw aim (may_write d₁ n p holds₁ omega)))) in
+            rw is (d₂,
+              acts_then (reaching at offset n) rest c d _ acts
+                (acts_then [ load (reg 1) from ] [ act (Op.Store w (reached_mem offset) (reg 1)) ] d d₁ _ acts₁ (d₂, put, refl)),
+              writes limit size few room fits e d₁ n p (low_of w v) v holds₁ omega (same_digits w v)
+                (still_sized limit size few room fits e d₁ n p (low_of w v) holds₁ (inl omega)))
+      ]
+
+  pub size_gives : (c : Core) → Holds limit size e c
+      → Gives limit size e [ load_above (reg 0) elf-ROOM, act (Op.Shift ShiftOp.Shr Size.S64 rax 16) ] c (some (word_at e elf-ROOM / 65536))
+  size_gives c holds =
+      let S = word_at e elf-ROOM in
+      let (does, small) = word_there 0 elf-ROOM c holds omega in
+      let c₁ = set_gpr c 0 S in
+      let has₁ = put0 limit size few room fits e c _ _ _ (here limit size few room fits e c holds) c.flags S S refl small in
+      let v = shift_val ShiftOp.Shr w64 (c₁.gpr 0) (16 % 64) in
+      let v_is : v ≡ S / 65536 = shift_shr w64 (c₁.gpr 0) (has₁.holds.formed.0 0) 16 ∙ rw has₁.zeroth refl in
+      let has₂ = put0 limit size few room fits e c₁ _ _ _ has₁ (shift_flags ShiftOp.Shr w64 (c₁.gpr 0) (16 % 64) c₁.flags) v _ v_is
+          (shift_lt ShiftOp.Shr w64 _ _) in
+      (_, (c₁, does, (_, shift c₁ 0 16, refl)), has₂.holds, has₂.zeroth)
+
+  pub word_gives : (c : Core) (at : ℕ) → Holds limit size e c → at + 8 ≤ elf-SPACE
+      → Gives limit size e [ load_above (reg 0) at ] c (some (word_at e at))
+  word_gives c at holds inside =
+      let (does, small) = word_there 0 at c holds inside in
+      (_, (_, does, refl), scratch limit size few room fits e c 0 (word_at e at) holds omega small, update_same c.gpr 0 (word_at e at))
+
+  pub put_turns : (c : Core) (at from : ℕ) → Holds limit size e c → from < limit → elf-ROOM + 8 ≤ at → at + 8 ≤ elf-SPACE
+      → Turns [ load (reg 0) from, keep_above at ] c (some (with_word e at (e from)))
+  put_turns c at from holds near high inside =
+      let (acts₁, holds₁, small) = takes 0 from c holds omega near in
+      let c₁ = set_gpr c 0 (e from) in
+      let (d, acts₂, kept, _) = word_kept at c₁ holds₁ (inside, inr (inl high)) in
+      (d, acts_then [ load (reg 0) from ] [ keep_above at ] c c₁ _ acts₁ acts₂,
+        subst (λ v. Holds limit size (with_word e at v) d) (update_same c.gpr 0 (e from)) kept)
+
+  pub set_turns : (c : Core) (at v : ℕ) → Holds limit size e c → v < 2 ^ 64 → Has_room at v
+      → Turns [ act (Op.Const (reg 0) v), keep_above at ] c (some (with_word e at v))
+  set_turns c at v holds small has_room =
+      let v_is : v % 2 ^ 64 ≡ v = omega in
+      let c₁ = set_gpr c 0 (v % 2 ^ 64) in
+      let holds₁ = scratch limit size few room fits e c 0 (v % 2 ^ 64) holds omega omega in
+      let is : c₁.gpr 0 ≡ v = update_same c.gpr 0 (v % 2 ^ 64) ∙ v_is in
+      let (d, acts₂, kept, _) = word_kept at c₁ holds₁ (rw is has_room) in
+      (d, (c₁, constant c 0 v, acts₂), subst (λ v. Holds limit size (with_word e at v) d) is kept)
+
+  -- ---- Growing
+
+  -- What is put back or written, and what it gives.
+  pub grow_gives : (c : Core) (to from most : ℕ) → Holds limit size e c → from < limit → most ≤ 512
+      → (e' : Slots) × (r : ℕ) × (ps : List Piece)
+        × (growing to from most ≡ ps ++ [ keep to ])
+        × Gives limit size e' ps c (some r)
+        × (with e' to r ≡ grown e to (e from % 4294967296) most)
+  grow_gives c to from most holds near few_pages =
+      let a = e from in
+      let P = a % 4294967296 in
+      let S = word_at e elf-ROOM in
+      let K = (most + 1) * 65536 in
+      let (S_low, S_whole) = size_there c holds in
+      let (acts₁, holds₁, small) = takes 1 from c holds omega near in
+      let c₁ = set_gpr c 1 a in
+      let has₁ : Has limit size few room fits e c₁ (c₁.gpr 0) a (c₁.gpr 2) =
+        record { holds = holds₁; zeroth = refl; first = update_same c.gpr 1 a; second = refl } in
+      let c₂ = set_gpr c₁ 0 (c₁.gpr 1 % 4294967296) in
+      let has₂ : Has limit size few room fits e c₂ P a (c₁.gpr 2) =
+        put0 limit size few room fits e c₁ _ _ _ has₁ c₁.flags _ _ (ap (λ n. n % 4294967296) has₁.first) omega in
+      let u = shift_val ShiftOp.Shl w64 (c₂.gpr 0) (16 % 64) in
+      let u_is : u ≡ P * 65536 = shift_shl w64 (c₂.gpr 0) (has₂.holds.formed.0 0) 16 ∙ rw has₂.zeroth omega in
+      let f₃ = shift_flags ShiftOp.Shl w64 (c₂.gpr 0) (16 % 64) c₂.flags in
+      let c₃ = set_gpr (set_flags c₂ f₃) 0 u in
+      let has₃ : Has limit size few room fits e c₃ (P * 65536) a (c₁.gpr 2) =
+        put0 limit size few room fits e c₂ _ _ _ has₂ f₃ u _ u_is (shift_lt ShiftOp.Shl w64 _ _) in
+      let (does₄, S_small) = word_there 1 elf-ROOM c₃ has₃.holds omega in
+      let c₄ = set_gpr c₃ 1 S in
+      let has₄ : Has limit size few room fits e c₄ (P * 65536) S (c₁.gpr 2) =
+        put1 limit size few room fits e c₃ _ _ _ has₃ c₃.flags S S refl S_small in
+      let N = P * 65536 + S in
+      let s = alu_val AluOp.Add 0 w64 (c₄.gpr 0) (c₄.gpr 1) in
+      let s_is : s ≡ N = add_is w64 (c₄.gpr 0) (c₄.gpr 1) ∙ rw (has₄.zeroth, has₄.first) omega in
+      let f₅ = alu_flags AluOp.Add 0 w64 (c₄.gpr 0) (c₄.gpr 1) in
+      let c₅ = set_gpr (set_flags c₄ f₅) 0 s in
+      let has₅ : Has limit size few room fits e c₅ N S (c₁.gpr 2) =
+        put0 limit size few room fits e c₄ _ _ _ has₄ f₅ s _ s_is (alu_val-lt AluOp.Add 0 w64 _ _) in
+      let c₆ = set_gpr c₅ 2 (c₅.gpr 1) in
+      let has₆ : Has limit size few room fits e c₆ N S S =
+        put2 limit size few room fits e c₅ _ _ _ has₅ c₅.flags _ _ has₅.first (has₅.holds.formed.0 1) in
+      let q = shift_val ShiftOp.Shr w64 (c₆.gpr 2) (16 % 64) in
+      let q_is : q ≡ S / 65536 = shift_shr w64 (c₆.gpr 2) (has₆.holds.formed.0 2) 16 ∙ rw has₆.second refl in
+      let f₇ = shift_flags ShiftOp.Shr w64 (c₆.gpr 2) (16 % 64) c₆.flags in
+      let c₇ = set_gpr (set_flags c₆ f₇) 2 q in
+      let has₇ : Has limit size few room fits e c₇ N S (S / 65536) =
+        put2 limit size few room fits e c₆ _ _ _ has₆ f₇ q _ q_is (shift_lt ShiftOp.Shr w64 _ _) in
+      let K_is : K % 2 ^ 64 ≡ K = omega in
+      let f₈ = alu_flags AluOp.Cmp 0 w64 (c₇.gpr 0) (K % 2 ^ 64) in
+      let c₈ = set_flags c₇ f₈ in
+      let has₈ = only_flags limit size few room fits e c₇ _ _ _ f₈ has₇ in
+      let (v, flag, same) = compares Test.GeU Size.S64 (c₇.gpr 0) (K % 2 ^ 64) (has₇.holds.formed.0 0) omega in
+      let same : of_bool v ≡ cond (ltb N K) 0 1 = rw (has₇.zeroth, K_is) at same in
+      let x = cond v (c₈.gpr 1) (c₈.gpr 0) in
+      let x_is : x ≡ cond v S N = rw (has₈.first, has₈.zeroth) refl in
+      let c₉ = set_gpr c₈ 0 x in
+      let has₉ : Has limit size few room fits e c₉ (cond v S N) S (S / 65536) =
+        put0 limit size few room fits e c₈ _ _ _ has₈ c₈.flags x _ x_is (either v (has₈.holds.formed.0 1) (has₈.holds.formed.0 0)) in
+      let c₁₀ = set_gpr c₉ 1 (4294967295 % 2 ^ 64) in
+      let has₁₀ : Has limit size few room fits e c₁₀ (cond v S N) 4294967295 (S / 65536) =
+        put1 limit size few room fits e c₉ _ _ _ has₉ c₉.flags (4294967295 % 2 ^ 64) _ omega omega in
+      let y = cond v (c₁₀.gpr 1) (c₁₀.gpr 2) in
+      let y_is : y ≡ cond v 4294967295 (S / 65536) = rw (has₁₀.first, has₁₀.second) refl in
+      let c₁₁ = set_gpr c₁₀ 2 y in
+      let has₁₁ : Has limit size few room fits e c₁₁ (cond v S N) 4294967295 (cond v 4294967295 (S / 65536)) =
+        put2 limit size few room fits e c₁₀ _ _ _ has₁₀ c₁₀.flags y _ y_is (either v (has₁₀.holds.formed.0 1) (has₁₀.holds.formed.0 2)) in
+      let fine : (v : Bool) → of_bool v ≡ cond (ltb N K) 0 1 → (cond v S N ≤ elf-ROOM) × (cond v S N % 65536 ≡ 0) = grew P S most S_low S_whole few_pages in
+      let (low, whole) = fine v same in
+      let (d, acts₁₂, kept, still) = word_kept elf-ROOM c₁₁ has₁₁.holds
+          (rw has₁₁.zeroth (omega, inr (inr (refl, low, whole)))) in
+      let e' = with_word e elf-ROOM (cond v S N) in
+      let kept : Holds limit size e' d = subst (λ v. Holds limit size (with_word e elf-ROOM v) d) has₁₁.zeroth kept in
+      let r = cond v 4294967295 (S / 65536) in
+      let first : List Piece = [ load (reg 1) from ] in
+      let middle : List Piece = [ address, act (Op.Shift ShiftOp.Shl Size.S64 rax 16), load_above (reg 1) elf-ROOM,
+          act (Op.Alu AluOp.Add Width.W64 (reg 0) rcx), act (Op.Mov Size.S64 (reg 2) rcx),
+          act (Op.Shift ShiftOp.Shr Size.S64 rdx 16), act (Op.AluImm AluOp.Cmp rax (Imm.I64 (pos K))),
+          act (Op.Cmov Cond.Ae Size.S64 (reg 0) rcx), act (Op.Const (reg 1) 4294967295),
+          act (Op.Cmov Cond.Ae Size.S64 (reg 2) rcx) ] in
+      let last : List Piece = [ act (Op.Mov Size.S64 (reg 0) rdx) ] in
+      let on₁ : Acts middle c₁ (some c₁₁) =
+        (c₂, low_word c₁, (c₃, shifts_up c₂ 16, (c₄, does₄, (c₅, adds c₄, (c₆, copy c₅ 2 1, (c₇, shift c₆ 2 16,
+          (c₈, compares_with c₇ K, (c₉, chooses c₈ Cond.Ae 0 1 v flag, (c₁₀, constant c₉ 1 4294967295,
+            (c₁₁, chooses c₁₀ Cond.Ae 2 1 v flag, refl)))))))))) in
+      let on₂ : Acts last d (some (set_gpr d 0 (d.gpr 2))) = (_, copy d 0 2, refl) in
+      (e', r, first ++ (middle ++ ([ keep_above elf-ROOM ] ++ last)), refl,
+        (set_gpr d 0 (d.gpr 2),
+          acts_then first (middle ++ ([ keep_above elf-ROOM ] ++ last)) c c₁ (some (set_gpr d 0 (d.gpr 2))) acts₁
+            (acts_then middle ([ keep_above elf-ROOM ] ++ last) c₁ c₁₁ (some (set_gpr d 0 (d.gpr 2))) on₁
+              (acts_then [ keep_above elf-ROOM ] last c₁₁ d (some (set_gpr d 0 (d.gpr 2))) acts₁₂ on₂)),
+          scratch limit size few room fits e' d 0 (d.gpr 2) kept omega (kept.formed.0 2),
+          update_same d.gpr 0 (d.gpr 2) ∙ still ∙ has₁₁.second),
+        comes c v same S_low S_whole holds)
+    where
+      either : (v : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond v x y < 2 ^ 64
+      either true first second = first
+      either false first second = second
+
+      grew : (P S most : ℕ) → S ≤ elf-ROOM → S % 65536 ≡ 0 → most ≤ 512 → (v : Bool)
+          → of_bool v ≡ cond (ltb (P * 65536 + S) ((most + 1) * 65536)) 0 1
+          → (cond v S (P * 65536 + S) ≤ elf-ROOM) × (cond v S (P * 65536 + S) % 65536 ≡ 0)
+      grew P S most low whole few true is = (low, whole)
+      grew P S most low whole few false is =
+          let below : P * 65536 + S < (most + 1) * 65536 = grind_qf only is in (omega, omega)
+
+      comes : (c : Core) (v : Bool)
+          → of_bool v ≡ cond (ltb (e from % 4294967296 * 65536 + word_at e elf-ROOM) ((most + 1) * 65536)) 0 1
+          → word_at e elf-ROOM ≤ elf-ROOM → word_at e elf-ROOM % 65536 ≡ 0
+          → Holds limit size e c
+          → with (with_word e elf-ROOM (cond v (word_at e elf-ROOM) (e from % 4294967296 * 65536 + word_at e elf-ROOM))) to
+              (cond v 4294967295 (word_at e elf-ROOM / 65536))
+            ≡ grown e to (e from % 4294967296) most
+      comes c true is low whole holds =
+          let past : (most + 1) * 65536 ≤ e from % 4294967296 * 65536 + word_at e elf-ROOM = grind_qf only is in
+          let failed : ltb most (word_at e elf-ROOM / 65536 + e from % 4294967296) ≡ true =
+            let more : most < word_at e elf-ROOM / 65536 + e from % 4294967296 = omega in grind_qf only more in
+          rw failed (ap (λ e'. with e' to 4294967295) (unchanged e 8 elf-ROOM (far_bytes limit size few room fits e c holds)))
+      comes c false is low whole holds =
+          let below : e from % 4294967296 * 65536 + word_at e elf-ROOM < (most + 1) * 65536 = grind_qf only is in
+          let went : ltb most (word_at e elf-ROOM / 65536 + e from % 4294967296) ≡ false =
+            let less : word_at e elf-ROOM / 65536 + e from % 4294967296 ≤ most = omega in grind_qf only less in
+          let sum : e from % 4294967296 * 65536 + word_at e elf-ROOM ≡ word_at e elf-ROOM + e from % 4294967296 * 65536 = omega in
+          rw (went, sum) refl

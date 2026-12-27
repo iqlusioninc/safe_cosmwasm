@@ -1,0 +1,372 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Adapted from Rattle's examples/exprc (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.wasmc.crate.given {𝓁} as given
+from Rattle.wasm.specs.Blocks use open_at, outward
+from Rattle.wasm.types use module-Import
+from Rattle.wasmc.specs.Lines use AllNamed, Lined
+from Rattle.wasmc.specs.Assembled use Spelled, Spells
+from Rattle.wasmc.specs.Pieces use CodesAll, one_bit, repeated
+from Rattle.wasmc.specs.Emitted use LineIn, Next, Part, Placed, Tabled, Written, clears, entering, passes, restores, saves
+from Rattle.wasmc.specs.Slots use setting
+from Rattle.wasmc.specs.Starts use filling, listing
+from Rattle.wasmc.specs.Serving use callable, doors, landings, serving
+from Rattle.wasmc.specs.Suits use Filled, Tried, Tried_hands, Ways
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.wasmc.types use flow-Body as Body, flow-Exit as Exit, flow-Line as Line, slots-Shape as Shape, slots-Sig as Sig, tidy-Where as Where
+from Rattle.wasmc.specs.Tidy use All_remade, Held, Known, Same_way, Tidied_to, known_if
+from native.List use drop, get_elem?, length, replicate, take
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub pieces-push_bits : given.pieces-push_bits-given
+pieces-push_bits = record {
+  loop-k = λ now. (now.k ≤ now.args.count) × (now.out.old ≡ now.args.out.old ++ repeated now.k one_bit);
+  loop-k-measure = λ now. now.args.count - now.k;
+}
+
+abbrev pub body-fill_slots : given.body-fill_slots-given
+body-fill_slots = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.all.now)
+      × ((later : _) → CodesAll now.args.limit (setting now.k (drop now.k now.args.all.now)) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (setting 0 now.args.all.now) ps);
+  loop-k-measure = λ now. length now.args.all - now.k;
+}
+
+abbrev pub body-fill_memory : given.body-fill_memory-given
+body-fill_memory = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.memory.now / 8)
+      × (ps : _) × (now.pieces.old ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (filling now.args.memory.now now.k) ps;
+  loop-k-measure = λ now. length now.args.memory / 8 - now.k;
+}
+
+abbrev pub body-fill_globals : given.body-fill_globals-given
+body-fill_globals = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.globals.now)
+      × (ps : _) × (now.pieces.old ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (listing now.args.globals.now now.k) ps;
+  loop-k-measure = λ now. length now.args.globals - now.k;
+}
+
+abbrev pub body-number : given.body-number-given
+body-number = record {
+  loop-i = λ now. (now.i ≤ length now.bytes.now) × (now.v ≡ of_little_endian (drop now.i now.bytes.now));
+  loop-i-measure = λ now. now.i;
+}
+
+abbrev pub body-add_zeros : given.body-add_zeros-given
+body-add_zeros = record {
+  loop-k = λ now. (now.k ≤ now.args.many) × (now.all.old ≡ now.args.all.old ++ replicate now.k 0);
+  loop-k-measure = λ now. now.args.many - now.k;
+}
+
+abbrev pub body-named : given.body-named-given
+body-named = record {
+  loop-k = λ now. (now.k ≤ length now.args.m.now.imports)
+      × ((j : ℕ) (i : module-Import) → j < now.k → get_elem? now.args.m.now.imports j ≡ some i → (1 ≤ i.host) × (i.host ≤ 19));
+  loop-k-measure = λ now. length now.args.m.imports - now.k;
+}
+
+abbrev pub assemble-spell : given.assemble-spell-given
+assemble-spell = record {
+  loop-next = λ it.
+      (it.next ≤ length it.args.ops.now)
+      × ((later : List ℕ) → Spelled later (drop it.next it.args.ops.now) → Spelled (it.code ++ later) it.args.ops.now);
+  loop-next-measure = λ it. length it.args.ops - it.next;
+}
+
+abbrev pub assemble-assemble : given.assemble-assemble-given
+assemble-assemble = record {
+  loop-next = λ now.
+      (now.next ≤ length now.pieces.now)
+      × ((later : List ℕ) → Spells later (drop now.next now.pieces.now) → Spells (now.code ++ later) now.pieces.now);
+  loop-next-measure = λ now. length now.pieces - now.next;
+}
+
+abbrev pub job-build : given.job-build-given
+job-build = record {
+  loop-at = λ now. now.at ≤ length now.input.now;
+  loop-at-measure = λ now. length now.input - now.at;
+}
+
+abbrev pub flow-depths : given.flow-depths-given
+flow-depths = record {
+  loop-pc = λ now. (length now.out ≡ now.pc) × (now.pc ≤ length now.args.code.now);
+  loop-pc-measure = λ now. length now.args.code - now.pc;
+}
+
+abbrev pub flow-table : given.flow-table-given
+flow-table = record {
+  loop-k = λ now.
+      (now.k ≤ now.args.many) × (length now.out ≡ now.k)
+      × ((blocks : List ℕ) → now.args.open.now ≡ outward blocks
+        → AllNamed now.args.code.now now.args.depths.now blocks now.args.targets.now now.args.first now.args.depth now.args.gives now.out);
+  loop-k-measure = λ now. now.args.many - now.k;
+}
+
+abbrev pub flow-lines : given.flow-lines-given
+flow-lines = record {
+  loop-pc = λ now.
+      (now.pc ≤ length now.args.code.now)
+      × (now.open ≡ outward (open_at now.args.code.now now.pc))
+      × Lined now.args.shape now.args.targets.now now.pc now.args.code.now now.args.depths.now now.out;
+  loop-pc-measure = λ now. length now.args.code - now.pc;
+}
+
+abbrev pub functions-most : given.functions-most-given
+functions-most = record { loop-next = λ now. Unit {0}; loop-next-measure = λ now. length now.numbers - now.next; }
+
+abbrev pub functions-without : given.functions-without-given
+functions-without = record { loop-k = λ now. Unit {0}; loop-k-measure = λ now. length now.calls - now.k; }
+
+abbrev pub functions-sigs : given.functions-sigs-given
+functions-sigs = record {
+  loop-k = λ now. Unit {0};
+  loop-k-measure = λ now. length now.m.imports - now.k;
+  loop-k-2 = λ now. Unit {0};
+  loop-k-2-measure = λ now. length now.m.funcs - now.k;
+}
+
+abbrev pub functions-functions : given.functions-functions-given
+functions-functions = record { loop-rounds = λ now. Unit {0}; loop-rounds-measure = λ now. now.rounds; }
+
+abbrev pub functions-settled : given.functions-settled-given
+functions-settled = record {
+  loop-k = λ now. (k : ℕ) (g : Sig) → k < now.k → get_elem? now.calls.now k ≡ some (some g)
+      → (b : Body) × (get_elem? now.bodies.now (now.first + k) ≡ some (some b));
+  loop-k-measure = λ now. length now.calls - now.k;
+}
+
+abbrev pub functions-has : given.functions-has-given
+functions-has = record { loop-pc = λ now. Unit {0}; loop-pc-measure = λ now. length now.code - now.pc; }
+
+abbrev pub functions-wanted : given.functions-wanted-given
+functions-wanted = record { loop-k = λ now. Unit {0}; loop-k-measure = λ now. length now.m.funcs - now.k; }
+
+abbrev pub functions-hand_sigs : given.functions-hand_sigs-given
+functions-hand_sigs = record { loop-t = λ now. Unit {0}; loop-t-measure = λ now. length now.m.types - now.t; }
+
+abbrev pub functions-ways : given.functions-ways-given
+functions-ways = record {
+  loop-k = λ now. (now.k ≤ now.args.many) × Ways now.k now.out;
+  loop-k-measure = λ now. now.args.many - now.k;
+}
+
+abbrev pub functions-attempt_hands : given.functions-attempt_hands-given
+functions-attempt_hands = record {
+  loop-t = λ now. (now.t ≤ length now.args.hands.now)
+      × ((base : Shape) → base.calls ≡ now.args.calls → base.hands ≡ now.args.hands
+        → (more : _) × (now.out.old ≡ now.args.out.old ++ more) × Tried_hands now.args.m.now now.args.table.now base now.t more);
+  loop-t-measure = λ now. length now.args.hands - now.t;
+}
+
+-- The lines for the first places
+abbrev pub functions-hand : given.functions-hand-given
+functions-hand = record {
+  loop-k = λ now. (now.k ≤ length now.args.table.now) × Filled now.args.m.now now.args.table.now now.args.t now.args.h now.args.calls.now now.k now.lines;
+  loop-k-measure = λ now. length now.args.table - now.k;
+}
+
+abbrev pub functions-attempt : given.functions-attempt-given
+functions-attempt = record {
+  loop-k = λ now. (now.k ≤ length now.args.shape.calls.now) × Tried now.args.m.now now.args.shape now.k now.out;
+  loop-k-measure = λ now. length now.args.shape.calls.now - now.k;
+}
+
+abbrev pub serve-ways : given.serve-ways-given
+serve-ways = record {
+  loop-k = λ now. (now.k ≤ now.args.many) × (now.out ++ doors (32 + 3 * now.k) (now.args.many - now.k) ≡ doors 32 now.args.many);
+  loop-k-measure = λ now. now.args.many - now.k;
+}
+
+-- What is still to come completes the lines.
+abbrev pub serve-served : given.serve-served-given
+serve-served = record {
+  loop-j = λ now.
+      (now.j ≤ length now.args.offers.now)
+      × (now.lines ++ landings now.args.calls.now now.args.imports (drop now.j now.args.offers.now)
+          ≡ serving now.args.id now.args.calls.now now.args.imports now.args.offers.now)
+      × ((j k : ℕ) (g : Sig) → j < now.j → get_elem? now.args.offers.now j ≡ some k → callable now.args.calls.now now.args.imports k ≡ some g → g.params ≤ 3);
+  loop-j-measure = λ now. length now.args.offers - now.j;
+}
+
+abbrev pub emit-measure : given.emit-measure-given
+emit-measure = record {
+  loop-guess = λ now. length now.guess ≤ now.count + 6;
+  loop-guess-measure = λ now. now.count + 6 - length now.guess;
+  loop-pc = λ now. now.pc ≤ now.count;
+  loop-pc-measure = λ now. now.count - now.pc;
+}
+
+-- What comes before the branch k, by what it needs after it.
+abbrev pub emit-table : given.emit-table-given
+emit-table = record {
+  loop-k = λ now.
+      (now.k ≤ length now.args.ways.now)
+      × (bytes : List ℕ) × (now.code.old ≡ now.args.code.old ++ bytes)
+      × (parts : List Part) × ((starts : List ℕ) → Written now.args.offsets.now starts (length now.args.code.old) bytes parts)
+      × ((more : List Part)
+        → Tabled now.args.limit now.args.count now.args.from now.args.other now.k (drop now.k now.args.ways.now) more
+        → Tabled now.args.limit now.args.count now.args.from now.args.other 0 now.args.ways.now (parts ++ more));
+  loop-k-measure = λ now. length now.args.ways - now.k;
+}
+
+-- What comes before the slots that are left, by the code that they need
+abbrev pub emit-save : given.emit-save-given
+emit-save = record {
+  loop-k = λ now.
+      (now.k ≤ now.args.count)
+      × ((later : _) → CodesAll now.args.limit (saves now.args.words now.k) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (saves now.args.words now.args.count) ps);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub emit-restore : given.emit-restore-given
+emit-restore = record {
+  loop-k = λ now.
+      (now.k ≤ now.args.count)
+      × ((later : _) → CodesAll now.args.limit (restores now.args.words now.k) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps) × CodesAll now.args.limit (restores now.args.words now.args.count) ps);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub emit-hand_over : given.emit-hand_over-given
+emit-hand_over = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.params)
+      × ((later : _) → CodesAll now.args.limit (passes now.args.words now.args.first now.i (now.args.params - now.i)) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps)
+          × CodesAll now.args.limit (passes now.args.words now.args.first 0 now.args.params) ps);
+  loop-i-measure = λ now. now.args.params - now.i;
+}
+
+abbrev pub emit-clear : given.emit-clear-given
+emit-clear = record {
+  loop-i = λ now.
+      (now.i ≤ now.args.locals)
+      × ((later : _) → CodesAll now.args.limit (clears now.args.words (now.args.params + now.i) (now.args.locals - now.i)) later
+        → (ps : _) × (now.pieces.old ++ later ≡ now.args.pieces.old ++ ps)
+          × CodesAll now.args.limit (clears now.args.words now.args.params now.args.locals) ps);
+  loop-i-measure = λ now. now.args.locals - now.i;
+}
+
+-- The last line so far ends where the code does, and the next one has yet to be checked.
+abbrev pub emit-emit : given.emit-emit-given
+emit-emit = record {
+  loop-pc = λ now.
+      (now.pc ≤ now.count)
+      × (bytes : List ℕ) × (now.code.old ≡ now.args.code.old ++ bytes)
+      × ((k : ℕ) (l : Line) → k < now.pc → get_elem? now.args.b.now.lines k ≡ some l
+        → LineIn now.args.bodies.now now.args.b.now.words now.args.b.now.limit now.count now.args.offsets.now now.args.starts.now now.code.old k l
+            λ at. Next now.args.offsets.now k at ⊎ ((k + 1 ≡ now.pc) × (at ≡ length now.code.old)))
+      × (((now.pc ≡ 0) × (bytes ≡ [])) ⊎ (get_elem? now.args.offsets.now 0 ≡ some (length now.args.code.old)));
+  loop-pc-measure = λ now. now.count - now.pc;
+}
+
+abbrev pub emit-program : given.emit-program-given
+emit-program = record {
+  loop-guess = λ now. length now.guess ≤ now.many;
+  loop-guess-measure = λ now. now.many - length now.guess;
+  loop-f = λ now. now.f ≤ now.many;
+  loop-f-measure = λ now. now.many - now.f;
+  loop-f-2 = λ now.
+      (now.f ≤ now.many)
+      × (first : List ℕ) × (after : List ℕ) × (now.text ≡ first ++ after)
+      × Written [ now.end ] now.starts 0 first (entering now.args.left now.args.main)
+      × ((k : ℕ) (b : Body) → k < now.f → get_elem? now.args.bodies.now k ≡ some (some b)
+        → Placed now.args.bodies.now now.starts now.text k b);
+  loop-f-2-measure = λ now. now.many - now.f;
+}
+
+-- ---- Tidying
+
+abbrev pub tidy-marks : given.tidy-marks-given
+tidy-marks = record {
+  loop-out = λ now. Unit {0};
+  loop-out-measure = λ now. length now.lines - length now.out;
+  loop-pc = λ now. Unit {0};
+  loop-pc-measure = λ now. length now.lines - now.pc;
+  loop-k = λ now. Unit {0};
+  loop-k-measure = λ now. length now.ways - now.k;
+}
+
+abbrev pub tidy-lasts : given.tidy-lasts-given
+tidy-lasts = record { loop-pc = λ now. Unit {0}; loop-pc-measure = λ now. now.left; }
+
+abbrev pub tidy-is_plain : given.tidy-is_plain-given
+tidy-is_plain = record {
+  loop-k = λ now. (k : ℕ) → k < now.k → k ≢ now.but → get_elem? now.now.now k ≡ some (Where.At k);
+  loop-k-measure = λ now. now.many - now.k;
+}
+
+abbrev pub tidy-plain : given.tidy-plain-given
+tidy-plain = record {
+  loop-now = λ now. (length now.now ≤ now.size)
+      × ((k s : ℕ) → get_elem? now.now k ≡ some (Where.At s) → (s ≡ k) × (k < now.many) × (k < length now.now))
+      × ((k v : ℕ) → get_elem? now.now k ≢ some (Where.Is v));
+  loop-now-measure = λ now. now.size - length now.now;
+}
+
+abbrev pub tidy-put : given.tidy-put-given
+tidy-put = record {
+  loop-k = λ now. (length now.now.old ≡ length now.args.now.old)
+      × ((k s : ℕ) → get_elem? now.now.old k ≡ some (Where.At s) → (k < now.k → s ≢ now.at) × (get_elem? now.args.now.old k ≡ some (Where.At s)))
+      × ((k v : ℕ) → get_elem? now.now.old k ≡ some (Where.Is v) → get_elem? now.args.now.old k ≡ some (Where.Is v));
+  loop-k-measure = λ now. length now.now - now.k;
+}
+
+abbrev pub tidy-called : given.tidy-called-given
+tidy-called = record {
+  loop-j = λ now. (j : ℕ) → j < now.j → get_elem? now.args.now.old (now.first + j) ≡ some (Where.At (now.first + j));
+  loop-j-measure = λ now. now.params - now.j;
+  loop-k = λ now. (length now.now.old ≡ length now.args.now.old)
+      × ((k s : ℕ) → get_elem? now.now.old k ≡ some (Where.At s)
+        → (k < now.k → (k < now.first) × (s < now.first)) × (get_elem? now.args.now.old k ≡ some (Where.At s)))
+      × ((k v : ℕ) → get_elem? now.now.old k ≡ some (Where.Is v) → (k < now.k → k < now.first) × (get_elem? now.args.now.old k ≡ some (Where.Is v)));
+  loop-k-measure = λ now. length now.now - now.k;
+}
+
+abbrev pub tidy-ways_out : given.tidy-ways_out-given
+tidy-ways_out = record {
+  loop-k = λ now. (now.k ≤ length now.ways.now) × (length now.out ≡ now.k)
+      × ((k : ℕ) (way : Exit) → k < now.k → get_elem? now.ways.now k ≡ some way
+        → (other : Exit) × (get_elem? now.out k ≡ some other) × Same_way now.depths.now now.marks.now now.now.now way other);
+  loop-k-measure = λ now. length now.ways - now.k;
+}
+
+abbrev pub tidy-copy_exits : given.tidy-copy_exits-given
+tidy-copy_exits = record {
+  loop-k = λ now. (now.k ≤ length now.ways.now) × (now.out ≡ take now.k now.ways.now);
+  loop-k-measure = λ now. length now.ways - now.k;
+}
+
+abbrev pub tidy-copy_lines : given.tidy-copy_lines-given
+tidy-copy_lines = record {
+  loop-k = λ now. (now.k ≤ length now.lines.now) × (now.out ≡ take now.k now.lines.now);
+  loop-k-measure = λ now. length now.lines - now.k;
+}
+
+abbrev pub tidy-all_remade : given.tidy-all_remade-given
+tidy-all_remade = record {
+  loop-k = λ now. (now.k ≤ length now.bodies.now) × All_remade now.k now.bodies.now now.out;
+  loop-k-measure = λ now. length now.bodies - now.k;
+}
+
+-- What is known before the next line is in `live` and `now`.
+abbrev pub tidy-tidy : given.tidy-tidy-given
+tidy-tidy = record {
+  loop-pc = λ now. (now.pc ≤ length now.b.now.lines) × (length now.now ≡ now.b.now.limit)
+      × (known : List Known) × Tidied_to now.bodies.now now.marks now.b.now.depths now.b.now.lines now.out now.pc known
+      × (now.pc ≡ 0 → (now.live ≡ true) × ((e : ℕ → ℕ) → Held now.now e e))
+      × ((k : ℕ) (it : Known) → now.pc ≡ suc k → get_elem? known k ≡ some it → it.after ≡ known_if now.live now.now);
+  loop-pc-measure = λ now. length now.b.lines - now.pc;
+}

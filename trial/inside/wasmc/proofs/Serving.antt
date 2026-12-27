@@ -1,0 +1,666 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines of an import do what the rules say of a call of the host, whatever the host sends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Access use slice, with_mem
+from Rattle.wasm.specs.Numerics use isub_
+use Rattle.wasmc.crate.proofs.Answering as Answering
+from Rattle.wasmc.crate.proofs.Answering use After, Answers, Comes, Inner, Into, Matches, Onto, Stops, at_once, enough, fuel, grown, lasts, more, same_run, shows_as, stops, through
+from Rattle.wasmc.crate.proofs.Ending use Fair, bound
+from Rattle.wasmc.crate.proofs.Far use far_is, far_kept, near_with
+from Rattle.wasmc.crate.proofs.Machine.Speaking use far_heard, far_hushed
+from Rattle.wasmc.crate.proofs.Wholes use long_pasted, pasted_in, pasted_out, shows_bytes
+from Rattle.wasmc.crate.proofs.Words use word_0, word_1, word_2
+from Rattle.wasmc.specs.Flow use At, End
+from Rattle.wasmc.specs.Lines use Now, Then, chosen, free, leaving, steps
+from Rattle.wasmc.specs.Messages use Line as Message, Log, MOST, Says, exchanged, heard_as, said, told_all, words
+from Rattle.wasmc.specs.Module use Finish, Func, Import, Part, Parts, Result, Talk, answers, asked, calls, entering, found, hears, passed, run, says, serves
+from Rattle.wasmc.specs.Ran use Bytes, Enters, Out, Ran, Returns, asked_words
+from Rattle.wasmc.specs.Serving use LANDINGS, LOST, NEXT, RETURNED, TURNS, before, callable, doors, goes, landing, landings, serving
+from Rattle.wasmc.specs.Slots use FAR, Follows, Slots, does, far, with, with_far
+from Rattle.wasmc.specs.Speech use heard, hushed, placed_at, word_of
+from Rattle.wasmc.specs.Suits use Hosts, Known, Known_as, Suits, giving
+from Rattle.wasmc.specs.World use Shows, World, with_memory
+from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape, slots-Sig as Sig
+from RattleLemmas.Proofs.Tests use by_order
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, length-append, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The memory that the host leaves
+
+placed_in : (f : ℕ → ℕ) (p : ℕ) (text : List ℕ) (k : ℕ) → p ≤ k → k < p + length text → placed_at f p text k ≡ get_or text (k - p) 0
+unfolding placed_at
+placed_in f p text k low high =
+    let a : leb p k ≡ true = grind_qf only low in
+    let b : ltb k (p + length text) ≡ true = grind_qf only high in rw (a, b) refl
+
+placed_out : (f : ℕ → ℕ) (p : ℕ) (text : List ℕ) (k : ℕ) → (k < p) ⊎ (p + length text ≤ k) → placed_at f p text k ≡ f k
+unfolding placed_at
+placed_out f p text k (inl low) = let a : leb p k ≡ false = grind_qf only low in rw a refl
+placed_out f p text k (inr high) =
+    let b : ltb k (p + length text) ≡ false = grind_qf only high in either (leb p k) b
+  where
+    either : (a : Bool) → ltb k (p + length text) ≡ false → cond (a && ltb k (p + length text)) (get_or text (k - p) 0) (f k) ≡ f k
+    either true b = rw b refl
+    either false b = refl
+
+received : (shape : Shape) (w : World) (e e' : Slots) (p : ℕ) (text : List ℕ) → Shows shape w e → p + length text ≤ length w.memory
+    → far e' ≡ placed_at (far e) p text → Shows shape (with_memory w (with_mem w.memory p text)) e'
+received shape w e e' p text shows inside far_e' =
+    shows_as shape shape (with_memory w (with_mem w.memory p text)) (with_far e (placed_at (far e) p text)) e' refl refl
+      (far_e' ∙ sym (far_is e (placed_at (far e) p text)))
+      (rw (append_assoc (take p w.memory) text (drop (p + length text) w.memory))
+        (shows_bytes shape w e _ (placed_at (far e) p text) shows (long_pasted w.memory text p (length text) refl inside)
+          (λ k below. by_order k p
+            (λ low. pasted_out w.memory text p (length text) refl inside k (inl low) ∙ shows.bytes k below ∙ sym (placed_out (far e) p text k (inl low)))
+            λ from. by_order k (p + length text)
+              (λ in_it. pasted_in w.memory text p (length text) refl inside k from in_it ∙ sym (placed_in (far e) p text k from in_it))
+              λ past. pasted_out w.memory text p (length text) refl inside k (inr past) ∙ shows.bytes k below ∙ sym (placed_out (far e) p text k (inr past)))
+          (λ k past. placed_out (far e) p text k (inr (omega (past, inside))))))
+
+-- ---- The lines for the functions that the host may call
+
+door : (offers : List ℕ) (at j : ℕ)
+    → chosen (doors at (length offers)) (goes LOST) j ≡ elim (get_elem? offers j) [ | none ↦ goes LOST | some _ ↦ goes (at + 3 * j) ]
+door [] at j = refl
+door (k ∷ offers) at zero = ap goes omega
+door (k ∷ offers) at (suc j) = door offers (at + 3) j ∙ which (get_elem? offers j)
+  where
+    which : (it : Option ℕ) → elim it [ | none ↦ goes LOST | some _ ↦ goes (at + 3 + 3 * j) ] ≡ elim it [ | none ↦ goes LOST | some _ ↦ goes (at + 3 * suc j) ]
+    which none = refl
+    which (some _) = ap goes omega
+
+landing_at : (calls : List (Option Sig)) (imports : ℕ) (offers : List ℕ) (j k i : ℕ) → get_elem? offers j ≡ some k → i < 3
+    → get_elem? (landings calls imports offers) (3 * j + i) ≡ get_elem? (landing k (callable calls imports k)) i
+landing_at calls imports [] j k i there low = absurd cc
+landing_at calls imports (k' ∷ offers) zero k i there low =
+    let same_k : k' ≡ k = cc in rw same_k (which (callable calls imports k) i low)
+  where
+    which : (it : Option Sig) (i : ℕ) → i < 3 → get_elem? (landing k it ++ landings calls imports offers) (3 * 0 + i) ≡ get_elem? (landing k it) i
+    which none zero low = refl
+    which none (suc zero) low = refl
+    which none (suc (suc zero)) low = refl
+    which none (suc (suc (suc i))) low = absurd omega
+    which (some g) zero low = refl
+    which (some g) (suc zero) low = refl
+    which (some g) (suc (suc zero)) low = refl
+    which (some g) (suc (suc (suc i))) low = absurd omega
+landing_at calls imports (k' ∷ offers) (suc j) k i there low =
+    let next : 3 * suc j + i ≡ suc (suc (suc (3 * j + i))) = omega in
+    rw next (which (callable calls imports k')) ∙ landing_at calls imports offers j k i there low
+  where
+    which : (it : Option Sig) → get_elem? (landing k' it ++ landings calls imports offers) (suc (suc (suc (3 * j + i)))) ≡ get_elem? (landings calls imports offers) (3 * j + i)
+    which none = refl
+    which (some g) = refl
+
+-- ---- One message less
+
+sub_one : (left : ℕ) → left < 64 → isub_ 32 (suc left) 1 ≡ left
+sub_one left few = omega
+
+-- ---- What the rules count
+
+-- An answer of the host is two messages: the memory, and what comes then.
+twice : ℕ → ℕ
+twice zero = zero
+twice (suc n) = suc (suc (twice n))
+
+-- ---- The rules, when the host is gone
+
+gone : (all : Parts) (go : Func → ℕ → At → Talk → Result) (left words room : ℕ) (w : World) (gas : ℕ) (log : Log)
+    → serves all go left words room w gas (record { coming = []; log = log }) ≡ some (Finish.Broken, record { coming = []; log = log })
+gone all go zero words room w gas log = refl
+gone all go (suc left) words room w gas log = refl
+
+mod _ (base : Shape) (gives : Bool) (log : Log) (Goal : Log → Out → Type 0) where
+  -- After something is said, the rest is for what comes then.
+  after_saying : (C : Talk → Result) (it : Says) → Answers base gives (λ t. C (says it t)) log Goal → Answers base gives C (log ++ [ Message.Said (said it) ]) Goal
+  after_saying C it answers_ = (λ used fin log' o comes is. answers_.0 used fin log' o comes is, λ used log' more only_ breaks. answers_.1 used log' more only_ breaks)
+
+  after_hearing : (n : ℕ) (then : List ℕ → Talk → Result) (text : List ℕ) → length text ≡ n → Answers base gives (λ t. hears n t then) log Goal
+      → Answers base gives (then text) (log ++ [ Message.Told text ]) Goal
+  after_hearing n then text long answers_ =
+      let whole : eqb (length text) n ≡ true = grind_qf only long in
+      (λ used fin log' o comes is. answers_.0 (text ∷ used) fin log' o (λ rest. rw whole (comes rest)) is,
+       λ used log' more only_ breaks. answers_.1 (text ∷ used) log' more only_ (rw whole breaks))
+
+  -- The host may be gone before the program could say this, or before it says something.
+  not_said : (all : Parts) (go : Func → ℕ → At → Talk → Result) (left words room : ℕ) (w : World) (gas : ℕ) (it : Says)
+      → Answers base gives (λ t. serves all go left words room w gas (says it t)) log Goal → Goal log Out.Broken
+  not_said all go left words room w gas it answers_ = answers_.1 [] log [ Message.Said (said it) ] tt (gone all go left words room w gas _)
+
+  not_heard : (n : ℕ) (then : List ℕ → Talk → Result) → Answers base gives (λ t. hears n t then) log Goal → Goal log Out.Broken
+  not_heard n then answers_ = answers_.1 [] log [] tt (ap (λ l. some (Finish.Broken, record { coming = []; log = l })) (sym (append-nil log)))
+
+-- ---- Slots that the lines set
+
+mod _ where
+  unfolding with hushed heard
+
+  -- The words of a message
+  pub record Words (e : Slots) (text : List ℕ) : Type 0 where
+    pub kind : e 15 ≡ word_of text 0
+    pub one : e 14 ≡ word_of text 1
+    pub two : e 13 ≡ word_of text 2
+    pub three : e 12 ≡ word_of text 3
+    pub four : e 11 ≡ word_of text 4
+    pub gas : e 10 ≡ word_of text 5
+
+  words_in : (e : Slots) (text : List ℕ) → Words (heard e 10 text) text
+  words_in e text = record { kind = refl; one = refl; two = refl; three = refl; four = refl; gas = refl }
+
+  beside : (e : Slots) (text : List ℕ) → heard e 10 text 16 ≡ e 16
+  beside e text = refl
+
+  hushed_16 : (e : Slots) → hushed e 16 ≡ e 16
+  hushed_16 e = refl
+
+  counted : (e : Slots) (v : ℕ) → hushed (with (with e 1 1) 16 v) 16 ≡ v
+  counted e v = refl
+
+  same_words : (e : Slots) (v : ℕ) → asked_words (with (with e 1 1) 16 v) 10 ≡ asked_words e 10
+  same_words e v = refl
+
+  sixteen : (e : Slots) → with e 1 1 16 ≡ e 16
+  sixteen e = refl
+
+  one_is : (e : Slots) → with e 1 1 1 ≡ 1
+  one_is e = refl
+
+  -- The arguments for a function
+  abbrev Placed : Slots → Slots
+  Placed e = with (with (with e 17 (e 13)) 18 (with e 17 (e 13) 12)) 19 (with (with e 17 (e 13)) 18 (with e 17 (e 13) 12) 11)
+
+  placed_index : (e : Slots) → Placed e 14 ≡ e 14
+  placed_index e = refl
+  placed_left : (e : Slots) → Placed e 16 ≡ e 16
+  placed_left e = refl
+  placed_args : (e : Slots) → (Placed e 17 ≡ e 13) × (Placed e 18 ≡ e 12) × (Placed e 19 ≡ e 11)
+  placed_args e = (refl, refl, refl)
+
+  -- What is said when that function is over
+  abbrev Over : Slots → (r gas : ℕ) → Slots
+  Over e r gas = with (with (with (with (with (with e 14 r) 15 0) 13 0) 12 0) 11 0) 10 gas
+
+  over_words : (e : Slots) (r gas : ℕ)
+      → (Over e r gas 15 ≡ 0) × (Over e r gas 14 ≡ r) × (Over e r gas 13 ≡ 0) × (Over e r gas 12 ≡ 0) × (Over e r gas 11 ≡ 0) × (Over e r gas 16 ≡ e 16)
+  over_words e r gas = (refl, refl, refl, refl, refl, refl)
+
+  over_said : (e : Slots) (r gas : ℕ) → said (Says.Returns r gas) ≡ asked_words (Over e r gas) 10
+  over_said e r gas = refl
+
+  -- What is said first
+  abbrev Asking : Slots → (id gas : ℕ) → Slots
+  Asking e id gas =
+      let a = with e 15 id in let b = with a 14 (a 0) in let c = with b 13 (b 1) in let d = with c 12 (c 2) in with (with d 11 (d 3)) 10 gas
+
+  asking_words : (e : Slots) (id gas : ℕ)
+      → (Asking e id gas 15 ≡ id) × (Asking e id gas 14 ≡ e 0) × (Asking e id gas 13 ≡ e 1) × (Asking e id gas 12 ≡ e 2) × (Asking e id gas 11 ≡ e 3)
+  asking_words e id gas = (refl, refl, refl, refl, refl)
+
+  asking_said : (e : Slots) (id gas v : ℕ) → words [ id, e 0, e 1, e 2, e 3, gas ] ≡ asked_words (with (Asking e id gas) 16 v) 10
+  asking_said e id gas v = refl
+
+  counting : (e : Slots) (v : ℕ) → with e 16 v 16 ≡ v
+  counting e v = refl
+
+far_placed : (e : Slots) → far (Placed e) ≡ far e
+far_placed e = far_kept _ 19 _ omega ∙ far_kept _ 18 _ omega ∙ far_kept _ 17 _ omega
+
+far_over : (e : Slots) (r gas : ℕ) → far (Over e r gas) ≡ far e
+far_over e r gas = far_kept _ 10 _ omega ∙ far_kept _ 11 _ omega ∙ far_kept _ 12 _ omega ∙ far_kept _ 13 _ omega ∙ far_kept _ 15 _ omega ∙ far_kept _ 14 _ omega
+
+far_asking : (e : Slots) (id gas : ℕ) → far (Asking e id gas) ≡ far e
+far_asking e id gas = far_kept _ 10 _ omega ∙ far_kept _ 11 _ omega ∙ far_kept _ 12 _ omega ∙ far_kept _ 13 _ omega ∙ far_kept _ 14 _ omega ∙ far_kept _ 15 _ omega
+
+moved : (gives : Bool) (e : Slots) (r : ℕ) → (gives ≡ true → e 17 ≡ r)
+    → does (cond gives (Op.Move 14 17) (Op.Const 14 0)) e ≡ some (with e 14 (cond gives r 0))
+moved true e r is = rw (is refl) refl
+moved false e r is = refl
+
+-- The first arguments of three
+first_args : (n a b c : ℕ) → n ≤ 3 → length (take n [ a, b, c ]) ≡ n
+first_args zero a b c few = refl
+first_args (suc zero) a b c few = refl
+first_args (suc (suc zero)) a b c few = refl
+first_args (suc (suc (suc zero))) a b c few = refl
+first_args (suc (suc (suc (suc n)))) a b c few = absurd omega
+
+args_at : (n a b c : ℕ) (e : ℕ → ℕ) → n ≤ 3 → e 0 ≡ a → e 1 ≡ b → e 2 ≡ c → (k : ℕ) → k < n → get_or (take n [ a, b, c ]) k 0 ≡ e k
+args_at zero a b c e few is_a is_b is_c k below = absurd omega
+args_at (suc n) a b c e few is_a is_b is_c zero below = sym is_a
+args_at (suc (suc n)) a b c e few is_a is_b is_c (suc zero) below = sym is_b
+args_at (suc (suc (suc n))) a b c e few is_a is_b is_c (suc (suc zero)) below = sym is_c
+args_at (suc zero) a b c e few is_a is_b is_c (suc k) below = absurd omega
+args_at (suc (suc zero)) a b c e few is_a is_b is_c (suc (suc k)) below = absurd omega
+args_at (suc (suc (suc n))) a b c e few is_a is_b is_c (suc (suc (suc k))) below = absurd omega
+
+can_call : (calls : List (Option Sig)) (imports k : ℕ) (g : Sig) → imports ≤ k → get_elem? calls k ≡ some (some g) → callable calls imports k ≡ some g
+can_call calls imports k g high there = let past : ltb k imports ≡ false = grind_qf only high in rw (past, there) refl
+
+import_not : (calls : List (Option Sig)) (imports k : ℕ) → k < imports → callable calls imports k ≡ none
+import_not calls imports k low = let is : ltb k imports ≡ true = grind_qf only low in rw is refl
+
+pub cannot_call : (calls : List (Option Sig)) (imports k : ℕ) → ((g : Sig) → get_elem? calls k ≢ some (some g)) → callable calls imports k ≡ none
+cannot_call calls imports k not_there = either (ltb k imports) (get_elem? calls k) refl
+  where
+    either : (b : Bool) (it : Option (Option Sig)) → get_elem? calls k ≡ it → cond b none (elim it [ | none ↦ none | some it ↦ it ]) ≡ none
+    either true it is = refl
+    either false none is = refl
+    either false (some none) is = refl
+    either false (some (some g)) is = absurd (not_there g is)
+
+mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known base all bodies) (longest : ℕ) (fair : Fair longest all.funcs)
+    (n : ℕ) (reaches : Answering.Reaches base all bodies known longest fair n) (h : Import) (b : Body) (hosts : Hosts base h b) (room gas₀ : ℕ)
+    (small : (g : Func) → length g.code ≤ longest → (room' : ℕ) (at : At) → room' < room → at.gas ≤ gas₀ → bound longest g room' at < n) where
+  -- The rules from here on, when so many messages may still come
+  abbrev Rest : (left : ℕ) (w : World) (gas : ℕ) → Talk → Result
+  Rest left w gas = serves all (run all n) (twice left) h.words room w gas
+
+  abbrev Turn : (left : ℕ) (w : World) (gas : ℕ) (text : List ℕ) → Talk → Result
+  Turn left w gas text = answers all (run all n) (serves all (run all n) (twice left) h.words room) h.words room w gas text
+
+  step : (k k' pc : ℕ) (st : Step) (e : Slots) (gas : ℕ) (log : Log) (Goal : Log → Out → Type 0) → k' ≡ suc k → get_elem? b.lines pc ≡ some (free st)
+      → Onto bodies k b room pc e log Goal (steps st pc e gas) → Ran bodies k' b room (record { pc = pc; e = e; gas = gas }) log Goal
+  step k k' pc st e gas log Goal is there it =
+      subst (λ n. Ran bodies n b room (record { pc = pc; e = e; gas = gas }) log Goal) (sym is)
+        (rw (at_once b.lines (record { pc = pc; e = e; gas = gas }) st there) it)
+
+  line : (pc : ℕ) (l : Line) → get_elem? (serving h.id base.calls.now base.imports base.offers.now) pc ≡ some l → get_elem? b.lines pc ≡ some l
+  line pc l there = rw hosts.lines there
+
+  skip : (rest : List Line) (k : ℕ) → get_elem? (before h.id (length base.offers.now) ++ rest) (32 + k) ≡ get_elem? rest k
+  skip rest k = let far_on : 32 + k ≡ suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (k)))))))))))))))))))))))))))))))) = omega in rw far_on refl
+
+  land_line : (j k i pc : ℕ) (l : Line) → pc ≡ 32 + (3 * j + i) → get_elem? base.offers.now j ≡ some k → i < 3
+      → get_elem? (landing k (callable base.calls.now base.imports k)) i ≡ some l → get_elem? b.lines pc ≡ some l
+  land_line j k i pc l is offered low there =
+      rw is (line (32 + (3 * j + i)) l (skip (landings base.calls.now base.imports base.offers.now) (3 * j + i)
+        ∙ landing_at base.calls.now base.imports base.offers.now j k i offered low ∙ there))
+
+  abbrev Held : (left : ℕ) → World → Slots → Type 0
+  Held left w e = (e 16 ≡ left) × Shows base w e
+
+  -- Each message leaves one less.
+  abbrev Loops : ℕ → Type 1
+  Loops left = (w : World) (gas : ℕ) (e : Slots) (log : Log) (Goal : Log → Out → Type 0) → gas ≤ gas₀ → Held left w e
+      → Answers base h.gives (Rest left w gas) (log ++ [ Message.Said (asked_words e 10) ]) Goal → Ran bodies (fuel (grown n) left) b room (record { pc = 7; e = e; gas = gas }) log Goal
+
+  -- It ends for the host's sake.
+  lost : (k k' : ℕ) (R : Talk → Result) (e : Slots) (gas : ℕ) (log : Log) (Goal : Log → Out → Type 0) → k' ≡ suc k → Answers base h.gives R log Goal
+      → ((t : Talk) → R t ≡ some (Finish.Broken, t)) → Ran bodies k' b room (record { pc = 25; e = e; gas = gas }) log Goal
+  lost k k' R e gas log Goal more_ answers_ is =
+      step k k' 25 Step.Lost e gas log Goal more_ (line 25 _ refl) (stops base h.gives R log Goal answers_ Finish.Broken Out.Broken is refl)
+
+  just_gone : (left : ℕ) (w : World) (gas : ℕ) (log : Log) (Goal : Log → Out → Type 0) → Answers base h.gives (Rest left w gas) log Goal → Goal log Out.Broken
+  just_gone left w gas log Goal answers_ =
+      answers_.1 [] log [] tt (gone all (run all n) (twice left) h.words room w gas log ∙ ap (λ l. some (Finish.Broken, record { coming = []; log = l })) (sym (append-nil log)))
+
+  -- The host has changed the memory and has come back with a text. For the rules, both were messages.
+  comes : (left : ℕ) (w : World) (gas : ℕ) (log : Log) (Goal : Log → Out → Type 0) (bytes text : List ℕ) → length bytes ≡ length w.memory → length w.memory < 4294967296
+      → length text ≡ 48 → Answers base h.gives (Rest (suc left) w gas) log Goal
+      → Answers base h.gives (Turn left (with_memory w (with_mem w.memory 0 bytes)) gas text) (log ++ told_all (heard_as bytes text)) Goal
+  unfolding twice
+  comes left w gas log Goal bytes text long small whole answers_ = either (eqb (length bytes) 0) refl
+    where
+      first : List ℕ
+      first = words [ 2, 0, length bytes, 0, 0, 0 ]
+      w' : World
+      w' = with_memory w (with_mem w.memory 0 bytes)
+      Once : World → Talk → Result
+      Once w = serves all (run all n) (suc (twice left)) h.words room w gas
+      First : Talk → Result
+      First = answers all (run all n) (serves all (run all n) (suc (twice left)) h.words room) h.words room w gas first
+      begun : Answers base h.gives First (log ++ [ Message.Told first ]) Goal
+      begun = after_hearing base h.gives log Goal 48 (answers all (run all n) (serves all (run all n) (suc (twice left)) h.words room) h.words room w gas) first refl answers_
+      kind : word_of first 0 % 4294967296 ≡ 2
+      kind = rw (word_0 2 0 (length bytes) 0 0 0) refl
+      place : word_of first 1 % 4294967296 ≡ 0
+      place = rw (word_1 2 0 (length bytes) 0 0 0) refl
+      size : word_of first 2 % 4294967296 ≡ length bytes
+      size = rw (word_2 2 0 (length bytes) 0 0 0) (omega (long, small))
+      inside : ltb (length w.memory) (0 + length bytes) ≡ false
+      inside = grind_qf only long
+      then : (log : Log) → Answers base h.gives (Once w') log Goal → Answers base h.gives (Turn left w' gas text) (log ++ [ Message.Told text ]) Goal
+      then log it = after_hearing base h.gives log Goal 48 (Turn left w' gas) text whole it
+      nothing : (bytes : List ℕ) → eqb (length bytes) 0 ≡ true → w ≡ with_memory w (with_mem w.memory 0 bytes)
+      nothing [] is = refl
+      nothing (b ∷ rest) is = absurd (grind_qf only is)
+      either : (none_ : Bool) → eqb (length bytes) 0 ≡ none_
+          → Answers base h.gives (Turn left w' gas text) (log ++ told_all (first ∷ cond none_ [ text ] [ bytes, text ])) Goal
+      either true is =
+          subst (λ l. Answers base h.gives (Turn left w' gas text) l Goal) (append_assoc log [ Message.Told first ] [ Message.Told text ])
+            (then (log ++ [ Message.Told first ])
+              (same_run base h.gives First (log ++ [ Message.Told first ]) Goal begun (Once w') λ t. rw (kind, place, size, inside, is) (ap (λ w. Once w t) (nothing bytes is))))
+      either false is =
+          let Puts : List ℕ → Talk → Result = λ bytes. Once (with_memory w (with_mem w.memory 0 bytes)) in
+          let on : Answers base h.gives (λ t. hears (length bytes) t Puts) (log ++ [ Message.Told first ]) Goal =
+            same_run base h.gives First (log ++ [ Message.Told first ]) Goal begun (λ t. hears (length bytes) t Puts) λ t. rw (kind, place, size, inside, is) refl in
+          subst (λ l. Answers base h.gives (Turn left w' gas text) l Goal)
+            (append_assoc (log ++ [ Message.Told first ]) [ Message.Told bytes ] [ Message.Told text ] ∙ append_assoc log [ Message.Told first ] [ Message.Told bytes, Message.Told text ])
+            (then _ (after_hearing base h.gives (log ++ [ Message.Told first ]) Goal (length bytes) Puts bytes refl on))
+
+  mod _ (left : ℕ) (loops : Loops left) (w : World) (gas : ℕ) (rich : gas ≤ gas₀) (e : Slots) (held : Held left w e) (text : List ℕ) (its : Words e text)
+      (log : Log) (Goal : Log → Out → Type 0) (answers_ : Answers base h.gives (Turn left w gas text) log Goal) where
+    abbrev F : ℕ
+    F = fuel (grown n) left
+    abbrev p : ℕ
+    p = word_of text 1 % 4294967296
+    abbrev m : ℕ
+    m = word_of text 2 % 4294967296
+    abbrev g₁ : ℕ
+    g₁ = word_of text 5
+
+    ends_as : (fin : Finish) (o : Out) → ((t : Talk) → Turn left w gas text t ≡ some (fin, t)) → Matches base h.gives fin o → Goal log o
+    ends_as fin o = stops base h.gives (Turn left w gas text) log Goal answers_ fin o
+
+    -- The program ends here, and for the rules the host is gone.
+    over_here : (pc : ℕ) → get_elem? b.lines pc ≡ some (free (Step.Goto LOST Carry.Nothing)) → Goal log Out.Broken → Ran bodies (3 + F) b room (record { pc = pc; e = e; gas = gas }) log Goal
+    over_here pc there it =
+        step (2 + F) (3 + F) pc (Step.Goto LOST Carry.Nothing) e gas log Goal omega there (step (1 + F) (2 + F) 25 Step.Lost e gas log Goal omega (line 25 _ refl) it)
+
+    -- 1
+    takes : word_of text 0 % 4294967296 ≡ 1 → Ran bodies (4 + F) b room (record { pc = 12; e = e; gas = gas }) log Goal
+    takes kind = step (3 + F) (4 + F) 12 (Step.Send 14 13) e gas log Goal omega (line 12 _ refl)
+        (rw (its.one, its.two, held.1.size_is) (either (ltb (length w.memory) (p + m)) refl))
+      where
+        broken : ltb (length w.memory) (p + m) ≡ false → (none_ : Bool) → eqb m 0 ≡ none_ → Goal log Out.Broken
+        broken is true zero_ = just_gone left w gas log Goal (same_run base h.gives (Turn left w gas text) log Goal answers_ (Rest left w gas) λ t. rw (kind, is, zero_) refl)
+        broken is false some_ =
+            not_said base h.gives log Goal all (run all n) (twice left) h.words room w gas (Says.Sends (slice w.memory p m))
+              (same_run base h.gives (Turn left w gas text) log Goal answers_ (λ t. Rest left w gas (says (Says.Sends (slice w.memory p m)) t)) λ t. rw (kind, is, some_) refl)
+        either : (far_off : Bool) → ltb (length w.memory) (p + m) ≡ far_off
+            → Onto bodies (3 + F) b room 12 e log Goal (cond far_off (Then.Ends End.Trapped) (Then.Goes (record { pc = 12 + 1; e = e; gas = gas })))
+        either true is = ends_as Finish.Trapped Out.Trapped (λ t. rw (kind, is) refl) refl
+        either false is = over_here 13 (line 13 _ refl) (broken is (eqb m 0) refl)
+
+    -- 2
+    puts : word_of text 0 % 4294967296 ≡ 2 → Ran bodies (4 + F) b room (record { pc = 14; e = e; gas = gas }) log Goal
+    puts kind = step (3 + F) (4 + F) 14 (Step.Fetch 14 13) e gas log Goal omega (line 14 _ refl)
+        (rw (its.one, its.two, held.1.size_is) (either (ltb (length w.memory) (p + m)) refl))
+      where
+        broken : ltb (length w.memory) (p + m) ≡ false → (none_ : Bool) → eqb m 0 ≡ none_ → Goal log Out.Broken
+        broken is true zero_ = just_gone left w gas log Goal (same_run base h.gives (Turn left w gas text) log Goal answers_ (Rest left w gas) λ t. rw (kind, is, zero_) refl)
+        broken is false some_ =
+            not_heard base h.gives log Goal m (λ bytes t. Rest left (with_memory w (with_mem w.memory p bytes)) gas t)
+              (same_run base h.gives (Turn left w gas text) log Goal answers_ (λ t. hears m t λ bytes t. Rest left (with_memory w (with_mem w.memory p bytes)) gas t) λ t. rw (kind, is, some_) refl)
+        either : (far_off : Bool) → ltb (length w.memory) (p + m) ≡ far_off
+            → Onto bodies (3 + F) b room 14 e log Goal (cond far_off (Then.Ends End.Trapped) (Then.Goes (record { pc = 14 + 1; e = e; gas = gas })))
+        either true is = ends_as Finish.Trapped Out.Trapped (λ t. rw (kind, is) refl) refl
+        either false is = over_here 15 (line 15 _ refl) (broken is (eqb m 0) refl)
+
+    -- 4
+    gives_ : word_of text 0 % 4294967296 ≡ 4 → Ran bodies (2 + F) b room (record { pc = 21; e = e; gas = gas }) log Goal
+    gives_ kind = step (1 + F) (2 + F) 21 (Step.Settle 10) e gas log Goal omega (line 21 _ refl) (rw its.gas (settled (ltb gas g₁) refl))
+      where
+        settled : (short : Bool) → ltb gas g₁ ≡ short
+            → Onto bodies (1 + F) b room 21 e log Goal (cond short Then.Breaks (Then.Goes (record { pc = 21 + 1; e = e; gas = g₁ })))
+        settled true is = ends_as Finish.Broken Out.Broken (λ t. rw (kind, is) refl) refl
+        settled false is = step F (1 + F) 22 (Step.Return 14) e g₁ log Goal omega (line 22 _ refl)
+            (ends_as (Finish.Gives (word_of text 1) w g₁) (Out.Gives (e 14) (far e) g₁) (λ t. rw (kind, is) refl)
+              (refl, (λ _. sym its.one), e, refl, held.1))
+
+    -- 3
+    calls_ : word_of text 0 % 4294967296 ≡ 3 → Ran bodies (15 + F) b room (record { pc = 16; e = e; gas = gas }) log Goal
+    calls_ kind = step (14 + F) (15 + F) 16 (Step.Settle 10) e gas log Goal omega (line 16 _ refl) (rw its.gas (settled (ltb gas g₁) refl))
+      where
+        e₁ : Slots
+        e₁ = with e 17 (e 13)
+        e₂ : Slots
+        e₂ = with e₁ 18 (e₁ 12)
+
+        settled : (short : Bool) → ltb gas g₁ ≡ short
+            → Onto bodies (14 + F) b room 16 e log Goal (cond short Then.Breaks (Then.Goes (record { pc = 16 + 1; e = e; gas = g₁ })))
+        settled true is = ends_as Finish.Broken Out.Broken (λ t. rw (kind, is) refl) refl
+        settled false is =
+            step (13 + F) (14 + F) 17 (Step.Plain (Op.Move 17 13)) e g₁ log Goal omega (line 17 _ refl) (
+            step (12 + F) (13 + F) 18 (Step.Plain (Op.Move 18 12)) e₁ g₁ log Goal omega (line 18 _ refl) (
+            step (11 + F) (12 + F) 19 (Step.Plain (Op.Move 19 11)) e₂ g₁ log Goal omega (line 19 _ refl) (
+            step (10 + F) (11 + F) 20 (Step.Table 14 14 (doors LANDINGS (length base.offers.now)) (goes LOST)) (Placed e) g₁ log Goal omega (line 20 _ refl)
+              (rw (placed_index e, its.one, door base.offers.now 32 p) (offered (get_elem? base.offers.now p) refl)))))
+          where
+            poorer : g₁ ≤ gas
+            poorer = grind_qf only is
+
+            offered : (it : Option ℕ) → get_elem? base.offers.now p ≡ it
+                → Onto bodies (10 + F) b room 20 (Placed e) log Goal
+                    (leaving (elim it [ | none ↦ goes LOST | some _ ↦ goes (32 + 3 * p) ]) 14 (Placed e) g₁)
+            offered none it_is = lost (9 + F) (10 + F) (Turn left w gas text) (Placed e) g₁ log Goal omega answers_ λ t. rw (kind, is, known.offers, it_is) refl
+            offered (some k) it_is = direct (get_elem? all.funcs k) refl (known.direct k)
+              where
+                at : ℕ
+                at = 32 + 3 * p
+
+                outside : callable base.calls.now base.imports k ≡ none → ((t : Talk) → Turn left w gas text t ≡ some (Finish.Outside, t))
+                    → Ran bodies (10 + F) b room (record { pc = at; e = Placed e; gas = g₁ }) log Goal
+                outside not_there ends = step (9 + F) (10 + F) at Step.Outside (Placed e) g₁ log Goal omega
+                    (land_line p k 0 at _ omega it_is omega (rw not_there refl)) (ends_as Finish.Outside Out.Outside ends refl)
+
+                direct : (it : Option (Option Part)) → get_elem? all.funcs k ≡ it → Known_as base bodies k (get_elem? all.funcs k)
+                    → Ran bodies (10 + F) b room (record { pc = at; e = Placed e; gas = g₁ }) log Goal
+                direct none func known_ = outside (cannot_call base.calls.now base.imports k (rw func at known_)) λ t. rw (kind, is, known.offers, it_is, func) refl
+                direct (some none) func known_ = outside (cannot_call base.calls.now base.imports k (rw func at known_)) λ t. rw (kind, is, known.offers, it_is, func) refl
+                direct (some (some (Part.Host _))) func known_ =
+                    let (_, low, _, _, _) = rw func at known_ in
+                    outside (import_not base.calls.now base.imports k low) λ t. rw (kind, is, known.offers, it_is, func) refl
+                direct (some (some (Part.Code g))) func known_ = called (rw func at known_)
+                  where
+                    called : (gb : Body) × (base.imports ≤ k) × (get_elem? bodies k ≡ some (some gb)) × Suits base g gb
+                        × (get_elem? base.calls.now k ≡ some (some (record { params = g.params; gives = g.gives })))
+                        → Ran bodies (10 + F) b room (record { pc = at; e = Placed e; gas = g₁ }) log Goal
+                    called (gb, high, there, fits, sig_is) =
+                        step (9 + F) (10 + F) at (Step.Call k 17) (Placed e) g₁ log Goal omega (land 0 at _ omega omega refl)
+                          (rw there (roomy (ltb room (b.words + 1 + gb.words)) refl))
+                      where
+                        sig : Sig
+                        sig = record { params = g.params; gives = g.gives }
+                        can : callable base.calls.now base.imports k ≡ some sig
+                        can = can_call base.calls.now base.imports k sig high sig_is
+                        few : g.params ≤ 3
+                        few = hosts.fit p k sig it_is can
+                        land : (i pc : ℕ) (l : Line) → pc ≡ 32 + (3 * p + i) → i < 3 → get_elem? (landing k (some sig)) i ≡ some l → get_elem? b.lines pc ≡ some l
+                        land i pc l pc_is low line_is = land_line p k i pc l pc_is it_is low (rw can line_is)
+
+                        room₁ : ℕ
+                        room₁ = room - (b.words + 1)
+                        s : List ℕ
+                        s = take g.params [ word_of text 2, word_of text 3, word_of text 4 ]
+                        entry : At
+                        entry = entering g s w g₁
+                        long : length s ≡ g.params
+                        long = first_args g.params _ _ _ few
+                        G' : Log → Out → Type 0
+                        G' = After bodies (9 + F) b room at (Placed e) Goal 17 gb
+
+                        -- What the rules say after it
+                        Back : (r : ℕ) (w : World) (gas : ℕ) → Talk → Result
+                        Back r w gas t = Rest left w gas (says (Says.Returns (cond g.gives r 0) gas) t)
+
+                        alike : (full : Bool) → ltb room (b.words + 1 + gb.words) ≡ full → (t : Talk)
+                            → Turn left w gas text t ≡ cond full (some (Finish.Deep, t)) (passed (run all n g room₁ entry t) Back)
+                        alike full full_is t =
+                            let same_room : ltb room (h.words + 1 + g.words) ≡ full = ap (ltb room) (omega (hosts.words, fits.words)) ∙ full_is in
+                            rw (kind, is, known.offers, it_is, func, same_room, hosts.words) refl
+
+                        -- The caller's slots as if the arguments were the first ones
+                        seen : Slots
+                        seen = with_far (λ k. Placed e (17 + k)) (far (Placed e))
+                        seen_at : (k : ℕ) → k < FAR → seen k ≡ Placed e (17 + k)
+                        seen_at k near = near_with (λ k. Placed e (17 + k)) (far (Placed e)) k near
+                        seen_far : far seen ≡ far e
+                        seen_far = far_is (λ k. Placed e (17 + k)) (far (Placed e)) ∙ far_placed e
+
+                        roomy : (full : Bool) → ltb room (b.words + 1 + gb.words) ≡ full → Inner bodies (9 + F) b room at (Placed e) log Goal 17 g₁ gb full
+                        roomy true full = ends_as Finish.Deep Out.Deep (alike true full) refl
+                        roomy false full = λ inner into.
+                            more bodies 9 F gb room₁ _ log G' (enough bodies (grown n) left gb room₁ _ log G'
+                              (reaches g gb fits (fair k g func).0 (fair k g func).1 room₁ entry (record { pc = 0; e = inner; gas = g₁ }) (begun inner into) small_ log G'
+                                (through base h.gives (Turn left w gas text) log Goal answers_ g.gives (run all n g room₁ entry) Back G' (alike false full) over
+                                  λ r w' g' used log' o comes it says'.
+                                    after r w' g' log' (Answering.no_richer base all bodies known longest fair n g (fair k g func).0 (fair k g func).1 room₁ entry small_ used log log' r w' g' comes) o it says')))
+                          where
+                            fits_room : b.words + 1 + gb.words ≤ room
+                            fits_room = grind_qf only full
+                            small_ : bound longest g room₁ entry < n
+                            small_ = small g (fair k g func).1 room₁ entry (omega fits_room) (omega (poorer, rich))
+
+                            begun : (inner : Slots) → Enters gb 17 (Placed e) inner
+                                → Answering.Near base all bodies known longest fair g gb fits entry (record { pc = 0; e = inner; gas = g₁ })
+                            begun inner into =
+                                let none_under : length s - g.params ≡ 0 = omega long in
+                                Answering.enters base all bodies known longest fair g gb fits s w g₁ seen inner g.gives (omega long)
+                                  (λ k below. args_at g.params _ _ _ seen few
+                                      (seen_at 0 omega ∙ (placed_args e).0 ∙ its.two) (seen_at 1 omega ∙ (placed_args e).1 ∙ its.three)
+                                      (seen_at 2 omega ∙ (placed_args e).2 ∙ its.four) k (omega (below, long)))
+                                  (shows_as base (giving base g.gives) w e seen refl refl seen_far held.1)
+                                  (rw none_under (record {
+                                    taken = λ k below. into.taken k below ∙ sym (let on : 0 + k ≡ k = omega in rw on (seen_at k (omega (below, few, fits.params))));
+                                    zeroed = into.zeroed;
+                                    beyond = into.beyond ∙ far_placed e ∙ sym seen_far;
+                                  }))
+
+                            over : (log : Log) (o : Out) → Stops o → Goal log o → G' log o
+                            over log (Out.Gives r bytes g) stop it = absurd stop
+                            over log Out.Trapped stop it = it
+                            over log Out.Spent stop it = it
+                            over log Out.Deep stop it = it
+                            over log Out.Outside stop it = it
+                            over log Out.Broken stop it = it
+
+                            after : (r : ℕ) (w' : World) (g' : ℕ) (log' : Log) → g' ≤ g₁ → (o : Out) → Matches base g.gives (Finish.Gives r w' g') o
+                                → Answers base h.gives (Back r w' g') log' Goal → G' log' o
+                            after r w' g' log' low Out.Trapped it says' = absurd it
+                            after r w' g' log' low Out.Spent it says' = absurd it
+                            after r w' g' log' low Out.Deep it says' = absurd it
+                            after r w' g' log' low Out.Outside it says' = absurd it
+                            after r w' g' log' low Out.Broken it says' = absurd it
+                            after r w' g' log' low (Out.Gives r' bytes g'') (gas_is, r_is, held_, held_is, shown) says' = λ out_ back_.
+                                rw (← gas_is) (tells out_ back_)
+                              where
+                                R : ℕ
+                                R = cond g.gives r 0
+                                tells : (out_ : Slots) → Returns gb 17 r' bytes (Placed e) out_ → Ran bodies (9 + F) b room (record { pc = at + 1; e = out_; gas = g' }) log' Goal
+                                tells out_ back_ =
+                                    step (8 + F) (9 + F) (at + 1) (Step.Plain (cond g.gives (Op.Move 14 17) (Op.Const 14 0))) out_ g' log' Goal omega (land 1 (at + 1) _ omega omega refl)
+                                      (rw (moved g.gives out_ r (λ gives. back_.given (fits.gives ∙ gives) ∙ sym (r_is gives))) (
+                                    step (7 + F) (8 + F) (at + 1 + 1) (Step.Goto RETURNED Carry.Nothing) _ g' log' Goal omega (land 2 (at + 1 + 1) _ omega omega refl) (
+                                    step (6 + F) (7 + F) 26 (Step.Plain (Op.Const 15 0)) _ g' log' Goal omega (line 26 _ refl) (
+                                    step (5 + F) (6 + F) 27 (Step.Plain (Op.Const 13 0)) _ g' log' Goal omega (line 27 _ refl) (
+                                    step (4 + F) (5 + F) 28 (Step.Plain (Op.Const 12 0)) _ g' log' Goal omega (line 28 _ refl) (
+                                    step (3 + F) (4 + F) 29 (Step.Plain (Op.Const 11 0)) _ g' log' Goal omega (line 29 _ refl) (
+                                    step (2 + F) (3 + F) 30 (Step.Say 10) _ g' log' Goal omega (line 30 _ refl)
+                                      (
+                                    step (1 + F) (2 + F) 31 (Step.Goto NEXT Carry.Nothing) (Over out_ R g') g' _ Goal omega (line 31 _ refl)
+                                      (more bodies 1 F b room _ _ Goal (loops w' g' (Over out_ R g') _ Goal (omega (low, poorer, rich)) held'
+                                        (subst (λ s. Answers base h.gives (Rest left w' g') (log' ++ [ Message.Said s ]) Goal) (over_said out_ R g')
+                                          (after_saying base h.gives log' Goal (Rest left w' g') (Says.Returns R g') says'))))))))))))
+                                  where
+                                    held' : Held left w' (Over out_ R g')
+                                    held' = ((over_words out_ R g').5 ∙ back_.kept 16 omega ∙ placed_left e ∙ held.0,
+                                      shows_as base base w' held_ _ refl refl (far_over out_ R g' ∙ back_.beyond ∙ sym held_is) shown)
+
+    -- What the message asks for
+    wider : (k n' : ℕ) → 15 + F ≡ k + n' → (m : Now) → Ran bodies n' b room m log Goal → Ran bodies (15 + F) b room m log Goal
+    wider k n' is m it = subst (λ n. Ran bodies n b room m log Goal) (sym is) (more bodies k n' b room m log Goal it)
+
+    asks : (v : ℕ) → word_of text 0 % 4294967296 ≡ v
+        → Onto bodies (15 + F) b room 11 e log Goal
+            (leaving (chosen [ goes LOST, goes 12, goes 14, goes 16, goes 21, goes 23, goes 24 ] (goes LOST) v) 14 e gas)
+    asks zero kind = lost (14 + F) (15 + F) (Turn left w gas text) e gas log Goal omega answers_ λ t. rw kind refl
+    asks (suc zero) kind = wider 11 (4 + F) omega _ (takes kind)
+    asks (suc (suc zero)) kind = wider 11 (4 + F) omega _ (puts kind)
+    asks (suc (suc (suc zero))) kind = calls_ kind
+    asks (suc (suc (suc (suc zero)))) kind = wider 13 (2 + F) omega _ (gives_ kind)
+    asks (suc (suc (suc (suc (suc zero))))) kind =
+        step (14 + F) (15 + F) 23 Step.Trap e gas log Goal omega (line 23 _ refl) (ends_as Finish.Trapped Out.Trapped (λ t. rw kind refl) refl)
+    asks (suc (suc (suc (suc (suc (suc zero)))))) kind =
+        step (14 + F) (15 + F) 24 Step.Spent e gas log Goal omega (line 24 _ refl) (ends_as Finish.Spent Out.Spent (λ t. rw kind refl) refl)
+    asks (suc (suc (suc (suc (suc (suc (suc v))))))) kind =
+        let not_1 : eqb (suc (suc (suc (suc (suc (suc (suc v))))))) 1 ≡ false = grind_qf in
+        let not_2 : eqb (suc (suc (suc (suc (suc (suc (suc v))))))) 2 ≡ false = grind_qf in
+        let not_3 : eqb (suc (suc (suc (suc (suc (suc (suc v))))))) 3 ≡ false = grind_qf in
+        let not_4 : eqb (suc (suc (suc (suc (suc (suc (suc v))))))) 4 ≡ false = grind_qf in
+        let not_5 : eqb (suc (suc (suc (suc (suc (suc (suc v))))))) 5 ≡ false = grind_qf in
+        let not_6 : eqb (suc (suc (suc (suc (suc (suc (suc v))))))) 6 ≡ false = grind_qf in
+        lost (14 + F) (15 + F) (Turn left w gas text) e gas log Goal omega answers_ λ t. rw (kind, not_1, not_2, not_3, not_4, not_5, not_6) refl
+
+  -- ---- One message after another
+
+  loops : (left : ℕ) → left ≤ 32 → Loops left
+  unfolding fuel twice
+  loops zero few w gas e log Goal rich held answers_ =
+      step (1 + grown n) (2 + grown n) 7 (Step.Unless 16 LOST) e gas log Goal omega (line 7 _ refl)
+        (rw held.0 (step (grown n) (1 + grown n) 25 Step.Lost e gas log Goal omega (line 25 _ refl) (answers_.1 [] log [ Message.Said (asked_words e 10) ] tt refl)))
+  loops (suc left) few w gas e log Goal rich (count, shows) answers_ =
+      step (19 + F) (20 + F) 7 (Step.Unless 16 LOST) e gas log Goal omega (line 7 _ refl) (rw (count, more_come) (
+      step (18 + F) (19 + F) 8 (Step.Plain (Op.Const 1 1)) e gas log Goal omega (line 8 _ refl) (
+      step (17 + F) (18 + F) 9 (Step.Plain (Op.Bin 107 16 16 1)) (with e 1 1) gas log Goal omega (line 9 _ refl) (rw (sixteen e, count, one_is e, fewer_come) (
+      step (16 + F) (17 + F) 10 (Step.Hear 10) (with (with e 1 1) 16 left) gas log Goal omega (line 10 _ refl)
+        (λ bytes text long _ whole _.
+          let e₁ : Slots = with (with e 1 1) 16 left in
+          let shows₁ : Shows base w e₁ = shows_as base base w e e₁ refl refl (far_kept _ 16 _ omega ∙ far_kept _ 1 _ omega) shows in
+          let full : length bytes ≡ length w.memory = long ∙ shows₁.size_is in
+          let e₂ : Slots = with_far (hushed e₁) (placed_at (far e₁) 0 bytes) in
+          let its = words_in e₂ text in
+          let log' : Log = log ++ [ Message.Said (asked_words e₁ 10) ] in
+          let answers' : Answers base h.gives (Rest (suc left) w gas) log' Goal =
+            subst (λ s. Answers base h.gives (Rest (suc left) w gas) (log ++ [ Message.Said s ]) Goal) (sym (same_words e left)) answers_ in
+          let after_ : Now = record { pc = 11; e = heard e₂ 10 text; gas = gas } in
+          subst (λ l. Ran bodies (16 + F) b room after_ l Goal) (append_assoc log [ Message.Said (asked_words e₁ 10) ] (told_all (heard_as bytes text))) (
+          step (15 + F) (16 + F) 11 (Step.Table 15 14 [ goes LOST, goes 12, goes 14, goes 16, goes 21, goes 23, goes 24 ] (goes LOST)) _ gas _ Goal omega (line 11 _ refl)
+            (rw its.kind (asks left (loops left (omega few)) (with_memory w (with_mem w.memory 0 bytes)) gas rich _
+              (beside e₂ text ∙ near_with (hushed e₁) (placed_at (far e₁) 0 bytes) 16 omega ∙ counted e left,
+               received base w e₁ _ 0 bytes shows₁ (omega full) (far_heard _ 10 text omega ∙ far_is (hushed e₁) (placed_at (far e₁) 0 bytes)))
+              text its _ Goal (comes left w gas log' Goal bytes text full (omega (shows.inside, shows.room)) whole answers') (word_of text 0 % 4294967296) refl)))))))))
+    where
+      F : ℕ
+      F = fuel (grown n) left
+      more_come : eqb (suc left % 4294967296) 0 ≡ false
+      more_come = let same_ : suc left % 4294967296 ≡ suc left = omega few in let not_none : eqb (suc left) 0 ≡ false = grind_qf in rw same_ not_none
+      fewer_come : isub_ 32 (suc left % 4294967296) (1 % 4294967296) ≡ left
+      fewer_come = omega few
+
+  -- ---- The whole body
+
+  pub serves_it : (inner : Slots) (s : List ℕ) (w : World) (log : Log) (Goal : Log → Out → Type 0) → h.params ≤ length s
+      → ((k : ℕ) → k < h.params → inner k ≡ get_or s (length s - h.params + k) 0) → ((k : ℕ) → h.params ≤ k → k < 20 → inner k ≡ 0) → Shows base w inner
+      → Answers base h.gives (calls all (run all n) (Part.Host h) room s w gas₀) log Goal
+      → Ran bodies (10 + fuel (grown n) TURNS) b room (record { pc = 0; e = inner; gas = gas₀ }) log Goal
+  unfolding twice
+  serves_it inner s w log Goal enough_ taken zeroed shows answers_ =
+      step (9 + F) (10 + F) 0 (Step.Plain (Op.Const 15 h.id)) inner gas₀ log Goal omega (line 0 _ refl) (
+      step (8 + F) (9 + F) 1 (Step.Plain (Op.Move 14 0)) _ gas₀ log Goal omega (line 1 _ refl) (
+      step (7 + F) (8 + F) 2 (Step.Plain (Op.Move 13 1)) _ gas₀ log Goal omega (line 2 _ refl) (
+      step (6 + F) (7 + F) 3 (Step.Plain (Op.Move 12 2)) _ gas₀ log Goal omega (line 3 _ refl) (
+      step (5 + F) (6 + F) 4 (Step.Plain (Op.Move 11 3)) _ gas₀ log Goal omega (line 4 _ refl) (
+      step (4 + F) (5 + F) 5 (Step.Say 10) _ gas₀ log Goal omega (line 5 _ refl)
+        (
+      step (3 + F) (4 + F) 6 (Step.Plain (Op.Const 16 TURNS)) (Asking inner h.id gas₀) gas₀ _ Goal omega (line 6 _ refl)
+        (more bodies 3 F b room _ _ Goal (loops TURNS omega w gas₀ _ _ Goal omega
+          (counting _ TURNS, shows_as base base w inner _ refl refl (far_kept _ 16 _ omega ∙ far_asking inner h.id gas₀) shows)
+          (subst (λ s. Answers base h.gives (Rest TURNS w gas₀) (log ++ [ Message.Said s ]) Goal) said_is
+            (after_saying base h.gives log Goal (Rest TURNS w gas₀) (asked h s gas₀) answers_))))))))))
+    where
+      F : ℕ
+      F = fuel (grown n) TURNS
+      first : ℕ
+      first = length s - h.params
+      arg : (k : ℕ) → k < 4 → inner k ≡ get_or (drop first s) k 0
+      arg k low = by_order k h.params (λ below. taken k below ∙ sym (Answering.drop_at first s k))
+          λ past. zeroed k past (omega low) ∙ sym (Answering.drop_at first s k ∙ beyond s (first + k) (omega (past, enough_)))
+        where
+          beyond : (s : List ℕ) (k : ℕ) → length s ≤ k → get_or s k 0 ≡ 0
+          beyond [] k past = refl
+          beyond (x ∷ s) zero past = absurd omega
+          beyond (x ∷ s) (suc k) past = beyond s k omega
+      said_is : said (asked h s gas₀) ≡ asked_words (with (Asking inner h.id gas₀) 16 TURNS) 10
+      said_is =
+          let args : said (asked h s gas₀) ≡ words [ h.id, inner 0, inner 1, inner 2, inner 3, gas₀ ] = rw (arg 0 omega, arg 1 omega, arg 2 omega, arg 3 omega) refl in
+          args ∙ asking_said inner h.id gas₀ TURNS

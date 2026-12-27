@@ -1,0 +1,646 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code does with floats besides arithmetic: square roots, comparisons, the less and the greater of two, and
+-- conversions from integers and between the two formats.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Floats use unary
+from Rattle.machine.types use FloatUn, Size
+from Rattle.wasm.specs.Numerics use
+    bool, fcompare_, fconvert_, fdemote_, float_bits, fmax_, fmin_, fpromote_, fsqrt_, fwhole_, one_nan, signed_
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does
+from Rattle.wasmc.crate.proofs.Machine.Scratch use
+    Comes, Gives, Has, chooses, constant, copy, cut_fits, cut_word, here, only_flags, plain, put0, put1, put2, width_of, word_fits, zero_test
+from Rattle.wasmc.crate.proofs.Machine.Sums use
+    compares, either, enters, fits_word, leaves, mended, nan_word, of_operand, of_result, set_low, settles, vector, wider, word_fits_in
+from Rattle.wasmc.specs.Pieces use
+    act, as_float, asked_of, bits_of, changed, cut, format_of, nan_of, of_integer, picked, picking, rax, rcx, rdx, reformatting, reg, related, relating, on_one, rounding, way_of, wide, xmm
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.specs.Place use Fits
+from Rattle.wasmc.types use elf-STACK, elf-STACK_WORDS, pieces-Change as Change, pieces-Relation as Relation, pieces-Way as Way
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds
+use Rattle.x64.specs.Flags as F
+from Rattle.x64.specs.Floats use arith, compare_flags, of_int as int_float, to_format
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, FloatOp, Narrow, Op-Type as Op, Rm, Xm
+from Rattle.x64_theory.specs.Lemmas.Alu use logic_flags_cut, test_flags
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Floats use Word, compare_flags_is, float_lane-lt, float_lane_is, of_int-lt, of_int_is, on_lane, to_format-lt, to_format_is
+from RattleIeee.Arithmetic use sqrt
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, fin, inf, is_nan, nan
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Floats use convert, convert_value, from_int, other_format
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use Width as W, bits, of_bool, to_ℤ, w32, w64, w8
+from RattleLemmas.Words use replace_low
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is
+from RattleSep.Proofs.Ieee.Fits use sqrt-fits, to_whole-fits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int, is_nan-sqrt, is_nan-to_whole
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from RattleX86Floats.Results use result_bits, unless_nan
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One instruction
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  abbrev Whole : FloatUn → Size → Type 0
+  Whole op s = Does (plain (Op.FloatArith (FloatOp.Of op) (as_float s) (xmm 0) (xmm 0) (Xm.Xmm (xmm 0)))) c
+      (set_low c 0 (replace_low (width_of s) (c.vec 0)
+        (arith (FloatOp.Of op) (format_of s) (c.vec 0 % 2 ^ bits (width_of s)) (c.vec 0 % 2 ^ bits (width_of s)))))
+
+  roots : (s : Size) → Whole FloatUn.Sqrt s
+  roots Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  roots Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  -- These need SSE4.1.
+  rounds : (way : Way) (s : Size) → Whole (rounding way) s
+  rounds Way.Up Size.S32 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Up Size.S64 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Down Size.S32 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Down Size.S64 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Cut Size.S32 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Cut Size.S64 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Near Size.S32 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+  rounds Way.Near Size.S64 = record { baseline = inr refl; legacy = refl; ran = λ next. refl }
+
+  from_integer : (to from_ : Size)
+      → Does (plain (Op.IntToFloat (as_float to) from_ (xmm 0) (xmm 0) rax)) c
+          (set_low c 0 (replace_low (width_of to) (c.vec 0) (int_float (format_of to) (width_of from_) (cut from_ (c.gpr 0)))))
+  from_integer Size.S32 Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  from_integer Size.S32 Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  from_integer Size.S64 Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  from_integer Size.S64 Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  widens : Does (plain (Op.FloatToFloat (as_float Size.S64) (xmm 0) (xmm 0) (Xm.Xmm (xmm 0)))) c
+      (set_low c 0 (replace_low w64 (c.vec 0) (to_format binary64 (c.vec 0 % 2 ^ 32))))
+  widens = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  narrows : Does (plain (Op.FloatToFloat (as_float Size.S32) (xmm 0) (xmm 0) (Xm.Xmm (xmm 0)))) c
+      (set_low c 0 (replace_low w32 (c.vec 0) (to_format binary32 (c.vec 0 % 2 ^ 64))))
+  narrows = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  answers : (k : Cond) (v : Bool)
+      → holds k c.flags ≡ some v
+      → Does (plain (Op.Set k rax)) c (set_gpr c 0 (replace_low w8 (c.gpr 0) (of_bool v)))
+  answers k v is = record { baseline = inl refl; legacy = refl; ran = λ next. rw is refl }
+
+  low_byte : Does (plain (Op.Movzx Narrow.N8 (reg 0) rax)) c (set_gpr c 0 (c.gpr 0 % 256))
+  low_byte = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub low_word : Does (plain (Op.Mov Size.S32 (reg 0) rax)) c (set_gpr c 0 (c.gpr 0 % 4294967296))
+  low_word = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+-- ---- The values
+
+right_one : (op : FloatUn) (f : Format) (a : ℕ) → Word f a
+    → (is_nan (of_bits f a) ≡ true → is_nan (unary op f (of_bits f a)) ≡ true)
+    → T (fits f (unary op f (of_bits f a)))
+    → mended f (arith (FloatOp.Of op) f a a) ≡ float_bits f (unary op f (of_bits f a))
+unfolding on_lane
+right_one op f a small keeps held = ap (mended f) (float_lane_is _ f a a small small) ∙ by (nan_bits f a) refl
+  where
+    v : Float
+    v = unary op f (of_bits f a)
+
+    by : (n : Bool) → nan_bits f a ≡ n → mended f (unless_nan f a (result_bits f v)) ≡ float_bits f v
+    by true is = rw is (of_operand f a v is (keeps (sym (nan_bits_is f a) ∙ is)))
+    by false is = rw is (of_result f v held)
+
+right_root : (f : Format) (a : ℕ) → Word f a
+    → mended f (arith (FloatOp.Of FloatUn.Sqrt) f a a) ≡ fsqrt_ f a
+unfolding fsqrt_
+right_root f a small = right_one FloatUn.Sqrt f a small (λ is. is_nan-sqrt f _ ∙ rw is refl) (sqrt-fits f _)
+
+right_whole : (way : Way) (f : Format) (a : ℕ) → Word f a
+    → mended f (arith (FloatOp.Of (rounding way)) f a a) ≡ fwhole_ (way_of way) f a
+unfolding fwhole_
+right_whole Way.Up f a small = right_one FloatUn.Ceil f a small (λ is. is_nan-to_whole (way_of Way.Up) f (of_bits f a) ∙ is) (to_whole-fits (way_of Way.Up) f (of_bits f a))
+right_whole Way.Down f a small = right_one FloatUn.Floor f a small (λ is. is_nan-to_whole (way_of Way.Down) f (of_bits f a) ∙ is) (to_whole-fits (way_of Way.Down) f (of_bits f a))
+right_whole Way.Cut f a small = right_one FloatUn.Trunc f a small (λ is. is_nan-to_whole (way_of Way.Cut) f (of_bits f a) ∙ is) (to_whole-fits (way_of Way.Cut) f (of_bits f a))
+right_whole Way.Near f a small = right_one FloatUn.RoundEven f a small (λ is. is_nan-to_whole (way_of Way.Near) f (of_bits f a) ∙ is) (to_whole-fits (way_of Way.Near) f (of_bits f a))
+
+same_number : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → to_ℤ (width_of s) a ≡ signed_ (bits_of s) a
+same_number Size.S32 a small = grind_qf only small
+same_number Size.S64 a small = grind_qf only small
+
+right_integer : (f : Format) (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s)
+    → int_float f (width_of s) a ≡ fconvert_ f (signed_ (bits_of s) a)
+unfolding from_int fconvert_ float_bits
+right_integer f s a small = of_int_is f (width_of s) a small
+    ∙ rw (same_number s a small, is_nan-of_int f (signed_ (bits_of s) a)) refl
+
+right_promote : (a : ℕ) → a < 2 ^ 32 → to_format binary64 a ≡ fpromote_ a
+unfolding convert fpromote_
+right_promote a small = to_format_is binary64 a small ∙ by (of_bits binary32 a) (nan_bits_is binary32 a)
+  where
+    by : (x : Float) → nan_bits binary32 a ≡ is_nan x → convert_value binary64 a x ≡ cond (nan_bits binary32 a)
+          (a / 2147483648 * 9223372036854775808 + 9221120237041090560 + a % 4194304 * 536870912)
+          (to_bits binary64 (rounded binary64 x))
+    by (nan _ _ _) is = rw is (grind_qf only small)
+    by (inf _) is = rw is refl
+    by (fin _ _ _) is = rw is refl
+
+right_demote : (a : ℕ) → a < 2 ^ 64 → to_format binary32 a ≡ fdemote_ a
+unfolding convert fdemote_
+right_demote a small = to_format_is binary32 a small ∙ by (of_bits binary64 a) (nan_bits_is binary64 a)
+  where
+    by : (x : Float) → nan_bits binary64 a ≡ is_nan x → convert_value binary32 a x ≡ cond (nan_bits binary64 a)
+          (a / 9223372036854775808 * 2147483648 + 2143289344 + a % 2251799813685248 / 536870912)
+          (to_bits binary32 (rounded binary32 x))
+    by (nan _ _ _) is = rw is (grind_qf only small)
+    by (inf _) is = rw is refl
+    by (fin _ _ _) is = rw is refl
+
+-- Without a NaN, two floats that are neither less nor equal are greater, and no two of the three hold at once.
+one_way : (x y : Float) → (is_nan x || is_nan y) ≡ false
+    → (lt x y ≡ false → eq x y ≡ false → lt y x ≡ true) × (eq x y ≡ true → lt x y ≡ false) × (eq x y ≡ true → lt y x ≡ false)
+      × (lt x y ≡ true → lt y x ≡ false)
+one_way (fin _ _ _) (fin _ _ _) no_nan = grind_qf
+one_way (nan _ _ _) _ no_nan = absurd cc
+one_way (inf _) _ no_nan = grind_qf
+one_way (fin _ _ _) _ no_nan = grind_qf
+
+nan_first : (x y : Float) → (is_nan x || is_nan y) ≡ true → (lt x y ≡ false) × (eq x y ≡ false)
+nan_first (nan _ _ _) y some_nan = (refl, refl)
+nan_first (inf _) (nan _ _ _) some_nan = (refl, refl)
+nan_first (fin _ _ _) (nan _ _ _) some_nan = (refl, refl)
+nan_first (inf _) (inf _) some_nan = absurd cc
+nan_first (inf _) (fin _ _ _) some_nan = absurd cc
+nan_first (fin _ _ _) (inf _) some_nan = absurd cc
+nan_first (fin _ _ _) (fin _ _ _) some_nan = absurd cc
+
+-- The flags of a comparison: `cf` for less, `zf` for equal, and all of them with a NaN
+abbrev flags_of : Size → (a b : ℕ) → F.Flags
+flags_of s a b = compare_flags (format_of s) a b
+
+-- The sign of the first operand
+pub sign_flag : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s)
+    → holds Cond.S (alu_flags AluOp.And 0 (width_of s) (cut s a) (cut s a)) ≡ some (leb (top (format_of s)) a)
+sign_flag Size.S32 a small =
+    holds_is Cond.S _ ∙ ap (λ f. f.sf) (test_flags w32 (a % 2 ^ 32) ∙ logic_flags_cut w32 (a % 2 ^ 32))
+    ∙ rw (mod-eq_of_lt small, mod-eq_of_lt small) refl
+sign_flag Size.S64 a small =
+    holds_is Cond.S _ ∙ ap (λ f. f.sf) (test_flags w64 a ∙ logic_flags_cut w64 a) ∙ rw (mod-eq_of_lt small) refl
+
+as_number : (v : Bool) → of_bool v ≡ bool v
+as_number true = refl
+as_number false = refl
+
+pub either_nan : (f : Format) (a b : ℕ) → (nan_bits f a || nan_bits f b) ≡ (is_nan (of_bits f a) || is_nan (of_bits f b))
+either_nan f a b = rw (nan_bits_is f a, nan_bits_is f b) refl
+
+one_equal : (u : Bool) (x y : Float) → u ≡ (is_nan x || is_nan y) → cond u 0 (of_bool (u || eq x y)) ≡ bool (eq x y)
+one_equal true x y is = let (no_less, no_equal) = nan_first x y (sym is) in rw no_equal refl
+one_equal false x y is = as_number (eq x y)
+
+one_unequal : (u : Bool) (x y : Float) → u ≡ (is_nan x || is_nan y) → cond u 1 (of_bool (not (u || eq x y))) ≡ bool (ne x y)
+one_unequal true x y is = let (no_less, no_equal) = nan_first x y (sym is) in rw no_equal refl
+one_unequal false x y is = as_number (ne x y)
+
+one_less : (u : Bool) (x y : Float) → u ≡ (is_nan x || is_nan y) → cond u 0 (of_bool (u || lt x y)) ≡ bool (lt x y)
+one_less true x y is = let (no_less, no_equal) = nan_first x y (sym is) in rw no_less refl
+one_less false x y is = as_number (lt x y)
+
+one_at_most : (u : Bool) (x y : Float) → u ≡ (is_nan x || is_nan y) → cond u 0 (of_bool ((u || lt x y) || (u || eq x y))) ≡ bool (le x y)
+one_at_most true x y is = let (no_less, no_equal) = nan_first x y (sym is) in rw (no_less, no_equal) refl
+one_at_most false x y is = as_number (le x y)
+
+-- Which operand is compared with which
+abbrev left_of : Relation → (a b : ℕ) → ℕ
+left_of Relation.Gt a b = b
+left_of Relation.Ge a b = b
+left_of _ a b = a
+
+abbrev right_of : Relation → (a b : ℕ) → ℕ
+right_of Relation.Gt a b = a
+right_of Relation.Ge a b = a
+right_of _ a b = b
+
+abbrev condition : Relation → Cond
+condition how = (asked_of how).2
+
+abbrev with_nan : Relation → ℕ
+with_nan how = (asked_of how).3
+
+-- The condition holds or not, and with the answer for a NaN that is what the rules say.
+says : (how : Relation) (f : Format) (a b : ℕ) → Word f a → Word f b
+    → (v : Bool) × (holds (condition how) (compare_flags f (left_of how a b) (right_of how a b)) ≡ some v)
+      × (cond (nan_bits f (left_of how a b) || nan_bits f (right_of how a b)) (with_nan how) (of_bool v) ≡ related how f a b)
+unfolding fcompare_
+says Relation.Eq f a b small few =
+    (((nan_bits f a || nan_bits f b) || eq (of_bits f a) (of_bits f b)),
+      holds_is Cond.E _ ∙ rw (compare_flags_is f a b small few) refl,
+      one_equal (nan_bits f a || nan_bits f b) (of_bits f a) (of_bits f b) (either_nan f a b))
+says Relation.Ne f a b small few =
+    (not ((nan_bits f a || nan_bits f b) || eq (of_bits f a) (of_bits f b)),
+      holds_is Cond.Ne _ ∙ rw (compare_flags_is f a b small few) refl,
+      one_unequal (nan_bits f a || nan_bits f b) (of_bits f a) (of_bits f b) (either_nan f a b))
+says Relation.Lt f a b small few =
+    (((nan_bits f a || nan_bits f b) || lt (of_bits f a) (of_bits f b)),
+      holds_is Cond.B _ ∙ rw (compare_flags_is f a b small few) refl,
+      one_less (nan_bits f a || nan_bits f b) (of_bits f a) (of_bits f b) (either_nan f a b))
+says Relation.Gt f a b small few =
+    (((nan_bits f b || nan_bits f a) || lt (of_bits f b) (of_bits f a)),
+      holds_is Cond.B _ ∙ rw (compare_flags_is f b a few small) refl,
+      one_less (nan_bits f b || nan_bits f a) (of_bits f b) (of_bits f a) (either_nan f b a))
+says Relation.Le f a b small few =
+    ((((nan_bits f a || nan_bits f b) || lt (of_bits f a) (of_bits f b)) || ((nan_bits f a || nan_bits f b) || eq (of_bits f a) (of_bits f b))),
+      holds_is Cond.Be _ ∙ rw (compare_flags_is f a b small few) refl,
+      one_at_most (nan_bits f a || nan_bits f b) (of_bits f a) (of_bits f b) (either_nan f a b))
+says Relation.Ge f a b small few =
+    ((((nan_bits f b || nan_bits f a) || lt (of_bits f b) (of_bits f a)) || ((nan_bits f b || nan_bits f a) || eq (of_bits f b) (of_bits f a))),
+      holds_is Cond.Be _ ∙ rw (compare_flags_is f b a few small) refl,
+      one_at_most (nan_bits f b || nan_bits f a) (of_bits f b) (of_bits f a) (either_nan f b a))
+
+-- ---- Less and greater
+
+abbrev meets : (least : Bool) (f : Format) (a b : ℕ) → ℕ
+meets true f a b = cond (leb (top f) a) a b
+meets false f a b = cond (leb (top f) a) b a
+
+abbrev turns : (least : Bool) (u less : Bool) → Bool
+turns true u less = not (u || less)
+turns false u less = u || less
+
+right_pick : (least : Bool) (f : Format) (a b : ℕ)
+    → let u = nan_bits f a || nan_bits f b in
+      let x = of_bits f a in
+      let y = of_bits f b in
+      cond u (one_nan f) (cond (u || eq x y) (meets least f a b) (cond (turns least u (lt x y)) b a)) ≡ picked least f a b
+unfolding fmin_ fmax_
+right_pick least f a b = by least (nan_bits f a || nan_bits f b) refl
+  where
+    x : Float
+    x = of_bits f a
+
+    y : Float
+    y = of_bits f b
+
+    by : (least u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → cond u (one_nan f) (cond (u || eq x y) (meets least f a b) (cond (turns least u (lt x y)) b a)) ≡ picked least f a b
+    by true true is = rw (sym (either_nan f a b) ∙ is) refl
+    by false true is = rw (sym (either_nan f a b) ∙ is) refl
+    by true false is = let none_there = sym (either_nan f a b) ∙ is in rw none_there (grind_qf only (one_way x y none_there))
+    by false false is = let none_there = sym (either_nan f a b) ∙ is in rw none_there (grind_qf only (one_way x y none_there))
+
+-- ---- All of it
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : Fits size.place)
+    (e : Slots) where
+  -- `xmm0` has the number r, and `rax` gets it as it is.
+  pub out : (s : Size) (c : Core) (x y z r : ℕ) → Has limit size few room fits e c x y z
+      → r < 2 ^ bits (width_of s) → c.vec 0 % 2 ^ bits (width_of s) ≡ r
+      → Has limit size few room fits e (set_gpr c 0 (c.vec 0 % 2 ^ bits (width_of s))) r y z
+  out s c x y z r has small is = put0 limit size few room fits e c x y z has c.flags _ r is (rw is (word_fits s r small))
+
+  -- An instruction puts the number r in the low part of `xmm0`.
+  pub lands : (s : Size) (c : Core) (x y z r : ℕ) → Has limit size few room fits e c x y z → r < 2 ^ bits (width_of s)
+      → let d = set_low c 0 (replace_low (width_of s) (c.vec 0) r) in
+        Has limit size few room fits e d x y z × (d.vec 0 % 2 ^ bits (width_of s) ≡ r)
+  lands s c x y z r has small =
+      let v = replace_low (width_of s) (c.vec 0) r in
+      (vector limit size few room fits e c 0 v x y z has (still s (c.vec 0) r (has.holds.formed.1 0) small),
+        ap (λ v. v % 2 ^ bits (width_of s)) (update_same c.vec 0 v) ∙ low s (c.vec 0) r small)
+    where
+      still : (s : Size) (a r : ℕ) → a < 2 ^ 128 → r < 2 ^ bits (width_of s) → replace_low (width_of s) a r < 2 ^ 128
+      still Size.S32 a r big small = omega
+      still Size.S64 a r big small = omega
+
+      low : (s : Size) (a r : ℕ) → r < 2 ^ bits (width_of s) → replace_low (width_of s) a r % 2 ^ bits (width_of s) ≡ r
+      low Size.S32 a r small = omega
+      low Size.S64 a r small = omega
+
+  one : (op : FloatUn) (s : Size) (v : ℕ) (c : Core)
+      → ((d : Core) → Whole d op s)
+      → (Word (format_of s) (cut s (c.gpr 0)) → mended (format_of s) (arith (FloatOp.Of op) (format_of s) (cut s (c.gpr 0)) (cut s (c.gpr 0))) ≡ v)
+      → Holds limit size e c
+      → Gives limit size e (on_one op s) c (some v)
+  one op s v c does right holds =
+      let f = format_of s in
+      let N = 2 ^ bits (width_of s) in
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let z = c.gpr 2 in
+      let a = cut s x in
+      let small : a < N = cut_fits s x (holds.formed.0 0) in
+      let c₁ = set_low c 0 a in
+      let has₁ = vector limit size few room fits e c 0 a x y z (here limit size few room fits e c holds) (wider s a small) in
+      let is : c₁.vec 0 % N ≡ a = ap (λ v. v % N) (update_same c.vec 0 a) ∙ mod-eq_of_lt small in
+      let r = arith (FloatOp.Of op) f (c₁.vec 0 % N) (c₁.vec 0 % N) in
+      let r_small : r < N = word_fits_in s r (float_lane-lt _ f _ _) in
+      let (has₂, kept) = lands s c₁ x y z r has₁ r_small in
+      let c₂ = set_low c₁ 0 (replace_low (width_of s) (c₁.vec 0) r) in
+      let (d, acts, has) = settles limit size few room fits e s c₂ x y z r has₂ kept r_small in
+      (d, (_, enters c s 0 0, (_, does c₁, acts)), has.holds,
+        has.zeroth ∙ ap (λ v. mended f (arith (FloatOp.Of op) f v v)) is ∙ right (fits_word s a small))
+
+  pub root_gives : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (on_one FloatUn.Sqrt s) c (changed (Change.Root s) (c.gpr 0))
+  root_gives s c holds = one FloatUn.Sqrt s _ c (λ d. roots d s) (right_root (format_of s) _) holds
+
+  pub whole_gives : (way : Way) (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (on_one (rounding way) s) c (changed (Change.Whole way s) (c.gpr 0))
+  whole_gives way s c holds = one (rounding way) s _ c (λ d. rounds d way s) (right_whole way (format_of s) _) holds
+
+  pub integer : (to from_ : Size) (c : Core) (x y z : ℕ) → Has limit size few room fits e c x y z
+      → Comes limit size few room fits e (of_integer to from_) c
+          (fconvert_ (format_of to) (signed_ (bits_of from_) (cut from_ (c.gpr 0)))) y z
+  integer to from_ c x y z has =
+      let f = format_of to in
+      let a = cut from_ (c.gpr 0) in
+      let r = int_float f (width_of from_) a in
+      let r_small : r < 2 ^ bits (width_of to) = word_fits_in to r (of_int-lt f (width_of from_) a) in
+      let (has₁, kept) = lands to c x y z r has r_small in
+      let c₁ = set_low c 0 (replace_low (width_of to) (c.vec 0) r) in
+      let has₂ = out to c₁ x y z r has₁ r_small kept in
+      (_, (_, from_integer c to from_, (_, leaves c₁ to 0, refl)), record {
+        holds = has₂.holds;
+        zeroth = has₂.zeroth ∙ right_integer f from_ a (cut_fits from_ (c.gpr 0) (has.holds.formed.0 0));
+        first = has₂.first;
+        second = has₂.second })
+
+  pub integer_gives : (to from_ : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (of_integer to from_) c (changed (Change.OfSigned to from_) (c.gpr 0))
+  integer_gives to from_ c holds =
+      let (d, acts, has) = integer to from_ c _ _ _ (here limit size few room fits e c holds) in (d, acts, has.holds, has.zeroth)
+
+  pub low_integer_gives : (to : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (act (Op.Mov Size.S32 (reg 0) rax) ∷ of_integer to Size.S64) c (changed (Change.OfLow to) (c.gpr 0))
+  low_integer_gives to c holds =
+      let low = c.gpr 0 % 4294967296 in
+      let c₁ = set_gpr c 0 low in
+      let has₁ = put0 limit size few room fits e c (c.gpr 0) (c.gpr 1) (c.gpr 2) (here limit size few room fits e c holds) c.flags low low refl omega in
+      let (d, acts, has) = integer to Size.S64 c₁ _ _ _ has₁ in
+      (d, (_, low_word c, acts), has.holds,
+        has.zeroth ∙ ap (λ a. fconvert_ (format_of to) (signed_ 64 a)) has₁.zeroth ∙ ap (fconvert_ (format_of to)) (positive (c.gpr 0)))
+    where
+      positive : (a : ℕ) → signed_ 64 (a % 4294967296) ≡ pos (a % 4294967296)
+      positive a = let less : a % 4294967296 < 2 ^ 63 = omega in grind_qf only less
+
+  abbrev wide_one : Bool → Size
+  wide_one true = Size.S64
+  wide_one false = Size.S32
+
+  abbrev narrow_one : Bool → Size
+  narrow_one true = Size.S32
+  narrow_one false = Size.S64
+
+  abbrev between_value : Bool → ℕ → ℕ
+  between_value true x = fpromote_ (x % 4294967296)
+  between_value false x = fdemote_ x
+
+  pub between_gives : (up : Bool) (c : Core) → Holds limit size e c
+      → Gives limit size e (reformatting (wide_one up) (narrow_one up)) c (some (between_value up (c.gpr 0)))
+  between_gives up c holds =
+      let to = wide_one up in
+      let from_ = narrow_one up in
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let z = c.gpr 2 in
+      let a = cut from_ x in
+      let small : a < 2 ^ bits (width_of from_) = cut_fits from_ x (holds.formed.0 0) in
+      let c₁ = set_low c 0 a in
+      let has₁ = vector limit size few room fits e c 0 a x y z (here limit size few room fits e c holds) (wider from_ a small) in
+      let is : c₁.vec 0 % 2 ^ bits (width_of from_) ≡ a = ap (λ v. v % 2 ^ bits (width_of from_)) (update_same c.vec 0 a) ∙ mod-eq_of_lt small in
+      let r = to_format (format_of to) (c₁.vec 0 % 2 ^ bits (width_of from_)) in
+      let r_small : r < 2 ^ bits (width_of to) = word_fits_in to r (to_format-lt (format_of to) _) in
+      let (has₂, kept) = lands to c₁ x y z r has₁ r_small in
+      let c₂ = set_low c₁ 0 (replace_low (width_of to) (c₁.vec 0) r) in
+      let has₃ = out to c₂ x y z r has₂ r_small kept in
+      (_, (_, enters c from_ 0 0, (_, turned up c₁, (_, leaves c₂ to 0, refl))), has₃.holds,
+        has₃.zeroth ∙ ap (to_format (format_of to)) is ∙ right up x (holds.formed.0 0))
+    where
+      turned : (up : Bool) (c₁ : Core)
+          → Does (plain (Op.FloatToFloat (as_float (wide_one up)) (xmm 0) (xmm 0) (Xm.Xmm (xmm 0)))) c₁
+              (set_low c₁ 0 (replace_low (width_of (wide_one up)) (c₁.vec 0)
+                (to_format (format_of (wide_one up)) (c₁.vec 0 % 2 ^ bits (width_of (narrow_one up))))))
+      turned true c₁ = widens c₁
+      turned false c₁ = narrows c₁
+
+      right : (up : Bool) (x : ℕ) → x < 2 ^ 64
+          → to_format (format_of (wide_one up)) (cut (narrow_one up) x) ≡ between_value up x
+      right true x small = right_promote (x % 4294967296) omega
+      right false x small = right_demote x small
+
+  -- Both operands are in `xmm0` and `xmm1`.
+  abbrev Both : Size → Core → Core → Type 0
+  Both s c d =
+      Has limit size few room fits e d (c.gpr 0) (c.gpr 1) (c.gpr 2)
+      × (d.vec 0 % 2 ^ bits (width_of s) ≡ cut s (c.gpr 0)) × (d.vec 1 % 2 ^ bits (width_of s) ≡ cut s (c.gpr 1))
+
+  pub both : (s : Size) (c : Core) → Holds limit size e c → Both s c (set_low (set_low c 0 (cut s (c.gpr 0))) 1 (cut s (c.gpr 1)))
+  both s c holds =
+      let N = 2 ^ bits (width_of s) in
+      let a = cut s (c.gpr 0) in
+      let b = cut s (c.gpr 1) in
+      let small : a < N = cut_fits s _ (holds.formed.0 0) in
+      let few_b : b < N = cut_fits s _ (holds.formed.0 1) in
+      let c₁ = set_low c 0 a in
+      let has₁ = vector limit size few room fits e c 0 a _ _ _ (here limit size few room fits e c holds) (wider s a small) in
+      (vector limit size few room fits e c₁ 1 b _ _ _ has₁ (wider s b few_b),
+        ap (λ v. v % N) (update_other c₁.vec 1 b 0 (λ same. omega) ∙ update_same c.vec 0 a) ∙ mod-eq_of_lt small,
+        ap (λ v. v % N) (update_same c₁.vec 1 b) ∙ mod-eq_of_lt few_b)
+
+  asks : (how : Relation) (s : Size) (c : Core) (a b : ℕ)
+      → c.vec 0 % 2 ^ bits (width_of s) ≡ a → c.vec 1 % 2 ^ bits (width_of s) ≡ b
+      → Does (plain (Op.Ucomis (as_float s) (xmm (asked_of how).0) (Xm.Xmm (xmm (asked_of how).1)))) c
+          (set_flags c (compare_flags (format_of s) (left_of how a b) (right_of how a b)))
+  asks Relation.Eq s c a b one two = rw (one, two) at (compares c s 0 1)
+  asks Relation.Ne s c a b one two = rw (one, two) at (compares c s 0 1)
+  asks Relation.Lt s c a b one two = rw (one, two) at (compares c s 0 1)
+  asks Relation.Gt s c a b one two = rw (one, two) at (compares c s 1 0)
+  asks Relation.Le s c a b one two = rw (one, two) at (compares c s 0 1)
+  asks Relation.Ge s c a b one two = rw (one, two) at (compares c s 1 0)
+
+  unordered : (f : Format) (a b : ℕ) → Word f a → Word f b
+      → holds Cond.P (compare_flags f a b) ≡ some (nan_bits f a || nan_bits f b)
+  unordered f a b small few_b = holds_is Cond.P _ ∙ ap (λ g. g.pf) (compare_flags_is f a b small few_b)
+
+  sides : (how : Relation) (f : Format) (a b : ℕ) → Word f a → Word f b → Word f (left_of how a b) × Word f (right_of how a b)
+  sides Relation.Eq f a b small few_b = (small, few_b)
+  sides Relation.Ne f a b small few_b = (small, few_b)
+  sides Relation.Lt f a b small few_b = (small, few_b)
+  sides Relation.Gt f a b small few_b = (few_b, small)
+  sides Relation.Le f a b small few_b = (small, few_b)
+  sides Relation.Ge f a b small few_b = (few_b, small)
+
+  byte_word : (a : ℕ) (v : Bool) → a < 2 ^ 64 → replace_low w8 a (of_bool v) < 2 ^ 64
+  byte_word a true small = omega
+  byte_word a false small = omega
+
+  byte_is : (a : ℕ) (v : Bool) → replace_low w8 a (of_bool v) % 256 ≡ of_bool v
+  byte_is a true = omega
+  byte_is a false = omega
+
+  answer_word : (how : Relation) → (with_nan how % 2 ^ 64 ≡ with_nan how)
+  answer_word Relation.Eq = refl
+  answer_word Relation.Ne = refl
+  answer_word Relation.Lt = refl
+  answer_word Relation.Gt = refl
+  answer_word Relation.Le = refl
+  answer_word Relation.Ge = refl
+
+  pub compare_gives : (how : Relation) (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (relating how s) c (some (related how (format_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1))))
+  compare_gives how s c holds_all =
+      let f = format_of s in
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let z = c.gpr 2 in
+      let a = cut s x in
+      let b = cut s y in
+      let small : Word f a = fits_word s a (cut_fits s x (holds_all.formed.0 0)) in
+      let few_b : Word f b = fits_word s b (cut_fits s y (holds_all.formed.0 1)) in
+      let c₁ = set_low c 0 a in
+      let c₂ = set_low c₁ 1 b in
+      let (has₂, one, two) = both s c holds_all in
+      let g = compare_flags f (left_of how a b) (right_of how a b) in
+      let c₃ = set_flags c₂ g in
+      let has₃ = only_flags limit size few room fits e c₂ x y z g has₂ in
+      let (v, tells, right) = says how f a b small few_b in
+      let byte = replace_low w8 (c₃.gpr 0) (of_bool v) in
+      let c₄ = set_gpr c₃ 0 byte in
+      let has₄ = put0 limit size few room fits e c₃ x y z has₃ g byte byte refl (byte_word _ v (has₃.holds.formed.0 0)) in
+      let low : c₄.gpr 0 % 256 ≡ of_bool v = ap (λ n. n % 256) has₄.zeroth ∙ byte_is (c₃.gpr 0) v in
+      let c₅ = set_gpr c₄ 0 (c₄.gpr 0 % 256) in
+      let has₅ = put0 limit size few room fits e c₄ byte y z has₄ g _ (of_bool v) low omega in
+      let c₆ = set_gpr c₅ 1 (with_nan how % 2 ^ 64) in
+      let has₆ = put1 limit size few room fits e c₅ (of_bool v) y z has₅ g _ (with_nan how) (answer_word how) omega in
+      let u = nan_bits f (left_of how a b) || nan_bits f (right_of how a b) in
+      let (left_small, right_small) = sides how f a b small few_b in
+      let w = cond u (c₆.gpr 1) (c₆.gpr 0) in
+      let w_is : w ≡ related how f a b = rw (has₆.zeroth, has₆.first) right in
+      let w_small : w < 2 ^ 64 = either {P = λ n. n < 2 ^ 64} u (has₆.holds.formed.0 1) (has₆.holds.formed.0 0) in
+      let has₇ = put0 limit size few room fits e c₆ (of_bool v) (with_nan how) z has₆ g w _ w_is w_small in
+      (_, (_, enters c s 0 0, (_, enters c₁ s 1 1, (_, asks how s c₂ a b one two, (_, answers c₃ (condition how) v tells,
+          (_, low_byte c₄, (_, constant c₅ 1 (with_nan how),
+          (_, chooses c₆ Cond.P 0 1 u (unordered f _ _ left_small right_small), refl))))))),
+        has₇.holds, has₇.zeroth)
+
+  -- Which register holds what is taken if the sign isn't set, and if it is
+  abbrev plus_reg : Bool → ℕ
+  plus_reg true = 1
+  plus_reg false = 0
+
+  abbrev minus_reg : Bool → ℕ
+  minus_reg true = 0
+  minus_reg false = 1
+
+  pub pick_gives : (least : Bool) (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (picking least s) c (some (picked least (format_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1))))
+  pick_gives least s c holds_all =
+      let f = format_of s in
+      let N = 2 ^ bits (width_of s) in
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let z = c.gpr 2 in
+      let a = cut s x in
+      let b = cut s y in
+      let small : a < N = cut_fits s x (holds_all.formed.0 0) in
+      let few_b : b < N = cut_fits s y (holds_all.formed.0 1) in
+      let word_a : a < 2 ^ 64 = word_fits s a small in
+      let word_b : b < 2 ^ 64 = word_fits s b few_b in
+      let c₁ = set_low c 0 a in
+      let c₂ = set_low c₁ 1 b in
+      let (has₂, one, two) = both s c holds_all in
+      let c₃ = set_gpr c₂ 0 (c₂.vec 0 % N) in
+      let has₃ = put0 limit size few room fits e c₂ x y z has₂ c₂.flags _ a one (rw one word_a) in
+      let c₄ = set_gpr c₃ 1 (c₃.vec 1 % N) in
+      let has₄ = put1 limit size few room fits e c₃ a y z has₃ c₂.flags _ b two (rw two word_b) in
+      let c₅ = set_gpr c₄ 2 (c₄.gpr (plus_reg least)) in
+      let plus = cond least b a in
+      let minus = cond least a b in
+      let has₅ = put2 limit size few room fits e c₄ a b z has₄ c₂.flags _ plus (plus_is least c₄ a b has₄.zeroth has₄.first)
+          (has₄.holds.formed.0 _) in
+      let g = alu_flags AluOp.And 0 (width_of s) (cut s (c₅.gpr 0)) (cut s (c₅.gpr 0)) in
+      let c₆ = set_flags c₅ g in
+      let has₆ = only_flags limit size few room fits e c₅ a b plus g has₅ in
+      let sign = leb (top f) a in
+      let signed : holds Cond.S g ≡ some sign = rw has₅.zeroth (sign_flag s a small) in
+      let t = cond sign (c₆.gpr (minus_reg least)) (c₆.gpr 2) in
+      let c₇ = set_gpr c₆ 2 t in
+      let t_is : t ≡ meets least f a b = rw has₆.second (meet_is least c₆ f a b has₆.zeroth has₆.first) in
+      let has₇ = put2 limit size few room fits e c₆ a b plus has₆ g t _ t_is
+          (either {P = λ n. n < 2 ^ 64} sign (has₆.holds.formed.0 _) (has₆.holds.formed.0 2)) in
+      let h = compare_flags f a b in
+      let c₈ = set_flags c₇ h in
+      let has₈ = only_flags limit size few room fits e c₇ a b (meets least f a b) h has₇ in
+      let u = nan_bits f a || nan_bits f b in
+      let flags = compare_flags_is f a b (fits_word s a small) (fits_word s b few_b) in
+      let less = lt (of_bits f a) (of_bits f b) in
+      let same = eq (of_bits f a) (of_bits f b) in
+      let turn = turns least u less in
+      let v = cond turn (c₈.gpr 1) (c₈.gpr 0) in
+      let c₉ = set_gpr c₈ 0 v in
+      let has₉ = put0 limit size few room fits e c₈ a b _ has₈ h v (cond turn b a) (rw (has₈.zeroth, has₈.first) refl)
+          (either {P = λ n. n < 2 ^ 64} turn (has₈.holds.formed.0 1) (has₈.holds.formed.0 0)) in
+      let w = cond (u || same) (c₉.gpr 2) (c₉.gpr 0) in
+      let c₁₀ = set_gpr c₉ 0 w in
+      let has₁₀ = put0 limit size few room fits e c₉ (cond turn b a) b _ has₉ h w (cond (u || same) (meets least f a b) (cond turn b a))
+          (rw (has₉.zeroth, has₉.second) refl)
+          (either {P = λ n. n < 2 ^ 64} (u || same) (has₉.holds.formed.0 2) (has₉.holds.formed.0 0)) in
+      let c₁₁ = set_gpr c₁₀ 1 (nan_of s % 2 ^ 64) in
+      let has₁₁ = put1 limit size few room fits e c₁₀ _ b _ has₁₀ h _ (nan_of s) (nan_word s) omega in
+      let q = cond u (c₁₁.gpr 1) (c₁₁.gpr 0) in
+      let q_is : q ≡ picked least f a b = rw (has₁₁.zeroth, has₁₁.first, nan_is s) (right_pick least f a b) in
+      let has₁₂ = put0 limit size few room fits e c₁₁ _ (nan_of s) _ has₁₁ h q _ q_is
+          (either {P = λ n. n < 2 ^ 64} u (has₁₁.holds.formed.0 1) (has₁₁.holds.formed.0 0)) in
+      (_, (_, enters c s 0 0, (_, enters c₁ s 1 1, (_, leaves c₂ s 0, (_, leaves c₃ s 1,
+          (_, takes least c₄, (_, zero_test c₅ s 0, (_, takes_other least c₆ sign signed,
+          (_, asks Relation.Eq s c₇ a b one two,
+          (_, turning least c₈ u less (ap (λ g. g.cf) flags),
+          (_, chooses c₉ Cond.E 0 2 (u || same) (holds_is Cond.E _ ∙ ap (λ g. g.zf) flags),
+          (_, constant c₁₀ 1 (nan_of s),
+          (_, chooses c₁₁ Cond.P 0 1 u (holds_is Cond.P _ ∙ ap (λ g. g.pf) flags), refl)))))))))))),
+        has₁₂.holds, has₁₂.zeroth)
+    where
+      nan_is : (s : Size) → nan_of s ≡ one_nan (format_of s)
+      nan_is Size.S32 = refl
+      nan_is Size.S64 = refl
+
+      plus_is : (least : Bool) (d : Core) (a b : ℕ) → d.gpr 0 ≡ a → d.gpr 1 ≡ b → d.gpr (plus_reg least) ≡ cond least b a
+      plus_is true d a b one two = two
+      plus_is false d a b one two = one
+
+      meet_is : (least : Bool) (d : Core) (f : Format) (a b : ℕ) → d.gpr 0 ≡ a → d.gpr 1 ≡ b
+          → cond (leb (top f) a) (d.gpr (minus_reg least)) (cond least b a) ≡ meets least f a b
+      meet_is true d f a b one two = rw one refl
+      meet_is false d f a b one two = rw two refl
+
+      takes : (least : Bool) (d : Core)
+          → Does (plain (Op.Mov Size.S64 (reg 2) (cond least rcx rax))) d (set_gpr d 2 (d.gpr (plus_reg least)))
+      takes true d = copy d 2 1
+      takes false d = copy d 2 0
+
+      takes_other : (least : Bool) (d : Core) (v : Bool) → holds Cond.S d.flags ≡ some v
+          → Does (plain (Op.Cmov Cond.S Size.S64 (reg 2) (cond least rax rcx))) d
+              (set_gpr d 2 (cond v (d.gpr (minus_reg least)) (d.gpr 2)))
+      takes_other true d v is = chooses d Cond.S 2 0 v is
+      takes_other false d v is = chooses d Cond.S 2 1 v is
+
+      turning : (least : Bool) (d : Core) (u less : Bool) → d.flags.cf ≡ some (u || less)
+          → Does (plain (Op.Cmov (cond least Cond.Ae Cond.B) Size.S64 (reg 0) rcx)) d
+              (set_gpr d 0 (cond (turns least u less) (d.gpr 1) (d.gpr 0)))
+      turning true d u less is = chooses d Cond.Ae 0 1 _ (holds_is Cond.Ae _ ∙ rw is refl)
+      turning false d u less is = chooses d Cond.B 0 1 _ (holds_is Cond.B _ ∙ is)

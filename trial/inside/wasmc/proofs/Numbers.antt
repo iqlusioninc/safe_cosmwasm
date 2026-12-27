@@ -1,0 +1,146 @@
+-- Copyright 2026 Varun Chopra
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the processor's arithmetic and WebAssembly's standard say the same of a number in different ways.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.specs.Pieces use bits_of, cond_of, tested
+from Rattle.wasmc.types use pieces-Test as Test
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64_theory.specs.Lemmas.Alu use taken
+from Rattle.x64_theory.specs.Lemmas.Conds use answer, holds_is
+from RattleIntegers.Integer use floor_div, modulo
+from RattleLemmas.Widths use Width, bits, of_bool, of_ℤ, sign_place, to_ℤ, w32, w64
+from RattleLemmas.Words use rotate_left_within, shift_right_signed, sign_extend
+from native.Bits use two-pow-pos
+from native.Nat use
+    add-mul-mod_self_left, div-add-mod, div-eq_of_lt, div-lt_iff_lt-mul, div-one, mod-eq_of_lt, mod-lt,
+    mod-mod, mod_self, mul-le-mul_right, mul-mod_left, pow-add
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Rotations. These follow `Numbers.antt` of the runtime.
+
+apart : (P Q r q : ℕ) → r < Q → q < P → r * P + q < Q * P
+apart P Q r q low high = omega (mul-le-mul_right {m = suc r} {n = Q} P low, high)
+
+split : (a P Q : ℕ) → 0 < Q → a < Q * P → (a * P + a / Q) % (Q * P) ≡ a / Q + (a * P) % (Q * P)
+split a P Q any small =
+    let r = a % Q in
+    let q = a / Q in
+    let whole : Q * q + r ≡ a = div-add-mod a Q in
+    let low : r < Q = mod-lt a any in
+    let high : q < P = (div-lt_iff_lt-mul any).1 (omega (small)) in
+    let fits : r * P + q < Q * P = apart P Q r q low high in
+    let parts : a * P ≡ r * P + (Q * P) * q = ap (λ a. a * P) (sym whole) ∙ omega in
+    let one : (a * P) % (Q * P) ≡ r * P = ap (λ n. n % (Q * P)) parts
+        ∙ add-mul-mod_self_left (r * P) (Q * P) q ∙ mod-eq_of_lt (omega (fits)) in
+    let sum : a * P + q ≡ (r * P + q) + (Q * P) * q = omega (parts) in
+    let all : (a * P + q) % (Q * P) ≡ r * P + q = ap (λ n. n % (Q * P)) sum
+        ∙ add-mul-mod_self_left (r * P + q) (Q * P) q ∙ mod-eq_of_lt fits in
+    all ∙ omega ∙ ap (λ n. q + n) (sym one)
+
+turned : (N a j k : ℕ) → j + k ≡ N → a < 2 ^ N
+    → (a * 2 ^ j + a / 2 ^ k) % 2 ^ N ≡ a / 2 ^ k + (a * 2 ^ j) % 2 ^ N
+turned N a j k sum small =
+    let whole : 2 ^ k * 2 ^ j ≡ 2 ^ N = sym (pow-add 2 k j) ∙ ap (λ n. 2 ^ n) (omega (sum)) in
+    subst (λ M. (a * 2 ^ j + a / 2 ^ k) % M ≡ a / 2 ^ k + (a * 2 ^ j) % M) whole
+        (split a (2 ^ j) (2 ^ k) (two-pow-pos k) (subst (λ M. a < M) (sym whole) small))
+
+pub rotates : (w : Width) (a b : ℕ) → 0 < bits w → a < 2 ^ bits w
+    → rotate_left_within w a (b % bits w) ≡ N.irotl_ (bits w) a b
+rotates w a b some_bits small =
+    turned (bits w) a (b % bits w) (bits w - b % bits w) (omega (mod-lt b some_bits)) small ∙ omega
+
+-- To the right by b is to the left by what is missing.
+back_by : (w : Width) (a k : ℕ) → 0 < bits w → k < bits w → a < 2 ^ bits w
+    → rotate_left_within w a ((bits w - k) % bits w)
+      ≡ a / 2 ^ k + (a * 2 ^ (bits w - k)) % 2 ^ bits w
+back_by w a zero some_bits below small =
+    let n = bits w in
+    let all : n - 0 ≡ n = omega in
+    let none_left : (n - 0) % n ≡ 0 = ap (λ m. m % n) all ∙ mod_self n in
+    let up : (a * 2 ^ (n - 0)) % 2 ^ n ≡ 0 = ap (λ m. (a * 2 ^ m) % 2 ^ n) all ∙ mul-mod_left a (2 ^ n) in
+    let down : a / 2 ^ (n - 0) ≡ 0 = ap (λ m. a / 2 ^ m) all ∙ div-eq_of_lt small in
+    let still : (a * 2 ^ 0) % 2 ^ n ≡ a = ap (λ m. m % 2 ^ n) (omega) ∙ mod-eq_of_lt small in
+    let whole : a / 2 ^ 0 ≡ a = div-one a in
+    ap (λ m. rotate_left_within w a m) none_left
+    ∙ turned n a 0 (n - 0) (omega) small ∙ omega (up, down, still, whole)
+back_by w a (suc k) some_bits below small =
+    let n = bits w in
+    let kept : n - (n - suc k) ≡ suc k = omega in
+    ap (λ m. rotate_left_within w a m) (mod-eq_of_lt {n = n - suc k} {m = n} omega)
+    ∙ ap (λ m. (a * 2 ^ (n - suc k) + a / 2 ^ m) % 2 ^ n) kept
+    ∙ turned n a (n - suc k) (suc k) (omega) small
+
+count_back32 : (b : ℕ) → b < 2 ^ 32 → (0 + 2 ^ 32 - b) % 2 ^ 32 % 32 ≡ (32 - b % 32) % 32
+count_back32 b small = omega
+
+count_back64 : (b : ℕ) → b < 2 ^ 64 → (0 + 2 ^ 64 - b) % 2 ^ 64 % 64 ≡ (64 - b % 64) % 64
+count_back64 b small = omega
+
+pub rotates_back32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → rotate_left_within w32 a ((0 + 2 ^ 32 - b) % 2 ^ 32 % 32) ≡ N.irotr_ 32 a b
+rotates_back32 a b small few = rw (count_back32 b few) (back_by w32 a (b % 32) omega omega small)
+
+pub rotates_back64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → rotate_left_within w64 a ((0 + 2 ^ 64 - b) % 2 ^ 64 % 64) ≡ N.irotr_ 64 a b
+rotates_back64 a b small few = rw (count_back64 b few) (back_by w64 a (b % 64) omega omega small)
+
+-- ---- Signed numbers
+
+pub shrinks : (m P : ℕ) → 0 < P → m / P ≤ m
+shrinks m P some_part = omega (div-add-mod m P, mul-le-mul_right {m = 1} {n = P} (m / P) some_part)
+
+pub shifts_signed32 : (a c : ℕ) → a < 2 ^ 32
+    → shift_right_signed w32 a c ≡ N.inv_signed_ 32 (floor_div (N.signed_ 32 a) (2 ^ c))
+shifts_signed32 a c small =
+    grind_qf (shrinks a (2 ^ c) (two-pow-pos c), shrinks (2 ^ 32 - suc a) (2 ^ c) (two-pow-pos c))
+
+pub shifts_signed64 : (a c : ℕ) → a < 2 ^ 64
+    → shift_right_signed w64 a c ≡ N.inv_signed_ 64 (floor_div (N.signed_ 64 a) (2 ^ c))
+shifts_signed64 a c small =
+    grind_qf (shrinks a (2 ^ c) (two-pow-pos c), shrinks (2 ^ 64 - suc a) (2 ^ c) (two-pow-pos c))
+
+-- ---- Comparisons
+
+answers32 : (t : Test) (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → (v : Bool) × (answer (cond_of t) (taken w32 a b b) ≡ some v) × (of_bool v ≡ tested t 32 a b)
+answers32 Test.Eq a b small few = (_, refl, grind_qf)
+answers32 Test.Ne a b small few = (_, refl, grind_qf)
+answers32 Test.LtS a b small few = (_, refl, grind_qf)
+answers32 Test.LtU a b small few = (_, refl, grind_qf)
+answers32 Test.GtS a b small few = (_, refl, grind_qf)
+answers32 Test.GtU a b small few = (_, refl, grind_qf)
+answers32 Test.LeS a b small few = (_, refl, grind_qf)
+answers32 Test.LeU a b small few = (_, refl, grind_qf)
+answers32 Test.GeS a b small few = (_, refl, grind_qf)
+answers32 Test.GeU a b small few = (_, refl, grind_qf)
+
+answers64 : (t : Test) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → (v : Bool) × (answer (cond_of t) (taken w64 a b b) ≡ some v) × (of_bool v ≡ tested t 64 a b)
+answers64 Test.Eq a b small few = (_, refl, grind_qf)
+answers64 Test.Ne a b small few = (_, refl, grind_qf)
+answers64 Test.LtS a b small few = (_, refl, grind_qf)
+answers64 Test.LtU a b small few = (_, refl, grind_qf)
+answers64 Test.GtS a b small few = (_, refl, grind_qf)
+answers64 Test.GtU a b small few = (_, refl, grind_qf)
+answers64 Test.LeS a b small few = (_, refl, grind_qf)
+answers64 Test.LeU a b small few = (_, refl, grind_qf)
+answers64 Test.GeS a b small few = (_, refl, grind_qf)
+answers64 Test.GeU a b small few = (_, refl, grind_qf)
+
+pub compares32 : (t : Test) (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → (v : Bool) × (holds (cond_of t) (taken w32 a b b) ≡ some v) × (of_bool v ≡ tested t 32 a b)
+compares32 t a b small few =
+    let (v, is, same) = answers32 t a b small few in (v, holds_is _ _ ∙ is, same)
+
+pub compares64 : (t : Test) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → (v : Bool) × (holds (cond_of t) (taken w64 a b b) ≡ some v) × (of_bool v ≡ tested t 64 a b)
+compares64 t a b small few =
+    let (v, is, same) = answers64 t a b small few in (v, holds_is _ _ ∙ is, same)

@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Adapted from Rattle's examples/exprc (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Where the code, the table and the rest of the place are in memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Lists use length-as_bytes
+from Rattle.wasmc.specs.Place use Code, Fits, HasFile, Place, Setting, TABLE, layout
+from Rattle.wasmc.specs.Process use as_bytes
+from Rattle.wasmc.types use elf-SPACE, elf-STACK
+from RattleLemmas.Memory use Permission, can_write
+from RattleX86Decoding.Decoding use Decodes
+from WasmThread.Instructions use IsCode
+from WasmThread.Setup use Setup
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use Fin, List, [], false, refl, some, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.BitVec
+from X86.Std.List use get?
+from native.List use get_elem?, length, length-append
+from std.List use append_assoc
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Lists
+
+pub found_inside : (code : Code) (index byte : ℕ) → get_elem? code index ≡ some byte → index < length code
+found_inside [] _ _ found = absurd cc
+found_inside (_ ∷ _) zero _ _ = omega
+found_inside (_ ∷ rest) (suc index) byte found = omega only (found_inside rest index byte found)
+
+get_after : (before code : Code) (index : ℕ) → get_elem? (before ++ code) (length before + index) ≡ get_elem? code index
+get_after [] code index = ap (get_elem? code) omega
+get_after (first ∷ before) code index =
+    let same : suc (length before) + index ≡ suc (length before + index) = omega in
+    rw same (get_after before code index)
+
+get-as_bytes : (code rest : Code) (index : ℕ) (byte : Byte)
+    → get? (as_bytes code) index ≡ some byte
+    → (number : ℕ) × (get_elem? (code ++ rest) index ≡ some number) × (Bits.toNat byte ≡ number % 256)
+get-as_bytes [] _ _ _ found = absurd cc
+get-as_bytes (first ∷ _) _ zero byte found =
+    let same : byte ≡ Bits.ofNat 8 first = cc in (first, refl, rw (same, BitVec.toNat_ofNat))
+get-as_bytes (_ ∷ code) rest (suc index) byte found = get-as_bytes code rest index byte found
+
+-- ---- Code
+
+abbrev pub EndsWith : Setting → Code → Type 0
+EndsWith x code = (before : Code) × (x.file ≡ before ++ code)
+
+abbrev pub later : (x : Setting) (first rest : Code) → EndsWith x (first ++ rest) → EndsWith x rest
+later x first rest (before, is) = (before ++ first, is ∙ sym (append_assoc before first rest))
+
+unfoldable pub address : Setting → Code → ℕ
+address x code = x.place.code + length x.file - length code
+
+mod _ (x : Setting) (code : Code) (ends : EndsWith x code) where
+  file_size : length x.file ≡ length ends.0 + length code
+  file_size = ap length ends.1 ∙ length-append ends.0 code
+
+  pub address_is : address x code ≡ x.place.code + length ends.0
+  unfolding address
+  address_is = omega only file_size
+
+  pub address_inside : (x.place.code ≤ address x code) × (address x code ≤ x.place.code + x.place.size)
+  address_inside = omega only (x.sized, file_size, address_is)
+
+  pub address_is_low : address x code < 2 ^ 47
+  address_is_low = omega only (x.fits, x.sized, file_size, address_is)
+
+-- ---- What the code may touch
+
+mod _ (p : Place) (fits : Fits p) where
+  pub is_executable : (index : ℕ) → index < p.size → layout p (p.code + index) ≡ Permission.executable
+  unfolding layout
+  is_executable index inside =
+      let (_, _, _, _, apart) = fits in
+      elim apart [
+        | inl low ↦ grind_qf only (inside, low)
+        | inr high ↦ grind_qf only (inside, high)
+      ]
+
+  pub is_readable : (index : ℕ) → index < 16 → layout p (p.top + TABLE + index) ≡ Permission.readable
+  unfolding layout
+  is_readable index inside = grind_qf only inside
+
+  -- No other place has two such bytes so far apart.
+  pub only_table : (a : ℕ) → layout p a ≡ Permission.readable → layout p (a + 15) ≡ Permission.readable → a ≡ p.top + TABLE
+  unfolding layout
+  only_table a first last = grind_qf only (first, last)
+
+mod _ (x : Setting) (setup : Setup) (perm : setup.permissions ≡ layout x.place) where
+  -- No instruction writes the file.
+  pub file_is_fixed : (index byte : ℕ) → get_elem? x.file index ≡ some byte
+      → can_write (layout x.place (x.place.code + index)) ≡ false
+  file_is_fixed index byte found =
+      rw (is_executable x.place x.fits index (omega only (x.sized, found_inside x.file index byte found))) refl
+
+  pub is_code_by : (memory : ℕ → ℕ) {instruction : _} (bytes rest : Code)
+      → HasFile memory x
+      → EndsWith x (bytes ++ rest)
+      → ((core : Fin (suc setup.config.lastCore)) → Decodes (setup.config.cfg.cpu core) (as_bytes bytes) instruction)
+      → IsCode setup memory (address x (bytes ++ rest)) instruction (address x rest)
+  is_code_by _ bytes rest has_file here decodes =
+      let first = address_is x (bytes ++ rest) here in
+      let next = later x bytes rest here in
+      record {
+        code = as_bytes bytes;
+        decodes = decodes;
+        ends = omega only (first, address_is x rest next, file_size x rest next,
+            file_size x _ here, length-append bytes rest, length-as_bytes bytes);
+        in_memory = λ index byte found.
+            let (number, in_code, value) = get-as_bytes bytes rest index byte found in
+            let offset = length here.0 + index in
+            let in_file : get_elem? x.file offset ≡ some number =
+              ap (λ file. get_elem? file offset) here.1 ∙ get_after here.0 _ index ∙ in_code in
+            let place : address x (bytes ++ rest) + index ≡ x.place.code + offset =
+              omega only first in
+            rw (place, perm, is_executable x.place x.fits offset (omega only (x.sized, found_inside x.file offset number in_file)))
+              (refl, value ∙ sym (has_file offset number in_file));
+      }

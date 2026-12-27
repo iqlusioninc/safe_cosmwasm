@@ -1,0 +1,59 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a contract compiled for a place in its host's process does there. In words: if the code begins in a place that the host has made
+-- for it, then it goes on until it asks the host or ends. It asks and ends only by going to the two addresses in its table. Until then it runs no
+-- system call, doesn't fault, and touches nothing outside of its place. If the host comes back from each question with the answer in place,
+-- whatever the answer is and whatever it has done to the contract's memory, then it always ends, and it ends as the WebAssembly rules say of the
+-- same question, answers and changes.
+
+from Prim.Native.Nat use ℕ
+from Rattle.wasm.types use module-Module
+from Rattle.wasmc.specs.Conversation use Only_said
+from Rattle.wasmc.specs.Messages use Log, exchanged
+from Rattle.wasmc.specs.Module use Finish, Part, Parts, calls, funcs_of, hands_of, run
+from Rattle.wasmc.specs.Place use Answers, Asks, Begins, Leaves, Setting
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Served use starter, status_of
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-STACK_WORDS
+from Rattle.wasmc.specs.Speech use bytes_from
+from Rattle.x64.specs.State use Core
+from WasmThread.Setup use Process
+from WasmThread.Thread use Reaches
+from std.List use List, [], ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- When this was said and heard, the rules come to an end that has this status. `unsent` is what they would say to a host that is gone, after an
+-- answer that asked for what only the host of a separate program may ask for.
+pub record Ruled_end (all : Parts) (w : World) (gas : ℕ) (log : Log) (status : ℕ) : Type 0 where
+  pub heard : List (List ℕ)
+  pub end : Finish
+  pub unsent : Log
+  pub only : Only_said unsent
+  pub steps : ℕ
+  pub rules : calls all (run all steps) (Part.Host starter) elf-STACK_WORDS [] w gas (record { coming = heard; log = [] })
+      ≡ some (end, record { coming = []; log = log ++ unsent })
+  pub status_is : status ≡ status_of end
+  pub all_said : end ≢ Finish.Broken → unsent ≡ []
+
+-- `Good log process` is any claim about processes at the host. `log` has each question until then and what came back for it. It has to be true of each
+-- end that the rules allow, and of each question if it is true after every answer. Then the code gets to such a process. Read it as: the code and its host go on by turns until an end that the rules allow.
+abbrev pub Runs_inside : Parts → World → (gas : ℕ) → (file : List ℕ) → Type 1
+Runs_inside all w gas file =
+    (x : Setting) → x.file ≡ file
+    → (Good : Log → Process → Type 0)
+    → ((log : Log) (status : ℕ) (c : Core) (process : Process) → Leaves x status c process → Ruled_end all w gas log status → Good log process)
+    → ((log : Log) (c : Core) (process : Process) → Asks x c process
+        → ((bytes text : List ℕ) (d : Core) (next : Process) → Answers x c bytes text d next
+            → Reaches x.config no_calls next (Good (log ++ exchanged (bytes_from c.mem (c.gpr 6) 48) bytes text)))
+        → Good log process)
+    → (core : Core) (process : Process) → Begins x core process
+    → Reaches x.config no_calls process (Good [])
+
+abbrev pub Serves_inside : module-Module → (table offers : List ℕ) (w : World) (gas : ℕ) (file : List ℕ) → Type 1
+Serves_inside m table offers w gas file =
+    (sizes hand_sizes : List (Option ℕ))
+    × Runs_inside (record { funcs = funcs_of m 0 sizes; hands = hands_of m table 0 hand_sizes; offers = offers }) w gas file

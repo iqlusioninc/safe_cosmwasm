@@ -1,0 +1,208 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operations of the start leave in the slots: the frame with its gas, and above the stack the memory and globals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.wasm.specs.Access use slice
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Worlds use far_apart, far_with, far_with_far, near_with_far, word_apart, word_same, word_there
+from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, global_at, setting, with, with_word, word_at
+from Rattle.wasmc.specs.Starts use after_all, filling, listing, starting
+from Rattle.wasmc.specs.World use Shows, World
+from Rattle.wasmc.types use elf-ROOM, slots-Op as Op, slots-Shape as Shape
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One list of operations after another
+
+pub all_after : (first second : List Op) (e f : Slots) → after_all first e ≡ some f
+    → after_all (first ++ second) e ≡ after_all second f
+all_after [] second e f is = let same : e ≡ f = cc in rw same refl
+all_after (op ∷ first) second e f is = go (λ after is. all_after first second after f is) (does op e) is
+  where
+    go : ((after : Slots) → after_all first after ≡ some f → after_all (first ++ second) after ≡ after_all second f)
+        → (it : Option Slots) → elim it [ some after ↦ after_all first after | none ↦ none ] ≡ some f
+        → elim it [ some after ↦ after_all (first ++ second) after | none ↦ none ] ≡ after_all second f
+    go more none is = absurd cc
+    go more (some after) is = more after is
+
+-- ---- The frame
+
+pub framed : (list : List ℕ) (at : ℕ) (e : Slots) → at + length list < FAR
+    → (f : Slots) × (after_all (setting at list) e ≡ some f)
+      × ((k : ℕ) → k < length list → get_or list k 0 ≡ f (at + k))
+      × ((k : ℕ) → k < at → f k ≡ e k)
+      × ((a : ℕ) → far f a ≡ far e a)
+framed [] at e low = (e, refl, (λ k never. absurd omega), (λ k _. refl), λ a. refl)
+framed (v ∷ list) at e low =
+    let (f, is, mine, kept, above) = framed list (suc at) (with e at v) omega in
+    (f, is,
+      (λ k below. mine_too f (kept at omega ∙ with_same e at v) mine k below),
+      (λ k below. kept k omega ∙ with_other e at v k (λ same. omega)),
+      λ a. above a ∙ far_with e at v a omega)
+  where
+    mine_too : (f : Slots) → f at ≡ v → ((k : ℕ) → k < length list → get_or list k 0 ≡ f (suc at + k))
+        → (k : ℕ) → k < length (v ∷ list) → get_or (v ∷ list) k 0 ≡ f (at + k)
+    mine_too f here mine zero below = let same : at + 0 ≡ at = omega in rw same (sym here)
+    mine_too f here mine (suc k) below =
+        let same : at + suc k ≡ suc at + k = omega in rw same (mine k omega)
+
+-- ---- The memory
+
+-- The byte at k of the number that the bytes say
+byte_of : (list : List ℕ) (k : ℕ) → ((j : ℕ) → get_or list j 0 < 256) → of_little_endian list / 256 ^ k % 256 ≡ get_or list k 0
+byte_of [] k small = none_left (256 ^ k)
+  where
+    none_left : (n : ℕ) → 0 / n % 256 ≡ 0
+    none_left zero = omega
+    none_left (suc n) = let is : 0 / suc n ≡ 0 = native.Nat.zero-div (suc n) in rw is refl
+byte_of (x ∷ list) zero small =
+    let first : x < 256 = small 0 in
+    let one : (x + 256 * of_little_endian list) / 256 ^ 0 ≡ x + 256 * of_little_endian list = omega in rw one omega
+byte_of (x ∷ list) (suc k) small =
+    let first : x < 256 = small 0 in
+    let rest : (x + 256 * of_little_endian list) / 256 ≡ of_little_endian list = omega in
+    rw (pow-succ' 256 k, ← div-div-eq-div-mul (x + 256 * of_little_endian list) 256 (256 ^ k), rest) (byte_of list k (λ j. small (suc j)))
+
+get_drop : (list : List ℕ) (p k : ℕ) → get_or (drop p list) k 0 ≡ get_or list (p + k) 0
+get_drop list zero k = let same : 0 + k ≡ k = omega in rw same refl
+get_drop [] (suc p) k = refl
+get_drop (x ∷ list) (suc p) k = let same : suc p + k ≡ suc (p + k) = omega in rw same (get_drop list p k)
+
+get_take : (list : List ℕ) (n k : ℕ) → k < n → get_or (take n list) k 0 ≡ get_or list k 0
+get_take list zero k below = absurd omega
+get_take [] (suc n) k below = refl
+get_take (x ∷ list) (suc n) zero below = refl
+get_take (x ∷ list) (suc n) (suc k) below = get_take list n k omega
+
+past_take : (list : List ℕ) (n k : ℕ) → n ≤ k → get_or (take n list) k 0 ≡ 0
+past_take list zero k past = refl
+past_take [] (suc n) k past = refl
+past_take (x ∷ list) (suc n) zero past = absurd omega
+past_take (x ∷ list) (suc n) (suc k) past = past_take list n k omega
+
+mod _ (memory : List ℕ) (small : (k : ℕ) → get_or memory k 0 < 256) where
+  -- One byte of the word at 8 * n
+  in_word : (n k : ℕ) → k < 8 → of_little_endian (slice memory (8 * n) 8) / 256 ^ k % 256 ≡ get_or memory (8 * n + k) 0
+  in_word n k below =
+      byte_of (slice memory (8 * n) 8) k each ∙ get_drop (take (8 * n + 8) memory) (8 * n) k ∙ get_take memory (8 * n + 8) (8 * n + k) omega
+    where
+      each : (j : ℕ) → get_or (slice memory (8 * n) 8) j 0 < 256
+      each j = rw (get_drop (take (8 * n + 8) memory) (8 * n) j) (by_order (8 * n + j) (8 * n + 8)
+        (λ inside. rw (get_take memory (8 * n + 8) (8 * n + j) inside) (small (8 * n + j)))
+        λ past. rw (past_take memory (8 * n + 8) (8 * n + j) past) omega)
+
+  pub filled_memory : (n : ℕ) (e : Slots) → ((a : ℕ) → a < 8 * n → far e a ≡ 0)
+      → (f : Slots) × (after_all (filling memory n) e ≡ some f)
+        × ((k : ℕ) → k < FAR → f k ≡ e k)
+        × ((a : ℕ) → a < 8 * n → far f a ≡ get_or memory a 0)
+        × ((a : ℕ) → 8 * n ≤ a → far f a ≡ far e a)
+  filled_memory zero e blank = (e, refl, (λ k _. refl), (λ a never. absurd omega), λ a _. refl)
+  filled_memory (suc n) e blank =
+      let (f, is, near, there, above) = filled_memory n e (λ a below. blank a omega) in
+      word f is near there above (eqb v 0) refl
+    where
+      v : ℕ
+      v = of_little_endian (slice memory (8 * n) 8)
+
+      word : (f : Slots) → after_all (filling memory n) e ≡ some f
+          → ((k : ℕ) → k < FAR → f k ≡ e k)
+          → ((a : ℕ) → a < 8 * n → far f a ≡ get_or memory a 0)
+          → ((a : ℕ) → 8 * n ≤ a → far f a ≡ far e a)
+          → (zeroed : Bool) → eqb (of_little_endian (slice memory (8 * n) 8)) 0 ≡ zeroed
+          → (g : Slots) × (after_all (filling memory (suc n)) e ≡ some g)
+            × ((k : ℕ) → k < FAR → g k ≡ e k)
+            × ((a : ℕ) → a < 8 * suc n → far g a ≡ get_or memory a 0)
+            × ((a : ℕ) → 8 * suc n ≤ a → far g a ≡ far e a)
+      word f is near there above true zeroed =
+          (f, rw (zeroed, append-nil) is, near,
+            (λ a below. by_order a (8 * n) (λ before. there a before) (λ after. new a after below)),
+            λ a past. above a omega)
+        where
+          new : (a : ℕ) → 8 * n ≤ a → a < 8 * suc n → far f a ≡ get_or memory a 0
+          new a after below =
+              let place : 8 * n + (a - 8 * n) ≡ a = omega in
+              let nothing : of_little_endian (slice memory (8 * n) 8) ≡ 0 = grind_qf only zeroed in
+              let k = a - 8 * n in
+              let byte : 0 / 256 ^ k % 256 ≡ get_or memory (8 * n + k) 0 = rw nothing at (in_word n k omega) in
+              above a after ∙ blank a below ∙ sym (byte_of [] k (λ j. omega)) ∙ byte ∙ ap (λ a. get_or memory a 0) place
+      word f is near there above false some_there =
+          (with_word f (8 * n) (of_little_endian (slice memory (8 * n) 8)),
+            rw some_there (all_after (filling memory n) [ Op.Word (8 * n) (of_little_endian (slice memory (8 * n) 8)) ] e f is),
+            (λ k low. near_with_far f _ k low ∙ near k low),
+            (λ a below. by_order a (8 * n)
+              (λ before. far_apart f (8 * n) _ a (inl before) ∙ there a before)
+              (λ after. new a after below)),
+            λ a past. far_apart f (8 * n) _ a (inr omega) ∙ above a omega)
+        where
+          new : (a : ℕ) → 8 * n ≤ a → a < 8 * suc n
+              → far (with_word f (8 * n) (of_little_endian (slice memory (8 * n) 8))) a ≡ get_or memory a 0
+          new a after below =
+              let place : 8 * n + (a - 8 * n) ≡ a = omega in
+              let k = a - 8 * n in
+              far_with_far f _ a
+              ∙ rw place at (store_bytes_inside (far f) 8 (8 * n) (of_little_endian (slice memory (8 * n) 8)) k omega ∙ in_word n k omega)
+
+-- ---- The globals
+
+pub listed : (globals : List ℕ) (n : ℕ) (e : Slots) → ((k : ℕ) → get_or globals k 0 < 18446744073709551616)
+    → (f : Slots) × (after_all (listing globals n) e ≡ some f)
+      × ((k : ℕ) → k < FAR → f k ≡ e k)
+      × ((a : ℕ) → a < elf-ROOM + 8 → far f a ≡ far e a)
+      × ((k : ℕ) → k < n → get_or globals k 0 ≡ word_at f (global_at k))
+listed globals zero e small = (e, refl, (λ k _. refl), (λ a _. refl), λ k never. absurd omega)
+listed globals (suc n) e small =
+    let (f, is, near, below, mine) = listed globals n e small in
+    let v = get_or globals n 0 in
+    let g = with_word f (global_at n) v in
+    (g, all_after (listing globals n) [ Op.Word (global_at n) v ] e f is,
+      (λ k low. near_with_far f _ k low ∙ near k low),
+      (λ a low. far_apart f (global_at n) v a (inl omega) ∙ below a low),
+      λ k low. by_order k n
+        (λ before. mine k before ∙ sym (word_apart f (global_at n) v (global_at k) (inl omega)))
+        λ after.
+          let last : k ≡ n = omega in
+          rw last (sym (word_there f (global_at n) v ∙ mod-eq_of_lt (small n))))
+
+-- ---- All of it
+
+pub started : (all memory globals : List ℕ) (most : ℕ) (e : Slots)
+    → length all ≤ 1000000 → length globals < 8191 → most ≤ 512
+    → length memory % 65536 ≡ 0 → length memory ≤ most * 65536
+    → ((k : ℕ) → get_or memory k 0 < 256) → ((k : ℕ) → get_or globals k 0 < 18446744073709551616)
+    → ((a : ℕ) → a < elf-ROOM → far e a ≡ 0)
+    → (f : Slots) × (after_all (starting all memory globals) e ≡ some f)
+      × ((k : ℕ) → k < length all → get_or all k 0 ≡ f k)
+      × ((shape : Shape) → shape.globals ≡ length globals → shape.most ≡ most → Shows shape (record { memory = memory; globals = globals; most = most }) f)
+started all memory globals most e low few room whole inside bytes words blank =
+    let (f₁, is₁, mine, _, above₁) = framed all 0 e omega in
+    let n = length memory / 8 in
+    let (f₂, is₂, near₂, there, above₂) = filled_memory memory bytes n f₁ (λ a below. above₁ a ∙ blank a omega) in
+    let f₃ = with_word f₂ elf-ROOM (length memory) in
+    let (f₄, is₄, near₄, below₄, values) = listed globals (length globals) f₃ words in
+    let to_3 : after_all (setting 0 all ++ filling memory n ++ [ Op.Word elf-ROOM (length memory) ]) e ≡ some f₃ =
+      all_after (setting 0 all ++ filling memory n) [ Op.Word elf-ROOM (length memory) ] e f₂ (all_after (setting 0 all) (filling memory n) e f₁ is₁ ∙ is₂) in
+    let low₃ = λ (a : ℕ) (below : a < elf-ROOM). below₄ a omega ∙ far_apart f₂ elf-ROOM (length memory) a (inl below) in
+    let words_of : 8 * n ≡ length memory = omega in
+    (f₄, all_after (setting 0 all ++ filling memory n ++ [ Op.Word elf-ROOM (length memory) ]) (listing globals (length globals)) e f₃ to_3 ∙ is₄,
+      (λ k below.
+        let same : 0 + k ≡ k = omega in
+        mine k below ∙ ap f₁ same ∙ sym (near₂ k omega) ∙ sym (near_with_far f₂ _ k omega) ∙ sym (near₄ k omega)),
+      λ shape count limit. record {
+        count = sym count; limit = sym limit; few = rw count few; room = rw limit room; whole = whole; inside = rw limit inside;
+        size_is = word_same f₃ f₄ elf-ROOM (λ a _ below. below₄ a below) ∙ word_there f₂ elf-ROOM (length memory) ∙ mod-eq_of_lt omega;
+        bytes = λ k below. sym (there k (omega (words_of, below))) ∙ sym (low₃ k omega);
+        blank = λ k past below. low₃ k below ∙ above₂ k (omega (words_of, past)) ∙ above₁ k ∙ blank k below;
+        values = values;
+      })

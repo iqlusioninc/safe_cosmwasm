@@ -1,0 +1,73 @@
+// Copyright 2026 Varun Chopra
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// The input and output are adapted from Rattle's examples/exprc.
+
+//! Compiles a contract to machine code that runs in its host's process, at any place that `specs/Place.antt` allows. Standard input has a line
+//! with the name of the contract's entry point, and then the module.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod assemble;
+mod body;
+mod elf;
+mod emit;
+mod flow;
+mod functions;
+mod job;
+mod pieces;
+mod serve;
+mod slots;
+mod tidy;
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const MESSAGES: u32 = 2;
+
+const COMPILED: u8 = 0;
+const REFUSED: u8 = 1;
+const IO_FAILED: u8 = 2;
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let Ok(input) = read_input() else {
+        return IO_FAILED;
+    };
+    let Some(program) = job::build(&input) else {
+        let _ = write_all(MESSAGES, b"usage: (echo NAME; cat contract.wasm) | wasmc > code\n");
+        return REFUSED;
+    };
+    match write_all(OUTPUT, &program) {
+        Ok(()) => COMPILED,
+        Err(_) => IO_FAILED,
+    }
+}
+
+#[partial]
+#[unconfined]
+fn read_input() -> Result<Vec<u8>, Errno> {
+    let mut text = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let count = io::read(INPUT, &mut buffer)?;
+        if count == 0 {
+            return Ok(text);
+        }
+        text.extend_from_slice(&buffer[..count]);
+    }
+}
+
+/// A write may take only some of the bytes.
+#[partial]
+#[unconfined]
+fn write_all(file: u32, mut bytes: &[u8]) -> Result<(), Errno> {
+    while bytes.len() > 0 {
+        let written = io::write(file, bytes)?;
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}

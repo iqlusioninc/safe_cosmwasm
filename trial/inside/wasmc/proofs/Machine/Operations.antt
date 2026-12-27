@@ -1,0 +1,256 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of each operation, and of a list of them, does to the machine what the operation does to the slots.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Size, Width
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.crate.proofs.Machine.Calculations use
+    Gives, calculates, changes, chooses, constant, zero_answer, zero_test
+from Rattle.wasm.specs.Access use loaded
+from Rattle.wasmc.crate.proofs.Machine.Above use Turns, grow_gives, load_gives, put_turns, set_turns, size_gives, store_turns, word_gives
+from Rattle.wasmc.crate.proofs.Machine.Bytes use copy_leaves, fill_leaves
+use Rattle.wasmc.crate.proofs.Machine.Direct
+from Rattle.wasmc.crate.proofs.Machine.Direct use in_place_puts, known_puts, knows_rax, moves
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, far_bytes, fits_word, flagged, keeps, loads, scratch
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, acts_then, acts_trap
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, by_rax, calculated, calculating, direct, immediate, in_place, knowing, place, target, changed, changing, bytes_in, copying, cut, filling, fetched, fetching, growing, keep, keep_above, load, load_above, loading, moved, rax, rcx, reached_mem, reaching, reg, storing
+from Rattle.wasmc.specs.Starts use after_all
+from Rattle.wasmc.specs.Slots use Slots, does, far, given, global_at, reached, with, with_far, word_at
+from Rattle.wasmc.specs.Place use Fits
+from Rattle.wasmc.types use elf-ROOM, elf-STACK, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, Op-Type as Inst, Rm, ShiftOp
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleLemmas.Memory use load_bytes, store_bytes, update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update_other, update_same
+from RattleLemmas.Widths use w32
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+
+
+either : (v : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond v x y < 2 ^ 64
+either true first second = first
+either false first second = second
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : Fits size.place) where
+  -- Where the slots are after some code. Without any, it traps.
+  abbrev pub Leaves : List Piece → Core → Option Slots → Type 0
+  Leaves ps c (some e) = (d : Core) × Acts ps c (some d) × Holds limit size e d
+  Leaves ps c none = Acts ps c none
+
+  pub fetch : (r k : ℕ) (e : Slots) (c : Core) → Holds limit size e c → r < 3 → k < limit
+      → Acts [ load (reg r) k ] c (some (set_gpr c r (e k))) × Holds limit size e (set_gpr c r (e k)) × (e k < 2 ^ 64)
+  fetch r k e c holds low inside =
+      let does = loads limit size few room fits (reg r) k e c holds inside in
+      let small = fits_word limit size few room fits k e c holds inside in
+      ((_, does, refl), scratch limit size few room fits e c r (e k) holds low small, small)
+
+  -- What `rax` has goes to its slot, after code that leaves it there.
+  stores : (ps : List Piece) (to : ℕ) (e : Slots) (c : Core) (it : Option ℕ)
+      → to < limit
+      → Gives limit size e ps c it
+      → Leaves (ps ++ [ keep to ]) c (given e to it)
+  stores ps to e c none inside acts = acts_trap ps _ c acts
+  stores ps to e c (some v) inside (d, acts, holds, is) =
+      let (after, does, kept) = keeps limit size few room fits to e d holds inside in
+      (after, acts_then ps _ c d _ acts (_, does, refl),
+        subst (λ v. Holds limit size (with e to v) after) is kept)
+
+  -- ---- Two numbers in `rax` and `rcx`
+
+  both : (a b : ℕ) (e : Slots) (c : Core) → Holds limit size e c → a < limit → b < limit
+      → (d : Core) × Acts [ load (reg 0) a, load (reg 1) b ] c (some d) × Holds limit size e d
+        × (d.gpr 0 ≡ e a) × (d.gpr 1 ≡ e b)
+  both a b e c holds near_a near_b =
+      let (first, holds₁, small_a) = fetch 0 a e c holds omega near_a in
+      let c₁ = set_gpr c 0 (e a) in
+      let (second, holds₂, small_b) = fetch 1 b e c₁ holds₁ omega near_b in
+      (set_gpr c₁ 1 (e b), acts_then [ load (reg 0) a ] [ load (reg 1) b ] c c₁ _ first second, holds₂,
+        update_other c₁.gpr 1 (e b) 0 (λ same. omega) ∙ update_same c.gpr 0 (e a),
+        update_same c₁.gpr 1 (e b))
+
+  follows_on : (first ps : List Piece) (e : Slots) (c d : Core) (it : Option ℕ)
+      → Acts first c (some d) → Gives limit size e ps d it → Gives limit size e (first ++ ps) c it
+  follows_on first ps e c d none acts more = acts_then first ps c d none acts more
+  follows_on first ps e c d (some v) acts (after, more, holds, is) =
+      (after, acts_then first ps c d _ acts more, holds, is)
+
+  put : (v : Option ℕ) (ps : List Piece) (to : ℕ) (e : Slots) (c : Core)
+      → Rattle.wasmc.crate.proofs.Machine.Direct.Puts limit size few room fits ps c e to v → Leaves ps c (given e to v)
+  put none ps to e c it = it
+  put (some v) ps to e c it = it
+
+  pub one : (op : Op) (ps : List Piece) (e : Slots) (c : Core)
+      → Codes limit op ps
+      → Holds limit size e c
+      → Leaves ps c (does op e)
+  one Op.Keep ps e c codes holds = rw codes (c, refl, holds)
+  one (Op.Const to v) ps e c (near, small, is) holds =
+      let word : v % 2 ^ 64 ≡ v = mod-eq_of_lt small in
+      rw is (stores [ act (Inst.Const (reg 0) v) ] to e c (some v) near
+        (set_gpr c 0 (v % 2 ^ 64), (_, constant c 0 v, refl),
+          scratch limit size few room fits e c 0 (v % 2 ^ 64) holds omega omega,
+          update_same c.gpr 0 (v % 2 ^ 64) ∙ word))
+  one (Op.Move to from) ps e c (near, near_from, is) holds =
+      rw is (moves limit size few room fits to from e c holds near near_from (fits_word limit size few room fits from e c holds near_from))
+  one (Op.Un op to from) ps e c (near, near_from, how, same, is) holds =
+      let (acts, kept, small) = fetch 0 from e c holds omega near_from in
+      let c₁ = set_gpr c 0 (e from) in
+      let gives = follows_on [ load (reg 0) from ] (changing how) e c c₁ (changed how (c₁.gpr 0)) acts (changes limit size few room fits e how c₁ kept) in
+      rw (is, same (e from)) (stores (load (reg 0) from ∷ changing how) to e c (changed how (e from)) near
+        (rw (update_same c.gpr 0 (e from)) at gives))
+  one (Op.Bin op to a b) ps e c (near, near_a, near_b, s, how, same, is) holds =
+      rw (is, same (e a) (e b)) (which (direct how s (target to b) (place b)) refl)
+    where
+      which : (it : Option Inst) → direct how s (target to b) (place b) ≡ it
+          → Leaves (elim it [ | some i ↦ in_place to a b i | none ↦ by_rax how s to a b ]) c (given e to (calculated how s (cut s (e a)) (cut s (e b))))
+      which (some i) found =
+          put _ (in_place to a b i) to e c
+            (in_place_puts limit size few room fits how s i to a b e c found holds near near_a near_b λ k inside. fits_word limit size few room fits k e c holds inside)
+      which none found =
+          let (d, acts, kept, a_is, b_is) = both a b e c holds near_a near_b in
+          let gives = follows_on [ load (reg 0) a, load (reg 1) b ] (calculating how s) e c d
+              (calculated how s (cut s (d.gpr 0)) (cut s (d.gpr 1))) acts
+              (calculates limit size few room fits e how s d kept) in
+          stores (load (reg 0) a ∷ load (reg 1) b ∷ calculating how s) to e c
+            (calculated how s (cut s (e a)) (cut s (e b))) near (rw (a_is, b_is) at gives)
+  one (Op.Imm op to a v) ps e c (near, near_a, few_v, s, how, same, is) holds =
+      rw (is, same (e a) v) (which (immediate how s (target to 0) v) refl)
+    where
+      which : (it : Option Inst) → immediate how s (target to 0) v ≡ it
+          → Leaves (elim it [ | some i ↦ in_place to a 0 i | none ↦ load (reg 0) a ∷ knowing how s v ++ [ keep to ] ]) c
+              (given e to (calculated how s (cut s (e a)) (cut s v)))
+      which (some i) found =
+          put _ (in_place to a 0 i) to e c
+            (known_puts limit size few room fits how s i to a v e c found holds near near_a few_v λ k inside. fits_word limit size few room fits k e c holds inside)
+      which none found =
+          let (acts, kept, small) = fetch 0 a e c holds omega near_a in
+          let c₁ = set_gpr c 0 (e a) in
+          let gives = follows_on [ load (reg 0) a ] (knowing how s v) e c c₁ (calculated how s (cut s (c₁.gpr 0)) (cut s v)) acts
+              (knows_rax limit size few room fits how s v e c₁ kept few_v) in
+          stores (load (reg 0) a ∷ knowing how s v) to e c (calculated how s (cut s (e a)) (cut s v)) near
+            (rw (update_same c.gpr 0 (e a)) at gives)
+  one (Op.Select to a b c') ps e c (near, near_a, near_b, near_c, is) holds =
+      let (first, holds₁, small_a) = fetch 0 a e c holds omega near_a in
+      let c₁ = set_gpr c 0 (e a) in
+      let (second, holds₂, small_b) = fetch 2 b e c₁ holds₁ omega near_b in
+      let c₂ = set_gpr c₁ 2 (e b) in
+      let (third, holds₃, small_c) = fetch 1 c' e c₂ holds₂ omega near_c in
+      let c₃ = set_gpr c₂ 1 (e c') in
+      let one_is : c₃.gpr 1 ≡ e c' = update_same c₂.gpr 1 (e c') in
+      let two_is : c₃.gpr 2 ≡ e b =
+        update_other c₂.gpr 1 (e c') 2 (λ same. omega) ∙ update_same c₁.gpr 2 (e b) in
+      let zero_is : c₃.gpr 0 ≡ e a =
+        update_other c₂.gpr 1 (e c') 0 (λ same. omega) ∙ update_other c₁.gpr 2 (e b) 0 (λ same. omega)
+        ∙ update_same c.gpr 0 (e a) in
+      let f = alu_flags AluOp.And 0 w32 (cut Size.S32 (c₃.gpr 1)) (cut Size.S32 (c₃.gpr 1)) in
+      let v = eqb (e c' % 4294967296) 0 in
+      let answer : f.zf ≡ some v =
+        zero_answer Size.S32 1 c₃ (rw one_is small_c)
+        ∙ ap (λ n. some (eqb (n % 4294967296) 0)) one_is in
+      let c₄ = set_flags c₃ f in
+      let r = cond v (c₄.gpr 2) (c₄.gpr 0) in
+      let result : r ≡ cond v (e b) (e a) = rw (two_is, zero_is) refl in
+      let loaded = acts_then [ load (reg 0) a ] [ load (reg 2) b, load (reg 1) c' ] c c₁ (some c₃) first
+          (acts_then [ load (reg 2) b ] [ load (reg 1) c' ] c₁ c₂ (some c₃) second third) in
+      rw is (stores
+        [ load (reg 0) a, load (reg 2) b, load (reg 1) c', act (Inst.Test Width.W32 rcx (reg 1)),
+          act (Inst.Cmov Cond.E Size.S64 (reg 0) (Rm.Reg (reg 2))) ] to e c (some _) near
+        (set_gpr c₄ 0 r,
+          acts_then [ load (reg 0) a, load (reg 2) b, load (reg 1) c' ]
+            [ act (Inst.Test Width.W32 rcx (reg 1)), act (Inst.Cmov Cond.E Size.S64 (reg 0) (Rm.Reg (reg 2))) ]
+            c c₃ _ loaded
+            (c₄, zero_test c₃ Size.S32 1, (_, chooses c₄ v (holds_is Cond.E f ∙ answer), refl)),
+          scratch limit size few room fits e c₄ 0 r (flagged limit size few room fits e c₃ f holds₃) omega
+            (rw result (either v small_b small_a)),
+          update_same c₄.gpr 0 r ∙ result))
+  one (Op.Load op to from offset) ps e c (near, near_from, low, how, size_is, same, is) holds =
+      let n = moved how in
+      let p = reached e from offset in
+      let L = load_bytes (far e) n p in
+      let value : loaded op L ≡ fetched how L =
+        same L (load_bytes-lt (far e) (far_bytes limit size few room fits e c holds) n p) in
+      rw (is, size_is, value) (split (ltb (word_at e elf-ROOM) (p + n)) (fetched how L)
+        (stores (reaching from offset n ++ [ fetching how (reached_mem offset) ]) to e c _ near
+          (load_gives limit size few room fits e how c from offset holds near_from low)))
+    where
+      split : (b : Bool) (r : ℕ)
+          → Leaves (loading how to from offset) c (given e to (cond b none (some r)))
+          → Leaves (loading how to from offset) c (cond b none (some (with e to r)))
+      split true r leaves = leaves
+      split false r leaves = leaves
+  one (Op.Store op at from offset) ps e c (near, near_from, low, w, size_is, is) holds =
+      rw (is, size_is) (split (ltb (word_at e elf-ROOM) (reached e at offset + bytes_in w))
+        (with_far e (store_bytes (far e) (bytes_in w) (reached e at offset) (e from)))
+        (store_turns limit size few room fits e w c at from offset holds near near_from low))
+    where
+      split : (b : Bool) (e' : Slots)
+          → Turns limit size few room fits e (storing w at from offset) c (cond b none (some e'))
+          → Leaves (storing w at from offset) c (cond b none (some e'))
+      split true e' turns = turns
+      split false e' turns = turns
+  one (Op.Size to) ps e c (near, is) holds =
+      rw is (stores [ load_above (reg 0) elf-ROOM, act (Inst.Shift ShiftOp.Shr Size.S64 rax 16) ] to e c (some _) near
+        (size_gives limit size few room fits e c holds))
+  one (Op.Grow to from most) ps e c (near, near_from, few_pages, is) holds =
+      let (e', r, first, split, gives, same) = grow_gives limit size few room fits e c to from most holds near_from few_pages in
+      rw is (subst (λ after. Leaves (growing to from most) c (some after)) same
+        (subst (λ code. Leaves code c (some (with e' to r))) (sym split) (stores first to e' c (some r) near gives)))
+  one (Op.Get to global) ps e c (near, few_globals, is) holds =
+      rw is (stores [ load_above (reg 0) (global_at global) ] to e c (some _) near
+        (word_gives limit size few room fits e c (global_at global) holds omega))
+  one (Op.Put global from) ps e c (near, few_globals, is) holds =
+      rw is (put_turns limit size few room fits e c (global_at global) from holds near omega omega)
+  one (Op.Copy to from count) ps e c (near, near_from, near_count, is) holds =
+      rw is (split (ltb (word_at e elf-ROOM) (e to % 4294967296 + e count % 4294967296))
+        (ltb (word_at e elf-ROOM) (e from % 4294967296 + e count % 4294967296)) _
+        (copy_leaves limit size few room fits e c to from count holds near near_from near_count))
+    where
+      split : (a b : Bool) (e' : Slots)
+          → Rattle.wasmc.crate.proofs.Machine.Bytes.Leaves limit size few room fits (copying to from count) c (cond a none (cond b none (some e')))
+          → Leaves (copying to from count) c (cond a none (cond b none (some e')))
+      split true b e' leaves = leaves
+      split false true e' leaves = leaves
+      split false false e' leaves = leaves
+  one (Op.Fill to value count) ps e c (near, near_value, near_count, is) holds =
+      rw is (split (ltb (word_at e elf-ROOM) (e to % 4294967296 + e count % 4294967296)) _
+        (fill_leaves limit size few room fits e c to value count holds near near_value near_count))
+    where
+      split : (a : Bool) (e' : Slots)
+          → Rattle.wasmc.crate.proofs.Machine.Bytes.Leaves limit size few room fits (filling to value count) c (cond a none (some e'))
+          → Leaves (filling to value count) c (cond a none (some e'))
+      split true e' leaves = leaves
+      split false e' leaves = leaves
+  one (Op.Word at v) ps e c (small, has_room, is) holds =
+      rw is (set_turns limit size few room fits e c at v holds small has_room)
+
+  -- ---- Many operations
+
+  pub all : (ops : List Op) (ps : List Piece) (e : Slots) (c : Core)
+      → CodesAll limit ops ps
+      → Holds limit size e c
+      → Leaves ps c (after_all ops e)
+  all [] ps e c is holds = rw is (c, refl, holds)
+  all (op ∷ ops) ps e c (first, after, is, codes, more) holds =
+      rw is (joined (does op e) (one op first e c codes holds) λ e' d. all ops after e' d more)
+    where
+      later : (d : Core) (it : Option Slots) → Acts first c (some d) → Leaves after d it → Leaves (first ++ after) c it
+      later d none acts ends = acts_then first after c d none acts ends
+      later d (some f) acts (d', ends, holds') = (d', acts_then first after c d _ acts ends, holds')
+
+      joined : (it : Option Slots) → Leaves first c it
+          → ((e' : Slots) (d : Core) → Holds limit size e' d → Leaves after d (after_all ops e'))
+          → Leaves (first ++ after) c (elim it [ some e' ↦ after_all ops e' | none ↦ none ])
+      joined none acts rest = acts_trap first after c acts
+      joined (some e') (d, acts, holds') rest = later d (after_all ops e') acts (rest e' d holds')

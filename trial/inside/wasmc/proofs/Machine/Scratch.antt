@@ -1,0 +1,907 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that works in the three scratch registers alone, by the numbers that they have.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.wasm.specs.Numerics use iclz_, ictz_, ipopcnt_
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.crate.proofs.Counting use Going, Within, count, half, last, none_there, ones_at_most, other_side
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, flagged, scratch
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then, tested
+from Rattle.wasmc.crate.proofs.Quotients use Divides, by_one, signed_quotient, too_large
+from Rattle.wasmc.specs.Pieces use
+    act, below_sign, bits_of, changed, copying_sign, cut, dividing_signed, flipping, halving, least, narrower, one_bit, ones, rax, rcx, rdx, reg, remaining_signed, repeated, sign_at, unsigning, wide, zeros
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.specs.Place use Fits
+from Rattle.wasmc.types use elf-STACK, elf-STACK_WORDS, pieces-Change as Change, pieces-Piece as Piece, pieces-Side as Side
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds, undefined
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, alu_val, not_val, spread_val
+from Rattle.x64.specs.Wide use divided
+from Rattle.x64.types use AluOp, Coding, Cond, Imm, Inst, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp, UnaryOp, WideOp
+from Rattle.x64_theory.specs.Lemmas.Alu use add_is, alu_val-lt, alu_val_cut, and_flags, and_is, logic_flags_cut, sub_is, test_flags
+from Rattle.x64_theory.specs.Lemmas.Bounds use not-lt, spread-lt
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_lt, shift_shl, shift_shr
+from Rattle.x64_theory.specs.Lemmas.Unary use not_is
+from X86.Syntax.General use Sign
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use Width as W, bits, of_bool, w16, w32, w64, w8
+from RattleLemmas.Words use replace_low
+from native.Bits use bit_and-two-pow-sub-one, bit_or-eq-zero_iff
+from native.Bool use eqb
+from native.Nat use add-zero, mod-eq_of_lt, zero-add
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub plain : Op → Inst
+plain op = Inst.Op Coding.Plain op
+
+abbrev pub width_of : Size → W
+width_of Size.S32 = w32
+width_of Size.S64 = w64
+
+abbrev pub narrow_width : Narrow → W
+narrow_width Narrow.N8 = w8
+narrow_width Narrow.N16 = w16
+
+-- ---- One instruction
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  pub copy : (r n : ℕ) → Does (plain (Op.Mov Size.S64 (reg r) (Rm.Reg (reg n)))) c (set_gpr c r (c.gpr n))
+  copy r n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub zero_test : (s : Size) (n : ℕ)
+      → Does (plain (Op.Test (wide s) (Rm.Reg (reg n)) (reg n))) c
+          (set_flags c (alu_flags AluOp.And 0 (width_of s) (cut s (c.gpr n)) (cut s (c.gpr n))))
+  zero_test Size.S32 n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  zero_test Size.S64 n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  opposite : (s : Size) → Does (plain (Op.Unary UnaryOp.Not (wide s) rdx)) c
+      (set_gpr c 2 (not_val (width_of s) (cut s (c.gpr 2))))
+  opposite Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  opposite Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  takes : (s : Size) → Does (plain (Op.Alu AluOp.Sub (wide s) (reg 1) rax)) c
+      (set_gpr (set_flags c (alu_flags AluOp.Sub 0 (width_of s) (cut s (c.gpr 1)) (cut s (c.gpr 0)))) 1
+        (alu_val AluOp.Sub 0 (width_of s) (cut s (c.gpr 1)) (cut s (c.gpr 0))))
+  takes Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  takes Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  unites : (s : Size) → Does (plain (Op.Alu AluOp.Or (wide s) (reg 1) rdx)) c
+      (set_gpr (set_flags c (alu_flags AluOp.Or 0 (width_of s) (cut s (c.gpr 1)) (cut s (c.gpr 2)))) 1
+        (alu_val AluOp.Or 0 (width_of s) (cut s (c.gpr 1)) (cut s (c.gpr 2))))
+  unites Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  unites Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  spreads : (s : Size) → Does (plain (Op.Cdq s)) c (set_gpr c 2 (spread_val (width_of s) (cut s (c.gpr 0))))
+  spreads Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  spreads Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  quotient : (s : Size) (q r : ℕ)
+      → divided Sign.signed (bits_of s) (cut s (c.gpr 2)) (cut s (c.gpr 0)) (cut s (c.gpr 1)) ≡ some (q, r)
+      → Does (plain (Op.Wide WideOp.Idiv s rcx)) c (set_gpr (set_gpr (set_flags c undefined) 0 q) 2 r)
+  quotient Size.S32 q r is = record { baseline = inl refl; legacy = refl; ran = λ next. rw is refl }
+  quotient Size.S64 q r is = record { baseline = inl refl; legacy = refl; ran = λ next. rw is refl }
+
+  low : (s : Size) → Does (plain (Op.Mov s (reg 0) rax)) c (set_gpr c 0 (cut s (c.gpr 0)))
+  low Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  low Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub constant : (r v : ℕ) → Does (plain (Op.Const (reg r) v)) c (set_gpr c r (v % 2 ^ 64))
+  constant r v = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub shift : (r k : ℕ)
+      → Does (plain (Op.Shift ShiftOp.Shr Size.S64 (Rm.Reg (reg r)) k)) c
+          (set_gpr (set_flags c (shift_flags ShiftOp.Shr w64 (c.gpr r) (k % 64) c.flags)) r
+            (shift_val ShiftOp.Shr w64 (c.gpr r) (k % 64)))
+  shift r k = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  test_mask : (mask : ℕ) → Does (plain (Op.TestImm rax (Imm.I32 mask))) c
+      (set_flags c (alu_flags AluOp.And 0 w32 (c.gpr 0 % 2 ^ 32) (mask % 2 ^ 32)))
+  test_mask mask = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub chooses : (k : Cond) (d n : ℕ) (v : Bool)
+      → holds k c.flags ≡ some v
+      → Does (plain (Op.Cmov k Size.S64 (reg d) (Rm.Reg (reg n)))) c (set_gpr c d (cond v (c.gpr n) (c.gpr d)))
+  chooses k d n v is = record { baseline = inl refl; legacy = refl; ran = λ next. rw is refl }
+
+  answer : (k : Cond) (v : Bool)
+      → holds k c.flags ≡ some v
+      → Does (plain (Op.Set k rdx)) c (set_gpr c 2 (replace_low w8 (c.gpr 2) (of_bool v)))
+  answer k v is = record { baseline = inl refl; legacy = refl; ran = λ next. rw is refl }
+
+  low_byte : Does (plain (Op.Movzx Narrow.N8 (reg 2) rdx)) c (set_gpr c 2 (c.gpr 2 % 256))
+  low_byte = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub sum : (d b i : ℕ) → Does (plain (Op.Lea Size.S64 (reg d) (Mem.Indexed (reg b) (reg i) Scale.X1 (pos 0)))) c
+      (set_gpr c d ((c.gpr b + c.gpr i * 1 + 0) % 2 ^ 64))
+  sum d b i = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  digit : Does (plain (Op.Lea Size.S64 (reg 1) (Mem.Indexed (reg 2) (reg 1) Scale.X2 (pos 0)))) c
+      (set_gpr c 1 ((c.gpr 2 + c.gpr 1 * 2 + 0) % 2 ^ 64))
+  digit = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub lowest : (r : ℕ) → Does (plain (Op.AluImm AluOp.And (Rm.Reg (reg r)) (Imm.I32 1))) c
+      (set_gpr (set_flags c (alu_flags AluOp.And 0 w32 (c.gpr r % 2 ^ 32) 1)) r
+        (alu_val AluOp.And 0 w32 (c.gpr r % 2 ^ 32) 1))
+  lowest r = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  minus : Does (plain (Op.Alu AluOp.Sub Width.W64 (reg 2) rax)) c
+      (set_gpr (set_flags c (alu_flags AluOp.Sub 0 w64 (c.gpr 2) (c.gpr 0))) 2
+        (alu_val AluOp.Sub 0 w64 (c.gpr 2) (c.gpr 0)))
+  minus = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  masks : (n : ℕ) → Does (plain (Op.Alu AluOp.And Width.W64 (reg 0) (Rm.Reg (reg n)))) c
+      (set_gpr (set_flags c (alu_flags AluOp.And 0 w64 (c.gpr 0) (c.gpr n))) 0
+        (alu_val AluOp.And 0 w64 (c.gpr 0) (c.gpr n)))
+  masks n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  flips : (s : Size) → Does (plain (Op.Alu AluOp.Add (wide s) (reg 0) rcx)) c
+      (set_gpr (set_flags c (alu_flags AluOp.Add 0 (width_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1)))) 0
+        (alu_val AluOp.Add 0 (width_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1))))
+  flips Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  flips Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  sign_down : (s : Size)
+      → Does (plain (Op.Shift ShiftOp.Shr s rcx (sign_at s))) c
+          (set_gpr (set_flags c (shift_flags ShiftOp.Shr (width_of s) (cut s (c.gpr 1)) (sign_at s) c.flags)) 1
+            (shift_val ShiftOp.Shr (width_of s) (cut s (c.gpr 1)) (sign_at s)))
+  sign_down Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sign_down Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  sign_up : (s : Size)
+      → Does (plain (Op.Shift ShiftOp.Shl Size.S64 rcx (sign_at s))) c
+          (set_gpr (set_flags c (shift_flags ShiftOp.Shl w64 (c.gpr 1) (sign_at s) c.flags)) 1
+            (shift_val ShiftOp.Shl w64 (c.gpr 1) (sign_at s)))
+  sign_up Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sign_up Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+pub cut_fits : (s : Size) (a : ℕ) → a < 2 ^ 64 → cut s a < 2 ^ bits (width_of s)
+cut_fits Size.S32 a small = omega
+cut_fits Size.S64 a small = small
+
+pub cut_word : (s : Size) (a : ℕ) → a < 2 ^ 64 → cut s a % 2 ^ bits (width_of s) ≡ cut s a
+cut_word s a small = mod-eq_of_lt (cut_fits s a small)
+
+pub word_fits : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → a < 2 ^ 64
+word_fits Size.S32 a small = omega
+word_fits Size.S64 a small = small
+
+pub zero_answer : (s : Size) (n : ℕ) (c : Core) → c.gpr n < 2 ^ 64
+    → (alu_flags AluOp.And 0 (width_of s) (cut s (c.gpr n)) (cut s (c.gpr n))).zf
+      ≡ some (eqb (cut s (c.gpr n)) 0)
+zero_answer s n c small =
+    ap (λ f. f.zf) (test_flags (width_of s) (cut s (c.gpr n)) ∙ logic_flags_cut (width_of s) (cut s (c.gpr n)))
+    ∙ ap (λ m. some (eqb m 0)) (cut_word s (c.gpr n) small)
+
+pub tested_is : (s : Size) (c : Core) → tested s c ≡ set_flags c (tested s c).flags
+tested_is Size.S32 c = refl
+tested_is Size.S64 c = refl
+
+-- The numbers of a signed division
+as_width : (s : Size) (a : ℕ) → a < 2 ^ bits_of s → a < 2 ^ bits (width_of s)
+as_width Size.S32 a small = small
+as_width Size.S64 a small = small
+
+as_bits : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → a < 2 ^ bits_of s
+as_bits Size.S32 a small = small
+as_bits Size.S64 a small = small
+
+uncut : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → cut s a ≡ a
+uncut Size.S32 a small = mod-eq_of_lt small
+uncut Size.S64 a small = refl
+
+inverted : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → not_val (width_of s) a ≡ 2 ^ bits_of s - 1 - a
+inverted Size.S32 a small = not_is w32 a small
+inverted Size.S64 a small = not_is w64 a small
+
+inverse_fits : (s : Size) (b : ℕ) → 2 ^ bits_of s - 1 - b < 2 ^ bits (width_of s)
+inverse_fits Size.S32 b = omega
+inverse_fits Size.S64 b = omega
+
+back : (s : Size) (y : ℕ) → y < 2 ^ 64 → not_val (width_of s) (cut s (2 ^ bits_of s - 1 - cut s y)) ≡ cut s y
+back s y small =
+    let fits = inverse_fits s (cut s y) in
+    rw (uncut s _ fits) (inverted s _ fits ∙ twice s (cut s y) (cut_fits s y small))
+  where
+    twice : (s : Size) (b : ℕ) → b < 2 ^ bits (width_of s) → 2 ^ bits_of s - 1 - (2 ^ bits_of s - 1 - b) ≡ b
+    twice Size.S32 b few = omega
+    twice Size.S64 b few = omega
+
+least_word : (s : Size) → least s % 2 ^ 64 ≡ least s
+least_word Size.S32 = refl
+least_word Size.S64 = refl
+
+from_least : (s : Size) (x : ℕ) → x < 2 ^ 64
+    → alu_val AluOp.Sub 0 (width_of s) (cut s (least s)) (cut s x) ≡ (least s + 2 ^ bits_of s - cut s x) % 2 ^ bits_of s
+from_least Size.S32 x small = sub_is w32 2147483648 (x % 2 ^ 32) omega
+from_least Size.S64 x small = sub_is w64 9223372036854775808 x small
+
+united : (s : Size) (n b : ℕ)
+    → alu_val AluOp.Or 0 (width_of s) (cut s (n % 2 ^ bits_of s)) (cut s (2 ^ bits_of s - 1 - b))
+      ≡ bit_or (n % 2 ^ bits_of s) (2 ^ bits_of s - 1 - b)
+united Size.S32 n b =
+    let first : n % 2 ^ 32 < 2 ^ 32 = omega in
+    let second : 2 ^ 32 - 1 - b < 2 ^ 32 = omega in
+    alu_val_cut AluOp.Or false w32 _ _
+    ∙ rw (mod-eq_of_lt first, mod-eq_of_lt second, mod-eq_of_lt first, mod-eq_of_lt second) refl
+united Size.S64 n b =
+    let first : n % 2 ^ 64 < 2 ^ 64 = omega in
+    let second : 2 ^ 64 - 1 - b < 2 ^ 64 = omega in
+    alu_val_cut AluOp.Or false w64 _ _ ∙ rw (mod-eq_of_lt first, mod-eq_of_lt second) refl
+
+too_far : (s : Size) (a b : ℕ) → a < 2 ^ bits (width_of s) → b < 2 ^ bits (width_of s)
+    → (least s + 2 ^ bits_of s - a) % 2 ^ bits_of s ≡ 0 → 2 ^ bits_of s - 1 - b ≡ 0
+    → (a ≡ least s) × (b ≡ 2 ^ bits_of s - 1)
+too_far Size.S32 a b small few first second = (omega, omega)
+too_far Size.S64 a b small few first second = (omega, omega)
+
+near : (s : Size) (a b : ℕ) → a ≡ least s → b ≡ 2 ^ bits_of s - 1
+    → ((least s + 2 ^ bits_of s - a) % 2 ^ bits_of s ≡ 0) × (2 ^ bits_of s - 1 - b ≡ 0)
+near Size.S32 a b a_is b_is = (omega, omega)
+near Size.S64 a b a_is b_is = (omega, omega)
+
+-- The divisor that a remainder really gets
+instead : (s : Size) (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → cut s y ≢ 0
+    → (it : Divides s (cut s x) (cut s (cond (eqb (2 ^ bits_of s - 1 - cut s y) 0) 1 y)))
+      × (N.irem_s (bits_of s) (cut s x) (cut s y) ≡ some it.r)
+instead s x y small few some_left =
+    by_equality (2 ^ bits_of s - 1 - cut s y) 0
+      (λ zeroed. rw zeroed
+        (let it = signed_quotient s (cut s x) (cut s 1) (as_bits s _ (cut_fits s x small)) (as_bits s _ (cut_fits s 1 omega))
+            (one_some s) (λ _ is. one_other s is) in
+          (it, ap (N.irem_s (bits_of s) (cut s x)) (is_last s (cut s y) (cut_fits s y few) zeroed)
+            ∙ by_one s (cut s x) ∙ ap (N.irem_s (bits_of s) (cut s x)) (sym (one_cut s)) ∙ it.remainder)))
+      λ differs.
+        let other : eqb (2 ^ bits_of s - 1 - cut s y) 0 ≡ false = grind_qf only differs in
+        rw other
+          (let it = signed_quotient s (cut s x) (cut s y) (as_bits s _ (cut_fits s x small)) (as_bits s _ (cut_fits s y few))
+              some_left (λ _ is. differs (none_left s (cut s y) is)) in
+            (it, it.remainder))
+  where
+    one_some : (s : Size) → cut s 1 ≢ 0
+    one_some Size.S32 is = absurd omega
+    one_some Size.S64 is = absurd omega
+
+    one_cut : (s : Size) → cut s 1 ≡ 1
+    one_cut Size.S32 = refl
+    one_cut Size.S64 = refl
+
+    one_other : (s : Size) → cut s 1 ≡ 2 ^ bits_of s - 1 → ⊥
+    one_other Size.S32 is = omega
+    one_other Size.S64 is = omega
+
+    is_last : (s : Size) (b : ℕ) → b < 2 ^ bits (width_of s) → 2 ^ bits_of s - 1 - b ≡ 0 → b ≡ 2 ^ bits_of s - 1
+    is_last Size.S32 b few zeroed = omega
+    is_last Size.S64 b few zeroed = omega
+
+    none_left : (s : Size) (b : ℕ) → b ≡ 2 ^ bits_of s - 1 → 2 ^ bits_of s - 1 - b ≡ 0
+    none_left Size.S32 b is = omega
+    none_left Size.S64 b is = omega
+
+-- After this code the slots are as they were, and `rax` has the result. Without a result, it traps.
+abbrev pub Gives : (limit : ℕ) (size : Frame) → Slots → List Piece → Core → Option ℕ → Type 0
+Gives limit size e ps c (some r) = (d : Core) × Acts ps c (some d) × Holds limit size e d × (d.gpr 0 ≡ r)
+Gives limit size e ps c none = Acts ps c none
+
+-- ---- What the registers have
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : Fits size.place)
+    (e : Slots) where
+  pub record Has (c : Core) (x y z : ℕ) : Type 0 where
+    pub holds : Holds limit size e c
+    pub zeroth : c.gpr 0 ≡ x
+    pub first : c.gpr 1 ≡ y
+    pub second : c.gpr 2 ≡ z
+
+  mod _ (c : Core) (x y z : ℕ) (has : Has c x y z) (f : Flags) (v w : ℕ) (is : v ≡ w) (small : v < 2 ^ 64) where
+    pub put0 : Has (set_gpr (set_flags c f) 0 v) w y z
+    put0 = record {
+      holds = scratch limit size few room fits e (set_flags c f) 0 v (flagged limit size few room fits e c f has.holds) omega small;
+      zeroth = update_same c.gpr 0 v ∙ is;
+      first = update_other c.gpr 0 v 1 (λ same. omega) ∙ has.first;
+      second = update_other c.gpr 0 v 2 (λ same. omega) ∙ has.second;
+    }
+
+    pub put1 : Has (set_gpr (set_flags c f) 1 v) x w z
+    put1 = record {
+      holds = scratch limit size few room fits e (set_flags c f) 1 v (flagged limit size few room fits e c f has.holds) omega small;
+      zeroth = update_other c.gpr 1 v 0 (λ same. omega) ∙ has.zeroth;
+      first = update_same c.gpr 1 v ∙ is;
+      second = update_other c.gpr 1 v 2 (λ same. omega) ∙ has.second;
+    }
+
+    pub put2 : Has (set_gpr (set_flags c f) 2 v) x y w
+    put2 = record {
+      holds = scratch limit size few room fits e (set_flags c f) 2 v (flagged limit size few room fits e c f has.holds) omega small;
+      zeroth = update_other c.gpr 2 v 0 (λ same. omega) ∙ has.zeroth;
+      first = update_other c.gpr 2 v 1 (λ same. omega) ∙ has.first;
+      second = update_same c.gpr 2 v ∙ is;
+    }
+
+  pub only_flags : (c : Core) (x y z : ℕ) (f : Flags) → Has c x y z → Has (set_flags c f) x y z
+  only_flags c x y z f has = record {
+    holds = flagged limit size few room fits e c f has.holds;
+    zeroth = has.zeroth; first = has.first; second = has.second;
+  }
+
+  -- After this code the registers have these.
+  abbrev pub Comes : List Piece → Core → (x y z : ℕ) → Type 0
+  Comes ps c x y z = (d : Core) × Acts ps c (some d) × Has d x y z
+
+  pub on : (op : Op) (rest : List Piece) (c d : Core) (x y z : ℕ)
+      → Does (plain op) c d → Comes rest d x y z → Comes (act op ∷ rest) c x y z
+  on op rest c d x y z does (end, acts, has) = (end, (d, does, acts), has)
+
+  pub joins : (first second : List Piece) (c d : Core) (x y z : ℕ)
+      → Acts first c (some d) → Comes second d x y z → Comes (first ++ second) c x y z
+  joins first second c d x y z acts (end, more, has) = (end, acts_then first second c d (some end) acts more, has)
+
+  -- ---- Zeros, by halves
+
+  counts : (c : Core) (x y z : ℕ) (v : Bool) → Has c x y z → c.flags.zf ≡ some v → y < 1000
+      → Comes [ act (Op.Set Cond.E rdx), act (Op.Movzx Narrow.N8 (reg 2) rdx),
+          act (Op.Lea Size.S64 (reg 1) (Mem.Indexed (reg 2) (reg 1) Scale.X2 (pos 0))) ] c x (of_bool v + y * 2) (of_bool v)
+  counts c x y z v has zf small =
+      let byte = replace_low w8 (c.gpr 2) (of_bool v) in
+      let c₁ = set_gpr c 2 byte in
+      let has₁ : Has c₁ x y byte = put2 c x y z has c.flags byte byte refl (replaced (c.gpr 2) v (has.holds.formed.0 2)) in
+      let low : c₁.gpr 2 % 256 ≡ of_bool v = ap (λ n. n % 256) has₁.second ∙ kept (c.gpr 2) v in
+      let c₂ = set_gpr c₁ 2 (c₁.gpr 2 % 256) in
+      let has₂ : Has c₂ x y (of_bool v) = put2 c₁ x y byte has₁ c.flags _ _ low omega in
+      let n = (c₂.gpr 2 + c₂.gpr 1 * 2 + 0) % 2 ^ 64 in
+      let n_is : n ≡ of_bool v + y * 2 = rw (has₂.second, has₂.first) (little v) in
+      (_, (_, answer c Cond.E v (holds_is Cond.E c.flags ∙ zf), (_, low_byte c₁, (_, digit c₂, refl))),
+        put1 c₂ x y (of_bool v) has₂ c.flags n _ n_is omega)
+    where
+      little : (v : Bool) → (of_bool v + y * 2 + 0) % 2 ^ 64 ≡ of_bool v + y * 2
+      little true = omega
+      little false = omega
+
+      replaced : (a : ℕ) (v : Bool) → a < 2 ^ 64 → a - a % 256 + of_bool v < 2 ^ 64
+      replaced a true small = omega
+      replaced a false small = omega
+
+      kept : (a : ℕ) (v : Bool) → (a - a % 256 + of_bool v) % 256 ≡ of_bool v
+      kept a true = omega
+      kept a false = omega
+
+  swap : (v : Bool) (a b : ℕ) → cond (not v) a b ≡ cond v b a
+  swap true a b = refl
+  swap false a b = refl
+
+  -- What a mask of the k low bits has in common with a number.
+  masked : (k x : ℕ) → 2 ^ k - 1 < 2 ^ 32 → ((n : ℕ) → n % 2 ^ 32 % 2 ^ k ≡ n % 2 ^ k)
+      → (alu_flags AluOp.And 0 w32 (x % 2 ^ 32) ((2 ^ k - 1) % 2 ^ 32)).zf ≡ some (eqb (x % 2 ^ k) 0)
+  masked k x fits_mask inner =
+      let mask = 2 ^ k - 1 in
+      let same : mask % 2 ^ 32 ≡ mask = mod-eq_of_lt fits_mask in
+      let value : alu_val AluOp.And 0 w32 (x % 2 ^ 32) mask ≡ x % 2 ^ k =
+        and_is w32 (x % 2 ^ 32) mask fits_mask ∙ bit_and-two-pow-sub-one k (x % 2 ^ 32) ∙ inner x in
+      let small : x % 2 ^ k < 2 ^ 32 = subst (λ n. n < 2 ^ 32) value (alu_val-lt AluOp.And 0 w32 (x % 2 ^ 32) mask) in
+      rw same (ap (λ f. f.zf) (and_flags 0 w32 (x % 2 ^ 32) mask ∙ logic_flags_cut w32 _)
+        ∙ rw value (ap (λ n. some (eqb n 0)) (mod-eq_of_lt small)))
+
+  narrows : (side : Side) (k : ℕ) (c : Core) (x y : ℕ)
+      → 2 ^ k - 1 < 2 ^ 32 → ((n : ℕ) → n % 2 ^ 32 % 2 ^ k ≡ n % 2 ^ k)
+      → Has c x y (x / 2 ^ k)
+      → (d : Core) × Acts (narrower side (2 ^ k - 1)) c (some d) × Has d (other_side side k x) y (x / 2 ^ k)
+        × (d.flags.zf ≡ some (none_there side k x))
+  narrows Side.High k c x y fits_mask inner has =
+      let f = alu_flags AluOp.And 0 w64 (c.gpr 2) (c.gpr 2) in
+      let c₁ = set_flags c f in
+      let v = none_there Side.High k x in
+      let zf : f.zf ≡ some v = zero_answer Size.S64 2 c (has.holds.formed.0 2) ∙ ap (λ n. some (eqb n 0)) has.second in
+      let chosen = cond (not v) (c.gpr 2) (c.gpr 0) in
+      let chosen_is : chosen ≡ other_side Side.High k x = rw (has.second, has.zeroth) (swap v (x / 2 ^ k) x) in
+      (_, (_, zero_test c Size.S64 2, (_, chooses c₁ Cond.Ne 0 2 (not v) (holds_is Cond.Ne f ∙ rw zf refl), refl)),
+        put0 c₁ x y (x / 2 ^ k) (only_flags c x y (x / 2 ^ k) f has) f chosen _ chosen_is
+          (either (not v) (has.holds.formed.0 2) (has.holds.formed.0 0)), zf)
+    where
+      either : (v : Bool) {a b : ℕ} → a < 2 ^ 64 → b < 2 ^ 64 → cond v a b < 2 ^ 64
+      either true p q = p
+      either false p q = q
+  narrows Side.Low k c x y fits_mask inner has =
+      let f = alu_flags AluOp.And 0 w32 (c.gpr 0 % 2 ^ 32) ((2 ^ k - 1) % 2 ^ 32) in
+      let c₁ = set_flags c f in
+      let v = none_there Side.Low k x in
+      let zf : f.zf ≡ some v = masked k (c.gpr 0) fits_mask inner ∙ ap (λ n. some (eqb (n % 2 ^ k) 0)) has.zeroth in
+      let chosen = cond v (c.gpr 2) (c.gpr 0) in
+      let chosen_is : chosen ≡ other_side Side.Low k x = rw (has.second, has.zeroth) refl in
+      (_, (_, test_mask c (2 ^ k - 1), (_, chooses c₁ Cond.E 0 2 v (holds_is Cond.E f ∙ zf), refl)),
+        put0 c₁ x y (x / 2 ^ k) (only_flags c x y (x / 2 ^ k) f has) f chosen _ chosen_is
+          (either v (has.holds.formed.0 2) (has.holds.formed.0 0)), zf)
+    where
+      either : (v : Bool) {a b : ℕ} → a < 2 ^ 64 → b < 2 ^ 64 → cond v a b < 2 ^ 64
+      either true p q = p
+      either false p q = q
+
+  -- With n bits left, and what the count is so far below m.
+  record Stage (side : Side) (n m total : ℕ) (c : Core) : Type 0 where
+    x : ℕ
+    y : ℕ
+    z : ℕ
+    has : Has c x y z
+    going : Going side n x y total
+    low : y < m
+
+  abbrev Leads : List Piece → Core → (Core → Type 0) → Type 0
+  Leads ps c P = (d : Core) × Acts ps c (some d) × P d
+
+  chain : (first second : List Piece) (c : Core) (P Q : Core → Type 0)
+      → Leads first c P → ((d : Core) → P d → Leads second d Q) → Leads (first ++ second) c Q
+  chain first second c P Q (d, acts, p) next =
+      let (e, more, q) = next d p in (e, acts_then first second c d (some e) acts more, q)
+
+  halves : (side : Side) (k m total : ℕ) (c : Core)
+      → k < 64 → 2 ^ k - 1 < 2 ^ 32 → ((n : ℕ) → n % 2 ^ 32 % 2 ^ k ≡ n % 2 ^ k) → m < 1000
+      → Stage side (k + k) m total c
+      → Leads (halving side k (2 ^ k - 1)) c (Stage side k (m + m) total)
+  halves side k m total c short fits_mask inner few_m it =
+      let x = it.x in
+      let y = it.y in
+      let word : x < 2 ^ 64 = subst (λ n. n < 2 ^ 64) it.has.zeroth (it.has.holds.formed.0 0) in
+      let c₁ = set_gpr c 2 (c.gpr 0) in
+      let has₁ : Has c₁ x y x = put2 c x y it.z it.has c.flags _ _ it.has.zeroth (it.has.holds.formed.0 0) in
+      let f = shift_flags ShiftOp.Shr w64 (c₁.gpr 2) (k % 64) c₁.flags in
+      let v = shift_val ShiftOp.Shr w64 (c₁.gpr 2) (k % 64) in
+      let same_k : k % 64 ≡ k = mod-eq_of_lt short in
+      let v_is : v ≡ x / 2 ^ k = rw (has₁.second, same_k) (shift_shr w64 x word k) in
+      let c₂ = set_gpr (set_flags c₁ f) 2 v in
+      let has₂ : Has c₂ x y (x / 2 ^ k) = put2 c₁ x y x has₁ f v _ v_is (shift_lt ShiftOp.Shr w64 _ _) in
+      let (c₃, acts, has₃, zf) = narrows side k c₂ x y fits_mask inner has₂ in
+      let (d, last_acts, has₄) = counts c₃ (other_side side k x) y (x / 2 ^ k) (none_there side k x) has₃ zf omega in
+      (d, (_, copy c 2 0, (_, shift c₁ 2 k, acts_then (narrower side (2 ^ k - 1)) _ c₂ c₃ (some d) acts last_acts)),
+        record { x = _; y = _; z = _; has = has₄; going = half side k x y total it.going;
+          low = digits (none_there side k x) y m it.low })
+    where
+      digits : (v : Bool) (y m : ℕ) → y < m → of_bool v + y * 2 < m + m
+      digits true y m low = omega
+      digits false y m low = omega
+
+  lowest_is : (a : ℕ) → alu_val AluOp.And 0 w32 (a % 2 ^ 32) 1 ≡ a % 2
+  lowest_is a = and_is w32 (a % 2 ^ 32) 1 omega ∙ bit_and-two-pow-sub-one 1 (a % 2 ^ 32) ∙ omega
+
+  ends : (side : Side) (total : ℕ) (c : Core)
+      → Stage side 1 1000 total c
+      → Leads [ act (Op.AluImm AluOp.And rax (Imm.I32 1)), act (Op.Const (reg 2) 1),
+          act (Op.Alu AluOp.Sub Width.W64 (reg 2) rax),
+          act (Op.Lea Size.S64 (reg 0) (Mem.Indexed (reg 2) (reg 1) Scale.X1 (pos 0))) ] c
+          (λ d. Holds limit size e d × (d.gpr 0 ≡ total))
+  ends side total c it =
+      let x = it.x in
+      let y = it.y in
+      let f = alu_flags AluOp.And 0 w32 (c.gpr 0 % 2 ^ 32) 1 in
+      let v = alu_val AluOp.And 0 w32 (c.gpr 0 % 2 ^ 32) 1 in
+      let v_is : v ≡ x % 2 = lowest_is (c.gpr 0) ∙ ap (λ n. n % 2) it.has.zeroth in
+      let c₁ = set_gpr (set_flags c f) 0 v in
+      let has₁ : Has c₁ (x % 2) y it.z = put0 c x y it.z it.has f v _ v_is (omega (v_is)) in
+      let c₂ = set_gpr c₁ 2 (1 % 2 ^ 64) in
+      let has₂ : Has c₂ (x % 2) y 1 = put2 c₁ (x % 2) y it.z has₁ f _ 1 refl omega in
+      let g = alu_flags AluOp.Sub 0 w64 (c₂.gpr 2) (c₂.gpr 0) in
+      let u = alu_val AluOp.Sub 0 w64 (c₂.gpr 2) (c₂.gpr 0) in
+      let u_is : u ≡ 1 - x % 2 = rw (has₂.second, has₂.zeroth) (sub_is w64 1 (x % 2) omega ∙ omega) in
+      let c₃ = set_gpr (set_flags c₂ g) 2 u in
+      let has₃ : Has c₃ (x % 2) y (1 - x % 2) = put2 c₂ (x % 2) y 1 has₂ g u _ u_is (alu_val-lt AluOp.Sub 0 w64 _ _) in
+      let n = (c₃.gpr 2 + c₃.gpr 1 * 1 + 0) % 2 ^ 64 in
+      let small : y < 1000 = it.low in
+      let n_is : n ≡ 1 - x % 2 + y = rw (has₃.second, has₃.first) omega in
+      let has₄ = put0 c₃ (x % 2) y (1 - x % 2) has₃ g n _ n_is omega in
+      (_, (_, lowest c 0, (_, constant c₁ 2 1, (_, minus c₂, (_, sum c₃ 0 2 1, refl)))),
+        (has₄.holds, has₄.zeroth ∙ sym (last side x y total it.going)))
+
+  cut_small : (s : Size) (a : ℕ) → a < 2 ^ 64 → cut s a < 2 ^ 64
+  cut_small Size.S32 a small = omega
+  cut_small Size.S64 a small = small
+
+  starts : (s : Size) (c : Core) → Holds limit size e c
+      → Leads [ act (Op.Mov s (reg 0) rax), act (Op.Const (reg 1) 0) ] c (λ d. Has d (cut s (c.gpr 0)) 0 (c.gpr 2))
+  starts s c holds =
+      let has : Has c (c.gpr 0) (c.gpr 1) (c.gpr 2) = record { holds = holds; zeroth = refl; first = refl; second = refl } in
+      let x = cut s (c.gpr 0) in
+      let c₁ = set_gpr c 0 x in
+      let has₁ : Has c₁ x (c.gpr 1) (c.gpr 2) = put0 c _ _ _ has c.flags x x refl (cut_small s (c.gpr 0) (holds.formed.0 0)) in
+      (_, (_, low c s, (_, constant c₁ 1 0, refl)), put1 c₁ x _ _ has₁ c.flags _ 0 refl omega)
+
+  weaker : (side : Side) (m total : ℕ) (c : Core) → m ≤ 1000 → Stage side 1 m total c → Stage side 1 1000 total c
+  weaker side m total c less it =
+      record { x = it.x; y = it.y; z = it.z; has = it.has; going = it.going; low = omega (it.low) }
+
+  abbrev after_first : Side → List Piece
+  after_first side =
+      halving side 16 65535 ++ (halving side 8 255 ++ (halving side 4 15 ++ (halving side 2 3 ++ (halving side 1 1
+          ++ [ act (Op.AluImm AluOp.And rax (Imm.I32 1)), act (Op.Const (reg 2) 1),
+            act (Op.Alu AluOp.Sub Width.W64 (reg 2) rax),
+            act (Op.Lea Size.S64 (reg 0) (Mem.Indexed (reg 2) (reg 1) Scale.X1 (pos 0))) ]))))
+
+  abbrev Counted : ℕ → Core → Type 0
+  Counted total d = Holds limit size e d × (d.gpr 0 ≡ total)
+
+  from_sixteen : (side : Side) (m total : ℕ) (c : Core) → m ≤ 2 → Stage side 32 m total c
+      → Leads (after_first side) c
+          (λ d. Holds limit size e d × (d.gpr 0 ≡ total))
+  from_sixteen side m total c small it =
+      chain (halving side 16 65535) _ c (Stage side 16 (m + m) total) _
+        (halves side 16 m total c omega omega (λ n. omega) omega it) λ c₁ it₁.
+      let m₁ = m + m in
+      chain (halving side 8 255) _ c₁ (Stage side 8 (m₁ + m₁) total) _
+        (halves side 8 m₁ total c₁ omega omega (λ n. omega) omega it₁) λ c₂ it₂.
+      let m₂ = m₁ + m₁ in
+      chain (halving side 4 15) _ c₂ (Stage side 4 (m₂ + m₂) total) _
+        (halves side 4 m₂ total c₂ omega omega (λ n. omega) omega it₂) λ c₃ it₃.
+      let m₃ = m₂ + m₂ in
+      chain (halving side 2 3) _ c₃ (Stage side 2 (m₃ + m₃) total) _
+        (halves side 2 m₃ total c₃ omega omega (λ n. omega) omega it₃) λ c₄ it₄.
+      let m₄ = m₃ + m₃ in
+      chain (halving side 1 1) _ c₄ (Stage side 1 (m₄ + m₄) total) _
+        (halves side 1 m₄ total c₄ omega omega (λ n. omega) omega it₄) λ c₅ it₅.
+      ends side total c₅ (weaker side (m₄ + m₄) total c₅ omega it₅)
+
+  zeros_given : (side : Side) (s : Size) (c : Core) → Holds limit size e c
+      → Leads (zeros side s) c (λ d. Holds limit size e d × (d.gpr 0 ≡ count side (bits_of s) (cut s (c.gpr 0))))
+  zeros_given side Size.S32 c holds =
+      chain [ act (Op.Mov Size.S32 (reg 0) rax), act (Op.Const (reg 1) 0) ] (after_first side) c
+          (λ d. Has d (cut Size.S32 (c.gpr 0)) 0 (c.gpr 2)) (Counted (count side 32 (cut Size.S32 (c.gpr 0))))
+          (starts Size.S32 c holds) λ d has.
+        from_sixteen side 1 _ d omega (record { x = _; y = 0; z = _; has = has; low = omega;
+          going = record { sum = omega; within = inside side (c.gpr 0) } })
+    where
+      inside : (side : Side) (a : ℕ) → Within side 32 (a % 2 ^ 32)
+      inside Side.High a = omega
+      inside Side.Low a = tt
+  zeros_given side Size.S64 c holds =
+      let total = count side 64 (c.gpr 0) in
+      chain [ act (Op.Mov Size.S64 (reg 0) rax), act (Op.Const (reg 1) 0) ] (halving side 32 4294967295 ++ after_first side) c
+          (λ d. Has d (c.gpr 0) 0 (c.gpr 2)) (Counted total) (starts Size.S64 c holds) λ d has.
+        chain (halving side 32 4294967295) (after_first side) d (Stage side 32 2 total) (Counted total)
+          (halves side 32 1 total d omega omega (λ n. omega) omega (record { x = c.gpr 0; y = 0; z = _; has = has; low = omega;
+            going = record { sum = omega; within = inside side (c.gpr 0) (holds.formed.0 0) } }))
+          λ d₁ it. from_sixteen side 2 total d₁ omega it
+    where
+      inside : (side : Side) (a : ℕ) → a < 2 ^ 64 → Within side 64 a
+      inside Side.High a small = small
+      inside Side.Low a small = tt
+
+  -- ---- Ones, a bit at a time
+
+  record Added (n total : ℕ) (c : Core) : Type 0 where
+    x : ℕ
+    y : ℕ
+    z : ℕ
+    has : Has c x y z
+    sum_is : total ≡ y + ipopcnt_ n x
+    little : total ≤ 64
+
+  adds : (n total : ℕ) (c : Core) → Added (suc n) total c → Leads one_bit c (Added n total)
+  adds n total c it =
+      let x = it.x in
+      let y = it.y in
+      let word : x < 2 ^ 64 = subst (λ n. n < 2 ^ 64) it.has.zeroth (it.has.holds.formed.0 0) in
+      let c₁ = set_gpr c 2 (c.gpr 0) in
+      let has₁ : Has c₁ x y x = put2 c x y it.z it.has c.flags _ _ it.has.zeroth (it.has.holds.formed.0 0) in
+      let f = alu_flags AluOp.And 0 w32 (c₁.gpr 2 % 2 ^ 32) 1 in
+      let v = alu_val AluOp.And 0 w32 (c₁.gpr 2 % 2 ^ 32) 1 in
+      let v_is : v ≡ x % 2 = lowest_is (c₁.gpr 2) ∙ ap (λ n. n % 2) has₁.second in
+      let c₂ = set_gpr (set_flags c₁ f) 2 v in
+      let has₂ : Has c₂ x y (x % 2) = put2 c₁ x y x has₁ f v _ v_is (omega (v_is)) in
+      let m = (c₂.gpr 1 + c₂.gpr 2 * 1 + 0) % 2 ^ 64 in
+      let sum_is : total ≡ y + (x % 2 + ipopcnt_ n (x / 2)) = it.sum_is in
+      let little : total ≤ 64 = it.little in
+      let m_is : m ≡ y + x % 2 = rw (has₂.first, has₂.second) omega in
+      let c₃ = set_gpr c₂ 1 m in
+      let has₃ : Has c₃ x (y + x % 2) (x % 2) = put1 c₂ x y (x % 2) has₂ f m _ m_is omega in
+      let g = shift_flags ShiftOp.Shr w64 (c₃.gpr 0) 1 c₃.flags in
+      let u = shift_val ShiftOp.Shr w64 (c₃.gpr 0) 1 in
+      let u_is : u ≡ x / 2 = rw has₃.zeroth (shift_shr w64 x word 1) in
+      (_, (_, copy c 2 0, (_, lowest c₁ 2, (_, sum c₂ 1 1 2, (_, shift c₃ 0 1, refl)))),
+        record { x = x / 2; y = y + x % 2; z = x % 2; little = little; sum_is = sum_is ∙ omega;
+          has = put0 c₃ x (y + x % 2) (x % 2) has₃ g u _ u_is (shift_lt ShiftOp.Shr w64 _ _) })
+
+  adds_all : (n m total : ℕ) (c : Core) → Added (n + m) total c → Leads (repeated n one_bit) c (Added m total)
+  unfolding repeated
+  adds_all zero m total c it = (c, refl, subst (λ k. Added k total c) (zero-add m) it)
+  adds_all (suc n) m total c it =
+      chain (repeated n one_bit) one_bit c (Added (suc m) total) (Added m total)
+        (adds_all n (suc m) total c (subst (λ k. Added k total c) omega it)) (adds m total)
+
+  ones_given : (s : Size) (c : Core) → Holds limit size e c
+      → Leads (ones s) c (λ d. Holds limit size e d × (d.gpr 0 ≡ ipopcnt_ (bits_of s) (cut s (c.gpr 0))))
+  ones_given s c holds =
+      let total = ipopcnt_ (bits_of s) (cut s (c.gpr 0)) in
+      chain [ act (Op.Mov s (reg 0) rax), act (Op.Const (reg 1) 0) ] _ c _ _ (starts s c holds) λ d has.
+        chain (repeated (bits_of s) one_bit) _ d (Added 0 total) _
+          (adds_all (bits_of s) 0 total d (record { x = cut s (c.gpr 0); y = 0; z = _; has = has;
+            sum_is = ap (λ n. ipopcnt_ n (cut s (c.gpr 0))) (sym (add-zero (bits_of s))) ∙ omega;
+            little = few_ones s (cut s (c.gpr 0)) }))
+          λ d₁ it.
+            let last_one = put0 d₁ it.x it.y it.z it.has d₁.flags (d₁.gpr 1) it.y it.has.first (it.has.holds.formed.0 1) in
+            (_, (_, copy d₁ 0 1, refl), (last_one.holds, last_one.zeroth ∙ omega (it.sum_is)))
+    where
+      few_ones : (s : Size) (x : ℕ) → ipopcnt_ (bits_of s) x ≤ 64
+      few_ones Size.S32 x = omega (ones_at_most 32 x)
+      few_ones Size.S64 x = ones_at_most 64 x
+
+  pub zeros_give : (side : Side) (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (zeros side s) c (changed (Change.Zeros side s) (c.gpr 0))
+  zeros_give Side.High s c holds = let (d, acts, (kept, is)) = zeros_given Side.High s c holds in (d, acts, kept, is)
+  zeros_give Side.Low s c holds = let (d, acts, (kept, is)) = zeros_given Side.Low s c holds in (d, acts, kept, is)
+
+  pub ones_give : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (ones s) c (changed (Change.Ones s) (c.gpr 0))
+  ones_give s c holds = let (d, acts, (kept, is)) = ones_given s c holds in (d, acts, kept, is)
+
+  -- ---- Signed division
+
+  -- The code of both ends here: `rcx` has a divisor that the processor takes.
+  finishes : (s : Size) (c : Core) (x y z : ℕ) → Has c x y z → (it : Divides s (cut s x) (cut s y))
+      → Leads [ act (Op.Cdq s), act (Op.Wide WideOp.Idiv s rcx) ] c (λ d. Has d it.q y it.r)
+  finishes s c x y z has it =
+      let word : x < 2 ^ 64 = subst (λ n. n < 2 ^ 64) has.zeroth (has.holds.formed.0 0) in
+      let hi = spread_val (width_of s) (cut s (c.gpr 0)) in
+      let hi_fits : hi < 2 ^ 64 = word_fits s hi (spread-lt (width_of s) _) in
+      let c₁ = set_gpr c 2 hi in
+      let has₁ : Has c₁ x y (spread_val (width_of s) (cut s x)) =
+        put2 c x y z has c.flags hi _ (ap (λ n. spread_val (width_of s) (cut s n)) has.zeroth) hi_fits in
+      let is : divided Sign.signed (bits_of s) (cut s (c₁.gpr 2)) (cut s (c₁.gpr 0)) (cut s (c₁.gpr 1)) ≡ some (it.q, it.r) =
+        rw (has₁.second, has₁.zeroth, has₁.first, uncut s _ (spread-lt (width_of s) (cut s x))) it.is in
+      let c₂ = set_gpr (set_flags c₁ undefined) 0 it.q in
+      let has₂ : Has c₂ it.q y _ = put0 c₁ x y _ has₁ undefined it.q it.q refl (word_fits s it.q (as_width s _ it.few_q)) in
+      let has₃ = put2 c₂ it.q y _ has₂ undefined it.r it.r refl (word_fits s it.r (as_width s _ it.few_r)) in
+      (_, (_, spreads c s, (_, quotient c₁ s it.q it.r is, refl)), has₃)
+
+  -- What a remainder does with the complement
+  abbrev choosing : Size → List Piece
+  choosing s = [ act (Op.Test (wide s) rdx (reg 2)), act (Op.Const (reg 2) 1), act (Op.Cmov Cond.E Size.S64 (reg 1) rdx),
+      act (Op.Cdq s), act (Op.Wide WideOp.Idiv s rcx), act (Op.Mov Size.S64 (reg 0) rdx) ]
+
+  -- What a quotient does between the checks, and after the second one
+  abbrev before_check : Size → List Piece
+  before_check s = [ act (Op.Const (reg 1) (least s)), act (Op.Alu AluOp.Sub (wide s) (reg 1) rax),
+      act (Op.Alu AluOp.Or (wide s) (reg 1) rdx) ]
+
+  abbrev after_check : Size → List Piece
+  after_check s = [ Piece.NonZero s, act (Op.Unary UnaryOp.Not (wide s) rdx), act (Op.Mov Size.S64 (reg 1) rdx),
+      act (Op.Cdq s), act (Op.Wide WideOp.Idiv s rcx) ]
+
+  -- What there is in the registers before a check, and after.
+  checks : (s : Size) (c : Core) (x y z : ℕ) → Has c x y z → Has (tested s c) x y z
+  checks s c x y z has = rw (tested_is s c) (only_flags c x y z (tested s c).flags has)
+
+  pub here : (c : Core) → Holds limit size e c → Has c (c.gpr 0) (c.gpr 1) (c.gpr 2)
+  here c holds = record { holds = holds; zeroth = refl; first = refl; second = refl }
+
+  -- `rdx` gets the complement of `rcx`.
+  complements : (s : Size) (c : Core) (x y z : ℕ) → Has c x y z
+      → Leads [ act (Op.Mov Size.S64 (reg 2) rcx), act (Op.Unary UnaryOp.Not (wide s) rdx) ] c
+          (λ d. Has d x y (2 ^ bits_of s - 1 - cut s y))
+  complements s c x y z has =
+      let c₁ = set_gpr c 2 (c.gpr 1) in
+      let has₁ : Has c₁ x y y = put2 c x y z has c.flags _ _ has.first (has.holds.formed.0 1) in
+      let word : y < 2 ^ 64 = subst (λ n. n < 2 ^ 64) has.first (has.holds.formed.0 1) in
+      let v = not_val (width_of s) (cut s (c₁.gpr 2)) in
+      let v_is : v ≡ 2 ^ bits_of s - 1 - cut s y =
+        ap (λ n. not_val (width_of s) (cut s n)) has₁.second ∙ inverted s (cut s y) (cut_fits s y word) in
+      (_, (_, copy c 2 1, (_, opposite c₁ s, refl)),
+        put2 c₁ x y y has₁ c.flags v _ v_is (word_fits s v (not-lt (width_of s) _)))
+
+  pub divide_gives : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (dividing_signed s) c (N.idiv_s (bits_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1)))
+  divide_gives s c holds =
+      by_equality (cut s (c.gpr 1)) 0
+        (λ zeroed. rw zeroed (holds.formed.0 1, inl (zeroed, refl, holds.top)))
+        λ some_left.
+          let x = c.gpr 0 in
+          let y = c.gpr 1 in
+          let A = cut s x in
+          let B = cut s y in
+          let P = 2 ^ bits_of s in
+          let L = least s in
+          let small = holds.formed.0 0 in
+          let few_b = holds.formed.0 1 in
+          let has₀ = checks s c x y (c.gpr 2) (here c holds) in
+          let (c₁, acts₁, has₁) = complements s (tested s c) x y (c.gpr 2) has₀ in
+          let NB = P - 1 - B in
+          let c₂ = set_gpr c₁ 1 (L % 2 ^ 64) in
+          let has₂ : Has c₂ x L NB = put1 c₁ x y NB has₁ c₁.flags _ L (least_word s) omega in
+          let f = alu_flags AluOp.Sub 0 (width_of s) (cut s (c₂.gpr 1)) (cut s (c₂.gpr 0)) in
+          let u = alu_val AluOp.Sub 0 (width_of s) (cut s (c₂.gpr 1)) (cut s (c₂.gpr 0)) in
+          let D = (L + P - A) % P in
+          let u_is : u ≡ D = rw (has₂.first, has₂.zeroth) (from_least s x small) in
+          let c₃ = set_gpr (set_flags c₂ f) 1 u in
+          let has₃ : Has c₃ x D NB = put1 c₂ x L NB has₂ f u D u_is (word_fits s u (alu_val-lt AluOp.Sub 0 (width_of s) _ _)) in
+          let g = alu_flags AluOp.Or 0 (width_of s) (cut s (c₃.gpr 1)) (cut s (c₃.gpr 2)) in
+          let w = alu_val AluOp.Or 0 (width_of s) (cut s (c₃.gpr 1)) (cut s (c₃.gpr 2)) in
+          let w_fits : w < 2 ^ bits (width_of s) = alu_val-lt AluOp.Or 0 (width_of s) _ _ in
+          let c₄ = set_gpr (set_flags c₃ g) 1 w in
+          let has₄ : Has c₄ x w NB = put1 c₃ x D NB has₃ g w w refl (word_fits s w w_fits) in
+          let w_is : w ≡ bit_or D NB = rw (has₃.first, has₃.second) (united s (L + P - A) B) in
+          let same : cut s (c₄.gpr 1) ≡ w = ap (cut s) has₄.first ∙ uncut s w w_fits in
+          let starts_with : (result : Option Core) → Acts (after_check s) c₄ result → Acts (dividing_signed s) c result =
+            λ result more.
+              let middle : Acts (before_check s ++ after_check s) c₁ result =
+                (c₂, constant c₁ 1 L, (c₃, takes c₂ s, (c₄, unites c₃ s, more))) in
+              (few_b, inr (some_left,
+                acts_then [ act (Op.Mov Size.S64 (reg 2) rcx), act (Op.Unary UnaryOp.Not (wide s) rdx) ]
+                  (before_check s ++ after_check s) (tested s c) c₁ result acts₁ middle)) in
+          by_equality w 0
+            (λ zeroed.
+              let (no_d, no_nb) = (bit_or-eq-zero_iff D NB).0 (sym w_is ∙ zeroed) in
+              let (a_is, b_is) = too_far s A B (cut_fits s x small) (cut_fits s y few_b) no_d no_nb in
+              rw (a_is, b_is, too_large s)
+                (starts_with none (has₄.holds.formed.0 1, inl (same ∙ zeroed, refl, has₄.holds.top))))
+            λ goes.
+              let fine : A ≡ L → B ≡ P - 1 → ⊥ = λ a_is b_is.
+                goes (w_is ∙ (bit_or-eq-zero_iff D NB).1 (near s A B a_is b_is)) in
+              let has₅ = checks s c₄ x w NB has₄ in
+              let c₅ = tested s c₄ in
+              let v = not_val (width_of s) (cut s (c₅.gpr 2)) in
+              let v_is : v ≡ B = ap (λ n. not_val (width_of s) (cut s n)) has₅.second ∙ back s y few_b in
+              let c₆ = set_gpr c₅ 2 v in
+              let has₆ : Has c₆ x w B = put2 c₅ x w NB has₅ c₅.flags v B v_is (word_fits s v (not-lt (width_of s) _)) in
+              let c₇ = set_gpr c₆ 1 (c₆.gpr 2) in
+              let has₇ : Has c₇ x B B = put1 c₆ x w B has₆ c₆.flags _ B has₆.second (has₆.holds.formed.0 2) in
+              let it = signed_quotient s A B (as_bits s _ (cut_fits s x small)) (as_bits s _ (cut_fits s y few_b)) some_left fine in
+              let it₁ : Divides s A (cut s B) = subst (Divides s A) (sym (uncut s B (cut_fits s y few_b))) it in
+              let same_q : N.idiv_s (bits_of s) A B ≡ some it₁.q =
+                subst (λ n. N.idiv_s (bits_of s) A n ≡ some it₁.q) (uncut s B (cut_fits s y few_b)) it₁.quotient in
+              let (d, acts, has₈) = finishes s c₇ x B B has₇ it₁ in
+              rw same_q (d, starts_with (some d) (has₄.holds.formed.0 1, inr ((λ is. goes (sym same ∙ is)),
+                (c₆, opposite c₅ s, (c₇, copy c₆ 1 2, acts)))), has₈.holds, has₈.zeroth)
+
+  pub remainder_gives : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (remaining_signed s) c (N.irem_s (bits_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1)))
+  remainder_gives s c holds =
+      by_equality (cut s (c.gpr 1)) 0
+        (λ zeroed. rw zeroed (holds.formed.0 1, inl (zeroed, refl, holds.top)))
+        λ some_left.
+          let x = c.gpr 0 in
+          let y = c.gpr 1 in
+          let A = cut s x in
+          let B = cut s y in
+          let P = 2 ^ bits_of s in
+          let small = holds.formed.0 0 in
+          let few_b = holds.formed.0 1 in
+          let has₀ = checks s c x y (c.gpr 2) (here c holds) in
+          let (c₁, acts₁, has₁) = complements s (tested s c) x y (c.gpr 2) has₀ in
+          let NB = P - 1 - B in
+          let f = alu_flags AluOp.And 0 (width_of s) (cut s (c₁.gpr 2)) (cut s (c₁.gpr 2)) in
+          let c₂ = set_flags c₁ f in
+          let v = eqb NB 0 in
+          let zf : f.zf ≡ some v = zero_answer s 2 c₁ (has₁.holds.formed.0 2)
+            ∙ ap (λ n. some (eqb (cut s n) 0)) has₁.second ∙ ap (λ n. some (eqb n 0)) (uncut s NB (inverse_fits s B)) in
+          let c₃ = set_gpr c₂ 2 (1 % 2 ^ 64) in
+          let has₃ : Has c₃ x y 1 = put2 c₂ x y NB (only_flags c₁ x y NB f has₁) f _ 1 refl omega in
+          let chosen = cond v (c₃.gpr 2) (c₃.gpr 1) in
+          let divisor = cond v 1 y in
+          let chosen_is : chosen ≡ divisor = rw (has₃.second, has₃.first) refl in
+          let c₄ = set_gpr c₃ 1 chosen in
+          let has₄ : Has c₄ x divisor 1 = put1 c₃ x y 1 has₃ f chosen divisor chosen_is
+            (either v (has₃.holds.formed.0 2) (has₃.holds.formed.0 1)) in
+          let (it, same) = instead s x y small few_b some_left in
+          let (d, acts, has₅) = finishes s c₄ x divisor 1 has₄ it in
+          let end = set_gpr d 0 (d.gpr 2) in
+          let last_acts : Acts [ act (Op.Mov Size.S64 (reg 0) rdx) ] d (some end) = (end, copy d 0 2, refl) in
+          let middle : Acts (choosing s) c₁ (some end) =
+            (c₂, zero_test c₁ s 2, (c₃, constant c₂ 2 1, (c₄, chooses c₃ Cond.E 1 2 v (holds_is Cond.E f ∙ zf),
+              acts_then [ act (Op.Cdq s), act (Op.Wide WideOp.Idiv s rcx) ] [ act (Op.Mov Size.S64 (reg 0) rdx) ]
+                c₄ d (some end) acts last_acts))) in
+          rw same (end,
+            (few_b, inr (some_left,
+              acts_then [ act (Op.Mov Size.S64 (reg 2) rcx), act (Op.Unary UnaryOp.Not (wide s) rdx) ]
+                (choosing s) (tested s c) c₁ (some end) acts₁ middle)),
+            scratch limit size few room fits e d 0 (d.gpr 2) has₅.holds omega (has₅.holds.formed.0 2),
+            update_same d.gpr 0 (d.gpr 2) ∙ has₅.second)
+    where
+      either : (v : Bool) {a b : ℕ} → a < 2 ^ 64 → b < 2 ^ 64 → cond v a b < 2 ^ 64
+      either true p q = p
+      either false p q = q
+
+  -- ---- The sign of a float
+
+  masked_sign : (s : Size) (x : ℕ) → x < 2 ^ 64
+      → alu_val AluOp.And 0 w64 x (below_sign s) ≡ cut s x % 2 ^ (bits_of s - 1)
+  masked_sign Size.S32 x word = and_is w64 x 2147483647 omega ∙ bit_and-two-pow-sub-one 31 x ∙ omega
+  masked_sign Size.S64 x word = and_is w64 x 9223372036854775807 omega ∙ bit_and-two-pow-sub-one 63 x
+
+  mask_word : (s : Size) → below_sign s % 2 ^ 64 ≡ below_sign s
+  mask_word Size.S32 = refl
+  mask_word Size.S64 = refl
+
+  pub abs_gives : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (unsigning s) c (changed (Change.Abs s) (c.gpr 0))
+  abs_gives s c holds =
+      let x = c.gpr 0 in
+      let c₁ = set_gpr c 1 (below_sign s % 2 ^ 64) in
+      let has₁ : Has c₁ x (below_sign s) (c.gpr 2) =
+        put1 c x (c.gpr 1) (c.gpr 2) (here c holds) c.flags _ _ (mask_word s) omega in
+      let f = alu_flags AluOp.And 0 w64 (c₁.gpr 0) (c₁.gpr 1) in
+      let v = alu_val AluOp.And 0 w64 (c₁.gpr 0) (c₁.gpr 1) in
+      let v_is : v ≡ cut s x % 2 ^ (bits_of s - 1) =
+        rw (has₁.zeroth, has₁.first) (masked_sign s x (holds.formed.0 0)) in
+      let has₂ = put0 c₁ x (below_sign s) (c.gpr 2) has₁ f v _ v_is (alu_val-lt AluOp.And 0 w64 _ _) in
+      (_, (_, constant c 1 (below_sign s), (_, masks c₁ 1, refl)), has₂.holds, has₂.zeroth)
+
+  flipped : (s : Size) (x : ℕ)
+      → alu_val AluOp.Add 0 (width_of s) (cut s x) (cut s (least s)) ≡ (cut s x + 2 ^ (bits_of s - 1)) % 2 ^ bits_of s
+  flipped Size.S32 x = add_is w32 (x % 2 ^ 32) 2147483648
+  flipped Size.S64 x = add_is w64 x 9223372036854775808
+
+  pub neg_gives : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (flipping s) c (changed (Change.Neg s) (c.gpr 0))
+  neg_gives s c holds =
+      let x = c.gpr 0 in
+      let c₁ = set_gpr c 1 (least s % 2 ^ 64) in
+      let has₁ : Has c₁ x (least s) (c.gpr 2) =
+        put1 c x (c.gpr 1) (c.gpr 2) (here c holds) c.flags _ _ (least_word s) omega in
+      let f = alu_flags AluOp.Add 0 (width_of s) (cut s (c₁.gpr 0)) (cut s (c₁.gpr 1)) in
+      let v = alu_val AluOp.Add 0 (width_of s) (cut s (c₁.gpr 0)) (cut s (c₁.gpr 1)) in
+      let v_is : v ≡ (cut s x + 2 ^ (bits_of s - 1)) % 2 ^ bits_of s = rw (has₁.zeroth, has₁.first) (flipped s x) in
+      let has₂ = put0 c₁ x (least s) (c.gpr 2) has₁ f v _ v_is (word_fits s v (alu_val-lt AluOp.Add 0 (width_of s) _ _)) in
+      (_, (_, constant c 1 (least s), (_, flips c₁ s, refl)), has₂.holds, has₂.zeroth)
+
+  only_sign : (s : Size) (y : ℕ) → y < 2 ^ 64
+      → shift_val ShiftOp.Shr (width_of s) (cut s y) (sign_at s) ≡ cut s y / 2 ^ (bits_of s - 1)
+  only_sign Size.S32 y word = shift_shr w32 (y % 2 ^ 32) omega 31
+  only_sign Size.S64 y word = shift_shr w64 y word 63
+
+  sign_back : (s : Size) (y : ℕ) → y < 2 ^ 64
+      → shift_val ShiftOp.Shl w64 (cut s y / 2 ^ (bits_of s - 1)) (sign_at s)
+        ≡ cut s y / 2 ^ (bits_of s - 1) * 2 ^ (bits_of s - 1)
+  sign_back Size.S32 y word = shift_shl w64 (y % 2 ^ 32 / 2 ^ 31) omega 31 ∙ omega
+  sign_back Size.S64 y word = shift_shl w64 (y / 2 ^ 63) omega 63 ∙ omega
+
+  both_parts : (s : Size) (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64
+      → (cut s x % 2 ^ (bits_of s - 1) + cut s y / 2 ^ (bits_of s - 1) * 2 ^ (bits_of s - 1) * 1 + 0) % 2 ^ 64
+        ≡ N.fcopysign_ (bits_of s) (cut s x) (cut s y)
+  both_parts Size.S32 x y small few = omega
+  both_parts Size.S64 x y small few = omega
+
+  pub sign_gives : (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (copying_sign s) c (some (N.fcopysign_ (bits_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1))))
+  sign_gives s c holds =
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let small = holds.formed.0 0 in
+      let few_b = holds.formed.0 1 in
+      let P = 2 ^ (bits_of s - 1) in
+      let f = shift_flags ShiftOp.Shr (width_of s) (cut s y) (sign_at s) c.flags in
+      let t = shift_val ShiftOp.Shr (width_of s) (cut s y) (sign_at s) in
+      let c₁ = set_gpr (set_flags c f) 1 t in
+      let has₁ : Has c₁ x (cut s y / P) (c.gpr 2) =
+        put1 c x y (c.gpr 2) (here c holds) f t _ (only_sign s y few_b) (word_fits s t (shift_lt ShiftOp.Shr (width_of s) _ _)) in
+      let g = shift_flags ShiftOp.Shl w64 (c₁.gpr 1) (sign_at s) c₁.flags in
+      let u = shift_val ShiftOp.Shl w64 (c₁.gpr 1) (sign_at s) in
+      let c₂ = set_gpr (set_flags c₁ g) 1 u in
+      let has₂ : Has c₂ x (cut s y / P * P) (c.gpr 2) =
+        put1 c₁ x _ (c.gpr 2) has₁ g u _ (rw has₁.first (sign_back s y few_b)) (shift_lt ShiftOp.Shl w64 _ _) in
+      let c₃ = set_gpr c₂ 2 (below_sign s % 2 ^ 64) in
+      let has₃ : Has c₃ x (cut s y / P * P) (below_sign s) = put2 c₂ x _ (c.gpr 2) has₂ c₂.flags _ _ (mask_word s) omega in
+      let h = alu_flags AluOp.And 0 w64 (c₃.gpr 0) (c₃.gpr 2) in
+      let v = alu_val AluOp.And 0 w64 (c₃.gpr 0) (c₃.gpr 2) in
+      let v_is : v ≡ cut s x % P = rw (has₃.zeroth, has₃.second) (masked_sign s x small) in
+      let c₄ = set_gpr (set_flags c₃ h) 0 v in
+      let has₄ : Has c₄ (cut s x % P) (cut s y / P * P) (below_sign s) =
+        put0 c₃ x _ _ has₃ h v _ v_is (alu_val-lt AluOp.And 0 w64 _ _) in
+      let n = (c₄.gpr 0 + c₄.gpr 1 * 1 + 0) % 2 ^ 64 in
+      let n_is : n ≡ N.fcopysign_ (bits_of s) (cut s x) (cut s y) =
+        rw (has₄.zeroth, has₄.first) (both_parts s x y small few_b) in
+      let has₅ = put0 c₄ _ _ _ has₄ c₄.flags n _ n_is omega in
+      (_, (_, sign_down c s, (_, sign_up c₁ s, (_, constant c₂ 2 (below_sign s), (_, masks c₃ 2, (_, sum c₄ 0 0 1, refl))))),
+        has₅.holds, has₅.zeroth)

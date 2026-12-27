@@ -12,16 +12,18 @@ The work is in [`trial/`](trial). The Cargo workspace in `crates/` is still empt
 |---|---|
 | [`trial/runtime`](trial/runtime) | An interpreter for contracts, with storage, iterators, chain queries, addresses and gas |
 | [`trial/compiler`](trial/compiler) | `wasmc`, which compiles a contract to a Linux program for x86-64 |
+| [`trial/inside`](trial/inside) | A copy of `wasmc` whose code runs in its host's own process. Its proof is done, but there is no host for it here yet |
 | [`trial/host`](trial/host) | The process that holds the storage and answers a compiled contract's host calls |
 | [`trial/joined`](trial/joined) | The theorem about a compiled contract and its host together |
 | [`trial/tools`](trial/tools), [`trial/harness`](trial/harness) | Comparisons with `cosmwasm-vm`, and deliberate bugs that the proofs have to refuse |
 
-All three programs are written in Rattle, with contracts and proofs that Rattle's proof assistant, AnTT, checks. A compiled contract and its host are two separate processes that talk over a socket.
+All of these programs are written in Rattle, with contracts and proofs that Rattle's proof assistant, AnTT, checks. A contract that `trial/compiler` compiled and its host are two separate processes that talk over a socket.
 
 ## What is proved
 
 - **The interpreter** has no undefined behaviour and doesn't panic, every call ends, and it only reads standard input and writes standard output. Its numeric, memory and control instructions do what our formal rules for WebAssembly say.
 - **The compiler**: if it accepts a contract, the machine code it writes does what the same kind of rules say, for any message, storage and gas. This is about the bytes of the program, by Rattle's model of x86-64 Linux.
+- **The compiler for code in the host's process**: the code touches nothing outside of the place that its host gives it, runs no system call, and does what the rules say. This takes for granted that the host prepares the place and answers as described. No host is proved to do that.
 - **The host** makes only the system calls it should, and its host functions give what the interpreter's give, or it ends the run with the storage as it was.
 - **The two together**: if the host has a reply, then the contract gave it, by rules that know nothing of messages or processes, and the storage and gas are as the contract left them. If the contract failed, the storage has what it wrote until then. This assumes that a Linux socket pair delivers in order.
 

@@ -1,0 +1,260 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic on floats in `xmm0` and `xmm1`. The processor's result is the exact one, rounded once, except for which
+-- NaN it gives. The code looks for a NaN and puts the one in its place that the interpreter gives too.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+from Rattle.wasm.specs.Numerics use fadd_, fdiv_, float_bits, fmul_, fsub_, one_nan
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, held
+from Rattle.wasmc.crate.proofs.Machine.Running use Does
+from Rattle.wasmc.crate.proofs.Machine.Scratch use Comes, Gives, Has, chooses, constant, cut_fits, here, plain, put0, put1, width_of, word_fits
+from Rattle.wasmc.specs.Pieces use as_float, cut, float_op, format_of, nan_of, settling, summed, summing, xmm, reg
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.specs.Place use Fits
+from Rattle.wasmc.types use elf-STACK, elf-STACK_WORDS, pieces-Sum as Sum
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds as flag_holds
+from Rattle.x64.specs.Floats use arith, compare_flags
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Cond, Op-Type as Op, Xm
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from Rattle.x64_theory.specs.Lemmas.Floats use Word, compare_flags_is, float_lane-lt, float_lane_is, on_lane
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Bits use nan_bits, of_bits, to_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, is_nan
+from RattleLemmas.Floats use quieted
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update-lt, update_other, update_same
+from RattleLemmas.Proofs.Words use replace_low-lt
+from RattleLemmas.Widths use Width as W, bits
+from RattleLemmas.Words use replace_low
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, of_bits-to_bits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use add-fits, div-fits, mul-fits, sub-fits
+from RattleSep.Proofs.Ieee.Nan use is_nan-add, is_nan-div, is_nan-mul, is_nan-sub
+from RattleTriples.Tests use T
+from RattleX86Floats.Results use binary_result, default_nan, result_bits, unless_nan
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The result
+
+quiet_is_nan : (f : Format) (a : ℕ) → nan_bits f a ≡ true → nan_bits f (quieted f a) ≡ true
+quiet_is_nan binary32 a is = grind_qf
+quiet_is_nan binary64 a is = grind_qf
+
+default_is_nan : (f : Format) → nan_bits f (default_nan f) ≡ true
+default_is_nan binary32 = refl
+default_is_nan binary64 = refl
+
+or_right : (b more : Bool) → (b || true || more) ≡ true
+or_right true more = refl
+or_right false more = refl
+
+or_first : (b more last : Bool) → (b || true || more || last) ≡ true
+or_first true more last = refl
+or_first false more last = refl
+
+-- Without VEX, an instruction leaves the register's bits from 128 on as they are.
+abbrev pub set_low : Core → (register value : ℕ) → Core
+set_low c register value = record c { vec = update c.vec register value }
+
+-- What the code makes of the processor's result r
+abbrev pub mended : Format → ℕ → ℕ
+mended f r = cond (nan_bits f r) (one_nan f) r
+
+mod _ (f : Format) where
+  pub of_result : (v : Float) → T (fits f v) → mended f (result_bits f v) ≡ float_bits f v
+  unfolding float_bits result_bits
+  of_result v good = by (is_nan v) refl
+    where
+      by : (b : Bool) → is_nan v ≡ b → mended f (cond b (default_nan f) (to_bits f v)) ≡ cond b (one_nan f) (to_bits f v)
+      by true is = rw (default_is_nan f) refl
+      by false is = rw (nan_bits_is f (to_bits f v) ∙ ap is_nan (of_bits-to_bits f v good) ∙ is) refl
+
+  pub of_operand : (a : ℕ) (v : Float) → nan_bits f a ≡ true → is_nan v ≡ true → mended f (quieted f a) ≡ float_bits f v
+  unfolding float_bits
+  of_operand a v is result = rw (quiet_is_nan f a is, result) refl
+
+mod _ (f : Format) (op : Float → Float → Float)
+    (first : (x y : Float) → is_nan x ≡ true → is_nan (op x y) ≡ true)
+    (second : (x y : Float) → is_nan y ≡ true → is_nan (op x y) ≡ true)
+    (held : (x y : Float) → T (fits f (op x y))) where
+  mends : (a b : ℕ) → mended f (binary_result f op a b) ≡ float_bits f (op (of_bits f a) (of_bits f b))
+  mends a b = one (nan_bits f a) refl
+    where
+      v : Float
+      v = op (of_bits f a) (of_bits f b)
+
+      two : (n : Bool) → nan_bits f b ≡ n → mended f (cond n (quieted f b) (result_bits f v)) ≡ float_bits f v
+      two true is = of_operand f b v is (second _ _ (sym (nan_bits_is f b) ∙ is))
+      two false is = of_result f v (held _ _)
+
+      one : (m : Bool) → nan_bits f a ≡ m
+          → mended f (cond m (quieted f a) (unless_nan f b (result_bits f v))) ≡ float_bits f v
+      one true is = of_operand f a v is (first _ _ (sym (nan_bits_is f a) ∙ is))
+      one false is = two (nan_bits f b) refl
+
+right_sum : (op : Sum) (f : Format) (a b : ℕ) → Word f a → Word f b
+    → mended f (arith (float_op op) f a b) ≡ summed op f a b
+unfolding on_lane fadd_ fsub_ fmul_ fdiv_
+right_sum Sum.Add f a b small few = ap (mended f) (float_lane_is _ f a b small few)
+    ∙ mends f (add f) (λ x y is. is_nan-add f x y ∙ rw is refl)
+        (λ x y is. is_nan-add f x y ∙ rw is (or_right (is_nan x) _)) (add-fits f) a b
+right_sum Sum.Sub f a b small few = ap (mended f) (float_lane_is _ f a b small few)
+    ∙ mends f (sub f) (λ x y is. is_nan-sub f x y ∙ rw is refl)
+        (λ x y is. is_nan-sub f x y ∙ rw is (or_right (is_nan x) _)) (sub-fits f) a b
+right_sum Sum.Mul f a b small few = ap (mended f) (float_lane_is _ f a b small few)
+    ∙ mends f (mul f) (λ x y is. is_nan-mul f x y ∙ rw is refl)
+        (λ x y is. is_nan-mul f x y ∙ rw is (or_first (is_nan x) _ _)) (mul-fits f) a b
+right_sum Sum.Div f a b small few = ap (mended f) (float_lane_is _ f a b small few)
+    ∙ mends f (div f) (λ x y is. is_nan-div f x y ∙ rw is refl)
+        (λ x y is. is_nan-div f x y ∙ rw is (or_first (is_nan x) _ _)) (div-fits f) a b
+
+-- ---- One instruction
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  pub enters : (s : Size) (d n : ℕ) → Does (plain (Op.ToXmm s (xmm d) (reg n))) c (set_low c d (cut s (c.gpr n)))
+  enters Size.S32 d n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  enters Size.S64 d n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub leaves : (s : Size) (n : ℕ) → Does (plain (Op.FromXmm s (reg n) (xmm n))) c (set_gpr c n (c.vec n % 2 ^ bits (width_of s)))
+  leaves Size.S32 n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  leaves Size.S64 n = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  abbrev result : Sum → Size → ℕ
+  result op s = arith (float_op op) (format_of s) (c.vec 0 % 2 ^ bits (width_of s)) (c.vec 1 % 2 ^ bits (width_of s))
+
+  sums : (op : Sum) (s : Size)
+      → Does (plain (Op.FloatArith (float_op op) (as_float s) (xmm 0) (xmm 0) (Xm.Xmm (xmm 1)))) c
+          (set_low c 0 (replace_low (width_of s) (c.vec 0) (result op s)))
+  sums Sum.Add Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Add Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Sub Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Sub Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Mul Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Mul Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Div Size.S32 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  sums Sum.Div Size.S64 = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+  pub compares : (s : Size) (n m : ℕ)
+      → Does (plain (Op.Ucomis (as_float s) (xmm n) (Xm.Xmm (xmm m)))) c
+          (set_flags c (compare_flags (format_of s) (c.vec n % 2 ^ bits (width_of s)) (c.vec m % 2 ^ bits (width_of s))))
+  compares Size.S32 n m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+  compares Size.S64 n m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+-- ---- All of it
+
+pub fits_word : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → Word (format_of s) a
+fits_word Size.S32 a small = small
+fits_word Size.S64 a small = small
+
+pub word_fits_in : (s : Size) (a : ℕ) → Word (format_of s) a → a < 2 ^ bits (width_of s)
+word_fits_in Size.S32 a small = small
+word_fits_in Size.S64 a small = small
+
+pub wider : (s : Size) (a : ℕ) → a < 2 ^ bits (width_of s) → a < 2 ^ 128
+wider Size.S32 a small = omega
+wider Size.S64 a small = omega
+
+pub nan_word : (s : Size) → nan_of s % 2 ^ 64 ≡ nan_of s
+nan_word Size.S32 = refl
+nan_word Size.S64 = refl
+
+same_or : (b : Bool) → (b || b) ≡ b
+same_or true = refl
+same_or false = refl
+
+tells : (f : Format) (r : ℕ) → Word f r → flag_holds Cond.P (compare_flags f r r) ≡ some (nan_bits f r)
+tells f r small = holds_is Cond.P _ ∙ ap (λ g. g.pf) (compare_flags_is f r r small small) ∙ ap some (same_or (nan_bits f r))
+
+pub either : {P : ℕ → Type 0} (b : Bool) {x y : ℕ} → P x → P y → P (cond b x y)
+either true one other = one
+either false one other = other
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : Fits size.place)
+    (e : Slots) where
+  -- No slot is in a vector register.
+  pub vector : (c : Core) (n v : ℕ) (x y z : ℕ) → Has limit size few room fits e c x y z → v < 2 ^ 128
+      → Has limit size few room fits e (set_low c n v) x y z
+  unfolding held
+  vector c n v x y z has small =
+      let holds = has.holds in
+      let (general, vectors, bytes) = holds.formed in
+      record {
+        holds = record {
+          formed = (general, update-lt c.vec n v (2 ^ 128) vectors small, bytes);
+          top = holds.top; low = holds.low; frozen = holds.frozen; perm = holds.perm; base = holds.base;
+          above = holds.above; bytes = holds.bytes; sized = holds.sized; values = holds.values;
+        };
+        zeroth = has.zeroth; first = has.first; second = has.second;
+      }
+
+  -- The number in `xmm0` goes to `rax`, and the one NaN in place of any other.
+  pub settles : (s : Size) (c₃ : Core) (x y z r : ℕ) → Has limit size few room fits e c₃ x y z
+      → c₃.vec 0 % 2 ^ bits (width_of s) ≡ r → r < 2 ^ bits (width_of s)
+      → Comes limit size few room fits e (settling s) c₃ (mended (format_of s) r) (nan_of s) z
+  settles s c₃ x y z r has₃ kept r_small =
+      let f = format_of s in
+      let N = 2 ^ bits (width_of s) in
+      let g = compare_flags f (c₃.vec 0 % N) (c₃.vec 0 % N) in
+      let nan : flag_holds Cond.P g ≡ some (nan_bits f r) =
+        rw kept (tells f r (fits_word s r r_small)) in
+      let c₄ = set_flags c₃ g in
+      let c₅ = set_gpr c₄ 0 (c₄.vec 0 % N) in
+      let has₅ : Has limit size few room fits e c₅ r y z =
+        put0 limit size few room fits e c₃ x y z has₃ g _ r kept (rw kept (word_fits s r r_small)) in
+      let c₆ = set_gpr c₅ 1 (nan_of s % 2 ^ 64) in
+      let has₆ : Has limit size few room fits e c₆ r (nan_of s) z =
+        put1 limit size few room fits e c₅ r y z has₅ c₅.flags _ _ (nan_word s) omega in
+      let v = cond (nan_bits f r) (c₆.gpr 1) (c₆.gpr 0) in
+      let v_is : v ≡ mended f r = rw (has₆.zeroth, has₆.first) (one_is s (nan_bits f r) r) in
+      let v_small : v < 2 ^ 64 = either {P = λ n. n < 2 ^ 64} (nan_bits f r) (has₆.holds.formed.0 1) (has₆.holds.formed.0 0) in
+      (_, (_, compares c₃ s 0 0, (_, leaves c₄ s 0,
+          (_, constant c₅ 1 (nan_of s), (_, chooses c₆ Cond.P 0 1 (nan_bits f r) nan, refl)))),
+        put0 limit size few room fits e c₆ r (nan_of s) z has₆ c₆.flags v _ v_is v_small)
+    where
+      one_is : (s : Size) (b : Bool) (r : ℕ) → cond b (nan_of s) r ≡ cond b (one_nan (format_of s)) r
+      one_is Size.S32 b r = refl
+      one_is Size.S64 b r = refl
+
+  pub float_gives : (op : Sum) (s : Size) (c : Core) → Holds limit size e c
+      → Gives limit size e (summing op s) c (some (summed op (format_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1))))
+  float_gives op s c holds =
+      let f = format_of s in
+      let N = 2 ^ bits (width_of s) in
+      let x = c.gpr 0 in
+      let y = c.gpr 1 in
+      let a = cut s x in
+      let b = cut s y in
+      let small : a < N = cut_fits s x (holds.formed.0 0) in
+      let few_b : b < N = cut_fits s y (holds.formed.0 1) in
+      let r = arith (float_op op) f a b in
+      let r_small : r < N = word_fits_in s r (float_lane-lt _ f a b) in
+      let c₁ = set_low c 0 a in
+      let has₁ = vector c 0 a x y (c.gpr 2) (here limit size few room fits e c holds) (wider s a small) in
+      let c₂ = set_low c₁ 1 b in
+      let has₂ = vector c₁ 1 b x y (c.gpr 2) has₁ (wider s b few_b) in
+      let left : c₂.vec 0 ≡ a = update_other c₁.vec 1 b 0 (λ same. omega) ∙ update_same c.vec 0 a in
+      let right : c₂.vec 1 ≡ b = update_same c₁.vec 1 b in
+      let r' = replace_low (width_of s) (c₂.vec 0) (result c₂ op s) in
+      let is_r : r' ≡ r =
+        rw (left, right, mod-eq_of_lt small, mod-eq_of_lt few_b) (omega) in
+      let c₃ = set_low c₂ 0 r' in
+      let has₃ = vector c₂ 0 r' x y (c.gpr 2) has₂ (rw is_r (wider s r r_small)) in
+      let kept : c₃.vec 0 % N ≡ r = ap (λ v. v % N) (update_same c₂.vec 0 r' ∙ is_r) ∙ mod-eq_of_lt r_small in
+      let (d, acts, has) = settles s c₃ x y (c.gpr 2) r has₃ kept r_small in
+      (d, (_, enters c s 0 0, (_, enters c₁ s 1 1, (_, sums c₂ op s, acts))), has.holds,
+        has.zeroth ∙ right_sum op f a b (fits_word s a small) (fits_word s b few_b))

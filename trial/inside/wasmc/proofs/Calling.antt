@@ -1,0 +1,550 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines of functions that call each other do what the functions do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Blocks use Whole, open_at
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Ends use next_open
+from Rattle.wasmc.crate.proofs.Ending use Fair, Price, always_ends, back_less, bound, in_less, left, next_less
+from Rattle.wasmc.crate.proofs.Follow use Agree, Related, Same, one, tags
+from Rattle.wasmc.crate.proofs.Frames use dropped, pushed, shorter, topmost
+from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
+from Rattle.wasmc.specs.Lines use Deep, Lined, Live, Now, Then, chosen, follow, free, leaving, steps
+from Rattle.wasmc.specs.Module use Finish, Func, Hand, Part, Parts, Result, Talk, below, calls, entering, finish, gives_of, params_of, found, passed, returned, run, words_of
+from Rattle.wasmc.specs.Messages use Line as Message, Log, MOST
+from Rattle.wasmc.specs.Serving use TURNS
+from Rattle.wasmc.specs.Ran use Bytes, Enters, Out, Ran, Returns, out
+from Rattle.wasmc.specs.Slots use Follows, Slots, far
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.Suits use Handed_as, Known, Known_as, Lands, Passes, Suits, giving
+from Rattle.wasmc.specs.World use Shows, World
+from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, length-append, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use Rattle.wasmc.crate.proofs.Answering as Answering
+use Rattle.wasmc.crate.proofs.Ending as Ending
+use Rattle.wasmc.crate.proofs.Serving as Serving
+use Rattle.wasmc.specs.Module as Module
+from Rattle.wasmc.crate.proofs.Answering use After, Answers, Comes, Inner, Into, Matches, Onto, Stops, at_once, front, back, fuel, grown, lasts, more, never, same, same_run, shows_as, stops, through
+
+-- What a run of p does in the lines of its body pb, with less room, and that it gives no more gas back
+record Callee (base : Shape) (all : Parts) (bodies : List (Option Body)) (n fuel room : ℕ) (w : World) (gas : ℕ) (p : Part) (pb : Body) : Type 1 where
+  gives : pb.gives ≡ gives_of p
+  words : pb.words ≡ words_of p
+  params : pb.params ≡ params_of p
+  runs : (room' : ℕ) → room' < room → (s : List ℕ) (e : Slots) → params_of p ≤ length s → Follows s e → Shows base w e
+      → (inner : Slots) → Enters pb (length s - params_of p) e inner → (log : Log) (Goal : Log → Out → Type 0)
+      → Answers base (gives_of p) (calls all (run all n) p room' s w gas) log Goal
+      → Ran bodies fuel pb room' (record { pc = 0; e = inner; gas = gas }) log Goal
+  low : (room' : ℕ) → room' < room → (s : List ℕ) (used : List (List ℕ)) (log log' : Log) (r : ℕ) (w' : World) (g' : ℕ)
+      → Comes (calls all (run all n) p room' s w gas) used log (Finish.Gives r w' g') log' → g' ≤ gas
+
+mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known base all bodies) (longest : ℕ) (fair : Fair longest all.funcs) where
+  abbrev Reaches : ℕ → Type 1
+  Reaches = Answering.Reaches base all bodies known longest fair
+
+  abbrev Near : (f : Func) (b : Body) → Suits base f b → At → Now → Type 0
+  Near = Answering.Near base all bodies known longest fair
+
+  -- One more step, with calls.
+  onward : (n : ℕ) → Reaches n → Reaches (suc n)
+  onward n on f b suits price short room m t near less log Goal says = found_ (get_elem? f.code m.pc) refl
+    where
+      G : ℕ
+      G = suc (10 + fuel (grown n) TURNS)
+      N : ℕ
+      N = suc (suc G)
+
+      R : Talk → Result
+      R = run all (suc n) f room m
+
+      -- What n steps do, with one more line than they need, and with all three
+      on_one : (f : Func) (b : Body) (suits : Suits base f b) → Price f → length f.code ≤ longest → (room : ℕ) (m : At) (t : Now)
+          → Near f b suits m t → bound longest f room m < n
+          → (log : Log) (Goal : Log → Out → Type 0) → Answers base f.gives (run all n f room m) log Goal → Ran bodies G b room t log Goal
+      on_one f b suits price short room m t near less log Goal says =
+          lasts bodies (10 + fuel (grown n) TURNS) b room t log Goal Goal (λ _ o it. it)
+            (more bodies 10 (fuel (grown n) TURNS) b room t log Goal
+              (Answering.enough bodies (grown n) TURNS b room t log Goal (on f b suits price short room m t near less log Goal says)))
+      on_all : (f : Func) (b : Body) (suits : Suits base f b) → Price f → length f.code ≤ longest → (room : ℕ) (m : At) (t : Now)
+          → Near f b suits m t → bound longest f room m < n
+          → (log : Log) (Goal : Log → Out → Type 0) → Answers base f.gives (run all n f room m) log Goal → Ran bodies N b room t log Goal
+      on_all f b suits price short room m t near less log Goal says =
+          lasts bodies (suc G) b room t log Goal Goal (λ _ o it. it)
+            (lasts bodies G b room t log Goal Goal (λ _ o it. it) (on_one f b suits price short room m t near less log Goal says))
+
+      -- It ends here.
+      ends_as : (fin : Finish) (o : Out) → ((t : Talk) → R t ≡ some (fin, t)) → Matches base f.gives fin o → Goal log o
+      ends_as fin o = stops base f.gives R log Goal says fin o
+
+      shape : Shape
+      shape = giving base f.gives
+      code : List module-Ins
+      code = f.code
+      depths : List ℕ
+      depths = suits.depths
+
+      not_below : (list : List module-Ins) (p : ℕ) → get_elem? list p ≡ none → length list ≤ p
+      not_below [] p is = omega
+      not_below (x ∷ list) zero is = absurd cc
+      not_below (x ∷ list) (suc p) is = omega (not_below list p is)
+
+      past_it : (list : List Line) (p : ℕ) → length list ≤ p → get_elem? list p ≡ none
+      past_it [] p far = refl
+      past_it (x ∷ list) zero far = absurd omega
+      past_it (x ∷ list) (suc p) far = past_it list p omega
+
+      there_below : (p : ℕ) (i : module-Ins) (list : List module-Ins) → get_elem? list p ≡ some i → p < length list
+      there_below p i [] is = absurd cc
+      there_below zero i (x ∷ list) is = omega
+      there_below (suc p) i (x ∷ list) is = omega (there_below p i list is)
+
+      found_ : (it : Option module-Ins) → get_elem? code m.pc ≡ it → Ran bodies (suc N) b room t log Goal
+      found_ none here =
+          let past : get_elem? b.lines m.pc ≡ none = past_it b.lines m.pc (rw suits.lined.0 (not_below code m.pc here)) in
+          rw (← near.at, past) (ends_as Finish.Trapped Out.Trapped (λ t. rw here refl) refl)
+      found_ (some i) here =
+          let (l, there, (costs, live)) = suits.lined.1 m.pc i (there_below m.pc i code here) here in
+          paid l there costs (live (length m.s) near.deep) (ltb m.gas i.cost) refl
+        where
+          gas : ℕ
+          gas = m.gas - i.cost
+
+          paid : (l : Line) → get_elem? b.lines m.pc ≡ some l → l.cost ≡ i.cost
+              → Live shape f.targets code depths m.pc i (length m.s) l.step
+              → (short : Bool) → ltb m.gas i.cost ≡ short → Ran bodies (suc N) b room t log Goal
+          paid l there costs live true is =
+              rw (← near.at, there, ← near.paid, costs, is)
+                (ends_as Finish.Spent Out.Spent (λ t. rw (here, is) refl) refl)
+          paid l there costs live false is =
+              rw (← near.at, there, ← near.paid, costs, is)
+                (by_equality i.op 16
+                  (λ call. calling call (live.call call) (get_elem? all.funcs i.a) refl (known.direct i.a))
+                  λ differs. by_equality i.op 17 (λ call. handing call (live.indirect call) (get_elem? all.hands i.a) refl (known.indirect i.a))
+                  λ direct.
+                    let other : eqb i.op 16 ≡ false = grind_qf only differs in
+                    let direct' : eqb i.op 17 ≡ false = grind_qf only direct in
+                    let agree = one shape f.targets code depths suits.whole i m.pc m.s m.w t.e gas here near.deep near.follows near.shows live.low
+                      l.step differs direct live in
+                    goes_on (acts f.targets i m.pc m.s m.w (tags shape f.targets code depths (open_at code m.pc)) gas) (steps l.step m.pc t.e gas) agree
+                      (ap (λ l. acts f.targets i m.pc m.s m.w l gas) near.labels) differs direct
+                      (λ t. rw (here, is, other, direct', near.labels) refl))
+            where
+              enough_gas : i.cost ≤ m.gas
+              enough_gas = grind_qf only is
+
+              goes_on : (a : Next) (then : Then) → Agree shape f.targets code depths a then
+                  → acts f.targets i m.pc m.s m.w m.labels gas ≡ a → i.op ≢ 16 → i.op ≢ 17
+                  → ((t : Talk) → R t ≡ elim a [ Next.Goes after ↦ run all n f room after t | Next.Ends e ↦ some (finish m.w e, t) ])
+                  → Onto bodies N b room m.pc t.e log Goal then
+              goes_on (Next.Goes m') (Then.Goes t') near' acts_is differs direct alike =
+                  let (less', _) = next_less longest f price short room m i here enough_gas differs direct m' acts_is in
+                  on_all f b suits price short room m' t' near' (omega (less, less')) log Goal
+                    (same_run base f.gives R log Goal says (run all n f room m') alike)
+              goes_on (Next.Goes m') (Then.Ends e) agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Goes m') (Then.Calls _ _ _) agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Goes m') Then.Leaves agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Goes m') (Then.Hears _ _) agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Goes m') Then.Breaks agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Ends a) (Then.Goes t') agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Ends a) (Then.Calls _ _ _) agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Ends a) Then.Leaves agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Ends a) (Then.Hears _ _) agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Ends a) Then.Breaks agree acts_is differs direct alike = absurd agree
+              goes_on (Next.Ends a) (Then.Ends e) agree acts_is differs direct alike = ends_as (finish m.w a) (out t.e e) alike (ended a e agree)
+                where
+                  ended : (a e : End) → Same shape f.targets code depths a e → Matches base f.gives (finish m.w a) (out t.e e)
+                  ended (End.Gives r g) (End.Gives r' g') (gas_is, r_is) =
+                      (gas_is, r_is, t.e, refl, shows_as shape base m.w t.e t.e refl refl refl near.shows)
+                  ended (End.Gives r g) End.Trapped agree = absurd agree
+                  ended (End.Gives r g) End.Spent agree = absurd agree
+                  ended End.Trapped (End.Gives r g) agree = absurd agree
+                  ended End.Trapped End.Trapped agree = refl
+                  ended End.Trapped End.Spent agree = absurd agree
+                  ended End.Spent (End.Gives r g) agree = absurd agree
+                  ended End.Spent End.Trapped agree = absurd agree
+                  ended End.Spent End.Spent agree = refl
+
+              -- The caller goes on after a call. What it has then is what `o` had under the arguments, and the result.
+              comes_back : (o : At) → o.pc ≡ m.pc → o.labels ≡ m.labels → Follows o.s t.e → (g : Part) → params_of g ≤ length o.s
+                  → Deep depths (m.pc + 1) (length o.s - params_of g + cond (gives_of g) 1 0) → open_at code (m.pc + 1) ≡ open_at code m.pc
+                  → (r : ℕ) (w : World) (g' : ℕ) → g' ≤ m.gas → (log : Log) → Answers base f.gives (run all n f room (returned g r w g' o)) log Goal
+                  → (r' g'' : ℕ) → g' ≡ g'' → (gives_of g ≡ true → r ≡ r') → (held : Slots) → Shows base w held
+                  → (after : Slots) → ((k : ℕ) → k < length o.s - params_of g → after k ≡ t.e k) → (gives_of g ≡ true → after (length o.s - params_of g) ≡ r')
+                  → far after ≡ far held → Ran bodies N b room (record { pc = m.pc + 1; e = after; gas = g'' }) log Goal
+              comes_back o pc_is labels_are follows g enough next open_same r w g' low log says' r' g'' gas_is r_is held shown after kept_ given beyond =
+                  on_all f b suits price short room (returned g r w g' o) (record { pc = m.pc + 1; e = after; gas = g'' }) (record {
+                    at = ap (λ p. p + 1) pc_is; paid = gas_is;
+                    deep = subst (λ p. Deep depths p (length (left ++ cond (gives_of g) [ r ] []))) (ap (λ p. p + 1) (sym pc_is)) (rw size next);
+                    follows = shows_it (gives_of g) refl;
+                    shows = shows_as base shape w held after refl refl beyond shown;
+                    labels = labels_are ∙ near.labels ∙ ap (tags shape f.targets code depths)
+                      (sym open_same ∙ ap (λ p. open_at code (p + 1)) (sym pc_is));
+                  }) (omega (less, back_less longest f price short room m i here (returned g r w g' o) (ap (λ p. p + 1) pc_is) low)) log Goal says'
+                where
+                  first : ℕ
+                  first = length o.s - params_of g
+                  left : List ℕ
+                  left = under (params_of g) o.s
+                  size_left : length left ≡ first
+                  size_left = shorter o.s t.e follows (params_of g) enough
+                  kept : Follows left after
+                  kept k below = dropped o.s t.e follows (params_of g) enough k below ∙ sym (kept_ k (omega (below, size_left)))
+                  one_or_none : (gives : Bool) → length (cond gives [ r ] []) ≡ cond gives 1 0
+                  one_or_none true = refl
+                  one_or_none false = refl
+                  size : length (left ++ cond (gives_of g) [ r ] []) ≡ first + cond (gives_of g) 1 0
+                  size = omega (length-append left (cond (gives_of g) [ r ] []), size_left, one_or_none (gives_of g))
+                  shows_it : (gives : Bool) → gives_of g ≡ gives → Follows (left ++ cond (gives_of g) [ r ] []) after
+                  shows_it false is = rw (is, append-nil) kept
+                  shows_it true is = rw is λ k below.
+                      by_order k (length left)
+                        (λ before. front left [ r ] k before ∙ kept k before)
+                        λ past.
+                          let last : k ≡ length left = omega (past, below, length-append left [ r ]) in
+                          let none_more : k - length left ≡ 0 = omega last in
+                          back left [ r ] k past ∙ (rw none_more (r_is is)) ∙ sym (given is) ∙ ap after (omega (last, size_left))
+
+              Goes : (p : Part) (pb : Body) → Type 1
+              Goes = Callee base all bodies n G room m.w gas
+
+              -- Any function of the module, or import, that is compiled
+              parted : (k : ℕ) (p : Part) → get_elem? all.funcs k ≡ some (some p) → Known_as base bodies k (some (some p))
+                  → (pb : Body) × (get_elem? bodies k ≡ some (some pb)) × (get_elem? base.calls.now k ≡ some (some (record { params = params_of p; gives = gives_of p })))
+                    × Goes p pb
+              parted k (Part.Code g) it_is (gb, _, there, fits, sig) = (gb, there, sig, record {
+                gives = fits.gives; words = fits.words; params = fits.params;
+                runs = λ room' less' s e enough follows shows inner into log Goal' says'.
+                  on_one g gb fits (fair k g it_is).0 (fair k g it_is).1 room' (entering g s m.w gas) (record { pc = 0; e = inner; gas = gas })
+                    (Answering.enters base all bodies known longest fair g gb fits s m.w gas e inner f.gives enough follows
+                      (shows_as base shape m.w e e refl refl refl shows) into)
+                    (small room' less' s) log Goal' says';
+                low = λ room' less' s used log log' r w g' comes.
+                  Answering.no_richer base all bodies known longest fair n g (fair k g it_is).0 (fair k g it_is).1 room' (entering g s m.w gas) (small room' less' s)
+                    used log log' r w g' comes;
+              })
+                where
+                  small : (room' : ℕ) → room' < room → (s : List ℕ) → bound longest g room' (entering g s m.w gas) < n
+                  small room' less' s = omega (less, in_less longest f price short room m i g room' (entering g s m.w gas) (fair k g it_is).1 less' omega)
+              parted k (Part.Host h) it_is (hb, _, there, hosts, sig) = (hb, there, sig, record {
+                gives = hosts.gives; words = hosts.words; params = hosts.params;
+                runs = λ room' less' s e enough follows shows inner into log Goal' says'.
+                  lasts bodies (10 + fuel (grown n) TURNS) hb room' (record { pc = 0; e = inner; gas = gas }) log Goal' Goal' (λ _ o it. it)
+                    (Serving.serves_it base all bodies known longest fair n on h hb hosts room' gas (small room' less') inner s m.w log Goal' enough
+                      (λ k below. into.taken k (rw hosts.params below) ∙ sym (follows _ (omega (below, enough))))
+                      (λ k past below. into.zeroed k (rw hosts.params past) (omega (below, hosts.params, hosts.locals, hosts.few)))
+                      (shows_as base base m.w e inner refl refl into.beyond shows) says');
+                low = λ room' less' s used log log' r w g' comes.
+                  let it = Ending.served ⊥ (λ no. no) all (run all n) h.words room' gas
+                    (λ k g there room'' at t less'' gas_less.
+                      let one = always_ends all longest fair n g (fair k g there).0 (fair k g there).1 room'' at t (small room' less' g (fair k g there).1 room'' at less'' gas_less) in
+                      Ending.good ⊥ _ at.gas t one.end one.talk one.is one.low λ no. absurd no)
+                    MOST m.w gas (says_it s (record { coming = used ++ []; log = log })) (record { coming = used ++ []; log = log }) omega in
+                  let same_end : it.end ≡ Finish.Gives r w g' = ap (λ p. p.0) (same (sym it.is ∙ comes [])) in
+                  subst (λ e. Ending.left e ≤ gas) same_end it.low;
+              })
+                where
+                  says_it : (s : List ℕ) → Talk → Talk
+                  says_it s = Module.says (Module.asked h s gas)
+                  small : (room' : ℕ) → room' < room → (g : Func) → length g.code ≤ longest → (room'' : ℕ) (at : At) → room'' < room' → at.gas ≤ gas
+                      → bound longest g room'' at < n
+                  small room' less' g short' room'' at less'' gas_less =
+                      omega (less, in_less longest f price short room m i g room'' at short' (omega (less', less'')) (omega gas_less))
+
+              leaves : ((g : Sig) × (get_elem? base.calls.now i.a ≡ some (some g)) × (g.params ≤ length m.s)
+                      × (l.step ≡ Step.Call i.a (length m.s - g.params))
+                      × Deep depths (m.pc + 1) (length m.s - g.params + cond g.gives 1 0))
+                    ⊎ (((g : Sig) → get_elem? base.calls.now i.a ≢ some (some g)) × (l.step ≡ Step.Outside))
+                  → ((g : Sig) → get_elem? base.calls.now i.a ≢ some (some g)) → ((t : Talk) → R t ≡ some (Finish.Outside, t))
+                  → Onto bodies N b room m.pc t.e log Goal (steps l.step m.pc t.e gas)
+              leaves (inl (g, there, _, _, _)) not_there ends = absurd (not_there g there)
+              leaves (inr (_, step_is)) not_there ends = rw step_is (ends_as Finish.Outside Out.Outside ends refl)
+
+              as_needed : (g : Part) (gb : Body) → Goes g gb → {short : Bool} → ltb room (f.words + 1 + words_of g) ≡ short
+                  → ltb room (b.words + 1 + gb.words) ≡ short
+              as_needed g gb fits is = ap (ltb room) (omega (suits.words, fits.words)) ∙ is
+
+              -- What comes after g, which began with the arguments on top of `s`, in o
+              Back : (g : Part) (o : At) → ℕ → World → ℕ → Talk → Result
+              Back g o r w gas t = run all n f room (returned g r w gas o) t
+
+              room_for : i.op ≡ 16 → (g : Part) (gb : Body) (fits : Goes g gb) → params_of g ≤ length m.s
+                  → Deep depths (m.pc + 1) (length m.s - params_of g + cond (gives_of g) 1 0) → (none_left : Bool) → ltb room (f.words + 1 + words_of g) ≡ none_left
+                  → ((t : Talk) → R t ≡ cond (ltb room (f.words + 1 + words_of g)) (some (Finish.Deep, t))
+                      (passed (calls all (run all n) g (room - (f.words + 1)) m.s m.w gas t) (Back g m)))
+                  → cond (ltb room (b.words + 1 + gb.words)) (Goal log Out.Deep) (
+                      (inner : Slots) → Enters gb (length m.s - params_of g) t.e inner
+                      → Ran bodies N gb (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) log (After bodies N b room m.pc t.e Goal (length m.s - params_of g) gb))
+              room_for call g gb fits enough next true full alike =
+                  rw (as_needed g gb fits full) (ends_as Finish.Deep Out.Deep (λ t. alike t ∙ rw full refl) refl)
+              room_for call g gb fits enough next false full alike = rw (as_needed g gb fits full) λ inner into.
+                  lasts bodies (suc G) gb room₁ _ log G' G' (λ _ o it. it) (lasts bodies G gb room₁ _ log G' G' (λ _ o it. it)
+                    (fits.runs room₁ less₁ m.s t.e enough near.follows (shows_as shape base m.w t.e t.e refl refl refl near.shows) inner into log G'
+                      (through base f.gives R log Goal says (gives_of g) (calls all (run all n) g room₁ m.s m.w gas) (Back g m) G'
+                        (λ t. alike t ∙ rw full (ap (λ w. passed (calls all (run all n) g (room - (w + 1)) m.s m.w gas t) (Back g m)) (sym suits.words)))
+                        over
+                        λ r w g' used log' o comes it says'. after r w g' log' (fits.low room₁ less₁ m.s used log log' r w g' comes) o it says')))
+                where
+                  first : ℕ
+                  first = length m.s - params_of g
+                  room₁ : ℕ
+                  room₁ = room - (b.words + 1)
+                  fits_room : f.words + 1 + words_of g ≤ room
+                  fits_room = grind_qf only full
+                  less₁ : room₁ < room
+                  less₁ = omega (fits_room, suits.words)
+                  G' : Log → Out → Type 0
+                  G' = After bodies N b room m.pc t.e Goal first gb
+
+                  over : (log : Log) (o : Out) → Stops o → Goal log o → After bodies N b room m.pc t.e Goal first gb log o
+                  over log (Out.Gives r bytes g) stop it = absurd stop
+                  over log Out.Trapped stop it = it
+                  over log Out.Spent stop it = it
+                  over log Out.Deep stop it = it
+                  over log Out.Outside stop it = it
+                  over log Out.Broken stop it = it
+
+                  after : (r : ℕ) (w : World) (g' : ℕ) (log' : Log) → g' ≤ gas → (o : Out) → Matches base (gives_of g) (Finish.Gives r w g') o
+                      → Answers base f.gives (Back g m r w g') log' Goal → After bodies N b room m.pc t.e Goal first gb log' o
+                  after r w g' log' low Out.Trapped is says' = absurd is
+                  after r w g' log' low Out.Spent is says' = absurd is
+                  after r w g' log' low Out.Deep is says' = absurd is
+                  after r w g' log' low Out.Outside is says' = absurd is
+                  after r w g' log' low Out.Broken is says' = absurd is
+                  after r w g' log' low (Out.Gives r' bytes g'') (gas_is, r_is, held, held_is, shown) says' = λ after back_.
+                      comes_back m refl refl near.follows g enough next (next_open code m.pc i here ∙ rw call refl) r w g' (omega low) log' says' r' g'' gas_is r_is held shown after
+                        back_.kept (λ gives. back_.given (fits.gives ∙ gives)) (back_.beyond ∙ sym held_is)
+
+              calling : i.op ≡ 16
+                  → ((g : Sig) × (get_elem? base.calls.now i.a ≡ some (some g)) × (g.params ≤ length m.s)
+                      × (l.step ≡ Step.Call i.a (length m.s - g.params))
+                      × Deep depths (m.pc + 1) (length m.s - g.params + cond g.gives 1 0))
+                    ⊎ (((g : Sig) → get_elem? base.calls.now i.a ≢ some (some g)) × (l.step ≡ Step.Outside))
+                  → (it : Option (Option Part)) → get_elem? all.funcs i.a ≡ it → Known_as base bodies i.a (get_elem? all.funcs i.a)
+                  → Onto bodies N b room m.pc t.e log Goal (steps l.step m.pc t.e gas)
+              calling call how none it_is known_ = leaves how (rw it_is at known_) λ t. rw (here, is, call, it_is) refl
+              calling call how (some none) it_is known_ = leaves how (rw it_is at known_) λ t. rw (here, is, call, it_is) refl
+              calling call (inr (not_there, step_is)) (some (some g)) it_is known_ =
+                  let (gb, there, sig, fits) = parted i.a g it_is (rw it_is at known_) in absurd (not_there _ sig)
+              calling call (inl (g', there', enough, step_is, next)) (some (some g)) it_is known_ =
+                  let (gb, there, sig, fits) = parted i.a g it_is (rw it_is at known_) in
+                  let is_g : g' ≡ record { params = params_of g; gives = gives_of g } = same (same (sym there' ∙ sig)) in
+                  let enough' : params_of g ≤ length m.s = subst (λ g. g.params ≤ length m.s) is_g enough in
+                  let step' : l.step ≡ Step.Call i.a (length m.s - params_of g) =
+                    step_is ∙ ap (λ g. Step.Call i.a (length m.s - g.params)) is_g in
+                  let next' : Deep depths (m.pc + 1) (length m.s - params_of g + cond (gives_of g) 1 0) =
+                    subst (λ g. Deep depths (m.pc + 1) (length m.s - g.params + cond g.gives 1 0)) is_g next in
+                  rw (step', there)
+                    (room_for call g gb fits enough' next' (ltb room (f.words + 1 + words_of g)) refl λ t. rw (here, is, call, it_is) refl)
+
+              no_hand : ((h : Sig) × (get_elem? base.hands.now i.a ≡ some (some h)) × (h.params + 1 ≤ length m.s)
+                      × (l.step ≡ Step.Call (length base.calls.now + i.a) (length m.s - 1 - h.params))
+                      × Deep depths (m.pc + 1) (length m.s - 1 - h.params + cond h.gives 1 0))
+                    ⊎ (((h : Sig) → get_elem? base.hands.now i.a ≢ some (some h)) × (l.step ≡ Step.Outside))
+                  → ((g : Sig) → get_elem? base.hands.now i.a ≢ some (some g)) → ((t : Talk) → R t ≡ some (Finish.Outside, t))
+                  → Onto bodies N b room m.pc t.e log Goal (steps l.step m.pc t.e gas)
+              no_hand (inl (g, there, _, _, _)) not_there ends = absurd (not_there g there)
+              no_hand (inr (_, step_is)) not_there ends = rw step_is (ends_as Finish.Outside Out.Outside ends refl)
+
+              handing : i.op ≡ 17
+                  → ((h : Sig) × (get_elem? base.hands.now i.a ≡ some (some h)) × (h.params + 1 ≤ length m.s)
+                      × (l.step ≡ Step.Call (length base.calls.now + i.a) (length m.s - 1 - h.params))
+                      × Deep depths (m.pc + 1) (length m.s - 1 - h.params + cond h.gives 1 0))
+                    ⊎ (((h : Sig) → get_elem? base.hands.now i.a ≢ some (some h)) × (l.step ≡ Step.Outside))
+                  → (it : Option (Option Hand)) → get_elem? all.hands i.a ≡ it → Handed_as base bodies i.a (get_elem? all.hands i.a)
+                  → Onto bodies N b room m.pc t.e log Goal (steps l.step m.pc t.e gas)
+              handing call how none it_is known_ = no_hand how (rw it_is at known_) λ t. rw (here, is, call, it_is) refl
+              handing call how (some none) it_is known_ = no_hand how (rw it_is at known_) λ t. rw (here, is, call, it_is) refl
+              handing call (inr (not_there, step_is)) (some (some h)) it_is known_ =
+                  let (hb, there, passes, sig) = rw it_is at known_ in absurd (not_there _ sig)
+              handing call (inl (h', there', enough, step_is, next)) (some (some h)) it_is known_ =
+                  let (hb, there, passes, sig) = rw it_is at known_ in
+                  let is_h : h' ≡ record { params = h.params; gives = h.gives } = same (same (sym there' ∙ sig)) in
+                  let enough' : h.params + 1 ≤ length m.s = subst (λ h. h.params + 1 ≤ length m.s) is_h enough in
+                  let step' : l.step ≡ Step.Call (length base.calls.now + i.a) (length m.s - 1 - h.params) =
+                    step_is ∙ ap (λ h. Step.Call (length base.calls.now + i.a) (length m.s - 1 - h.params)) is_h in
+                  let next' : Deep depths (m.pc + 1) (length m.s - 1 - h.params + cond h.gives 1 0) =
+                    subst (λ h. Deep depths (m.pc + 1) (length m.s - 1 - h.params + cond h.gives 1 0)) is_h next in
+                  rw (step', there) (roomy h hb passes enough' next' (ltb room (f.words + 1 + h.words)) refl λ t. rw (here, is, call, it_is) refl)
+                where
+                  Calls_it : (h : Hand) → ℕ → Part → Talk → Result
+                  Calls_it h k g t = cond (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) (some (Finish.Deep, t))
+                      (passed (calls all (run all n) g (room - (f.words + 1) - (h.words + 1)) (under 1 m.s) m.w gas t)
+                        (λ r w gas t. run all n f room (returned g r w gas (below m)) t))
+                  Aimed : (h : Hand) → Option (Option ℕ) → Talk → Result
+                  Aimed h it t = found it (some (Finish.Trapped, t)) λ k. found (get_elem? all.funcs k) (some (Finish.Outside, t)) λ g. Calls_it h k g t
+
+                  roomy : (h : Hand) (hb : Body) (passes : Passes base h hb) → h.params + 1 ≤ length m.s
+                      → Deep depths (m.pc + 1) (length m.s - 1 - h.params + cond h.gives 1 0)
+                      → (full : Bool) → ltb room (f.words + 1 + h.words) ≡ full
+                      → ((t : Talk) → R t ≡ cond (ltb room (f.words + 1 + h.words)) (some (Finish.Deep, t)) (Aimed h (get_elem? h.aims (top 0 m.s % 4294967296)) t))
+                      → Inner bodies N b room m.pc t.e log Goal (length m.s - 1 - h.params) gas hb (ltb room (b.words + 1 + hb.words))
+                  roomy h hb passes enough next true full alike =
+                      let full' : ltb room (b.words + 1 + hb.words) ≡ true = ap (ltb room) (omega (suits.words, passes.words)) ∙ full in
+                      rw full' (ends_as Finish.Deep Out.Deep (λ t. alike t ∙ rw full refl) refl)
+                  roomy h hb passes enough next false full alike =
+                      let full' : ltb room (b.words + 1 + hb.words) ≡ false = ap (ltb room) (omega (suits.words, passes.words)) ∙ full in
+                      rw full' λ inner into. looks inner into
+                    where
+                      first : ℕ
+                      first = length m.s - 1 - h.params
+                      v : ℕ
+                      v = top 0 m.s % 4294967296
+                      room₁ : ℕ
+                      room₁ = room - (b.words + 1)
+                      Goal₁ : Log → Out → Type 0
+                      Goal₁ = After bodies N b room m.pc t.e Goal first hb
+
+                      hand_room : f.words + 1 + h.words ≤ room
+                      hand_room = grind_qf only full
+
+                      looks : (inner : Slots) → Enters hb first t.e inner → Ran bodies N hb room₁ (record { pc = 0; e = inner; gas = gas }) log Goal₁
+                      looks inner into =
+                          rw (at_once hb.lines (record { pc = 0; e = inner; gas = gas }) _ passes.first, index)
+                            (aims (get_elem? h.aims v) refl λ t. alike t ∙ rw full refl)
+                        where
+                          index : inner h.params ≡ top 0 m.s
+                          index = into.taken h.params (omega passes.params)
+                              ∙ sym (topmost m.s t.e near.follows 0 (first + h.params) (omega enough))
+
+                          past_all : {A : Type 0} (list : List A) (k : ℕ) → get_elem? list k ≡ none → length list ≤ k
+                          past_all [] k is = omega
+                          past_all (x ∷ list) zero is = absurd cc
+                          past_all (x ∷ list) (suc k) is = omega (past_all list k is)
+                          none_past : {A : Type 0} (list : List A) (k : ℕ) → length list ≤ k → get_elem? list k ≡ none
+                          none_past [] k far_ = refl
+                          none_past (x ∷ list) zero far_ = absurd omega
+                          none_past (x ∷ list) (suc k) far_ = none_past list k omega
+
+                          aims : (it : Option (Option ℕ)) → get_elem? h.aims v ≡ it → ((t : Talk) → R t ≡ Aimed h (get_elem? h.aims v) t)
+                              → Onto bodies (suc G) hb room₁ 0 inner log Goal₁ (leaving (chosen passes.ways (Exit.To passes.other Carry.Nothing) v) 0 inner gas)
+                          aims none aim alike' =
+                              rw (none_past passes.ways v (omega (past_all h.aims v aim, passes.past)),
+                                  at_once hb.lines (record { pc = passes.other; e = inner; gas = gas }) _ passes.other_traps)
+                                (ends_as Finish.Trapped Out.Trapped (λ t. alike' t ∙ rw aim refl) refl)
+                          aims (some to) aim alike' =
+                              let (x, y, way, x_there, y_there, lands) = passes.each v to aim in
+                              rw way (lines to x y aim x_there y_there lands λ t. alike' t ∙ rw aim refl)
+                            where
+                              lines : (to : Option ℕ) (x y : Line) → get_elem? h.aims v ≡ some to
+                                  → get_elem? hb.lines (2 * v + 1) ≡ some x → get_elem? hb.lines (2 * v + 2) ≡ some y → Lands base h x y to
+                                  → ((t : Talk) → R t ≡ Aimed h (some to) t)
+                                  → Ran bodies (suc G) hb room₁ (record { pc = 2 * v + 1; e = inner; gas = gas }) log Goal₁
+                              lines none x y aim x_there y_there lands to_it =
+                                  rw (at_once hb.lines (record { pc = 2 * v + 1; e = inner; gas = gas }) _ (x_there ∙ ap some lands))
+                                    (ends_as Finish.Trapped Out.Trapped to_it refl)
+                              lines (some k) x y aim x_there y_there (inr (not_there, x_is)) to_it =
+                                  rw (at_once hb.lines (record { pc = 2 * v + 1; e = inner; gas = gas }) _ (x_there ∙ ap some x_is))
+                                    (ends_as Finish.Outside Out.Outside (away (get_elem? all.funcs k) refl (known.direct k)) refl)
+                                where
+                                  away : (it : Option (Option Part)) → get_elem? all.funcs k ≡ it → Known_as base bodies k (get_elem? all.funcs k)
+                                      → (t : Talk) → R t ≡ some (Finish.Outside, t)
+                                  away none it_is known_ t = to_it t ∙ rw it_is refl
+                                  away (some none) it_is known_ t = to_it t ∙ rw it_is refl
+                                  away (some (some g)) it_is known_ t =
+                                      let (gb, there, sig, fits) = parted k g it_is (rw it_is at known_) in absurd (not_there _ sig)
+                              lines (some k) x y aim x_there y_there (inl (sig, there, sig_is, x_is, y_is)) to_it =
+                                  rw (at_once hb.lines (record { pc = 2 * v + 1; e = inner; gas = gas }) _ (x_there ∙ ap some x_is))
+                                    (direct (get_elem? all.funcs k) refl (known.direct k))
+                                where
+                                  direct : (it : Option (Option Part)) → get_elem? all.funcs k ≡ it → Known_as base bodies k (get_elem? all.funcs k)
+                                      → Into bodies G hb room₁ (2 * v + 1) inner log Goal₁ 0 gas (get_elem? bodies k)
+                                  direct none it_is known_ = absurd ((rw it_is at known_) sig there)
+                                  direct (some none) it_is known_ = absurd ((rw it_is at known_) sig there)
+                                  direct (some (some g)) it_is known_ =
+                                      let (gb, body_there, its, fits) = parted k g it_is (rw it_is at known_) in
+                                      let agrees : record { params = h.params; gives = h.gives } ≡ record { params = params_of g; gives = gives_of g } =
+                                        sym sig_is ∙ same (same (sym there ∙ its)) in
+                                      rw body_there (last g gb fits (ap (λ s. s.params) agrees) (ap (λ s. s.gives) agrees)
+                                        (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) refl λ t. to_it t ∙ rw it_is refl)
+                                    where
+                                      last : (g : Part) (gb : Body) (fits : Goes g gb) → h.params ≡ params_of g → h.gives ≡ gives_of g
+                                          → (full : Bool) → ltb (room - (f.words + 1)) (h.words + 1 + words_of g) ≡ full
+                                          → ((t : Talk) → R t ≡ Calls_it h k g t)
+                                          → Inner bodies G hb room₁ (2 * v + 1) inner log Goal₁ 0 gas gb (ltb room₁ (hb.words + 1 + gb.words))
+                                      last g gb fits params_are gives_are full is_full called = roomy₂ full (same_room ∙ is_full) λ t. called t ∙ rw is_full refl
+                                        where
+                                          same_room : ltb room₁ (hb.words + 1 + gb.words) ≡ ltb (room - (f.words + 1)) (h.words + 1 + words_of g)
+                                          same_room =
+                                              let one : room - (b.words + 1) ≡ room - (f.words + 1) = omega suits.words in
+                                              let two : hb.words + 1 + gb.words ≡ h.words + 1 + words_of g = omega (passes.words, fits.words) in
+                                              rw (one, two) refl
+                                          s : List ℕ
+                                          s = under 1 m.s
+                                          size : length s ≡ length m.s - 1
+                                          size = shorter m.s t.e near.follows 1 omega
+                                          first_is : length s - params_of g ≡ first
+                                          first_is = omega (size, params_are)
+                                          room₂ : ℕ
+                                          room₂ = room - (f.words + 1) - (h.words + 1)
+                                          room₂_is : room₁ - (hb.words + 1) ≡ room₂
+                                          room₂_is = omega (suits.words, passes.words)
+
+                                          roomy₂ : (full : Bool) → ltb room₁ (hb.words + 1 + gb.words) ≡ full
+                                              → ((t : Talk) → R t ≡ cond full (some (Finish.Deep, t)) (passed (calls all (run all n) g room₂ s m.w gas t) (Back g (below m))))
+                                              → Inner bodies G hb room₁ (2 * v + 1) inner log Goal₁ 0 gas gb (ltb room₁ (hb.words + 1 + gb.words))
+                                          roomy₂ true is called' = rw is (ends_as Finish.Deep Out.Deep called' refl)
+                                          roomy₂ false is called' = rw is λ inner₂ into₂.
+                                              fits.runs room₃ less₃ s t.e (omega (size, params_are, enough)) (dropped m.s t.e near.follows 1 omega)
+                                                (shows_as shape base m.w t.e t.e refl refl refl near.shows) inner₂ (both inner₂ into₂) log G₂
+                                                (through base f.gives R log Goal says (gives_of g) (calls all (run all n) g room₃ s m.w gas) (Back g (below m)) G₂
+                                                  (λ t. called' t ∙ ap (λ r. passed (calls all (run all n) g r s m.w gas t) (Back g (below m))) (sym room₂_is))
+                                                  over
+                                                  λ r w g' used log' o comes it says'. after r w g' log' (fits.low room₃ less₃ s used log log' r w g' comes) o it says')
+                                            where
+                                                  room₃ : ℕ
+                                                  room₃ = room₁ - (hb.words + 1)
+                                                  less₃ : room₃ < room
+                                                  less₃ = omega (hand_room, suits.words)
+                                                  G₂ : Log → Out → Type 0
+                                                  G₂ = After bodies G hb room₁ (2 * v + 1) inner Goal₁ 0 gb
+
+                                                  -- The arguments come from the caller's slots by way of those of the body for the type.
+                                                  both : (inner₂ : Slots) → Enters gb 0 inner inner₂ → Enters gb (length s - params_of g) t.e inner₂
+                                                  both inner₂ into₂ = record {
+                                                    taken = λ k below.
+                                                      let low : k < h.params + 1 = omega (below, fits.params, params_are) in
+                                                      into₂.taken k below ∙ ap inner omega ∙ into.taken k (omega (low, passes.params)) ∙ ap t.e (omega first_is);
+                                                    zeroed = into₂.zeroed;
+                                                    beyond = into₂.beyond ∙ into.beyond;
+                                                  }
+
+                                                  over : (log : Log) (o : Out) → Stops o → Goal log o → After bodies G hb room₁ (2 * v + 1) inner Goal₁ 0 gb log o
+                                                  over log (Out.Gives r bytes g) stop it = absurd stop
+                                                  over log Out.Trapped stop it = it
+                                                  over log Out.Spent stop it = it
+                                                  over log Out.Deep stop it = it
+                                                  over log Out.Outside stop it = it
+                                                  over log Out.Broken stop it = it
+
+                                                  after : (r : ℕ) (w : World) (g' : ℕ) (log' : Log) → g' ≤ gas → (o : Out) → Matches base (gives_of g) (Finish.Gives r w g') o
+                                                      → Answers base f.gives (Back g (below m) r w g') log' Goal → After bodies G hb room₁ (2 * v + 1) inner Goal₁ 0 gb log' o
+                                                  after r w g' log' low Out.Trapped is says' = absurd is
+                                                  after r w g' log' low Out.Spent is says' = absurd is
+                                                  after r w g' log' low Out.Deep is says' = absurd is
+                                                  after r w g' log' low Out.Outside is says' = absurd is
+                                                  after r w g' log' low Out.Broken is says' = absurd is
+                                                  after r w g' log' low (Out.Gives r' bytes g'') (gas_is, r_is, held, held_is, shown) says' = λ after₁ back₁.
+                                                      let next_line : 2 * v + 1 + 1 ≡ 2 * v + 2 = omega in
+                                                      rw (at_once hb.lines (record { pc = 2 * v + 1 + 1; e = after₁; gas = g'' }) _
+                                                          (ap (get_elem? hb.lines) next_line ∙ y_there ∙ ap some y_is))
+                                                        λ after back_.
+                                                          comes_back (below m) refl refl (dropped m.s t.e near.follows 1 omega) g (omega (size, params_are, enough))
+                                                            (rw (first_is, ← gives_are) next) (next_open code m.pc i here ∙ rw call refl)
+                                                            r w g' (omega low) log' says' r' g'' gas_is r_is held shown after
+                                                            (λ k low. back_.kept k (omega (low, first_is)))
+                                                            (λ gives. ap after first_is ∙ back_.given (passes.gives ∙ gives_are ∙ gives)
+                                                              ∙ back₁.given (fits.gives ∙ gives))
+                                                            (back_.beyond ∙ back₁.beyond ∙ sym held_is)
+
+  pub ran : (n : ℕ) → Reaches n
+  ran zero = λ f b suits price short room m t near less log Goal says. absurd omega
+  ran (suc n) = onward n (ran n)

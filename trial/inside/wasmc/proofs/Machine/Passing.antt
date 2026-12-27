@@ -1,0 +1,203 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operations of a call do to the caller's slots.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Far use far_kept
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.specs.Emitted use calling, clears, live, passes, restores, saves, target
+from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, with
+from Rattle.wasmc.specs.Starts use after_all
+from Rattle.wasmc.types use slots-Op as Op
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub in_turn : (first second : List Op) (e h : Slots) → after_all first e ≡ some h → after_all (first ++ second) e ≡ after_all second h
+in_turn [] second e h is = ap (after_all second) (same is)
+  where
+    same : {a b : Slots} → some a ≡ some b → a ≡ b
+    same e = cc
+in_turn (op ∷ rest) second e h is = go (does op e) (λ after. in_turn rest second after h) is
+  where
+    go : (it : Option Slots) → ((after : Slots) → after_all rest after ≡ some h → after_all (rest ++ second) after ≡ after_all second h)
+        → elim it [ some after ↦ after_all rest after | none ↦ none ] ≡ some h
+        → elim it [ some after ↦ after_all (rest ++ second) after | none ↦ none ] ≡ after_all second h
+    go none on is = absurd cc
+    go (some after) on is = on after is
+
+-- ---- Slots in registers
+
+pub record Saved (words count : ℕ) (e h : Slots) : Type 0 where
+  pub there : (k : ℕ) → k < count → h (words + 10 - k) ≡ e (k + 1)
+  pub others : (j : ℕ) → (j + count ≤ words + 10) ⊎ (words + 11 ≤ j) → h j ≡ e j
+  pub beyond : far h ≡ far e
+
+pub saving : (words count : ℕ) → 10 ≤ words → words ≤ 400000 → count ≤ 10 → (e : Slots)
+    → (h : Slots) × (after_all (saves words count) e ≡ some h) × Saved words count e h
+saving words zero low high few e = (e, refl, record { there = λ k never. absurd omega; others = λ j _. refl; beyond = refl })
+saving words (suc c) low high few e =
+    let to = words + 10 - c in
+    let e₁ = with e to (e (suc c)) in
+    let (h, is, saved) = saving words c low high omega e₁ in
+    (h, is, record {
+      there = λ k below. by_equality k c
+        (λ same.
+          let one : suc c ≡ c + 1 = omega in
+          rw same (saved.others to (inl omega) ∙ with_same e to (e (suc c)) ∙ ap e one))
+        λ differs. saved.there k omega ∙ with_other e to (e (suc c)) (k + 1) (λ same. omega);
+      others = λ j apart. saved.others j (elim apart [ | inl low ↦ inl omega | inr high ↦ inr high ])
+        ∙ with_other e to (e (suc c)) j (λ same. elim apart [ | inl low ↦ omega | inr high ↦ omega ]);
+      beyond = saved.beyond ∙ far_kept e to (e (suc c)) omega;
+    })
+
+pub record Restored (words count : ℕ) (e h : Slots) : Type 0 where
+  pub there : (k : ℕ) → k < count → h (k + 1) ≡ e (words + 10 - k)
+  pub others : (j : ℕ) → (j ≡ 0) ⊎ (count < j) → h j ≡ e j
+  pub beyond : far h ≡ far e
+
+pub restoring : (words count : ℕ) → 10 ≤ words → words ≤ 400000 → count ≤ 10 → (e : Slots)
+    → (h : Slots) × (after_all (restores words count) e ≡ some h) × Restored words count e h
+restoring words zero low high few e = (e, refl, record { there = λ k never. absurd omega; others = λ j _. refl; beyond = refl })
+restoring words (suc c) low high few e =
+    let v = e (words + 10 - c) in
+    let e₁ = with e (suc c) v in
+    let (h, is, restored) = restoring words c low high omega e₁ in
+    (h, is, record {
+      there = λ k below. by_equality k c
+        (λ same.
+          let one : c + 1 ≡ suc c = omega in
+          rw (same, one) (restored.others (suc c) (inr omega) ∙ with_same e (suc c) v))
+        λ differs. restored.there k omega ∙ with_other e (suc c) v (words + 10 - k) (λ same. omega);
+      others = λ j apart. restored.others j (elim apart [ | inl is ↦ inl is | inr high ↦ inr omega ])
+        ∙ with_other e (suc c) v j (λ same. elim apart [ | inl is ↦ omega | inr high ↦ omega ]);
+      beyond = restored.beyond ∙ far_kept e (suc c) v omega;
+    })
+
+-- ---- The callee's slots
+
+pub which : (words t : ℕ) → ((t < 11) × (target words t ≡ t)) ⊎ ((11 ≤ t) × (target words t ≡ words + 1 + t))
+which words t = by_order t 11
+    (λ low. inl (low, let is : ltb t 11 ≡ true = grind_qf only low in rw is refl))
+    λ high. inr (high, let is : ltb t 11 ≡ false = grind_qf only high in rw is refl)
+
+pub apart : (words s t : ℕ) → s ≢ t → target words s ≢ target words t
+apart words s t differs same = elim (which words s) [
+  | inl (a, b) ↦ elim (which words t) [ | inl (c, d) ↦ differs (omega (b, d, same)) | inr (c, d) ↦ omega (a, b, c, d, same) ]
+  | inr (a, b) ↦ elim (which words t) [ | inl (c, d) ↦ omega (a, b, c, d, same) | inr (c, d) ↦ differs (omega (b, d, same)) ]
+]
+
+pub near_target : (words t : ℕ) → words + 1 + t < FAR → target words t < FAR
+near_target words t low = elim (which words t) [ | inl (a, b) ↦ omega (b, low) | inr (a, b) ↦ omega (b, low) ]
+
+-- A slot of the caller's isn't one of the callee's.
+pub not_target : (words j t : ℕ) → 1 ≤ t → (j ≡ 0) ⊎ ((11 ≤ j) × (j < words + 12)) → j ≢ target words t
+not_target words j t some_there where_it_is same = elim (which words t) [
+  | inl (a, b) ↦ elim where_it_is [ | inl is ↦ omega (is, b, same, some_there) | inr (low, high) ↦ omega (low, a, b, same) ]
+  | inr (a, b) ↦ elim where_it_is [ | inl is ↦ omega (is, b, same) | inr (low, high) ↦ omega (high, a, b, same) ]
+]
+
+pub record Passed (words first i count : ℕ) (e h : Slots) : Type 0 where
+  pub there : (k : ℕ) → k < count → h (target words (i + k + 1)) ≡ e (first + 1 + i + k)
+  pub others : (j : ℕ) → ((k : ℕ) → k < count → j ≢ target words (i + k + 1)) → h j ≡ e j
+  pub beyond : far h ≡ far e
+
+pub passing : (words first i count : ℕ) → 10 ≤ words → words + 2 + (i + count) < FAR → first + i + count ≤ words → (e : Slots)
+    → (h : Slots) × (after_all (passes words first i count) e ≡ some h) × Passed words first i count e h
+passing words first i zero low near fits e = (e, refl, record { there = λ k never. absurd omega; others = λ j _. refl; beyond = refl })
+passing words first i (suc n) low near fits e =
+    let to = target words (i + 1) in
+    let v = e (first + 1 + i) in
+    let e₁ = with e to v in
+    let (h, is, passed) = passing words first (i + 1) n low omega omega e₁ in
+    (h, is, record {
+      there = λ k below. by_equality k 0
+        (λ same.
+          let a : i + k + 1 ≡ i + 1 = omega in
+          let b : first + 1 + i + k ≡ first + 1 + i = omega in
+          rw (a, b) (passed.others to (λ k' _. apart words (i + 1) (i + 1 + k' + 1) omega) ∙ with_same e to v))
+        λ differs.
+          let a : i + 1 + (k - 1) + 1 ≡ i + k + 1 = omega in
+          let b : first + 1 + (i + 1) + (k - 1) ≡ first + 1 + i + k = omega in
+          rw (a, b) at (passed.there (k - 1) omega) ∙ with_other e to v (first + 1 + i + k) (source k omega differs);
+      others = λ j away. passed.others j (λ k below.
+            let a : i + (k + 1) + 1 ≡ i + 1 + k + 1 = omega in rw a at (away (k + 1) omega))
+        ∙ with_other e to v j (let a : i + 0 + 1 ≡ i + 1 = omega in rw a at (away 0 omega));
+      beyond = passed.beyond ∙ far_kept e to v (near_target words (i + 1) omega);
+    })
+  where
+    source : (k : ℕ) → k ≤ n → k ≢ 0 → first + 1 + i + k ≢ target words (i + 1)
+    source k below differs same = elim (which words (i + 1)) [
+      | inl (a, b) ↦ omega (a, b, same, differs)
+      | inr (a, b) ↦ omega (a, b, same, below, fits)
+    ]
+
+pub record Cleared (words i count : ℕ) (e h : Slots) : Type 0 where
+  pub there : (k : ℕ) → k < count → h (target words (i + k + 1)) ≡ 0
+  pub others : (j : ℕ) → ((k : ℕ) → k < count → j ≢ target words (i + k + 1)) → h j ≡ e j
+  pub beyond : far h ≡ far e
+
+pub clearing : (words i count : ℕ) → words + 2 + (i + count) < FAR → (e : Slots)
+    → (h : Slots) × (after_all (clears words i count) e ≡ some h) × Cleared words i count e h
+clearing words i zero near e = (e, refl, record { there = λ k never. absurd omega; others = λ j _. refl; beyond = refl })
+clearing words i (suc n) near e =
+    let to = target words (i + 1) in
+    let (h, is, cleared) = clearing words (i + 1) n omega (with e to 0) in
+    (h, is, record {
+      there = λ k below. by_equality k 0
+        (λ same.
+          let a : i + k + 1 ≡ i + 1 = omega in
+          rw a (cleared.others to (λ k' _. apart words (i + 1) (i + 1 + k' + 1) omega) ∙ with_same e to 0))
+        λ differs. let a : i + 1 + (k - 1) + 1 ≡ i + k + 1 = omega in rw a at (cleared.there (k - 1) omega);
+      others = λ j away. cleared.others j (λ k below.
+            let a : i + (k + 1) + 1 ≡ i + 1 + k + 1 = omega in rw a at (away (k + 1) omega))
+        ∙ with_other e to 0 j (let a : i + 0 + 1 ≡ i + 1 = omega in rw a at (away 0 omega));
+      beyond = cleared.beyond ∙ far_kept e to 0 (near_target words (i + 1) omega);
+    })
+
+-- ---- All of it
+
+pub live_is : (first : ℕ) → (live first ≤ 10) × (live first ≤ first) × ((k : ℕ) → k < first → k < 10 → k < live first)
+live_is first = by_order first 10
+    (λ low. let is : ltb first 10 ≡ true = grind_qf only low in rw is (omega, omega, λ k a b. a))
+    λ high. let is : ltb first 10 ≡ false = grind_qf only high in rw is (omega, omega, λ k a b. b)
+
+pub record Called (words first params locals : ℕ) (e h : Slots) : Type 0 where
+  pub gas : h 0 ≡ e 0
+  pub kept : (j : ℕ) → 11 ≤ j → j ≤ words → h j ≡ e j
+  pub saved : (k : ℕ) → k < live first → h (words + 10 - k) ≡ e (k + 1)
+  pub taken : (k : ℕ) → k < params → h (target words (k + 1)) ≡ e (first + 1 + k)
+  pub zeroed : (k : ℕ) → params ≤ k → k < params + locals → h (target words (k + 1)) ≡ 0
+  pub beyond : far h ≡ far e
+
+pub called : (words first params locals : ℕ) → 10 ≤ words → words ≤ 400000 → first + params ≤ words → params + locals ≤ 400000 → (e : Slots)
+    → (h : Slots) × (after_all (calling words first params locals) e ≡ some h) × Called words first params locals e h
+called words first params locals low high fits few e =
+    let (most, within, _) = live_is first in
+    let (h₁, is₁, one) = saving words (live first) low high most e in
+    let (h₂, is₂, two) = passing words first 0 params low omega omega h₁ in
+    let (h₃, is₃, three) = clearing words params locals omega h₂ in
+    let from_two : (j : ℕ) → (j ≡ 0) ⊎ ((11 ≤ j) × (j < words + 12)) → h₃ j ≡ h₁ j = λ j place.
+      three.others j (λ k _. not_target words j (params + k + 1) omega place)
+      ∙ two.others j (λ k _. not_target words j (0 + k + 1) omega place) in
+    (h₃,
+      in_turn (saves words (live first)) (passes words first 0 params ++ clears words params locals) e h₁ is₁
+        ∙ in_turn (passes words first 0 params) (clears words params locals) h₁ h₂ is₂ ∙ is₃,
+      record {
+        gas = from_two 0 (inl refl) ∙ one.others 0 (inl omega);
+        kept = λ j from below. from_two j (inr (from, omega)) ∙ one.others j (inl omega);
+        saved = λ k below. from_two (words + 10 - k) (inr (omega, omega)) ∙ one.there k below;
+        taken = λ k below.
+          let a : 0 + k + 1 ≡ k + 1 = omega in
+          let b : first + 1 + 0 + k ≡ first + 1 + k = omega in
+          three.others (target words (k + 1)) (λ k' _. apart words (k + 1) (params + k' + 1) omega)
+          ∙ rw (a, b) at (two.there k below) ∙ one.others (first + 1 + k) (inl omega);
+        zeroed = λ k from below.
+          let a : params + (k - params) + 1 ≡ k + 1 = omega in rw a at (three.there (k - params) omega);
+        beyond = three.beyond ∙ two.beyond ∙ one.beyond;
+      })

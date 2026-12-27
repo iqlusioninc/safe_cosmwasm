@@ -1,0 +1,211 @@
+// Copyright 2026 Varun Chopra
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Code that runs a WebAssembly module in its host's process, and does with it what the host asks.
+
+use crate::assemble::{assemble, exit};
+use crate::emit::program;
+use crate::functions::functions;
+use crate::pieces::{Piece, generate};
+use crate::elf::ROOM;
+use crate::serve::starter;
+use crate::slots::Op;
+use crate::tidy::all_remade;
+use wasm::module::Module;
+
+ghost { from Rattle.wasmc.specs.Assembled use Spells };
+ghost { from Rattle.wasmc.specs.Pieces use CodesAll };
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
+ghost { from Rattle.wasmc.specs.Module use Named };
+ghost { from Rattle.wasmc.specs.Inside use Serves_inside };
+ghost { from Rattle.wasmc.specs.Suits use Sound };
+ghost { from Rattle.wasmc.specs.Slots use setting };
+ghost { from Rattle.wasmc.specs.Starts use filling, listing, starting };
+ghost { from native.List use length, replicate };
+
+const PAGE: usize = 65536;
+
+/// The compiled program has no room for more.
+pub const MOST_PAGES: u32 = 512;
+const MOST_GLOBALS: usize = 8191;
+
+/// What a function begins with
+#[derive(Clone, Copy)]
+pub struct Begin<'a> {
+    /// The function at each place of the table, or `usize::MAX`
+    pub table: &'a [usize],
+    pub memory: &'a [u8],
+    pub globals: &'a [u64],
+    /// The most pages that the memory can have
+    pub most: u32,
+    pub gas: u64,
+}
+
+/// Whether every import has a number of the interpreter's host functions, which are 1 to 19. A message with 0 would say something else.
+#[total]
+fn named(m: &Module) -> bool
+    ensures { result ≡ true → Named m.now }
+{
+    let mut k = 0;
+    while k < m.imports.len() {
+        let id = m.imports[k].host;
+        if id < 1 || id > 19 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The code that has the module's imports, and does with the module what its host asks. The host may have it call the functions in `offers`, by
+/// their places there.
+pub fn hosted<level l>(m: &Module, offers: &[usize], begin: Begin<'_>) -> Option<Vec<u8>>
+where
+    l >= 1,
+    logic l
+    requires { Sound m.now }
+    ensures named { (exe : _) → result ≡ Option.some exe → Named m.now }
+    ensures serves {
+        (exe : _) → result ≡ Option.some exe
+        → Serves_inside m.now begin.table.now offers.now (record { memory = begin.memory.now; globals = begin.globals.now; most = begin.most }) begin.gas exe
+    }
+{
+    let memory = begin.memory;
+    let globals = begin.globals;
+    let most_pages = begin.most;
+    if !named(m) || !has_room(memory, globals.len(), most_pages) {
+        return None;
+    }
+    let (all_bodies, _, calls) = functions(m, begin.table, globals.len(), most_pages, true, offers)?;
+    let mut bodies = all_bodies;
+    let first = starter(&calls, m.imports.len(), offers)?;
+    let limit = first.limit;
+    if limit != 21 {
+        return None;
+    }
+    let main = bodies.len();
+    bodies.push(Some(first));
+    let mut all = Vec::new();
+    all.push(begin.gas);
+    add_zeros(&mut all, 20);
+    let mut code = set_up(&all, memory, globals, limit)?;
+    let text = program(&all_remade(&bodies), main, false)?;
+    code.extend_from_slice(&text);
+    code.extend_from_slice(&exit(0)?);
+    Some(code)
+}
+
+/// Whether the compiled program has room for these
+fn has_room(memory: &[u8], globals: usize, most_pages: u32) -> bool
+    ensures {
+        result ≡ true
+        → (most_pages ≤ 512) × (globals < 8191) × (length memory.now % 65536 ≡ 0) × (length memory.now ≤ most_pages * 65536)
+    }
+{
+    if most_pages > MOST_PAGES || globals >= MOST_GLOBALS {
+        return false;
+    }
+    memory.len() % PAGE == 0 && memory.len() <= most_pages as usize * PAGE
+}
+
+/// What the code does before its first function begins: it has these numbers in the first slots, and the memory and the globals.
+fn set_up(all: &[u64], memory: &[u8], globals: &[u64], limit: usize) -> Option<Vec<u8>>
+    requires { (limit ≤ 1000000) × (length globals.now < 8191) }
+    ensures {
+        (setup : _) → result ≡ Option.some setup
+        → (ps : _) × Spells setup ps × CodesAll limit (starting all.now memory.now globals.now) ps
+    }
+{
+    let pieces = fill(all, memory, globals, limit)?;
+    assemble(&pieces)
+}
+
+fn add_zeros(all: &mut Vec<u64>, many: usize)
+    ensures { all.new ≡ all.old ++ replicate many 0 }
+{
+    let mut k = 0;
+    while k < many {
+        all.push(0);
+        k += 1;
+    }
+}
+
+/// The code that puts these numbers in the first slots, and the memory and globals above the stack.
+fn fill(all: &[u64], memory: &[u8], globals: &[u64], limit: usize) -> Option<Vec<Piece>>
+    requires { (limit ≤ 1000000) × (length globals.now < 8191) }
+    ensures { (ps : _) → result ≡ Option.some ps → CodesAll limit (starting all.now memory.now globals.now) ps }
+{
+    let mut pieces = Vec::new();
+    if !fill_slots(&mut pieces, all, limit) || !fill_memory(&mut pieces, memory, limit) {
+        return None;
+    }
+    if !generate(&mut pieces, Op::Word { at: ROOM as usize, value: memory.len() as u64 }, limit) {
+        return None;
+    }
+    if !fill_globals(&mut pieces, globals, limit) {
+        return None;
+    }
+    Some(pieces)
+}
+
+fn fill_slots(pieces: &mut Vec<Piece>, all: &[u64], limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures { result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (setting 0 all.now) ps }
+{
+    let mut k = 0;
+    while k < all.len() {
+        if !generate(pieces, Op::Const { to: k, value: all[k] }, limit) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// A word for each eight bytes that aren't all zero. The memory begins as zeros.
+fn fill_memory(pieces: &mut Vec<Piece>, memory: &[u8], limit: usize) -> bool
+    requires { limit ≤ 1000000 }
+    ensures {
+        result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (filling memory.now (length memory.now / 8)) ps
+    }
+{
+    let mut k = 0;
+    while k < memory.len() / 8 {
+        let value = number(&memory[8 * k..8 * k + 8]);
+        if value != 0 && !generate(pieces, Op::Word { at: 8 * k, value }, limit) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The number that these bytes say, the lowest first.
+fn number(bytes: &[u8]) -> u64
+    requires { length bytes.now ≤ 8 }
+    ensures { result ≡ of_little_endian bytes.now }
+{
+    let mut v: u64 = 0;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        v = v.wrapping_mul(256).wrapping_add(bytes[i] as u64);
+    }
+    v
+}
+
+fn fill_globals(pieces: &mut Vec<Piece>, globals: &[u64], limit: usize) -> bool
+    requires { (limit ≤ 1000000) × (length globals.now < 8191) }
+    ensures { result ≡ true → (ps : _) × (pieces.new ≡ pieces.old ++ ps) × CodesAll limit (listing globals.now (length globals.now)) ps }
+{
+    let mut k = 0;
+    while k < globals.len() {
+        let at = ROOM as usize + 8 * (k + 1);
+        if !generate(pieces, Op::Word { at, value: globals[k] }, limit) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}

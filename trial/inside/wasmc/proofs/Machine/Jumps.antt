@@ -1,0 +1,389 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code with jumps, run from any place in it. Places are counted from the start of `W`, which ends the file.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.wasmc.crate.proofs.Machine.Cores use Runs, step, step_to
+from Rattle.wasmc.crate.proofs.Machine.Crossing use AtTop, Stopped
+from Rattle.wasmc.crate.proofs.Machine.Memory use EndsWith, address, address_inside, address_is, address_is_low, later
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, all_of, goes, in_table, loaded, stops as leaves_place
+from Rattle.wasmc.specs.Assembled use Exits, Spelled, Spells, TrapStatus, go
+from Rattle.wasmc.specs.Emitted use Aimed, Aims, Part, Written, jump, near_call, way_back
+from Rattle.wasmc.specs.Messages use Log, exchanged
+from Rattle.wasmc.specs.Pieces use above as above_mem
+from Rattle.wasmc.specs.Place use Answers, Asks, Came, Code, Setting, TABLE, layout, size_of
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Speech use bytes_from, to_host
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK, pieces-Piece as Piece
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.State use Core, State, address as address_of
+from Rattle.x64.types use Cond, Inst
+from RattleIntegers.Integer use neg_ℤ, negsuc, pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Processor use IsWellFormed, at, set_gpr, set_mem
+from RattleLemmas.Words use displace
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from WasmThread.Proofs.Reaches use here as arrived_at
+from WasmThread.Setup use Process
+from WasmThread.Thread use Reaches
+from native.Bool use ltb
+from native.List use drop, get_elem?, length, length-append, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Places in a list
+
+pub drop_past : {A : Type 0} (first rest : List A) → drop (length first) (first ++ rest) ≡ rest
+drop_past [] rest = refl
+drop_past (v ∷ first) rest = drop_past first rest
+
+take_then_drop : {A : Type 0} (n : ℕ) (list : List A) → list ≡ take n list ++ drop n list
+take_then_drop zero list = refl
+take_then_drop (suc n) [] = refl
+take_then_drop (suc n) (v ∷ list) = ap (λ l. v ∷ l) (take_then_drop n list)
+
+long_take : {A : Type 0} (n : ℕ) (list : List A) → n ≤ length list → length (take n list) ≡ n
+long_take zero list low = refl
+long_take (suc n) [] low = absurd omega
+long_take (suc n) (v ∷ list) low = ap suc (long_take n list omega)
+
+-- These bytes are so far into `W`.
+pub record Cut (W : Code) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub is : drop at W ≡ bytes ++ drop (at + length bytes) W
+  pub low : at + length bytes ≤ length W
+
+pub cut_of : (W before bytes after : Code) → W ≡ before ++ (bytes ++ after) → Cut W (length before) bytes
+cut_of W before bytes after is = record {
+  is = rw is (drop_past before (bytes ++ after)
+      ∙ ap (λ l. bytes ++ l) (sym (rw (length-append before bytes) at
+          (ap (drop (length (before ++ bytes))) (sym (append_assoc before bytes after)) ∙ drop_past (before ++ bytes) after))));
+  low = omega (ap length is, length-append before (bytes ++ after), length-append bytes after);
+}
+
+pub first_of : {W : Code} {at : ℕ} (a b : List ℕ) → Cut W at (a ++ b) → Cut W at a × Cut W (at + length a) b
+first_of {W} {at} a b it =
+    let far : at + length (a ++ b) ≡ at + length a + length b = omega (length-append a b) in
+    let is : drop at W ≡ a ++ (b ++ drop (at + length a + length b) W) = it.is ∙ rw far (append_assoc a b _) in
+    let low : at + length a ≤ length W = omega (it.low, far) in
+    let mid : drop (at + length a) W ≡ b ++ drop (at + length a + length b) W =
+      sym (drop_drop at (length a) W) ∙ ap (drop (length a)) is ∙ drop_past a _ in
+    (record { is = is ∙ ap (λ l. a ++ l) (sym mid); low = low },
+      record { is = mid; low = omega (it.low, far) })
+  where
+    drop_drop : (n k : ℕ) (list : List ℕ) → drop k (drop n list) ≡ drop (n + k) list
+    drop_drop zero k list = let same : 0 + k ≡ k = omega in rw same refl
+    drop_drop (suc n) k [] = nothing k ∙ sym (nothing (suc n + k))
+      where
+        nothing : (k : ℕ) → drop {A = ℕ} k [] ≡ []
+        nothing zero = refl
+        nothing (suc k) = refl
+    drop_drop (suc n) k (v ∷ list) = let same : suc n + k ≡ suc (n + k) = omega in rw same (drop_drop n k list)
+
+-- ---- Where a jump goes
+
+abbrev go_to : ℕ → Core → State
+go_to pc c = record { core = c; pc = pc }
+
+lands : (base from aim : ℕ) (by : ℤ) → pos from +ℤ by ≡ pos aim → base + aim < 2 ^ 47 → base + from < 2 ^ 47
+    → displace (base + from) by ≡ base + aim
+lands base from aim (pos n) is low there =
+    let sum : from + n ≡ aim = cc in omega only (sum, low)
+lands base from aim (negsuc n) is low there =
+    let sum : from ≡ aim + suc n = grind_qf only is in omega only (sum, low, there)
+
+-- What a call leaves: the address of what follows it is on the stack.
+abbrev pub pushed : Core → ℕ → Core
+pushed c v =
+    let top = (c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64 in set_mem (set_gpr c 4 top) (store_bytes c.mem 8 top v)
+
+abbrev pub popped : Core → Core
+popped c = set_gpr c 4 ((c.gpr 4 + 8) % 2 ^ 64)
+
+-- What a core needs when the code goes to its host, if the rest does with whatever the host makes of it
+abbrev pub Meets : (x : Setting) (log : Log) (Then : Log → Core → Type 0) → Core → Type 0
+Meets x log Then c =
+    (x.place.top - elf-STACK ≤ c.gpr 6) × (c.gpr 6 + 48 ≤ x.place.top) × (c.gpr 15 ≡ x.place.top) × (size_of x c ≤ elf-ROOM)
+    × ((bytes text : List ℕ) (d : Core) → Came x c bytes text d → IsWellFormed d → d.perm ≡ layout x.place
+      → Then (log ++ exchanged (bytes_from c.mem (c.gpr 6) 48) bytes text) d)
+
+-- What is assumed of a claim about processes at the host: it is true of a question if it is true after every answer.
+abbrev pub Asking : (x : Setting) (Goal : Log → Process → Type 0) → Type 0
+Asking x Goal =
+    (log : Log) (c : Core) (process : Process) → Asks x c process
+    → ((bytes text : List ℕ) (d : Core) (next : Process) → Answers x c bytes text d next
+        → Reaches x.config no_calls next (Goal (log ++ exchanged (bytes_from c.mem (c.gpr 6) 48) bytes text)))
+    → Goal log process
+
+mod _ (x : Setting) (W : Code) (whole : EndsWith x W) where
+  pub ends_at : (at : ℕ) → EndsWith x (drop at W)
+  ends_at at = later x (take at W) (drop at W) (whole.0, whole.1 ∙ ap (λ l. whole.0 ++ l) (take_then_drop at W))
+
+  address_at : (at : ℕ) → at ≤ length W
+      → (address x (drop at W)) ≡ (address x W) + at
+  unfolding ends_at
+  address_at at low =
+      let front : length (whole.0 ++ take at W) ≡ length whole.0 + at =
+        length-append whole.0 (take at W) ∙ ap (λ n. length whole.0 + n) (long_take at W low) in
+      let first = address_is x (drop at W) (whole.0 ++ take at W, (ends_at at).1) in
+      omega only (first, front, address_is x W whole)
+
+  -- The functions of the program begin where `starts` says.
+  mod _ (Goal : Log → Process → Type 0) (starts : List ℕ) where
+    From : Log → ℕ → Core → Type 0
+    From log at c = Runs x (Goal log) (drop at W) c
+
+    -- What the parts do to a core: they run on to what comes next, or leave for a line.
+    abbrev pub Walks : (log : Log) → List Part → (Falls : Log → Core → Type 0) (Leaps : Log → ℕ → Core → Type 0) → Core → Type 0
+    Walks log [] Falls Leaps c = Falls log c
+    Walks log (Part.Straight ps ∷ rest) Falls Leaps c =
+        ((d : Core) × Acts ps c (some d) × Walks log rest Falls Leaps d)
+        ⊎ (Acts ps c none × Stopped x (Goal log) TrapStatus)
+    Walks log (Part.Skip ps to ∷ rest) Falls Leaps c =
+        (b : Bool) × (holds Cond.Ne c.flags ≡ some b)
+        × cond b (Walks log rest Falls Leaps c) ((d : Core) × Acts ps c (some d) × Leaps log to d)
+    Walks log (Part.Jump none to ∷ rest) Falls Leaps c = Leaps log to c
+    Walks log (Part.Jump (some k) to ∷ rest) Falls Leaps c =
+        (b : Bool) × (holds k c.flags ≡ some b) × cond b (Leaps log to c) (Walks log rest Falls Leaps c)
+    Walks log (Part.Host ∷ rest) Falls Leaps c = Meets x log (λ log d. Walks log rest Falls Leaps d) c
+    -- The function runs with the way back on the stack, if the rest does from there on.
+    Walks log (Part.Call f ∷ rest) Falls Leaps c =
+        (allowed can_write c.perm 8 ((c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64) ≡ true)
+        × ((back : ℕ) → back ≤ length W → ((log : Log) (d : Core) → Walks log rest Falls Leaps d → Runs x (Goal log) (drop back W) d)
+          → (aim : ℕ) × (get_elem? starts f ≡ some aim) × (aim ≤ length W)
+            × Runs x (Goal log) (drop aim W) (pushed c ((address x (drop back W)))))
+
+    mod _ (offsets : List ℕ) where
+      -- From the line's place on, any process gets to the goal.
+      abbrev pub Line : Log → ℕ → Core → Type 0
+      Line log to c = (aim : ℕ) × (get_elem? offsets to ≡ some aim) × (aim ≤ length W) × Runs x (Goal log) (drop aim W) c
+
+      mod _ (at : ℕ) (make : ℤ → Inst) (to : ℕ) (bytes : List ℕ) (aimed : Aims offsets at make to bytes) (cut : Cut W at bytes) where
+        by : ℤ
+        by = aimed.0
+
+        same_aim : {a b : ℕ} → get_elem? offsets to ≡ some a → get_elem? offsets to ≡ some b → a ≡ b
+        same_aim p q = one (sym p ∙ q)
+          where
+            one : {a b : ℕ} → some a ≡ some b → a ≡ b
+            one e = cc
+
+        distance : (aim : ℕ) → get_elem? offsets to ≡ some aim → aim ≤ length W
+            → (displace ((address x (drop (at + length bytes) W))) aimed.0 ≡ (address x (drop aim W)))
+              × ((address x (drop aim W)) < 2 ^ 47)
+        distance aim is low =
+            let (by', aim', _, _, there, lands_there) = aimed in
+            let is_aim : aim' ≡ aim = same_aim there is in
+            let low_aim = address_is_low x (drop aim W) (ends_at aim) in
+            let low_here = address_is_low x (drop (at + length bytes) W) (ends_at (at + length bytes)) in
+            let aim_is = address_at aim low in
+            let here_is = address_at (at + length bytes) cut.low in
+            (rw (here_is, aim_is) (lands ((address x W)) (at + length bytes) aim by' (rw is_aim at lands_there)
+                (rw aim_is at low_aim) (rw here_is at low_here)), low_aim)
+
+      jumps : (log : Log) (at to : ℕ) (bytes : List ℕ) (c : Core)
+          → Aimed offsets at none to bytes → Cut W at bytes → Line log to c → Runs x (Goal log) (drop at W) c
+      unfolding exec
+      jumps log at to bytes c aimed cut (aim, is, low, runs) =
+          let (there, near) = distance at (jump none) to bytes aimed cut aim is low in
+          let near : ltb ((address x (drop aim W))) (2 ^ 47) ≡ true = grind_qf only near in
+          let (by, _, bytes_is, (fit, real), _, _) = aimed in
+          let next = drop (at + length bytes) W in
+          rw cut.is (subst (λ b. Runs x (Goal log) (b ++ next) c) (sym bytes_is) (
+            step x (Goal log) (jump none by) (record { fit = fit; real = real; baseline = inl refl; legacy = refl })
+              next c (go_to ((address x (drop aim W))) c) (drop aim W)
+              (λ here. rw (there, near) refl)
+              (λ here. (ends_at aim, refl)) runs))
+
+      jumps_if : (log : Log) (k : Cond) (at to : ℕ) (bytes : List ℕ) (c : Core) (b : Bool)
+          → Aimed offsets at (some k) to bytes → Cut W at bytes
+          → holds k c.flags ≡ some b
+          → cond b (Line log to c) (Runs x (Goal log) (drop (at + length bytes) W) c)
+          → Runs x (Goal log) (drop at W) c
+      unfolding exec
+      jumps_if log k at to bytes c true aimed cut flag (aim, is, low, runs) =
+          let (there, near) = distance at (jump (some k)) to bytes aimed cut aim is low in
+          let near : ltb ((address x (drop aim W))) (2 ^ 47) ≡ true = grind_qf only near in
+          let (by, _, bytes_is, (fit, real), _, _) = aimed in
+          let next = drop (at + length bytes) W in
+          rw cut.is (subst (λ b. Runs x (Goal log) (b ++ next) c) (sym bytes_is) (
+            step x (Goal log) (jump (some k) by) (record { fit = fit; real = real; baseline = inl refl; legacy = refl })
+              next c (go_to ((address x (drop aim W))) c) (drop aim W)
+              (λ here. rw (flag, there, near) refl)
+              (λ here. (ends_at aim, refl)) runs))
+      jumps_if log k at to bytes c false aimed cut flag runs =
+          let (by, _, bytes_is, (fit, real), _, _) = aimed in
+          let next = drop (at + length bytes) W in
+          rw cut.is (subst (λ b. Runs x (Goal log) (b ++ next) c) (sym bytes_is) (
+            step x (Goal log) (jump (some k) by) (record { fit = fit; real = real; baseline = inl refl; legacy = refl })
+              next c (go_to ((address x next)) c) next
+              (λ here. rw flag refl)
+              (λ here. (ends_at (at + length bytes), refl)) runs))
+
+    calls : (log : Log) (at f : ℕ) (bytes : List ℕ) (c : Core)
+        → Aims starts at near_call f bytes → Cut W at bytes
+        → allowed can_write c.perm 8 ((c.gpr 4 + (2 ^ 64 - 8)) % 2 ^ 64) ≡ true
+        → (aim : ℕ) × (get_elem? starts f ≡ some aim) × (aim ≤ length W)
+          × Runs x (Goal log) (drop aim W) (pushed c ((address x (drop (at + length bytes) W))))
+        → Runs x (Goal log) (drop at W) c
+    unfolding exec
+    calls log at f bytes c aimed cut may (aim, is, low, runs) =
+        let (there, near) = distance starts at near_call f bytes aimed cut aim is low in
+        let near : ltb ((address x (drop aim W))) (2 ^ 47) ≡ true = grind_qf only near in
+        let (by, _, bytes_is, (fit, real), _, _) = aimed in
+        let next = drop (at + length bytes) W in
+        rw cut.is (subst (λ b. Runs x (Goal log) (b ++ next) c) (sym bytes_is) (
+          step x (Goal log) (near_call by) (record { fit = fit; real = real; baseline = inl refl; legacy = refl })
+            next c (go_to ((address x (drop aim W))) (pushed c ((address x next)))) (drop aim W)
+            (λ here. rw (may, there, near) refl)
+            (λ here. (ends_at aim, refl)) runs))
+
+    -- A return goes where the word on the stack says.
+    pub returns : (log : Log) (at back : ℕ) (c : Core) → Cut W at (bytes_of Inst.Ret) → Fit Inst.Ret × Encodable Inst.Ret
+        → allowed can_read c.perm 8 (c.gpr 4) ≡ true
+        → load_bytes c.mem 8 (c.gpr 4) ≡ (address x (drop back W))
+        → Runs x (Goal log) (drop back W) (popped c)
+        → Runs x (Goal log) (drop at W) c
+    unfolding exec
+    returns log at back c cut (fit, real) may there runs =
+        let near : ltb ((address x (drop back W))) (2 ^ 47) ≡ true =
+          grind_qf only (address_is_low x (drop back W) (ends_at back)) in
+        rw cut.is (
+          step x (Goal log) Inst.Ret (record { fit = fit; real = real; baseline = inl refl; legacy = refl })
+            (drop (at + length (bytes_of Inst.Ret)) W) c (go_to ((address x (drop back W))) (popped c)) (drop back W)
+            (λ here. rw (may, there, near) refl)
+            (λ here. (ends_at back, refl)) runs)
+
+    -- The code goes to its host and comes back.
+    meets : (asks : Asking x Goal) (log : Log) (at : ℕ) (there back : List ℕ) (c : Core) (Then : Log → Core → Type 0)
+        → Cut W at (bytes_of (way_back there) ++ (there ++ bytes_of go))
+        → Fit (way_back there) × Encodable (way_back there) → Spelled there to_host → Fit go × Encodable go
+        → back ≡ drop (at + length (bytes_of (way_back there) ++ (there ++ bytes_of go))) W
+        → ((log : Log) (d : Core) → Then log d → Runs x (Goal log) back d)
+        → Meets x log Then c
+        → Runs x (Goal log) (drop at W) c
+    unfolding exec Runs update
+    meets asks log at' there back c Then cut (fit₁, real₁) spelled (fit₂, real₂) back_is on (above, below, base, sized, k) start here =
+        let lea = bytes_of (way_back there) in
+        let leap = bytes_of go in
+        let code_is : drop at' W ≡ lea ++ (there ++ (leap ++ back)) =
+          rw back_is (cut.is ∙ append_assoc lea (there ++ leap) _ ∙ ap (λ l. lea ++ l) (append_assoc there leap _)) in
+        let ends = later x lea (there ++ (leap ++ back)) (rw code_is at here.ends) in
+        let ends_back = later x leap back (later x there (leap ++ back) ends) in
+        let to_back : address x (there ++ (leap ++ back)) + (length there + length leap) ≡ address x back =
+          omega only (address_is x _ ends, address_is x back ends_back,
+            length-append ends.0 there, length-append (ends.0 ++ there) leap) in
+        let way = address x back in
+        let way_is : displace (address x (there ++ (leap ++ back))) (pos (length there + length leap)) ≡ way =
+          omega (to_back, address_is_low x back ends_back) in
+        let c₁ : Core = set_gpr c 13 way in
+        let (place_is, may) = in_table x c₁ 0 omega here.at.same_perm base in
+        let v = load_bytes c.mem 8 (address_of c₁.gpr (above_mem (elf-SPACE + 0))) in
+        let none_on : x.place.top + TABLE + 0 ≡ x.place.top + TABLE = omega in
+        let v_is : v ≡ x.hears = ap (load_bytes c.mem 8) (place_is ∙ none_on) ∙ here.at.has_table.0 in
+        let c₂ : Core = set_gpr c₁ 0 v in
+        let near : ltb x.hears (2 ^ 47) ≡ true = grind_qf only (x.hears_low) in
+        let runs : Runs x (Goal log) (lea ++ (there ++ (leap ++ back))) c =
+          step x (Goal log) (way_back there) (record { fit = fit₁; real = real₁; baseline = inl refl; legacy = refl })
+            (there ++ (leap ++ back)) c (at (address x (there ++ (leap ++ back))) c₁) (there ++ (leap ++ back))
+            (λ _. rw way_is refl) (λ here. (later x lea _ here, refl))
+            (all_of x (Goal log) to_host there (leap ++ back) c₁ c₂ spelled (c₂, loaded c₁ 0 (elf-SPACE + 0) may, refl)
+              (step_to x (Goal log) go (record { fit = fit₂; real = real₂; baseline = inl refl; legacy = refl }) back c₂ (at x.hears c₂)
+                (λ _. rw (v_is, near) refl)
+                λ end _ arrived. arrived_at _ _ end (Goal log) (asks log c₂ end
+                  (record { at = arrived; above = above; below = below; back = address_inside x back ends_back; base = base; sized = sized })
+                  λ bytes text d next answered.
+                    let came = answered.came in
+                    on _ d (k bytes text d (record {
+                      gas = came.gas; stack = came.stack; base = came.base; text_size = came.text_size; text_bytes = came.text_bytes;
+                      text_there = came.text_there; bytes_size = came.bytes_size; bytes_bytes = came.bytes_bytes; bytes_there = came.bytes_there;
+                      others = came.others;
+                    }) answered.at.fits answered.at.same_perm) next (record { ends = ends_back; at = answered.at })))) in
+        (subst (λ code. Runs x (Goal log) code c) (sym code_is) runs) start here
+
+    mod _ (asks : Asking x Goal) (offsets : List ℕ) where
+      -- Bytes that spell the parts do what the parts do.
+      pub walk : (log : Log) (parts : List Part) (at : ℕ) (bytes : List ℕ) (c : Core)
+          → Written offsets starts at bytes parts → Cut W at bytes
+          → Walks log parts (λ log d. Runs x (Goal log) (drop (at + length bytes) W) d) (Line offsets) c
+          → Runs x (Goal log) (drop at W) c
+      walk log [] at bytes c is cut runs =
+          let same : at + length bytes ≡ at = rw is omega in rw same at runs
+      walk log (Part.Straight ps ∷ rest) at bytes c (first, after, is, spells, written) cut runs =
+          let (one, two) = first_of first after (rw is at cut) in
+          let far : at + length first + length after ≡ at + length bytes = omega (ap length is, length-append first after) in
+          rw one.is (elim runs [
+            | inl (d, acts, on) ↦
+                goes x (Goal log) ps first (drop (at + length first) W) c (some d) spells acts
+                  (λ d' same. subst (λ d. Runs x (Goal log) (drop (at + length first) W) d) (core same)
+                    (walk log rest (at + length first) after d written two (rw far on)))
+                  (λ never. absurd cc)
+            | inr (acts, trap) ↦
+                goes x (Goal log) ps first (drop (at + length first) W) c none spells acts
+                  (λ d never. absurd cc) (λ _. trap)
+          ])
+        where
+          core : {a b : Core} → some a ≡ some b → a ≡ b
+          core e = cc
+      walk log (Part.Skip ps to ∷ rest) at bytes c (over, inner, leap, after, is, aimed, spells, aimed', written) cut (b, flag, runs) =
+          let (one, rest₁) = first_of over (inner ++ (leap ++ after)) (rw is at cut) in
+          let (two, rest₂) = first_of inner (leap ++ after) rest₁ in
+          let (three, four) = first_of leap after rest₂ in
+          let past = at + length over + length inner + length leap in
+          let far : past + length after ≡ at + length bytes =
+            omega (ap length is, length-append over (inner ++ (leap ++ after)), length-append inner (leap ++ after), length-append leap after) in
+          jumps_if [ past ] log Cond.Ne at 0 over c b aimed one flag
+            (split b runs
+              (λ on. (past, refl, three.low, walk log rest past after c written four (rw far on)))
+              λ (d, acts, on). rw two.is
+                (goes x (Goal log) ps inner (drop (at + length over + length inner) W) c (some d) spells acts
+                  (λ d' same. subst (λ d. Runs x (Goal log) (drop (at + length over + length inner) W) d) (core same)
+                    (jumps offsets log (at + length over + length inner) to leap d aimed' three on))
+                  (λ never. absurd cc)))
+        where
+          core : {a b : Core} → some a ≡ some b → a ≡ b
+          core e = cc
+
+          split : (b : Bool) {A B C D : Type 0} → cond b A B → (A → C) → (B → D) → cond b C D
+          split true a f g = f a
+          split false b f g = g b
+      walk log (Part.Jump none to ∷ rest) at bytes c (first, after, is, aimed, written) cut runs =
+          jumps offsets log at to first c aimed (first_of first after (rw is at cut)).0 runs
+      walk log (Part.Jump (some k) to ∷ rest) at bytes c (first, after, is, aimed, written) cut (b, flag, runs) =
+          let (one, two) = first_of first after (rw is at cut) in
+          let far : at + length first + length after ≡ at + length bytes = omega (ap length is, length-append first after) in
+          jumps_if offsets log k at to first c b aimed one flag (either b runs λ on. walk log rest (at + length first) after c written two (rw far on))
+        where
+          either : (b : Bool) {A B C : Type 0} → cond b A B → (B → C) → cond b A C
+          either true a on = a
+          either false b on = on b
+
+      walk log (Part.Call f ∷ rest) at bytes c (first, after, is, aimed, written) cut (may, runs) =
+          let (one, two) = first_of first after (rw is at cut) in
+          let far : at + length first + length after ≡ at + length bytes = omega (ap length is, length-append first after) in
+          calls log at f first c aimed one may
+            (runs (at + length first) one.low λ log d on. walk log rest (at + length first) after d written two (rw far on))
+
+      walk log (Part.Host ∷ rest) at bytes c (there, after, is, first, spelled, last, written) cut runs =
+          let go_there = bytes_of (way_back there) ++ (there ++ bytes_of go) in
+          let all_is : bytes ≡ go_there ++ after = is ∙ simp append_assoc in
+          let (one, two) = first_of go_there after (rw all_is at cut) in
+          let size : length go_there ≡ length (bytes_of (way_back there)) + length there + length (bytes_of go) =
+            length-append (bytes_of (way_back there)) (there ++ bytes_of go) ∙ omega (length-append there (bytes_of go)) in
+          let from : at + length (bytes_of (way_back there)) + length there + length (bytes_of go) ≡ at + length go_there = omega (size) in
+          let far : at + length go_there + length after ≡ at + length bytes = omega (ap length all_is, length-append go_there after) in
+          meets asks log at there (drop (at + length go_there) W) c _ one first spelled last refl
+            (λ log d on. walk log rest (at + length go_there) after d (rw from at written) two (rw far on)) runs
+
+    -- A way out ends the run.
+    pub stops : (log : Log) (status : ℕ) (at : ℕ) (out : List ℕ) (c : Core)
+        → Exits out status → status < 256 → Cut W at out → AtTop c
+        → Stopped x (Goal log) status
+        → Runs x (Goal log) (drop at W) c
+    stops log status at out c exits small cut top trap = rw cut.is (leaves_place x (Goal log) status out (drop (at + length out) W) c exits small top trap)

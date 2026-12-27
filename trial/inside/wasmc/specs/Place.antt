@@ -1,0 +1,143 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A place in a process where compiled code runs, and what the code and its host do there. The process is the one of the x86 and Linux
+-- model that the separate programs are proved on. Nothing is said of what the host does while it runs: only of how it comes back.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.specs.Messages use Bytes
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleLemmas.Memory use Permission, load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from WasmThread.Cores use IsCore
+from WasmThread.Setup use Process, Setup, Trace
+from X86User.Machine.UserConfig use Supports, UserConfig
+use X86.Config.Feature
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Code : Type 0
+Code = List ℕ
+
+-- `top` is where the stack ends and the contract's memory begins. The code finds it in `r15`.
+pub record Place : Type 0 where
+  -- Where the code begins, and how many bytes it has
+  pub code : ℕ
+  pub size : ℕ
+  pub top : ℕ
+
+-- After the memory, its size and the globals there is a table of two addresses. The code only reads it.
+abbrev pub TABLE : ℕ
+TABLE = elf-SPACE
+
+-- What the code may touch. Everything else counts as unmapped, and so an instruction that touched it would fault. The theorem is that none does.
+-- So the code can neither read nor write what else is in the process.
+unfoldable pub layout : Place → (address : ℕ) → Permission
+layout p address =
+    cond (leb (p.top - elf-STACK) address && ltb address (p.top + elf-SPACE)) Permission.writable (
+      cond (leb (p.top + TABLE) address && ltb address (p.top + TABLE + 16)) Permission.readable (
+        cond (leb p.code address && ltb address (p.code + p.size)) Permission.executable
+          Permission.unmapped))
+
+abbrev pub Fits : Place → Type 0
+Fits p =
+    (64 + elf-STACK ≤ p.top) × (p.top + TABLE + 16 ≤ 2 ^ 47 - 64)
+    × (64 ≤ p.code) × (p.code + p.size ≤ 2 ^ 47 - 64)
+    × ((p.code + p.size + elf-STACK ≤ p.top) ⊎ (p.top + TABLE + 16 ≤ p.code))
+
+-- What is fixed while the code runs, also when the host does
+pub record Setting : Type 0 where
+  pub config : UserConfig
+  pub has_baseline : Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]
+  pub file : Code
+  pub place : Place
+  pub sized : place.size ≡ length file
+  pub fits : Fits place
+  -- Where the code goes to ask the host, and to end
+  pub hears : ℕ
+  pub leaves : ℕ
+  pub hears_low : hears < 2 ^ 47
+  pub leaves_low : leaves < 2 ^ 47
+
+abbrev pub HasFile : (memory : ℕ → ℕ) → Setting → Type 0
+HasFile memory x = (index byte : ℕ) → get_elem? x.file index ≡ some byte → memory (x.place.code + index) ≡ byte % 256
+
+abbrev pub HasTable : (memory : ℕ → ℕ) → Setting → Type 0
+HasTable memory x =
+    (load_bytes memory 8 (x.place.top + TABLE) ≡ x.hears) × (load_bytes memory 8 (x.place.top + TABLE + 8) ≡ x.leaves)
+
+-- The process's only thread is about to run the instruction at `pc`, with this core. Linux's own state may be another one each time that the host
+-- comes back, since it may have made system calls.
+pub record Stands_at (x : Setting) (pc : ℕ) (core : Core) (process : Process) : Type 0 where
+  pub setup : Setup
+  pub config : setup.config ≡ x.config
+  pub perm : setup.permissions ≡ layout x.place
+  pub same_perm : core.perm ≡ layout x.place
+  pub fits : IsWellFormed core
+  pub has_file : HasFile core.mem x
+  pub has_table : HasTable core.mem x
+  pub trace : Trace
+  pub is : IsCore view setup trace core pc process
+
+-- ---- The start
+
+-- The host has made a place for the code: the stack is empty, and everything above it is zero.
+pub record Begins (x : Setting) (core : Core) (process : Process) : Type 0 where
+  pub at : Stands_at x x.place.code core process
+  pub stack : core.gpr 4 ≡ x.place.top - 8
+  pub base : core.gpr 15 ≡ x.place.top
+  pub blank : (a : ℕ) → a < elf-SPACE → core.mem (x.place.top + a) ≡ 0
+
+-- ---- Asking the host
+
+-- The bytes of the contract's memory now
+abbrev pub size_of : Setting → Core → ℕ
+size_of x c = load_bytes c.mem 8 (x.place.top + elf-ROOM)
+
+-- The code waits at the host's address. Its question are the 48 bytes at `rsi`.
+pub record Asks (x : Setting) (c : Core) (process : Process) : Type 0 where
+  pub at : Stands_at x x.hears c process
+  -- They lie in the stack. The way back is in the code.
+  pub above : x.place.top - elf-STACK ≤ c.gpr 6
+  pub below : c.gpr 6 + 48 ≤ x.place.top
+  pub back : (x.place.code ≤ c.gpr 13) × (c.gpr 13 ≤ x.place.code + x.place.size)
+  pub base : c.gpr 15 ≡ x.place.top
+  pub sized : size_of x c ≤ elf-ROOM
+
+-- What the host has done to the core and the memory when it comes back. It has put an answer where the question was, and the contract's memory may
+-- have any new bytes, but as many as before. It has kept `rbx`, `rsp` and `r15`, and all other bytes of the place: the frames on the stack, the
+-- memory's size, the globals, the table and the code.
+pub record Came (x : Setting) (c : Core) (bytes text : List ℕ) (d : Core) : Type 0 where
+  pub gas : d.gpr 3 ≡ c.gpr 3
+  pub stack : d.gpr 4 ≡ c.gpr 4
+  pub base : d.gpr 15 ≡ c.gpr 15
+  pub text_size : length text ≡ 48
+  pub text_bytes : Bytes text
+  pub text_there : (k : ℕ) → k < 48 → d.mem (c.gpr 6 + k) ≡ get_or text k 0
+  pub bytes_size : length bytes ≡ size_of x c
+  pub bytes_bytes : Bytes bytes
+  pub bytes_there : (k : ℕ) → k < length bytes → d.mem (x.place.top + k) ≡ get_or bytes k 0
+  pub others : (a : ℕ) → x.place.top - elf-STACK ≤ a → a < x.place.top + elf-SPACE
+      → (a < c.gpr 6) ⊎ (c.gpr 6 + 48 ≤ a)
+      → (a < x.place.top) ⊎ (x.place.top + length bytes ≤ a)
+      → d.mem a ≡ c.mem a
+
+-- It comes back to where `r13` says.
+pub record Answers (x : Setting) (c : Core) (bytes text : List ℕ) (d : Core) (process : Process) : Type 0 where
+  pub at : Stands_at x (c.gpr 13) d process
+  pub came : Came x c bytes text d
+
+-- ---- The end
+
+-- The code has gone to the other address of the table, and says how it ended.
+pub record Leaves (x : Setting) (status : ℕ) (c : Core) (process : Process) : Type 0 where
+  pub at : Stands_at x x.leaves c process
+  pub says : c.gpr 7 ≡ status
+  pub base : c.gpr 15 ≡ x.place.top

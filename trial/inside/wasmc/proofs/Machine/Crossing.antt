@@ -1,0 +1,33 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code finds its place by `r15`. What it may touch there says that `r15` is right.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.wasmc.crate.proofs.Machine.Memory use is_readable, only_table
+from Rattle.wasmc.specs.Place use Fits, Leaves, Place, Setting, TABLE, layout
+from Rattle.wasmc.types use elf-SPACE
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Memory use Permission
+from WasmThread.Setup use Process
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- `r15` is so far below the only bytes that the code may just read.
+abbrev pub AtTop : Core → Type 0
+AtTop c = (c.perm (c.gpr 15 + elf-SPACE) ≡ Permission.readable) × (c.perm (c.gpr 15 + elf-SPACE + 15) ≡ Permission.readable)
+
+pub at_top : (x : Setting) (c : Core) → c.perm ≡ layout x.place → AtTop c → c.gpr 15 ≡ x.place.top
+at_top x c same (first, last) =
+    omega (only_table x.place x.fits (c.gpr 15 + elf-SPACE) (rw same at first) (rw same at last))
+
+pub top_there : (p : Place) → Fits p → (c : Core) → c.perm ≡ layout p → c.gpr 15 ≡ p.top → AtTop c
+top_there p fits c same is =
+    let none_on : p.top + TABLE + 0 ≡ p.top + TABLE = omega in
+    (rw (same, is) (rw none_on at (is_readable p fits 0 omega)), rw (same, is) (is_readable p fits 15 omega))
+
+pub top_at : (x : Setting) (c : Core) → c.perm ≡ layout x.place → c.gpr 15 ≡ x.place.top → AtTop c
+top_at x = top_there x.place x.fits
+
+-- What is to be shown of an end with this status
+abbrev pub Stopped : (x : Setting) (Goal : Process → Type 0) (status : ℕ) → Type 0
+Stopped x Goal status = (start : Process) (d : Core) → Leaves x status d start → Goal start

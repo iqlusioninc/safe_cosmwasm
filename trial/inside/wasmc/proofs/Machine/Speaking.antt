@@ -1,0 +1,354 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The slots before and after a message to the host or from it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.machine.types use Size
+from Rattle.wasmc.crate.proofs.Far use far_is, near_with
+from Rattle.wasmc.crate.proofs.Machine.Bytes use acting
+from Rattle.wasmc.crate.proofs.Machine.Crossing use top_there
+from Rattle.wasmc.crate.proofs.Machine.Places use first as is_first, memory as is_memory, register as is_register, Frame, Holds, Sized, foot, held, kind, spot, spot_is, Kind
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, Makes
+from Rattle.wasmc.crate.proofs.Machine.Scratch use constant, plain
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Over
+from Rattle.wasmc.specs.Messages use Bytes, words
+from Rattle.wasmc.specs.Pieces use acts, in_memory, reg
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with_far
+from Rattle.wasmc.specs.Speech use at_words, bytes_from, heard, hushed, hushing, placed_at, word_of
+from Rattle.wasmc.specs.Place use Came, Fits, Setting, layout, size_of
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK, elf-STACK_WORDS, pieces-Piece as Piece
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.State use Core, address as place_of
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp, Cond, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_flags_cut
+from Rattle.x64_theory.specs.Lemmas.Conds use holds_is
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Processor use IsWellFormed, set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use load_bytes_alike, update-lt
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from RattleLemmas.Widths use w64
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bytes and words
+
+pub alike : (first second : ℕ → ℕ) (here there n : ℕ) → ((i : ℕ) → i < n → first (here + i) ≡ second (there + i)) → bytes_from first here n ≡ bytes_from second there n
+unfolding bytes_from
+alike first second here there zero same = refl
+alike first second here there (suc n) same =
+    let begin : first here ≡ second there =
+      let a : here + 0 ≡ here = omega in let b : there + 0 ≡ there = omega in rw (a, b) at (same 0 omega) in
+    let rest = alike first second (here + 1) (there + 1) n λ i inside.
+      let a : here + suc i ≡ here + 1 + i = omega in let b : there + suc i ≡ there + 1 + i = omega in rw (a, b) at (same (suc i) omega) in
+    rw (begin, rest) refl
+
+abbrev loaded_words : (ℕ → ℕ) → (at n : ℕ) → List ℕ
+loaded_words memory at zero = []
+loaded_words memory at (suc n) = load_bytes memory 8 at ∷ loaded_words memory (at + 8) n
+
+one_word : (memory : ℕ → ℕ) → ((a : ℕ) → memory a < 256) → (k at : ℕ) → little_endian k (load_bytes memory k at) ≡ bytes_from memory at k
+unfolding bytes_from load_bytes
+one_word memory small zero at = refl
+one_word memory small (suc k) at =
+    let next : suc at ≡ at + 1 = omega in
+    let first : (memory at + 256 * load_bytes memory k (suc at)) % 256 ≡ memory at = omega (small at) in
+    let rest : (memory at + 256 * load_bytes memory k (suc at)) / 256 ≡ load_bytes memory k (suc at) = omega (small at) in
+    rw (first, rest, next, one_word memory small k (at + 1)) refl
+
+join : (memory : ℕ → ℕ) (at a b : ℕ) → bytes_from memory at (a + b) ≡ bytes_from memory at a ++ bytes_from memory (at + a) b
+unfolding bytes_from
+join memory at zero b = let same : at + 0 ≡ at = omega in let same' : 0 + b ≡ b = omega in rw (same, same') refl
+join memory at (suc a) b =
+    let same : suc a + b ≡ suc (a + b) = omega in
+    let place : at + suc a ≡ at + 1 + a = omega in rw (same, place) (ap (λ l. memory at ∷ l) (join memory (at + 1) a b))
+
+pub words_are : (memory : ℕ → ℕ) → ((a : ℕ) → memory a < 256) → (n at : ℕ) → bytes_from memory at (8 * n) ≡ words (loaded_words memory at n)
+unfolding bytes_from
+words_are memory small zero at = refl
+words_are memory small (suc n) at =
+    let size : 8 * suc n ≡ 8 + 8 * n = omega in
+    ap (bytes_from memory at) size ∙ join memory at 8 (8 * n)
+    ∙ ap (λ l. l ++ bytes_from memory (at + 8) (8 * n)) (sym (one_word memory small 8 at))
+    ∙ ap (λ l. little_endian 8 (load_bytes memory 8 at) ++ l) (words_are memory small n (at + 8))
+
+-- ---- Slots
+
+-- The slots with the gas before them, after the registers were set to 0
+unfoldable pub quiet : Slots → Slots
+quiet f k = cond (eqb k 0) (f 0) (cond (ltb k 11) 0 (f k))
+
+pub quiet_low : (f : Slots) (k : ℕ) → 1 ≤ k → k < 11 → quiet f k ≡ 0
+unfolding quiet
+quiet_low f k some_there below =
+    let a : eqb k 0 ≡ false = grind_qf only some_there in let b : ltb k 11 ≡ true = grind_qf only below in rw (a, b) refl
+
+pub quiet_high : (f : Slots) (k : ℕ) → 11 ≤ k → quiet f k ≡ f k
+unfolding quiet
+quiet_high f k high =
+    let a : eqb k 0 ≡ false = grind_qf only high in let b : ltb k 11 ≡ false = grind_qf only high in rw (a, b) refl
+
+pub far_quiet : (f : Slots) → far (quiet f) ≡ far f
+unfolding far
+far_quiet f = fun_ext λ a. quiet_high f (FAR + a) omega
+
+pub hushed_high : (e : Slots) (k : ℕ) → 10 ≤ k → hushed e k ≡ e k
+unfolding hushed
+hushed_high e k high = let a : ltb k 10 ≡ false = grind_qf only high in rw a refl
+
+pub far_hushed : (e : Slots) → far (hushed e) ≡ far e
+unfolding far
+far_hushed e = fun_ext λ a. hushed_high e (FAR + a) omega
+
+pub over_quiet : (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e → Over (quiet f) gas (hushed e)
+unfolding quiet hushed
+over_quiet f gas e over = record {
+  first = over.first;
+  others = λ k below. by_order k 10
+    (λ low.
+      let a : ltb k 10 ≡ true = grind_qf only low in
+      rw a (quiet_low f (k + 1) omega omega))
+    λ high. quiet_high f (k + 1) omega ∙ over.others k below ∙ sym (hushed_high e k high);
+  beyond = far_quiet f ∙ over.beyond ∙ sym (far_hushed e);
+}
+
+heard_in : (e : Slots) (to : ℕ) (text : List ℕ) (k : ℕ) → to ≤ k → k < to + 6 → heard e to text k ≡ word_of text (to + 5 - k)
+unfolding heard
+heard_in e to text k low high =
+    let a : leb to k ≡ true = grind_qf only low in let b : ltb k (to + 6) ≡ true = grind_qf only high in rw (a, b) refl
+
+pub heard_out : (e : Slots) (to : ℕ) (text : List ℕ) (k : ℕ) → (k < to) ⊎ (to + 6 ≤ k) → heard e to text k ≡ e k
+unfolding heard
+heard_out e to text k (inl low) = let a : leb to k ≡ false = grind_qf only low in rw a refl
+heard_out e to text k (inr high) =
+    let a : leb to k ≡ true = grind_qf only high in let b : ltb k (to + 6) ≡ false = grind_qf only high in rw (a, b) refl
+
+pub far_heard : (e : Slots) (to : ℕ) (text : List ℕ) → to + 6 < FAR → far (heard e to text) ≡ far e
+unfolding far
+far_heard e to text near = fun_ext λ a. heard_out e to text (FAR + a) (inr omega)
+
+pub over_heard : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (text : List ℕ) → to + 7 < FAR → Over f gas e → Over (heard f (to + 1) text) gas (heard e to text)
+over_heard f gas e to text near over = record {
+  first = heard_out f (to + 1) text 0 (inl omega) ∙ over.first;
+  others = λ k below. by_order k to
+    (λ low. heard_out f (to + 1) text (k + 1) (inl omega) ∙ over.others k below ∙ sym (heard_out e to text k (inl low)))
+    λ from. by_order k (to + 6)
+      (λ low.
+        let same : to + 1 + 5 - (k + 1) ≡ to + 5 - k = omega in
+        heard_in f (to + 1) text (k + 1) omega omega ∙ ap (word_of text) same ∙ sym (heard_in e to text k from low))
+      λ high. heard_out f (to + 1) text (k + 1) (inr omega) ∙ over.others k below ∙ sym (heard_out e to text k (inr high));
+  beyond = far_heard f (to + 1) text omega ∙ over.beyond ∙ sym (far_heard e to text omega);
+}
+
+-- ---- One instruction
+
+mod _ (c : Core) where
+  unfolding exec meaning perform update
+
+  addresses : (r : ℕ) (m : Mem) → Does (plain (Op.Lea Size.S64 (reg r) m)) c (set_gpr c r (place_of c.gpr m))
+  addresses r m = record { baseline = inl refl; legacy = refl; ran = λ next. refl }
+
+-- These registers get 0.
+abbrev pub wiped : List ℕ → Core → Core
+wiped [] c = c
+wiped (r ∷ rs) c = wiped rs (set_gpr c r (0 % 2 ^ 64))
+
+abbrev wiping : List ℕ → List Op
+wiping [] = []
+wiping (r ∷ rs) = Op.Const (reg r) 0 ∷ wiping rs
+
+wipes : (rs : List ℕ) (c : Core) → Makes (wiping rs) c (wiped rs c)
+wipes [] c = refl
+wipes (r ∷ rs) c = (set_gpr c r (0 % 2 ^ 64), constant c r 0, wipes rs _)
+
+abbrev pub TEN : List ℕ
+TEN = [ 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 ]
+
+pub hushes : (c : Core) → Acts hushing c (some (wiped TEN c))
+hushes c = acting (wiping TEN) c (wiped TEN c) (wipes TEN c)
+
+pub formed_wiped : (rs : List ℕ) (c : Core) → IsWellFormed c → IsWellFormed (wiped rs c)
+formed_wiped [] c formed = formed
+formed_wiped (r ∷ rs) c (general, vectors, bytes) = formed_wiped rs _ (update-lt c.gpr r (0 % 2 ^ 64) (2 ^ 64) general omega, vectors, bytes)
+
+mod _ (c : Core) where
+  unfolding update
+
+  pub wiped_gas : (wiped TEN c).gpr 3 ≡ c.gpr 3
+  wiped_gas = refl
+
+  pub wiped_top : (wiped TEN c).gpr 4 ≡ c.gpr 4
+  wiped_top = refl
+
+  pub wiped_base : (wiped TEN c).gpr 15 ≡ c.gpr 15
+  wiped_base = refl
+
+  pub wiped_low : (k : ℕ) → 1 ≤ k → k < 11 → (wiped TEN c).gpr (k + 4) ≡ 0
+  wiped_low zero some_there below = absurd omega
+  wiped_low (suc zero) some_there below = omega
+  wiped_low (suc (suc zero)) some_there below = omega
+  wiped_low (suc (suc (suc zero))) some_there below = omega
+  wiped_low (suc (suc (suc (suc zero)))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc zero))))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc (suc zero)))))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc (suc (suc zero))))))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) some_there below = omega
+  wiped_low (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc k))))))))))) some_there below = absurd omega
+
+-- What a comparison says
+pub unequal : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → holds Cond.Ne (alu_flags AluOp.Cmp 0 w64 a b) ≡ some (not (eqb a b))
+unequal a b small small' =
+    let whole : b % 2 ^ 64 ≡ b = omega in
+    let whole' : a % 2 ^ 64 ≡ a = omega in
+    let zf : (alu_flags AluOp.Cmp 0 w64 a b).zf ≡ some (eqb a b) =
+      ap (λ f. f.zf) (alu_flags_cut AluOp.Cmp false w64 a b) ∙ rw (whole, whole') level in
+    holds_is Cond.Ne (alu_flags AluOp.Cmp 0 w64 a b) ∙ rw zf refl
+  where
+    level : some (eqb ((a + 2 ^ 64 - b) % 2 ^ 64) 0) ≡ some (eqb a b)
+    level = by_equality a b
+      (λ same.
+        let none_left : (a + 2 ^ 64 - b) % 2 ^ 64 ≡ 0 = omega (same, small') in
+        let yes_ : eqb a b ≡ true = grind_qf only same in rw (none_left, yes_) refl)
+      λ differs.
+        let some_left : (a + 2 ^ 64 - b) % 2 ^ 64 ≢ 0 = λ is. differs (omega (is, small, small')) in
+        let no₁ : eqb ((a + 2 ^ 64 - b) % 2 ^ 64) 0 ≡ false = grind_qf only some_left in
+        let no₂ : eqb a b ≡ false = grind_qf only differs in rw (no₁, no₂) refl
+
+pub less : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → holds Cond.B (alu_flags AluOp.Cmp 0 w64 a b) ≡ some (ltb a b)
+less a b small small' =
+    let whole : b % 2 ^ 64 ≡ b = omega in
+    let whole' : a % 2 ^ 64 ≡ a = omega in
+    let carry : (alu_flags AluOp.Cmp 0 w64 a b).cf ≡ some (ltb a b) =
+      ap (λ f. f.cf) (alu_flags_cut AluOp.Cmp false w64 a b) ∙ rw (whole, whole') refl in
+    holds_is Cond.B (alu_flags AluOp.Cmp 0 w64 a b) ∙ carry
+
+mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (fits : Fits size.place) where
+  -- What a core has of its slots when the registers aren't in use for them
+  pub record Still (f : Slots) (c : Core) : Type 0 where
+    pub gas : c.gpr 3 ≡ f 0
+    pub low : c.gpr 4 ≡ foot size
+    pub base : c.gpr 15 ≡ size.place.top
+    pub perm : c.perm ≡ layout size.place
+    pub frozen : (a : ℕ) → foot size ≤ a → a < size.place.top → c.mem a ≡ size.kept a
+    pub above : (a : ℕ) → a < elf-SPACE → c.mem (size.place.top + a) ≡ far f a
+    pub bytes : (a : ℕ) → far f a < 256
+    pub sized : Sized size.place.top c.mem
+    pub values : (k : ℕ) → 11 ≤ k → k < limit → load_bytes c.mem 8 (spot size k) ≡ f k
+
+  pub stills : (f : Slots) (c : Core) → 1 ≤ limit → Holds limit size f c → Still (quiet f) c
+  unfolding held quiet
+  stills f c some_slots it = record {
+    gas = it.values 0 some_slots;
+    low = it.low; base = it.base; perm = it.perm; frozen = it.frozen;
+    above = λ a near. it.above a near ∙ sym (ap (λ g. g a) (far_quiet f));
+    bytes = λ a. rw (far_quiet f) (it.bytes a);
+    sized = it.sized;
+    values = λ k high inside.
+      let a : eqb k 0 ≡ false = grind_qf only high in let b : ltb k 11 ≡ false = grind_qf only high in
+      rw (a, b) (rw (a, b) at (it.values k inside));
+  }
+
+  -- The registers have 0, so all slots are there again.
+  pub settled : (f : Slots) (c : Core) → IsWellFormed c → ((k : ℕ) → 1 ≤ k → k < 11 → f k ≡ 0) → Still f c
+      → Holds limit size f (wiped TEN c)
+  unfolding held
+  settled f c formed zeros it = record {
+    formed = formed_wiped TEN c formed;
+    top = top_there size.place fits (wiped TEN c) it.perm (wiped_base c ∙ it.base);
+    low = wiped_top c ∙ it.low;
+    frozen = it.frozen; perm = it.perm; base = wiped_base c ∙ it.base; above = it.above; bytes = it.bytes; sized = it.sized;
+    values = λ k inside. elim (kind k) [
+      | is_first is ↦ rw is (wiped_gas c ∙ it.gas)
+      | is_register a b some_there below ↦ rw (a, b) (wiped_low c k some_there below ∙ sym (zeros k some_there below))
+      | is_memory a b high ↦ rw (a, b) (it.values k high inside)
+    ];
+  }
+
+  -- ---- The host has come back: the memory has new bytes, and there are six words in the slots from `to` on.
+
+  small_at : (text : List ℕ) → Bytes text → (k : ℕ) → get_or text k 0 < 256
+  small_at [] fine k = omega
+  small_at (b ∷ text) (small, fine) zero = small
+  small_at (b ∷ text) (small, fine) (suc k) = small_at text fine k
+
+  pub came_back : (x : Setting) → x.place ≡ size.place → (f : Slots) (c d : Core) (to : ℕ) (bytes text : List ℕ) → 11 ≤ to → to + 5 < limit
+      → c.gpr 6 ≡ spot size (to + 5) → size_of x c ≤ elf-ROOM → d.perm ≡ layout size.place
+      → Came x c bytes text d → Still f c → Still (heard (with_far f (placed_at (far f) 0 bytes)) to text) d
+  unfolding word_of placed_at
+  came_back x place_is f c d to bytes text high inside question fits_in perm came it =
+      let first = spot size (to + 5) in
+      let g = placed_at (far f) 0 bytes in
+      let new = heard (with_far f g) to text in
+      let far_is_g : far new ≡ g = far_heard (with_far f g) to text omega ∙ far_is f g in
+      let few_bytes : length bytes ≤ elf-ROOM = omega (came.bytes_size, fits_in) in
+      let keeps : (a : ℕ) → size.place.top - elf-STACK ≤ a → a < size.place.top + elf-SPACE → (a < first) ⊎ (first + 48 ≤ a)
+          → (a < size.place.top) ⊎ (size.place.top + length bytes ≤ a) → d.mem a ≡ c.mem a =
+        λ a from below one two. came.others a (rw place_is from) (rw place_is below) (rw question one) (rw place_is two) in
+      let kept_word : (k : ℕ) → 11 ≤ k → k < limit → (k < to) ⊎ (to + 6 ≤ k) → load_bytes d.mem 8 (spot size k) ≡ f k = λ k from below out.
+        load_bytes_alike d.mem c.mem 8 (spot size k) (spot size k)
+          (λ i near. keeps (spot size k + i) omega omega (elim out [ | inl low ↦ inr omega | inr late ↦ inl omega ]) (inl omega))
+        ∙ it.values k from below in
+      let was : (k : ℕ) → k < limit → with_far f g k ≡ f k = λ k below. near_with f g k omega in
+      record {
+        gas = came.gas ∙ it.gas ∙ sym (heard_out (with_far f g) to text 0 (inl omega) ∙ near_with f g 0 omega);
+        low = came.stack ∙ it.low; base = came.base ∙ it.base; perm = perm;
+        frozen = λ a from below. keeps a omega omega (inr omega) (inl below) ∙ it.frozen a from below;
+        above = λ a near. rw far_is_g (by_order a (length bytes)
+          (λ low.
+            let one : leb 0 a ≡ true = grind_qf only [] in
+            let two : ltb a (0 + length bytes) ≡ true = grind_qf only low in
+            let none_off : a - 0 ≡ a = omega in
+            rw (one, two, none_off) (rw place_is at (came.bytes_there a low)))
+          λ high'.
+            let one : leb 0 a ≡ true = grind_qf only [] in
+            let two : ltb a (0 + length bytes) ≡ false = grind_qf only high' in
+            rw (one, two) (keeps (size.place.top + a) omega omega (inr omega) (inr omega) ∙ it.above a near));
+        bytes = λ a. rw far_is_g (by_order a (length bytes)
+          (λ low.
+            let one : leb 0 a ≡ true = grind_qf only [] in
+            let two : ltb a (0 + length bytes) ≡ true = grind_qf only low in
+            rw (one, two) (small_at bytes came.bytes_bytes (a - 0)))
+          λ high'.
+            let one : leb 0 a ≡ true = grind_qf only [] in
+            let two : ltb a (0 + length bytes) ≡ false = grind_qf only high' in
+            rw (one, two) (it.bytes a));
+        sized = subst (λ n. (n ≤ elf-ROOM) × (n % 65536 ≡ 0)) (sym (load_bytes_alike d.mem c.mem 8 (size.place.top + elf-ROOM) (size.place.top + elf-ROOM)
+          λ i near. keeps (size.place.top + elf-ROOM + i) omega omega (inr omega) (inr omega))) it.sized;
+        values = λ k from below. by_order k to
+          (λ low. kept_word k from below (inl low) ∙ sym (heard_out (with_far f g) to text k (inl low) ∙ was k below))
+          λ past. by_order k (to + 6)
+            (λ low.
+              load_bytes_alike d.mem (λ a. get_or text a 0) 8 (spot size k) (8 * (to + 5 - k)) (λ i near.
+                let j = 8 * (to + 5 - k) + i in
+                let place : spot size k + i ≡ first + j = omega in
+                ap d.mem place ∙ rw question at (came.text_there j omega))
+              ∙ sym (heard_in (with_far f g) to text k past low))
+            λ later. kept_word k from below (inr later) ∙ sym (heard_out (with_far f g) to text k (inr later) ∙ was k below);
+      }
+
+  -- ---- The question's address
+
+  pub asks_at : (f : Slots) (c : Core) (to : ℕ) → Holds limit size f c → 10 ≤ to → to + 6 < limit
+      → (d : Core) × Acts (acts (at_words to)) c (some d) × Still (quiet f) d × (d.mem ≡ c.mem) × (d.gpr 6 ≡ spot size (to + 6))
+  unfolding update
+  asks_at f c to holds high inside =
+      let d = set_gpr c 6 (place_of c.gpr (in_memory (to + 6))) in
+      let it = stills f c omega holds in
+      (d, acting (at_words to) c d (d, addresses c 6 (in_memory (to + 6)), refl),
+        record { gas = it.gas; low = it.low; base = it.base; perm = it.perm; frozen = it.frozen; above = it.above; bytes = it.bytes; sized = it.sized; values = it.values },
+        refl, spot_is limit size few room fits c (to + 6) holds.low omega inside)

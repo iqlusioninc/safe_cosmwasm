@@ -1,0 +1,306 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the proof about calls builds on: runs that pass through a callee, whatever the host sends, and how a frame begins.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Blocks use Whole, open_at
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Ends use next_open
+from Rattle.wasmc.crate.proofs.Ending use Fair, Price, always_ends, back_less, bound, in_less, left, next_less
+from Rattle.wasmc.crate.proofs.Follow use Agree, Related, Same, one, tags
+from Rattle.wasmc.crate.proofs.Frames use dropped, pushed, shorter, topmost
+from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
+from Rattle.wasmc.specs.Lines use Deep, Lined, Live, Now, Then, chosen, follow, free, leaving, steps
+from Rattle.wasmc.specs.Module use Finish, Func, Hand, Part, Parts, Result, Talk, below, calls, entering, finish, found, passed, returned, run, words_of
+from Rattle.wasmc.specs.Conversation use Only_said
+from Rattle.wasmc.specs.Messages use Log, exchanged
+from Rattle.wasmc.specs.Serving use TURNS
+from Rattle.wasmc.specs.Ran use Bytes, Enters, Out, asked_words, Ran, Returns, out
+from Rattle.wasmc.specs.Slots use Follows, Slots, far, word_at
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.Suits use Handed_as, Known, Known_as, Lands, Passes, Suits, giving
+from Rattle.wasmc.specs.World use Shows, World
+from Rattle.wasmc.types use elf-ROOM, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, length, length-append, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+pub never : {A P : Type 0} {a : A} → none ≡ some a → P
+never e = absurd cc
+
+-- ---- Frames
+
+pub drop_at : (n : ℕ) (s : List ℕ) (k : ℕ) → get_or (drop n s) k 0 ≡ get_or s (n + k) 0
+drop_at zero s k = ap (λ m. get_or s m 0) omega
+drop_at (suc n) [] k = refl
+drop_at (suc n) (x ∷ s) k = drop_at n s k ∙ (let it : suc n + k ≡ suc (n + k) = omega in rw it refl)
+
+drop_size : (n : ℕ) (s : List ℕ) → length (drop n s) ≡ length s - n
+drop_size zero s = omega
+drop_size (suc n) [] = omega
+drop_size (suc n) (x ∷ s) = omega (drop_size n s)
+
+pub zeros_at : (n k : ℕ) → get_or (replicate {A = ℕ} n 0) k 0 ≡ 0
+unfolding replicate
+zeros_at zero k = refl
+zeros_at (suc n) zero = refl
+zeros_at (suc n) (suc k) = zeros_at n k
+
+pub zeros_size : (n : ℕ) → length (replicate {A = ℕ} n 0) ≡ n
+unfolding replicate
+zeros_size zero = refl
+zeros_size (suc n) = ap suc (zeros_size n)
+
+pub front : (s t : List ℕ) (k : ℕ) → k < length s → get_or (s ++ t) k 0 ≡ get_or s k 0
+front [] t k below = absurd omega
+front (x ∷ s) t zero below = refl
+front (x ∷ s) t (suc k) below = front s t k omega
+
+pub back : (s t : List ℕ) (k : ℕ) → length s ≤ k → get_or (s ++ t) k 0 ≡ get_or t (k - length s) 0
+back [] t k past = ap (λ m. get_or t m 0) omega
+back (x ∷ s) t zero past = absurd omega
+back (x ∷ s) t (suc k) past = back s t k omega ∙ ap (λ m. get_or t m 0) omega
+
+-- The world is only in the far slots.
+pub shows_as : (a b : Shape) (w : World) (e e' : Slots) → a.globals ≡ b.globals → a.most ≡ b.most → far e' ≡ far e
+    → Shows a w e → Shows b w e'
+shows_as a b w e e' globals most alike it = record {
+  count = it.count ∙ globals; limit = it.limit ∙ most; few = rw globals at it.few; room = rw most at it.room;
+  whole = it.whole; inside = rw most at it.inside;
+  size_is = rw alike it.size_is;
+  bytes = λ k below. rw alike (it.bytes k below);
+  blank = λ k past below. rw alike (it.blank k past below);
+  values = λ k below. rw alike (it.values k below);
+}
+
+-- ---- The two ends
+
+-- The same end, with the same gas, the same memory and globals, and the same number if it gives one.
+abbrev pub Matches : (base : Shape) (gives : Bool) → Finish → Out → Type 0
+Matches base gives (Finish.Gives r w gas) o = elim o [
+  | Out.Gives r' bytes gas' ↦ (gas ≡ gas') × (gives ≡ true → r ≡ r') × (e : Slots) × (far e ≡ bytes) × Shows base w e
+  | Out.Trapped ↦ ⊥ | Out.Spent ↦ ⊥ | Out.Deep ↦ ⊥ | Out.Outside ↦ ⊥ | Out.Broken ↦ ⊥
+]
+Matches base gives Finish.Trapped o = o ≡ Out.Trapped
+Matches base gives Finish.Spent o = o ≡ Out.Spent
+Matches base gives Finish.Deep o = o ≡ Out.Deep
+Matches base gives Finish.Outside o = o ≡ Out.Outside
+Matches base gives Finish.Broken o = o ≡ Out.Broken
+
+-- ---- What is known of a run whose messages are still to come
+
+-- When the host sends `used`, the run ends so, whatever would come after that.
+abbrev pub Comes : (Talk → Result) → (used : List (List ℕ)) (log : Log) → Finish → Log → Type 0
+Comes R used log fin log' = (rest : List (List ℕ)) → R (record { coming = used ++ rest; log = log }) ≡ some (fin, record { coming = rest; log = log' })
+
+-- `Goal` holds at each end that the rules come to. If the host is gone, not all that the rules say was sent.
+abbrev pub Answers : (base : Shape) (gives : Bool) → (Talk → Result) → Log → (Log → Out → Type 0) → Type 0
+Answers base gives R log Goal =
+    ((used : List (List ℕ)) (fin : Finish) (log' : Log) (o : Out) → Comes R used log fin log' → Matches base gives fin o → Goal log' o)
+    × ((used : List (List ℕ)) (log' more : Log) → Only_said more
+        → R (record { coming = used; log = log }) ≡ some (Finish.Broken, record { coming = []; log = log' ++ more }) → Goal log' Out.Broken)
+
+abbrev pub Stops : Out → Type 0
+Stops o = elim o [
+  | Out.Gives _ _ _ ↦ ⊥
+  | Out.Trapped ↦ Unit {0} | Out.Spent ↦ Unit {0} | Out.Deep ↦ Unit {0} | Out.Outside ↦ Unit {0} | Out.Broken ↦ Unit {0}
+]
+
+mod _ (base : Shape) (gives : Bool) (R : Talk → Result) (log : Log) (Goal : Log → Out → Type 0) (says : Answers base gives R log Goal) where
+  pub same_run : (R' : Talk → Result) → ((t : Talk) → R t ≡ R' t) → Answers base gives R' log Goal
+  same_run R' alike =
+      (λ used fin log' o comes is. says.0 used fin log' o (λ rest. alike _ ∙ comes rest) is,
+       λ used log' more only_ breaks. says.1 used log' more only_ (alike _ ∙ breaks))
+
+  pub stops : (fin : Finish) (o : Out) → ((t : Talk) → R t ≡ some (fin, t)) → Matches base gives fin o → Goal log o
+  stops fin o ends is = says.0 [] fin log o (λ rest. ends _) is
+
+  -- The run goes through a callee's, C, and then on. `Goal'` is what has to hold at the callee's end.
+  pub through : (its : Bool) (C : Talk → Result) (back : ℕ → World → ℕ → Talk → Result) (Goal' : Log → Out → Type 0)
+      → ((t : Talk) → R t ≡ passed (C t) back)
+      → ((log : Log) (o : Out) → Stops o → Goal log o → Goal' log o)
+      → ((r : ℕ) (w : World) (g : ℕ) (used : List (List ℕ)) (log' : Log) (o : Out) → Comes C used log (Finish.Gives r w g) log'
+          → Matches base its (Finish.Gives r w g) o → Answers base gives (back r w g) log' Goal → Goal' log' o)
+      → Answers base its C log Goal'
+  through its C back Goal' is over then = (ends, λ used log' more only_ breaks. over log' Out.Broken tt (says.1 used log' more only_ (is _ ∙ rw breaks refl)))
+    where
+      ends : (used : List (List ℕ)) (fin : Finish) (log' : Log) (o : Out) → Comes C used log fin log' → Matches base its fin o → Goal' log' o
+      ends used Finish.Trapped log' o comes it =
+          rw it (over log' Out.Trapped tt (says.0 used Finish.Trapped log' Out.Trapped (λ rest. is _ ∙ rw (comes rest) refl) refl))
+      ends used Finish.Spent log' o comes it =
+          rw it (over log' Out.Spent tt (says.0 used Finish.Spent log' Out.Spent (λ rest. is _ ∙ rw (comes rest) refl) refl))
+      ends used Finish.Deep log' o comes it =
+          rw it (over log' Out.Deep tt (says.0 used Finish.Deep log' Out.Deep (λ rest. is _ ∙ rw (comes rest) refl) refl))
+      ends used Finish.Outside log' o comes it =
+          rw it (over log' Out.Outside tt (says.0 used Finish.Outside log' Out.Outside (λ rest. is _ ∙ rw (comes rest) refl) refl))
+      ends used Finish.Broken log' o comes it =
+          rw it (over log' Out.Broken tt (says.0 used Finish.Broken log' Out.Broken (λ rest. is _ ∙ rw (comes rest) refl) refl))
+      ends used (Finish.Gives r w g) log' o comes it = then r w g used log' o comes it
+          (λ used' fin log'' o comes' it. says.0 (used ++ used') fin log'' o
+              (λ rest. ap (λ l. R (record { coming = l; log = log })) (append_assoc used used' rest) ∙ is _ ∙ rw (comes (used' ++ rest)) (comes' rest)) it,
+           λ used' log'' more only_ breaks. says.1 (used ++ used') log'' more only_ (is _ ∙ rw (comes used') breaks))
+
+-- The lines of an import take up to 20 for each message.
+unfoldable pub fuel : (inner left : ℕ) → ℕ
+fuel inner zero = 2 + inner
+fuel inner (suc left) = 20 + fuel inner left
+
+-- Each step gets enough lines for a call of the host with all its messages, and for the lines of an indirect call around that.
+abbrev pub grown : ℕ → ℕ
+grown zero = zero
+grown (suc n) = suc (suc (suc (suc (10 + fuel (grown n) TURNS))))
+
+mod _ (bodies : List (Option Body)) where
+  abbrev pub After : (n : ℕ) (b : Body) (room pc : ℕ) (e : Slots) (Goal : Log → Out → Type 0) (first : ℕ) → Body → Log → Out → Type 0
+  After n b room pc e Goal first gb log mid = elim mid [
+    | Out.Gives r bytes gas ↦
+        (after : Slots) → Returns gb first r bytes e after
+        → Ran bodies n b room (record { pc = pc + 1; e = after; gas = gas }) log Goal
+    | Out.Trapped ↦ Goal log Out.Trapped
+    | Out.Spent ↦ Goal log Out.Spent
+    | Out.Deep ↦ Goal log Out.Deep
+    | Out.Outside ↦ Goal log Out.Outside
+    | Out.Broken ↦ Goal log Out.Broken
+  ]
+
+  abbrev pub Inner : (n : ℕ) (b : Body) (room pc : ℕ) (e : Slots) (log : Log) (Goal : Log → Out → Type 0) (first gas : ℕ) (g : Body) → Bool → Type 0
+  Inner n b room pc e log Goal first gas g full = cond full (Goal log Out.Deep) (
+      (inner : Slots) → Enters g first e inner
+      → Ran bodies n g (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) log (After n b room pc e Goal first g))
+
+  abbrev pub Into : (n : ℕ) (b : Body) (room pc : ℕ) (e : Slots) (log : Log) (Goal : Log → Out → Type 0) (first gas : ℕ) → Option (Option Body) → Type 0
+  Into n b room pc e log Goal first gas it = elim it [
+    | none ↦ ⊥
+    | some none ↦ ⊥
+    | some (some g) ↦ Inner n b room pc e log Goal first gas g (ltb room (b.words + 1 + g.words))
+  ]
+
+  abbrev pub Onto : (n : ℕ) (b : Body) (room pc : ℕ) (e : Slots) (log : Log) (Goal : Log → Out → Type 0) → Then → Type 0
+  Onto n b room pc e log Goal it = elim it [
+    | Then.Goes after ↦ Ran bodies n b room after log Goal
+    | Then.Ends end ↦ Goal log (out e end)
+    | Then.Leaves ↦ Goal log Out.Outside
+    | Then.Hears to after ↦
+        (bytes text : List ℕ) → length bytes ≡ word_at e elf-ROOM → Bytes bytes → length text ≡ 48 → Bytes text
+        → Ran bodies n b room (after bytes text) (log ++ exchanged (asked_words e to) bytes text) Goal
+    | Then.Breaks ↦ Goal log Out.Broken
+    | Then.Calls f first gas ↦ Into n b room pc e log Goal first gas (get_elem? bodies f)
+  ]
+
+  abbrev Lasts : ℕ → Type 1
+  Lasts n = (b : Body) (room : ℕ) (m : Now) (log : Log) (Goal Goal' : Log → Out → Type 0) → ((log : Log) (o : Out) → Goal log o → Goal' log o)
+      → Ran bodies n b room m log Goal → Ran bodies (suc n) b room m log Goal'
+
+  -- More steps do no harm.
+  one_more : (n : ℕ) → Lasts n → Lasts (suc n)
+  one_more n on b room m log Goal Goal' weaker = onto (follow b.lines m)
+    where
+      after : (first : ℕ) (g : Body) (log : Log) (o : Out) → After n b room m.pc m.e Goal first g log o → After (suc n) b room m.pc m.e Goal' first g log o
+      after first g log (Out.Gives r bytes gas) it = λ after back. on b room (record { pc = m.pc + 1; e = after; gas = gas }) log Goal Goal' weaker (it after back)
+      after first g log Out.Trapped it = weaker log Out.Trapped it
+      after first g log Out.Spent it = weaker log Out.Spent it
+      after first g log Out.Deep it = weaker log Out.Deep it
+      after first g log Out.Outside it = weaker log Out.Outside it
+      after first g log Out.Broken it = weaker log Out.Broken it
+
+      into_one : (first gas : ℕ) (g : Body) (full : Bool) → Inner n b room m.pc m.e log Goal first gas g full → Inner (suc n) b room m.pc m.e log Goal' first gas g full
+      into_one first gas g true it = weaker log Out.Deep it
+      into_one first gas g false it = λ inner enters.
+          on g (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) log (After n b room m.pc m.e Goal first g)
+            (After (suc n) b room m.pc m.e Goal' first g) (after first g) (it inner enters)
+
+      into : (first gas : ℕ) (it : Option (Option Body)) → Into n b room m.pc m.e log Goal first gas it → Into (suc n) b room m.pc m.e log Goal' first gas it
+      into first gas none it = absurd it
+      into first gas (some none) it = absurd it
+      into first gas (some (some g)) it = into_one first gas g (ltb room (b.words + 1 + g.words)) it
+
+      onto : (then : Then) → Onto n b room m.pc m.e log Goal then → Onto (suc n) b room m.pc m.e log Goal' then
+      onto (Then.Goes m') it = on b room m' log Goal Goal' weaker it
+      onto (Then.Ends e) it = weaker log (out m.e e) it
+      onto Then.Leaves it = weaker log Out.Outside it
+      onto (Then.Hears to m') it = λ bytes text long all_ whole small.
+          on b room (m' bytes text) (log ++ exchanged (asked_words m.e to) bytes text) Goal Goal' weaker (it bytes text long all_ whole small)
+      onto Then.Breaks it = weaker log Out.Broken it
+      onto (Then.Calls f first gas) it = into first gas (get_elem? bodies f) it
+
+  pub lasts : (n : ℕ) → Lasts n
+  lasts zero = λ b room m log Goal Goal' weaker it. absurd it
+  lasts (suc n) = one_more n (lasts n)
+
+-- And so do any more, or all those for the messages.
+pub more : (bodies : List (Option Body)) (k n : ℕ) (b : Body) (room : ℕ) (m : Now) (log : Log) (Goal : Log → Out → Type 0)
+    → Ran bodies n b room m log Goal → Ran bodies (k + n) b room m log Goal
+more bodies zero n b room m log Goal it = let same : n ≡ 0 + n = omega in subst (λ n. Ran bodies n b room m log Goal) same it
+more bodies (suc k) n b room m log Goal it =
+    let next : suc (k + n) ≡ suc k + n = omega in
+    subst (λ n. Ran bodies n b room m log Goal) next (lasts bodies (k + n) b room m log Goal Goal (λ _ _ it. it) (more bodies k n b room m log Goal it))
+
+pub enough : (bodies : List (Option Body)) (n left : ℕ) (b : Body) (room : ℕ) (m : Now) (log : Log) (Goal : Log → Out → Type 0)
+    → Ran bodies n b room m log Goal → Ran bodies (fuel n left) b room m log Goal
+unfolding fuel
+enough bodies n zero b room m log Goal it = more bodies 2 n b room m log Goal it
+enough bodies n (suc left) b room m log Goal it = more bodies 20 (fuel n left) b room m log Goal (enough bodies n left b room m log Goal it)
+
+-- A line that costs nothing
+pub at_once : (lines : List Line) (m : Now) (st : Step) → get_elem? lines m.pc ≡ some (free st) → follow lines m ≡ steps st m.pc m.e m.gas
+at_once lines m st there =
+    let paid : ltb m.gas 0 ≡ false = grind_qf in
+    let kept : m.gas - 0 ≡ m.gas = omega in
+    rw (there, paid) (ap (steps st m.pc m.e) kept)
+
+mod _ (base : Shape) (all : Parts) (bodies : List (Option Body)) (known : Known base all bodies) (longest : ℕ) (fair : Fair longest all.funcs) where
+  abbrev pub Near : (f : Func) (b : Body) → Suits base f b → At → Now → Type 0
+  Near f b suits m t = Related (giving base f.gives) f.targets f.code suits.depths m t
+
+  -- What n steps do, whatever has to hold afterwards.
+  abbrev pub Reaches : ℕ → Type 1
+  Reaches n = (f : Func) (b : Body) (suits : Suits base f b) → Price f → length f.code ≤ longest → (room : ℕ) (m : At) (t : Now)
+      → Near f b suits m t → bound longest f room m < n
+      → (log : Log) (Goal : Log → Out → Type 0) → Answers base f.gives (run all n f room m) log Goal
+      → Ran bodies (grown n) b room t log Goal
+
+  -- A function has no more gas at its end than it began with.
+  pub no_richer : (n : ℕ) (g : Func) → Price g → length g.code ≤ longest → (room : ℕ) (at : At) → bound longest g room at < n
+      → (used : List (List ℕ)) (log log' : Log) (r : ℕ) (w : World) (gas : ℕ) → Comes (run all n g room at) used log (Finish.Gives r w gas) log' → gas ≤ at.gas
+  no_richer n g price short room at near used log log' r w gas comes =
+      let it = always_ends all longest fair n g price short room at _ near in
+      let same_end : it.end ≡ Finish.Gives r w gas = ap (λ p. p.0) (same (sym it.is ∙ comes [])) in
+      subst (λ e. left e ≤ at.gas) same_end it.low
+
+  -- The callee's slots hold its frame.
+  pub enters : (g : Func) (gb : Body) (suits : Suits base g gb) (s : List ℕ) (w : World) (gas : ℕ) (e inner : Slots) (gives : Bool)
+      → g.params ≤ length s → Follows s e → Shows (giving base gives) w e
+      → Enters gb (length s - g.params) e inner
+      → Near g gb suits (entering g s w gas) (record { pc = 0; e = inner; gas = gas })
+  enters g gb suits s w gas e inner gives enough follows shows into = record {
+    at = refl; paid = refl;
+    deep = rw size suits.starts;
+    follows = λ k below. held k (omega (below, size));
+    shows = shows_as (giving base gives) (giving base g.gives) w e inner refl refl into.beyond shows;
+    labels = refl;
+  }
+    where
+      first : ℕ
+      first = length s - g.params
+      args : List ℕ
+      args = drop first s
+      many : length args ≡ g.params
+      many = omega (drop_size first s, enough)
+      size : length (args ++ replicate g.locals 0) ≡ g.params + g.locals
+      size = omega (length-append args (replicate g.locals 0), many, zeros_size g.locals)
+      held : (k : ℕ) → k < g.params + g.locals → get_or (args ++ replicate g.locals 0) k 0 ≡ inner k
+      held k below = by_order k g.params
+        (λ before. front args (replicate g.locals 0) k (omega (before, many)) ∙ drop_at first s k
+          ∙ follows (first + k) (omega (before, enough)) ∙ sym (into.taken k (rw suits.params before)))
+        λ after. back args (replicate g.locals 0) k (omega (after, many)) ∙ zeros_at g.locals (k - length args)
+          ∙ sym (into.zeroed k (rw suits.params after) (rw (suits.params, suits.locals) below))
+

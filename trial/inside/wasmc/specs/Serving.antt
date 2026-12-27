@@ -1,0 +1,100 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines of an import: it asks the host, and does what the host asks until it gives a result.
+--
+-- Slots 10 to 15 have the six words of a message, the first word in 15 and the gas in 10. Slot 16 counts down how many messages it still
+-- takes. The arguments for a function that the host calls are in the slots from 17 on, and its result comes to 17.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.wasmc.specs.Lines use free
+from Rattle.wasmc.specs.Messages use MOST
+from Rattle.wasmc.types use flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Sig as Sig
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, ltb, ◌++◌, ◌∷◌
+from native.List use get_elem?, length
+
+abbrev pub NEXT : ℕ
+NEXT = 7
+
+-- The host may answer so often in one call. Each time counts as two messages of the `MOST` that the rules allow.
+abbrev pub TURNS : ℕ
+TURNS = 32
+
+abbrev pub LOST : ℕ
+LOST = 25
+
+abbrev pub RETURNED : ℕ
+RETURNED = 26
+
+abbrev pub LANDINGS : ℕ
+LANDINGS = 32
+
+abbrev pub goes : (to : ℕ) → Exit
+goes to = Exit.To to Carry.Nothing
+
+-- Each function that the host may call has three lines, from `at` on.
+abbrev pub doors : (at many : ℕ) → List Exit
+doors at zero = []
+doors at (suc many) = goes at ∷ doors (at + 3) many
+
+abbrev pub before : (id many : ℕ) → List Line
+before id many = [
+  free (Step.Plain (Op.Const 15 id)),
+  free (Step.Plain (Op.Move 14 0)),
+  free (Step.Plain (Op.Move 13 1)),
+  free (Step.Plain (Op.Move 12 2)),
+  free (Step.Plain (Op.Move 11 3)),
+  free (Step.Say 10),
+  free (Step.Plain (Op.Const 16 TURNS)),
+  -- 7: the next message, if there may be one
+  free (Step.Unless 16 LOST),
+  free (Step.Plain (Op.Const 1 1)),
+  free (Step.Plain (Op.Bin 107 16 16 1)),
+  free (Step.Hear 10),
+  free (Step.Table 15 14 [ goes LOST, goes 12, goes 14, goes 16, goes 21, goes 23, goes 24 ] (goes LOST)),
+  -- 12: take
+  free (Step.Send 14 13),
+  free (Step.Goto LOST Carry.Nothing),
+  -- 14: put
+  free (Step.Fetch 14 13),
+  free (Step.Goto LOST Carry.Nothing),
+  -- 16: call
+  free (Step.Settle 10),
+  free (Step.Plain (Op.Move 17 13)),
+  free (Step.Plain (Op.Move 18 12)),
+  free (Step.Plain (Op.Move 19 11)),
+  free (Step.Table 14 14 (doors LANDINGS many) (goes LOST)),
+  -- 21: give
+  free (Step.Settle 10),
+  free (Step.Return 14),
+  -- 23: trap, spent, and what the host may not do
+  free Step.Trap,
+  free Step.Spent,
+  free Step.Lost,
+  -- 26: the function that the host called gave what is in 14.
+  free (Step.Plain (Op.Const 15 0)),
+  free (Step.Plain (Op.Const 13 0)),
+  free (Step.Plain (Op.Const 12 0)),
+  free (Step.Plain (Op.Const 11 0)),
+  free (Step.Say 10),
+  free (Step.Goto NEXT Carry.Nothing)
+]
+
+-- The first functions of a module are imports, which the host can't call.
+abbrev pub callable : (calls : List (Option Sig)) (imports k : ℕ) → Option Sig
+callable calls imports k = cond (ltb k imports) None (elim (get_elem? calls k) [ | None ↦ None | Some it ↦ it ])
+
+abbrev pub landing : (k : ℕ) → Option Sig → List Line
+landing k (Some g) = [
+  free (Step.Call k 17),
+  free (Step.Plain (cond g.gives (Op.Move 14 17) (Op.Const 14 0))),
+  free (Step.Goto RETURNED Carry.Nothing)
+]
+landing k None = [ free Step.Outside, free Step.Outside, free Step.Outside ]
+
+abbrev pub landings : (calls : List (Option Sig)) (imports : ℕ) (offers : List ℕ) → List Line
+landings calls imports [] = []
+landings calls imports (k ∷ rest) = landing k (callable calls imports k) ++ landings calls imports rest
+
+abbrev pub serving : (id : ℕ) (calls : List (Option Sig)) (imports : ℕ) (offers : List ℕ) → List Line
+serving id calls imports offers = before id (length offers) ++ landings calls imports offers

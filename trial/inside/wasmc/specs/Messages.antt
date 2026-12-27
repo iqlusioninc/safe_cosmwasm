@@ -1,0 +1,87 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a compiled program and its host send each other. The program's theorem and the host's are both about these bytes.
+--
+-- Each side sends and then waits for the other. Every message begins with six words of 64 bits, in little-endian order.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from RattleGenerated.Prelude use List, [], cond, eqb, ◌++◌, ◌∷◌, ⊤
+from native.List use length
+
+-- What the program sends
+pub data Says : Type 0 where
+  -- The code called host function `id` of the interpreter's `host.rt`, with up to four arguments. What it doesn't have is 0.
+  Asks : (id a b c d gas : ℕ) → Says
+  -- The function that the host had called gave this, or 0 if it gives nothing.
+  Returns : (r gas : ℕ) → Says
+  -- The program has begun, and the host may call its functions.
+  Begins : (gas : ℕ) → Says
+  -- The part of the memory that the host asked for. It has no words before it.
+  Sends : (bytes : List ℕ) → Says
+
+-- What the host sends
+pub data Tells : Type 0 where
+  -- Send me n bytes of the memory from p on.
+  Take : (p n : ℕ) → Tells
+  -- Put these bytes there. The program doesn't reply.
+  Put : (p : ℕ) (bytes : List ℕ) → Tells
+  -- Call function `which` of those that the host may call: 0 is `allocate`, 1 the entry point, 2 `deallocate`. It gets as many of the arguments as it takes.
+  Calls : (which a b c gas : ℕ) → Tells
+  -- The call is over, or the whole run if the program had said `Begins`.
+  Gives : (r gas : ℕ) → Tells
+  -- The code traps here, for any reason but its gas.
+  Traps : Tells
+  -- The gas isn't enough.
+  Spends : Tells
+
+-- What was said in a run so far, in order, as the bytes that went to the host or came from it at one time
+pub data Line : Type 0 where
+  Said : (bytes : List ℕ) → Line
+  Told : (bytes : List ℕ) → Line
+
+abbrev pub Log : Type 0
+Log = List Line
+
+abbrev pub words : List ℕ → List ℕ
+words [] = []
+words (w ∷ rest) = little_endian 8 w ++ words rest
+
+-- 0 and 255 aren't numbers of host functions.
+abbrev pub said : Says → List ℕ
+said (Says.Asks id a b c d gas) = words [ id, a, b, c, d, gas ]
+said (Says.Returns r gas) = words [ 0, r, 0, 0, 0, gas ]
+said (Says.Begins gas) = words [ 255, 0, 0, 0, 0, gas ]
+said (Says.Sends bytes) = bytes
+
+abbrev pub told : Tells → List ℕ
+told (Tells.Take p n) = words [ 1, p, n, 0, 0, 0 ]
+told (Tells.Put p bytes) = words [ 2, p, length bytes, 0, 0, 0 ] ++ bytes
+told (Tells.Calls which a b c gas) = words [ 3, which, a, b, c, gas ]
+told (Tells.Gives r gas) = words [ 4, r, 0, 0, 0, gas ]
+told Tells.Traps = words [ 5, 0, 0, 0, 0, 0 ]
+told Tells.Spends = words [ 6, 0, 0, 0, 0, 0 ]
+
+-- The most messages that the program takes in one call of a host function, or outside all of them
+abbrev pub MOST : ℕ
+MOST = 64
+
+-- ---- A host in the same process
+
+-- All of these are bytes.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
+-- Such a host changes the contract's memory itself. For the rules, that is a message that puts bytes in all of it. The answer comes after that.
+abbrev pub heard_as : (bytes text : List ℕ) → List (List ℕ)
+heard_as bytes text = words [ 2, 0, length bytes, 0, 0, 0 ] ∷ cond (eqb (length bytes) 0) [ text ] [ bytes, text ]
+
+abbrev pub told_all : List (List ℕ) → Log
+told_all [] = []
+told_all (text ∷ rest) = Line.Told text ∷ told_all rest
+
+-- A question and all that comes back
+abbrev pub exchanged : (question bytes text : List ℕ) → Log
+exchanged question bytes text = Line.Said question ∷ told_all (heard_as bytes text)

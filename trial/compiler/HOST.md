@@ -81,9 +81,9 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | The machine code for a request and a reply: the steps `Say`, `Hear`, `Send`, `Fetch`, `Settle`, `Spent` and `Lost` in `wasmc/src/flow.rt`, for any reply | proved, but no body has them yet, so it hasn't run |
 | Host calls in the WebAssembly rules, with the host's messages: `answers` and `serves` in `wasmc/specs/Module.antt` | done. `wasmc/proofs/Hosted.antt` works out an example of each message by these rules |
 | The compiler's proof for any messages that come while the program runs: `Answers` in `wasmc/proofs/Calling.antt` | proved for all code but the imports, which aren't compiled yet |
-| That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | not started |
+| That the host program's messages come to the interpreter's host functions, by the specs in `../runtime/wasm/specs` | done for each host call and for what follows `allocate`: `../host/proofs/Whole.antt`. That an ending is the interpreter's is only tested |
 | Bodies for the imports, with `allocate` | not started |
-| The host program | started |
+| The host program | done: [`../host`](../host/README.md). It runs with a small interpreter in Python in place of a compiled program |
 
 The theorem will not assume that the host is right. The world may give any reply to `recvfrom`: any bytes, fewer than were asked for, or an
 error. The rules in `specs/Module.antt` get the host's messages as an argument, and the theorem says that whatever messages came in a run, the

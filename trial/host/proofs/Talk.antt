@@ -1,0 +1,368 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `talk.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Talk {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.host.crate.needs {𝓁} as needs
+from RattleGenerated.Prelude use List, None, Some, [], cond, eqb, inl, inr, length, refl, take, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default, length-append, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_end
+from Rattle.host.crate.proofs.Wire {𝓁} use six_words
+from Rattle.host.specs.Calls use Does
+from Rattle.host.specs.Memory use Known
+from Rattle.host.specs.Messages use Tells, told
+from Rattle.host.specs.Talk use
+    Achieves, Does_step, Ends, Enters, Finds, Follows, Goes_on, Halts, Has_call, Resumes, Said, Same, Speaks, Takes_up, all_told, as_done, filling
+from Rattle.wasm.specs.Region use Bytes, capacity, offset, word_bytes
+from Rattle.host.types use
+    calls-Given as Given, talk-Done as Done, talk-Session as Session, talk-Step as Step, talk-Task as Task, talk-Waiting as Waiting
+use Rattle.host.types as types
+
+-- ---- Lists of messages
+
+told_append : (a b : List Tells) → all_told (a ++ b) ≡ all_told a ++ all_told b
+told_append [] b = refl
+told_append (x ∷ a) b = ap (λ l. told x ++ l) (told_append a b) ∙ sym (append_assoc (told x) (all_told a) (all_told b))
+
+one_told : (one : Tells) {out : List ℕ} → out ≡ told one → out ≡ all_told [ one ]
+one_told one is = is ∙ sym (append-nil (told one))
+
+then_one : (tells : List Tells) (one : Tells) {out was : List ℕ} → was ≡ all_told tells → out ≡ was ++ told one → out ≡ all_told (tells ++ [ one ])
+then_one tells one {was = was} so_far is = is ∙ ap (λ l. l ++ told one) so_far
+    ∙ ap (λ l. all_told tells ++ l) (sym (append-nil (told one))) ∙ sym (told_append tells [ one ])
+
+element : {A : Type 0} (l : List A) (i : ℕ) (d : A) {x : A} → get_elem? l i ≡ Some x → x ≡ get_or l i d
+element l i d at = let short = at_bound l i at in grind_qf (at, get_elem?-eq-get_or l d {n = i} short)
+
+-- ---- Goals
+
+pub talk-ends-returns-clause-says : needs.talk-ends-returns-clause-says-goal
+talk-ends-returns-clause-says it = elim it.if-code-eq17.branch [
+    inl way ↦ ([ Tells.Spends ], one_told Tells.Spends (grind_qf))
+    | inr way ↦ ([ Tells.Traps ], one_told Tells.Traps (grind_qf)) ]
+
+pub talk-call-returns-clause-says : needs.talk-call-returns-clause-says-goal
+talk-call-returns-clause-says it =
+    let one = Tells.Calls it.args.which it.args.a it.args.b it.args.c it.args.s.old.gas in
+    ([ one ], one_told one grind_qf)
+
+pub talk-arg-returns : needs.talk-arg-returns-goal
+talk-arg-returns it = elim it.if-i-len.branch [
+    inl way ↦ way.value-is ∙ element it.args.ptrs.now it.args.i 0 way.element-ptrs.is
+    | inr way ↦ let long : length it.args.ptrs.now ≤ it.args.i = grind_qf in
+        way.value-is ∙ sym (get_or-eq_default it.args.ptrs.now 0 {n = it.args.i} long) ]
+
+pub talk-puts-returns : needs.talk-puts-returns-goal
+talk-puts-returns it =
+    let one = Tells.Put it.args.at it.args.bytes.now in
+    let first : it.borrow-put.new ≡ all_told [ one ] = one_told one grind_qf in
+    then_one [ one ] (Tells.Put (it.args.ptr + 8) it.args.size.now) first it.put-2.ensures.value
+
+pub talk-done-returns-in-Put : needs.talk-done-returns-in-Put-goal
+talk-done-returns-in-Put it =
+    let one = Tells.Put it.in-Put.at it.in-Put.bytes in
+    let out : it.borrow-put.new ≡ all_told [ one ] = one_told one grind_qf in
+    ap (λ l. types.talk-Done.Gives l it.in-Put.r) out ∙ ap as_done (sym it.in-Put.is)
+
+pub talk-done-returns-in-Put-clause-said : needs.talk-done-returns-in-Put-clause-said-goal
+talk-done-returns-in-Put-clause-said it =
+    let one = Tells.Put it.in-Put.at it.in-Put.bytes in
+    ([ one ], one_told one grind_qf)
+
+pub talk-done-returns-in-Fill-clause-said : needs.talk-done-returns-in-Fill-clause-said-goal
+talk-done-returns-in-Fill-clause-said it =
+    ([ Tells.Put it.in-Fill.at it.deref-in-Fill.result.now, Tells.Put (it.in-Fill.ptr + 8) it.in-Fill.size ], it.puts.ensures.value)
+
+pub talk-attempt-returns-in-Give-clause-said : needs.talk-attempt-returns-in-Give-clause-said-goal
+talk-attempt-returns-in-Give-clause-said it done is =
+    let made : types.talk-Done.Gives it.puts.result it.in-Give.ptr ≡ done = grind_qf (is) in
+    subst Said made ([ Tells.Put it.in_ok-at.field-0.0 it.deref-in-Give.result.now, Tells.Put (it.in-Give.ptr + 8) it.in_ok-at.field-0.1 ], it.puts.ensures.value)
+
+pub talk-attempt-returns-in-Argument-clause-said : needs.talk-attempt-returns-in-Argument-clause-said-goal
+talk-attempt-returns-in-Argument-clause-said it done is =
+    let made : types.talk-Done.Stored it.puts-in-Argument.result it.in-Argument.ptr ≡ done = grind_qf (is) in
+    subst Said made ([ Tells.Put it.in_ok-at-2.field-0.0 it.deref-in-Argument-2.result.now, Tells.Put (it.in-Argument.ptr + 8) it.in_ok-at-2.field-0.1 ], it.puts-in-Argument.ensures.value)
+
+pub talk-attempt-returns-in-Argument-clause-finds : needs.talk-attempt-returns-in-Argument-clause-finds-goal
+talk-attempt-returns-in-Argument-clause-finds it done m is known =
+    let args = it.args.args.now in
+    let ptrs = it.args.ptrs.now in
+    let ptr = it.in-Argument.ptr in
+    let value = get_or args (length ptrs) [] in
+    let i : it.len-i.result ≡ length ptrs = grind_qf in
+    let bytes : it.element-args.value ≡ value = element args (length ptrs) [] (subst (λ i. get_elem? args i ≡ Some it.element-args.value) i it.element-args.is) in
+    let one : it.deref-in-Argument.result.now ≡ value = grind_qf (bytes) in
+    let two : it.deref-in-Argument-2.result.now ≡ value = grind_qf (bytes) in
+    let (valid, fits, at, size) = it.fill-at-in-Argument.ensures.value it.in_ok-at-2.field-0 m it.in_ok-at-2.is known in
+    let out : it.puts-in-Argument.result ≡ all_told (filling m ptr value) = it.puts-in-Argument.ensures.value
+        ∙ ap (λ at. all_told [ Tells.Put at it.deref-in-Argument-2.result.now, Tells.Put (ptr + 8) it.in_ok-at-2.field-0.1 ]) at
+        ∙ ap (λ d. all_told [ Tells.Put (offset m ptr) d, Tells.Put (ptr + 8) it.in_ok-at-2.field-0.1 ]) two
+        ∙ ap (λ s. all_told [ Tells.Put (offset m ptr) value, Tells.Put (ptr + 8) s ]) (size ∙ ap (λ d. word_bytes (length d)) one) in
+    let done_is : done ≡ types.talk-Done.Stored (all_told (filling m ptr value)) ptr =
+        grind_qf (is) ∙ ap (λ l. types.talk-Done.Stored l ptr) out in
+    subst (λ task. Finds task m it.args.h.old it.args.h.new args ptrs it.args.gas.old.left it.args.gas.new.left done) (sym it.in-Argument.is)
+        ((valid, subst (λ d. length d ≤ capacity m ptr) one fits), done_is, it.end-h, ap (λ g. g.left) it.end-gas)
+
+pub talk-answer-returns-clause-finds : needs.talk-answer-returns-clause-finds-goal
+talk-answer-returns-clause-finds it done m is known =
+    let given = it.in_ok-given.field-0 in
+    (given, grind_qf (is), it.answer-given.ensures.does given m it.in_ok-given.is known)
+
+pub talk-work-returns-in-Wants-clause-says : needs.talk-work-returns-in-Wants-clause-says-goal
+talk-work-returns-in-Wants-clause-says it =
+    let one = Tells.Take it.in-Wants.at it.in-Wants.n in ([ one ], one_told one it.take.ensures.value)
+
+pub talk-follow-returns-in-Gives-clause-says : needs.talk-follow-returns-in-Gives-clause-says-goal
+talk-follow-returns-in-Gives-clause-says it said =
+    let (tells, is) = subst Said it.in-Gives.is said in
+    let one = Tells.Gives it.in-Gives.r it.args.s.old.gas in
+    let out : it.runs.result.out ≡ it.borrow-gives.new = grind_qf in
+    (tells ++ [ one ], out ∙ then_one tells one is it.gives.ensures.value)
+
+pub talk-follow-returns-in-Stored-clause-says : needs.talk-follow-returns-in-Stored-clause-says-goal
+talk-follow-returns-in-Stored-clause-says it said =
+    let (tells, is) = subst Said it.in-Stored.is said in
+    let (more, then) = it.enter-step.ensures.says in
+    let out : it.borrow-extend_from_slice.new ≡ it.in-Stored.out ++ it.enter-step.result.out =
+        equal_appends it.extend_from_slice.ensures.value ∙ ap (λ l. it.in-Stored.out ++ l) grind_qf in
+    (tells ++ more, out ∙ ap (λ l. l ++ it.enter-step.result.out) is ∙ ap (λ l. all_told tells ++ l) then ∙ sym (told_append tells more))
+
+pub talk-returned-returns-in-Free-clause-says : needs.talk-returned-returns-in-Free-clause-says-goal
+talk-returned-returns-in-Free-clause-says it =
+    let one = Tells.Gives 0 it.args.s.old.gas in ([ one ], one_told one grind_qf)
+
+pub talk-enter-returns-then-len-len-clause-does : needs.talk-enter-returns-then-len-len-clause-does-goal
+talk-enter-returns-then-len-len-clause-does it =
+    let args = it.args.s.old.args in
+    let ptrs = it.args.s.old.ptrs in
+    let i : it.len-then-len-len.result ≡ length ptrs = grind_qf in
+    let all : it.deref.result.now ≡ args = grind_qf in
+    let at : get_elem? args (length ptrs) ≡ Some it.element-value.value =
+        subst (λ i. get_elem? args i ≡ Some it.element-value.value) i (subst (λ l. get_elem? l it.len-then-len-len.result ≡ Some it.element-value.value) all it.element-value.is) in
+    let n : it.len-n.result ≡ length (get_or args (length ptrs) []) = it.len-n.ensures.value ∙ ap length (element args (length ptrs) [] at) in
+    inl (inl (at_bound args (length ptrs) at,
+        subst (λ n. Has_call it.args.s.old it.args.s.new it.call.result [] 0 n 0 0 types.talk-Waiting.Room) n it.call.ensures.call))
+
+-- ---- From what a task finds and what the host says for it, to what it achieves
+
+-- s is before the task, and t is right after it, before the host answers.
+pub record After (s t : Session) : Type 0 where
+  pub same : Same s t
+  pub ptrs : t.ptrs ≡ s.ptrs
+  pub waiting : t.waiting ≡ s.waiting
+
+gives_on : (given : Given) (t s' : Session) (step : Step) → Follows (as_done given) t s' step → (s'.ptrs ≡ t.ptrs) × Goes_on given t s' step
+gives_on (Given.Number r) t s' step (now, out, wants, quiet, waiting) =
+    (quiet.ptrs, (record { now = now; out = one_told (Tells.Gives r t.gas) out; wants = wants; host = quiet.host; gas = quiet.gas }, waiting))
+gives_on (Given.Bytes value) t s' step (quiet, called) = (quiet.ptrs, called)
+gives_on (Given.Put at bytes r) t s' step (now, out, wants, quiet, waiting) =
+    (quiet.ptrs, (record { now = now; out = then_one [ Tells.Put at bytes ] (Tells.Gives r t.gas) refl out; wants = wants; host = quiet.host; gas = quiet.gas }, waiting))
+gives_on (Given.Fill ptr at bytes size) t s' step (now, out, wants, quiet, waiting) =
+    (quiet.ptrs, (record {
+        now = now; out = then_one [ Tells.Put at bytes, Tells.Put (ptr + 8) size ] (Tells.Gives 0 t.gas) refl out;
+        wants = wants; host = quiet.host; gas = quiet.gas }, waiting))
+
+-- The call of `enter` or its end, with the messages before it.
+calls_after : (before : List Tells) (s u s' : Session) (step first : Step) (which a b c : ℕ) (for : Waiting)
+    → step.out ≡ all_told before ++ first.out → step.wants ≡ first.wants → u.gas ≡ s.gas → u.host ≡ s.host → u.waiting ≡ s.waiting
+    → Has_call u s' first [] which a b c for → Has_call s s' step before which a b c for
+calls_after before s u s' step first which a b c for out wants gas host waiting (runs, waits) =
+    let one = Tells.Calls which a b c in
+    (record {
+        now = runs.now;
+        out = out ∙ ap (λ l. all_told before ++ l) (runs.out ∙ ap (λ g. all_told [ one g ]) gas) ∙ sym (told_append before [ one s.gas ]);
+        wants = wants ∙ runs.wants; host = runs.host ∙ host; gas = runs.gas ∙ gas },
+     waits ∙ ap (λ l. l ++ [ for ]) waiting)
+
+ends_after : (before : List Tells) (s u s' : Session) (step first : Step)
+    → step.out ≡ all_told before ++ first.out → step.wants ≡ first.wants → s'.host ≡ s.host → Ends u s' first → Halts s s' step before
+ends_after before s u s' step first out wants host (code, now, said, none, _) =
+    let one = cond (eqb code 17) Tells.Spends Tells.Traps in
+    (code, now, out ∙ ap (λ l. all_told before ++ l) (said ∙ sym (append-nil (told one))) ∙ sym (told_append before [ one ]), wants ∙ none, host)
+
+enters_after : (before : List Tells) (ptrs : List ℕ) (s u s' : Session) (step first : Step)
+    → step.out ≡ all_told before ++ first.out → step.wants ≡ first.wants → u.gas ≡ s.gas → u.host ≡ s.host → u.waiting ≡ s.waiting
+    → u.args ≡ s.args → Enters u s' first [] ptrs → Enters s s' step before ptrs
+enters_after before ptrs s u s' step first out wants gas host waiting args (inl (more, called)) =
+    inl (subst (λ l. length ptrs < length l) args more,
+        subst (λ l. Has_call s s' step before 0 (length (get_or l (length ptrs) [])) 0 0 Waiting.Room) args
+            (calls_after before s u s' step first 0 (length (get_or u.args (length ptrs) [])) 0 0 Waiting.Room out wants gas host waiting called))
+enters_after before ptrs s u s' step first out wants gas host waiting args (inr (all, called)) =
+    inr (subst (λ l. length l ≤ length ptrs) args all,
+        calls_after before s u s' step first 1 (get_or ptrs 0 0) (get_or ptrs 1 0) (get_or ptrs 2 0) Waiting.Entry out wants gas host waiting called)
+
+achieved : (task : Task) (done : Done) (m : Bytes) (s t s' : Session) (step : Step) → After s t
+    → Finds task m s.host t.host s.args s.ptrs s.gas t.gas done → Follows done t s' step → Achieves task m s s' step
+achieved (Task.Call id a b c) done m s t s' step after (given, is, does) follows =
+    let (ptrs, goes) = gives_on given t s' step (subst (λ d. Follows d t s' step) is follows) in
+    (t, given, after.same, after.waiting, after.ptrs, ptrs ∙ after.ptrs, does, goes)
+achieved (Task.Give ptr value) done m s t s' step after (fits, is, host, gas) follows =
+    let (now, out, wants, quiet, waiting) = subst (λ d. Follows d t s' step) is follows in
+    let whole = then_one (filling m ptr value) (Tells.Gives ptr t.gas) refl out in
+    (fits, record { now = now; out = whole ∙ ap (λ g. all_told (filling m ptr value ++ [ Tells.Gives ptr g ])) gas; wants = wants;
+        host = quiet.host ∙ host; gas = quiet.gas ∙ gas }, waiting ∙ after.waiting, quiet.ptrs ∙ after.ptrs)
+achieved (Task.Argument ptr) done m s t s' step after (fits, is, host, gas) follows =
+    let before = filling m ptr (get_or s.args (length s.ptrs) []) in
+    let (same, kept, ptrs, u, first, out, wants, quiet, args, gas', host', waiting, rest) = subst (λ d. Follows d t s' step) is follows in
+    let grown : t.ptrs ++ [ ptr ] ≡ s.ptrs ++ [ ptr ] = ap (λ l. l ++ [ ptr ]) after.ptrs in
+    (fits, ptrs ∙ grown, elim rest [
+        inl enters ↦ inl (enters_after before (s.ptrs ++ [ ptr ]) s u s' step first out wants (gas' ∙ gas) (host' ∙ host) (waiting ∙ after.waiting)
+            (args ∙ after.same.args) (subst (λ l. Enters u s' first [] l) grown enters))
+        | inr ends ↦ inr (ends_after before s u s' step first out wants (kept ∙ host) ends) ])
+achieved (Task.Reply ptr) done m s t s' step after (reply, is, holds, paid, host) follows =
+    let (quiet, rest) = subst (λ d. Follows d t s' step) is follows in
+    (t, reply, holds, paid, host, after.waiting, quiet.ptrs ∙ after.ptrs, elim rest [
+        inl called ↦ inl called
+        | inr (code, now, out, none, store) ↦ inr (code, now, out, none, store ∙ ap (λ h. h.store) host) ])
+
+follows_same : (done : Done) (t s' : Session) (step : Step) → Follows done t s' step → Same t s'
+follows_same (Done.Gives out r) t s' step (_, _, _, quiet, _) = quiet.same
+follows_same (Done.Bytes value) t s' step (quiet, _) = quiet.same
+follows_same (Done.Stored out ptr) t s' step (same, _, _, _, _, _, _, _, _, _, _, _, _) = same
+follows_same (Done.Reply ptr reply) t s' step (quiet, _) = quiet.same
+
+pub talk-work-returns-in-Ok-clause-does : needs.talk-work-returns-in-Ok-clause-does-goal
+talk-work-returns-in-Ok-clause-does it =
+    let s = it.args.s.old in
+    let done = it.in-Ok.field-0 in
+    let t : Session = record s { host = it.borrow-attempt.new; gas = it.borrow-attempt-3.new.left; room = it.borrow-attempt-2.new } in
+    let after : After s t = record {
+        same = record { args = refl; allocates = refl; frees = refl; fits = refl; left = refl }; ptrs = refl; waiting = refl } in
+    let args : it.deref.result.now ≡ s.args = grind_qf in
+    let ptrs : it.deref-2.result.now ≡ s.ptrs = grind_qf in
+    let pieces : it.args.pieces ≡ it.deref-3.result.now = grind_qf in
+    let found : (m : Bytes) → Known m it.args.pieces → Finds it.args.task m s.host t.host s.args s.ptrs s.gas t.gas done = λ m known.
+        subst (λ l. Finds it.args.task m s.host t.host l s.ptrs s.gas t.gas done) args
+            (subst (λ l. Finds it.args.task m s.host t.host it.deref.result.now l s.gas t.gas done) ptrs
+                (it.attempt.ensures.finds done m it.in-Ok.is (subst (Known m) pieces known))) in
+    let same = follows_same done t it.args.s.new it.follow.result it.follow.ensures.value in
+    (record { args = same.args; allocates = same.allocates; frees = same.frees; fits = same.fits; left = same.left },
+     inr (inr (λ m known. achieved it.args.task done m s t it.args.s.new it.follow.result after (found m known) it.follow.ensures.value)))
+
+-- ---- Messages
+
+popped : {A : Type 0} (all rest before : List A) (x last : A) → Some x ≡ get_elem? all (length all - 1) → rest ≡ take (length all - 1) all
+    → all ≡ before ++ [ last ] → (x ≡ last) × (rest ≡ before)
+popped all rest before x last at front is =
+    let long : length all - 1 ≡ length before = omega (ap length is, length-append before [ last ]) in
+    let found : Some x ≡ Some last = at ∙ ap (λ i. get_elem? all i) long ∙ ap (λ l. get_elem? l (length before)) is ∙ at_end before last in
+    (grind_qf (found), front ∙ ap (λ i. take i all) long ∙ ap (take (length before)) is ∙ take_left before [ last ])
+
+
+pub talk-returned-returns-then-ptr-eq0-clause-does : needs.talk-returned-returns-then-ptr-eq0-clause-does-goal
+talk-returned-returns-then-ptr-eq0-clause-does it before last is =
+    let s = it.args.s.old in
+    let x = it.in-Some.field-0 in
+    let (one, front) = popped s.waiting it.borrow-pop.new before x last (sym it.in-Some.is ∙ it.pop.ensures.last) it.pop.ensures.rest is in
+    let t : Session = record s { waiting = it.borrow-pop.new; held = it.saturating_sub-held.result } in
+    let takes : Takes_up s t s.left s.gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    (t, takes, front, inr (sym it.ptr.is ∙ it.if-ptr-eq0.is, it.ends.ensures.ends))
+
+pub talk-returned-returns-then-ptr-eq0-2-clause-does : needs.talk-returned-returns-then-ptr-eq0-2-clause-does-goal
+talk-returned-returns-then-ptr-eq0-2-clause-does it before last is =
+    let s = it.args.s.old in
+    let x = it.in-Some.field-0 in
+    let (one, front) = popped s.waiting it.borrow-pop.new before x last (sym it.in-Some.is ∙ it.pop.ensures.last) it.pop.ensures.rest is in
+    let t : Session = record s { waiting = it.borrow-pop.new } in
+    let takes : Takes_up s t s.left s.gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    (t, takes, front, inr (sym it.ptr.is ∙ it.if-ptr-eq0-in-Room.is, it.ends-then-ptr-eq0.ensures.ends))
+
+pub talk-returned-returns-in-Value-clause-does : needs.talk-returned-returns-in-Value-clause-does-goal
+talk-returned-returns-in-Value-clause-does it before last is =
+    let s = it.args.s.old in
+    let x = it.in-Some.field-0 in
+    let (one, front) = popped s.waiting it.borrow-pop.new before x last (sym it.in-Some.is ∙ it.pop.ensures.last) it.pop.ensures.rest is in
+    let t : Session = record s { waiting = it.borrow-pop.new; held = it.saturating_sub-held.result } in
+    let takes : Takes_up s t s.left s.gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    let does : Does_step (Task.Give (it.args.r % 4294967296) it.in-Value.value) [] t it.args.s.new it.work.result =
+        subst (λ p. Does_step (Task.Give p it.in-Value.value) [] t it.args.s.new it.work.result) it.ptr.is
+            (subst (λ l. Does_step (Task.Give it.ptr.result it.in-Value.value) l t it.args.s.new it.work.result) it.new.ensures.value it.work.ensures.does) in
+    (t, takes, front, inl (subst (λ w. Resumes w (it.args.r % 4294967296) t it.args.s.new it.work.result) (sym it.in-Value.is ∙ one) does))
+
+pub talk-returned-returns-in-Room-clause-does : needs.talk-returned-returns-in-Room-clause-does-goal
+talk-returned-returns-in-Room-clause-does it before last is =
+    let s = it.args.s.old in
+    let x = it.in-Some.field-0 in
+    let (one, front) = popped s.waiting it.borrow-pop.new before x last (sym it.in-Some.is ∙ it.pop.ensures.last) it.pop.ensures.rest is in
+    let t : Session = record s { waiting = it.borrow-pop.new } in
+    let takes : Takes_up s t s.left s.gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    let does : Does_step (Task.Argument (it.args.r % 4294967296)) [] t it.args.s.new it.work-in-Room.result =
+        subst (λ p. Does_step (Task.Argument p) [] t it.args.s.new it.work-in-Room.result) it.ptr.is
+            (subst (λ l. Does_step (Task.Argument it.ptr.result) l t it.args.s.new it.work-in-Room.result) it.new-in-Room.ensures.value it.work-in-Room.ensures.does) in
+    (t, takes, front, inl (subst (λ w. Resumes w (it.args.r % 4294967296) t it.args.s.new it.work-in-Room.result) (sym it.in-Room.is ∙ one) does))
+
+pub talk-returned-returns-in-Entry-clause-does : needs.talk-returned-returns-in-Entry-clause-does-goal
+talk-returned-returns-in-Entry-clause-does it before last is =
+    let s = it.args.s.old in
+    let x = it.in-Some.field-0 in
+    let (one, front) = popped s.waiting it.borrow-pop.new before x last (sym it.in-Some.is ∙ it.pop.ensures.last) it.pop.ensures.rest is in
+    let t : Session = record s { waiting = it.borrow-pop.new } in
+    let takes : Takes_up s t s.left s.gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    let does : Does_step (Task.Reply (it.args.r % 4294967296)) [] t it.args.s.new it.work-in-Entry.result =
+        subst (λ p. Does_step (Task.Reply p) [] t it.args.s.new it.work-in-Entry.result) it.ptr.is
+            (subst (λ l. Does_step (Task.Reply it.ptr.result) l t it.args.s.new it.work-in-Entry.result) it.new-in-Entry.ensures.value it.work-in-Entry.ensures.does) in
+    (t, takes, front, inl (subst (λ w. Resumes w (it.args.r % 4294967296) t it.args.s.new it.work-in-Entry.result) (sym it.in-Entry.is ∙ one) does))
+
+pub talk-returned-returns-in-Free-clause-does : needs.talk-returned-returns-in-Free-clause-does-goal
+talk-returned-returns-in-Free-clause-does it before last is =
+    let s = it.args.s.old in
+    let x = it.in-Some.field-0 in
+    let (one, front) = popped s.waiting it.borrow-pop.new before x last (sym it.in-Some.is ∙ it.pop.ensures.last) it.pop.ensures.rest is in
+    let t : Session = record s { waiting = it.borrow-pop.new } in
+    let takes : Takes_up s t s.left s.gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    let done : Resumes (Waiting.Free it.in-Free.data) (it.args.r % 4294967296) t it.args.s.new it.over.result =
+        (ap (λ s. s.now) it.over.ensures.value.0, ap (λ r. r.out) it.over.ensures.value.1 ∙ it.gives.ensures.value ∙ ap (λ l. l ++ told (Tells.Gives 0 s.gas)) it.new-out.ensures.value,
+         ap (λ r. r.wants) it.over.ensures.value.1, ap (λ s. s.host) it.over.ensures.value.0) in
+    (t, takes, front, inl (subst (λ w. Resumes w (it.args.r % 4294967296) t it.args.s.new it.over.result) (sym it.in-Free.is ∙ one) done))
+
+pub talk-begins-returns-clause-does : needs.talk-begins-returns-clause-does-goal
+talk-begins-returns-clause-does it gas small is =
+    let s = it.args.s.old in
+    let r = it.read_words-kind.result in
+    let six = six_words r 255 0 0 0 0 gas it.read_words-kind.range-length it.read_words-kind.range-items
+        (omega, omega, omega, omega, omega, small) (sym is ∙ it.read_words-kind.ensures.value) in
+    let last : it.element-value-2.value ≡ gas = grind_qf (ap (λ l. get_elem? l 5) six, it.element-value-2.is) in
+    let least = it.if-gas-gas.s-gas in
+    let t : Session = record s { gas = least } in
+    let takes : Takes_up s t s.left least = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = refl; ptrs = refl } in
+    let (below, limit, which) : (least ≤ gas) × (least ≤ s.gas) × ((least ≡ gas) ⊎ (least ≡ s.gas)) = elim it.if-gas-gas.branch [
+        inl way ↦ (grind_qf (way, last), grind_qf (way), inl (way.s-gas-is ∙ last))
+        | inr way ↦ (grind_qf (way, last), grind_qf (way), inr way.s-gas-is) ] in
+    (t, least, below, limit, which, takes, refl, it.enter.ensures.does)
+
+pub talk-hears-returns-then-id-eq0-clause-returns : needs.talk-hears-returns-then-id-eq0-clause-returns-goal
+talk-hears-returns-then-id-eq0-clause-returns it r gas before last (lr, lg, enough) waits is =
+    let s = it.args.s.old in
+    let w = it.read_words-id.result in
+    let six = six_words w 0 r 0 0 0 gas it.read_words-id.range-length it.read_words-id.range-items
+        (omega, lr, omega, omega, omega, lg) (sym is ∙ it.read_words-id.ensures.value) in
+    let value : it.element-value-2.value ≡ r = grind_qf (ap (λ l. get_elem? l 1) six, it.element-value-2.is) in
+    let left : it.element-value-5.value ≡ gas = grind_qf (ap (λ l. get_elem? l 5) six, it.element-value-5.is) in
+    let (t, takes, front, rest) = it.returned.ensures.does before last waits in
+    (t, record { args = takes.args; allocates = takes.allocates; frees = takes.frees; fits = takes.fits; left_is = takes.left_is; host = takes.host;
+        gas_is = takes.gas_is ∙ left; ptrs = takes.ptrs }, front,
+     subst (λ r. Resumes last (r % 4294967296) t it.args.s.new it.returned.result ⊎ ((r % 4294967296 ≡ 0) × Ends t it.args.s.new it.returned.result)) value rest)
+
+pub talk-hears-returns-clause-asks : needs.talk-hears-returns-clause-asks-goal
+talk-hears-returns-clause-asks it id a b c d gas (least, most, la, lb, lc, ld, lg, enough) is =
+    let s = it.args.s.old in
+    let w = it.read_words-id.result in
+    let li : id < 18446744073709551616 = omega (most) in
+    let six = six_words w id a b c d gas it.read_words-id.range-length it.read_words-id.range-items
+        (li, la, lb, lc, ld, lg) (sym is ∙ it.read_words-id.ensures.value) in
+    let v0 : it.element-value.value ≡ id = grind_qf (ap (λ l. get_elem? l 0) six, it.element-value.is) in
+    let v1 : it.element-value-2.value ≡ a = grind_qf (ap (λ l. get_elem? l 1) six, it.element-value-2.is) in
+    let v2 : it.element-value-3.value ≡ b = grind_qf (ap (λ l. get_elem? l 2) six, it.element-value-3.is) in
+    let v3 : it.element-value-4.value ≡ c = grind_qf (ap (λ l. get_elem? l 3) six, it.element-value-4.is) in
+    let left : it.element-value-5.value ≡ gas = grind_qf (ap (λ l. get_elem? l 5) six, it.element-value-5.is) in
+    let t : Session = record s { gas = it.element-value-5.value } in
+    let task : types.talk-Task.Call it.element-value.value it.element-value-2.value it.element-value-3.value it.element-value-4.value ≡ Task.Call id a b c =
+        grind_qf (v0, v1, v2, v3) in
+    let takes : Takes_up s t s.left gas = record { args = refl; allocates = refl; frees = refl; fits = refl; left_is = refl; host = refl; gas_is = left; ptrs = refl } in
+    (t, takes, refl, subst (λ task. Does_step task [] t it.args.s.new it.work.result) task
+        (subst (λ l. Does_step (Task.Call it.element-value.value it.element-value-2.value it.element-value-3.value it.element-value-4.value) l t it.args.s.new it.work.result)
+            it.new.ensures.value it.work.ensures.does))

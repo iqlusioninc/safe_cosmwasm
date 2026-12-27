@@ -1,0 +1,507 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The conversation with the program, without its I/O: `next` takes a message and gives what to send, and how many
+//! bytes the next message has. `main.rt` moves the bytes.
+//!
+//! A host function that needs a part of the memory asks for it, and starts again once it is there. One that has to
+//! give the contract a region has it call `allocate`, and waits. That may call host functions too, which come first.
+
+use std::mem;
+
+use wasm::exec::{CALL_STACK, FUEL, GAS, HOST, SIGNATURE};
+use wasm::gas::Meter;
+use wasm::host::{DB_NEXT_VALUE, Host};
+use wasm::job::MAX_RESULT;
+
+use crate::calls;
+use crate::calls::Given;
+use crate::known;
+use crate::known::{Piece, Stop};
+use crate::wire;
+use crate::wire::WORDS;
+
+ghost { from native.List use get_or, length };
+ghost { from Rattle.host.specs.Calls use Keeps };
+ghost { from Rattle.host.specs.Memory use Known };
+ghost { from Rattle.host.specs.Messages use Says, Tells, said, told };
+ghost {
+    from Rattle.host.specs.Talk use
+        Does_step, Ends, Enters, Finds, Follows, Has_call, Next, Quiet, Resumes, Said, Speaks, Takes_up, U64, all_told, as_done
+};
+
+/// The most functions of the program that may wait for each other, and the most bytes that they may hold.
+pub const MAX_WAITING: usize = 256;
+pub const MAX_HELD: u64 = 1 << 28;
+/// The most parts of the memory that one host function may ask for. Each needs at most 4.
+const MAX_PIECES: usize = 8;
+
+/// The numbers of the program's functions.
+pub const ALLOCATE: u64 = 0;
+pub const ENTRY: u64 = 1;
+pub const DEALLOCATE: u64 = 2;
+
+/// What the host does with the parts of the memory that it asks for.
+#[derive(Drop)]
+pub enum Task {
+    /// Host function `id`, with its arguments.
+    Call { id: u8, a: u64, b: u64, c: u64 },
+    /// Fills the region at ptr, which `allocate` gave for a host function, and gives ptr.
+    Give { ptr: u32, value: Vec<u8> },
+    /// Fills the region at ptr with the next argument of the entry point.
+    Argument { ptr: u32 },
+    /// Takes the reply out of the region at ptr.
+    Reply { ptr: u32 },
+}
+
+/// What the host does once a function of the program returns.
+#[derive(Drop)]
+pub enum Waiting {
+    /// `allocate`, for a host function that gives these bytes.
+    Value { value: Vec<u8> },
+    /// `allocate`, for an argument of the entry point.
+    Room,
+    /// The entry point.
+    Entry,
+    /// `deallocate`, after which the run gives this reply.
+    Free { data: Vec<u8> },
+}
+
+/// How a run ended.
+#[derive(Drop)]
+pub enum End {
+    /// There was nothing to run.
+    Idle,
+    Reply { data: Vec<u8> },
+    /// The host ended it, with one of the codes in the interpreter's `exec.rt`.
+    Code { code: u8 },
+    /// The program ended by itself. Its exit status says why. `asked` is whether the host was waiting for a part of its memory
+    /// then. If it wasn't there, `spare` has the gas that is left.
+    Gone { asked: bool },
+    /// The program sent what it may not send.
+    Wrong,
+}
+
+#[derive(Drop)]
+pub enum Now {
+    /// The program hasn't begun.
+    Begin,
+    /// The program's code runs.
+    Runs,
+    /// The program sends n bytes from `at` on.
+    Works { task: Task, pieces: Vec<Piece>, at: u32, n: u32 },
+    Over { end: End },
+}
+
+#[derive(Drop)]
+pub struct Session<'a> {
+    pub host: Host<'a>,
+    /// The entry point's arguments, and the regions of those that the program has.
+    pub args: Vec<Vec<u8>>,
+    pub ptrs: Vec<u32>,
+    /// Whether the contract has `allocate` and `deallocate`, and whether the entry point takes these arguments.
+    pub allocates: bool,
+    pub frees: bool,
+    pub fits: bool,
+    pub waiting: Vec<Waiting>,
+    pub held: u64,
+    pub now: Now,
+    pub gas: u64,
+    /// What is left once the host function has paid for all up to the part of the memory that it waits for.
+    pub spare: u64,
+    /// How many more messages the host takes.
+    pub left: u64,
+    /// How many more bytes the run may write to the storage.
+    pub room: u64,
+}
+
+/// What to send, and how many bytes come next. 0 means that the run is over.
+#[derive(Drop)]
+pub struct Step {
+    pub out: Vec<u8>,
+    pub wants: usize,
+}
+
+#[total]
+fn over(s: &mut Session<'_>, end: End, out: Vec<u8>) -> Step
+    ensures { (s.new ≡ record s.old { now = types.talk-Now.Over end }) × (result ≡ record { out = out; wants = 0 }) }
+{
+    s.now = Now::Over { end };
+    Step { out, wants: 0 }
+}
+
+/// Ends the run with a code of the interpreter's.
+#[total]
+fn ends(s: &mut Session<'_>, code: u8) -> Step
+    ensures ends { Ends s.old s.new result }
+    ensures says { Speaks result }
+    ensures state { s.new ≡ record s.old { now = types.talk-Now.Over (types.talk-End.Code code) } }
+{
+    over(s, End::Code { code }, if code == GAS { wire::spends() } else { wire::traps() })
+}
+
+#[total]
+fn wrong(s: &mut Session<'_>) -> Step
+    ensures { (s.new ≡ record s.old { now = types.talk-Now.Over types.talk-End.Wrong }) × (result ≡ record { out = []; wants = 0 }) }
+    ensures says { Speaks result }
+{
+    over(s, End::Wrong, Vec::new())
+}
+
+/// The program has ended, or its socket failed.
+#[total]
+pub fn gone(s: &mut Session<'_>)
+    ensures { (asked : _) × (s.new ≡ record s.old { now = types.talk-Now.Over (types.talk-End.Gone asked) }) }
+{
+    let asked = match &s.now {
+        Now::Works { .. } => true,
+        _ => false,
+    };
+    s.now = Now::Over { end: End::Gone { asked } };
+}
+
+/// Lets the program run on.
+#[total]
+fn runs(s: &mut Session<'_>, out: Vec<u8>) -> Step
+    ensures { (s.new ≡ record s.old { now = types.talk-Now.Runs }) × (result ≡ record { out = out; wants = 48 }) }
+{
+    s.now = Now::Runs;
+    Step { out, wants: WORDS }
+}
+
+/// Has the program call one of its functions.
+#[total]
+fn call(s: &mut Session<'_>, which: u64, a: u64, b: u64, c: u64, then: Waiting) -> Step
+    ensures quiet { Quiet s.old s.new }
+    ensures call { Has_call s.old s.new result [] which a b c then }
+    ensures says { Speaks result }
+{
+    let out = wire::calls(which, a, b, c, s.gas);
+    s.waiting.push(then);
+    runs(s, out)
+}
+
+/// `give` of the interpreter's exec.rt: has `allocate` make a region for these bytes.
+#[total]
+fn allocate(s: &mut Session<'_>, value: Vec<u8>) -> Step
+    ensures quiet { Quiet s.old s.new }
+    ensures does { Has_call s.old s.new result [] 0 (length value) 0 0 (types.talk-Waiting.Value value) ⊎ Ends s.old s.new result }
+    ensures says { Speaks result }
+{
+    if !s.allocates {
+        return ends(s, HOST);
+    }
+    let n = value.len() as u64;
+    if s.waiting.len() >= MAX_WAITING || s.held > MAX_HELD || n > MAX_HELD - s.held {
+        return ends(s, CALL_STACK);
+    }
+    s.held += n;
+    call(s, ALLOCATE, n, 0, 0, Waiting::Value { value })
+}
+
+#[total]
+fn arg(ptrs: &[u32], i: usize) -> u64
+    ensures { result ≡ get_or ptrs.now i 0 }
+{
+    if i < ptrs.len() { ptrs[i] as u64 } else { 0 }
+}
+
+/// Goes on with the entry point: with its next argument, or by calling it.
+#[total]
+fn enter(s: &mut Session<'_>) -> Step
+    ensures quiet { Quiet s.old s.new }
+    ensures does { Enters s.old s.new result [] s.old.ptrs ⊎ Ends s.old s.new result }
+    ensures says { Speaks result }
+{
+    if s.ptrs.len() < s.args.len() {
+        let n = s.args[s.ptrs.len()].len();
+        if !s.allocates || n > MAX_RESULT as usize {
+            return ends(s, HOST);
+        }
+        return call(s, ALLOCATE, n as u64, 0, 0, Waiting::Room);
+    }
+    if !s.fits {
+        return ends(s, SIGNATURE);
+    }
+    let (a, b, c) = (arg(&s.ptrs, 0), arg(&s.ptrs, 1), arg(&s.ptrs, 2));
+    call(s, ENTRY, a, b, c, Waiting::Entry)
+}
+
+/// What a finished task sends, before the step that follows it.
+#[derive(Drop)]
+enum Done {
+    /// The host function gives r.
+    Gives { out: Vec<u8>, r: u64 },
+    /// The host function gives these bytes.
+    Bytes { value: Vec<u8> },
+    /// The argument is there.
+    Stored { out: Vec<u8>, ptr: u32 },
+    /// The reply.
+    Reply { ptr: u32, data: Vec<u8> },
+}
+
+/// The messages that fill the region at ptr.
+#[total]
+fn puts(ptr: u32, at: u32, bytes: &[u8], size: &[u8]) -> Vec<u8>
+    ensures { result ≡ all_told [ Tells.Put at bytes.now, Tells.Put (ptr + 8) size.now ] }
+{
+    let mut out = Vec::new();
+    wire::put(&mut out, at as u64, bytes);
+    wire::put(&mut out, ptr as u64 + 8, size);
+    out
+}
+
+/// Does the task, if the parts that it needs are there.
+#[total]
+fn attempt(
+    h: &mut Host<'_>, args: &[Vec<u8>], ptrs: &[u32], task: &Task, pieces: &[Piece], room: &mut u64, gas: &mut Meter,
+) -> Result<Done, Stop>
+    ensures finds {
+        (done : _) (m : List ℕ) → result ≡ Ok done → Known m pieces.now
+        → Finds task.now m h.old h.new args.now ptrs.now gas.old.left gas.new.left done
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures said { (done : _) → result ≡ Ok done → Said done }
+{
+    match task {
+        Task::Call { id, a, b, c } => return answer(h, pieces, *id, *a, *b, *c, room, gas),
+        Task::Give { ptr, value } => {
+            let (at, size) = known::fill(pieces, *ptr, value)?;
+            return Ok(Done::Gives { out: puts(*ptr, at, value, &size), r: *ptr as u64 });
+        }
+        Task::Argument { ptr } => {
+            let i = ptrs.len();
+            if i >= args.len() {
+                return Err(Stop::Ends { code: HOST });
+            }
+            let (at, size) = known::fill(pieces, *ptr, &args[i])?;
+            return Ok(Done::Stored { out: puts(*ptr, at, &args[i], &size), ptr: *ptr });
+        }
+        Task::Reply { ptr } => {
+            let data = known::read(pieces, *ptr, MAX_RESULT, gas)?;
+            return Ok(Done::Reply { ptr: *ptr, data: wasm::host::copied(data) });
+        }
+    }
+}
+
+/// Runs a host function, and makes messages of what it gives.
+#[total]
+fn answer(h: &mut Host<'_>, pieces: &[Piece], id: u8, a: u64, b: u64, c: u64, room: &mut u64, gas: &mut Meter) -> Result<Done, Stop>
+    ensures finds {
+        (done : _) (m : List ℕ) → result ≡ Ok done → Known m pieces.now
+        → Finds (types.talk-Task.Call id a b c) m h.old h.new [] [] gas.old.left gas.new.left done
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures said { (done : _) → result ≡ Ok done → Said done }
+{
+    let given = calls::answer(h, pieces, id, a, b, c, room, gas)?;
+    Ok(done(given))
+}
+
+#[total]
+fn done(given: Given) -> Done
+    ensures { result ≡ as_done given }
+    ensures said { Said result }
+{
+    match given {
+        Given::Number { r } => return Done::Gives { out: Vec::new(), r },
+        Given::Bytes { value } => return Done::Bytes { value },
+        Given::Put { at, bytes, r } => {
+            let mut out = Vec::new();
+            wire::put(&mut out, at as u64, &bytes);
+            return Done::Gives { out, r };
+        }
+        Given::Fill { ptr, at, bytes, size } => return Done::Gives { out: puts(ptr, at, &bytes, &size), r: 0 },
+    }
+}
+
+/// Does the task, or asks for the part of the memory that it needs next.
+#[total]
+fn work(s: &mut Session<'_>, task: Task, pieces: Vec<Piece>) -> Step
+    ensures does { Does_step task pieces s.old s.new result }
+    ensures keeps { Keeps s.old.host s.new.host }
+    ensures says { Speaks result }
+{
+    let mut gas = Meter { left: s.gas };
+    match attempt(&mut s.host, &s.args, &s.ptrs, &task, &pieces, &mut s.room, &mut gas) {
+        Err(Stop::Wants { at, n }) => {
+            if pieces.len() >= MAX_PIECES || n == 0 {
+                return ends(s, HOST);
+            }
+            s.spare = gas.left;
+            s.now = Now::Works { task, pieces, at, n };
+            return Step { out: wire::take(at as u64, n as u64), wants: n as usize };
+        }
+        Err(Stop::Ends { code }) => {
+            s.gas = gas.left;
+            return ends(s, code);
+        }
+        Ok(done) => {
+            s.gas = gas.left;
+            return follow(s, done);
+        }
+    }
+}
+
+/// What comes after a task.
+#[total]
+fn follow(s: &mut Session<'_>, done: Done) -> Step
+    ensures { Follows done s.old s.new result }
+    ensures says { Said done → Speaks result }
+{
+    match done {
+        Done::Gives { out, r } => {
+            let mut out = out;
+            wire::gives(&mut out, r, s.gas);
+            return runs(s, out);
+        }
+        Done::Bytes { value } => return allocate(s, value),
+        Done::Stored { out, ptr } => {
+            s.ptrs.push(ptr);
+            let step = enter(s);
+            let mut out = out;
+            out.extend_from_slice(&step.out);
+            return Step { out, wants: step.wants };
+        }
+        Done::Reply { ptr, data } => {
+            if !s.frees {
+                return ends(s, HOST);
+            }
+            return call(s, DEALLOCATE, ptr as u64, 0, 0, Waiting::Free { data });
+        }
+    }
+}
+
+/// The function that was called last gave r.
+#[total]
+fn returned(s: &mut Session<'_>, r: u64) -> Step
+    ensures does {
+        (before : _) (last : _) → s.old.waiting ≡ before ++ [ last ] → (t : _) × Takes_up s.old t s.old.left s.old.gas
+        × (t.waiting ≡ before) × (Resumes last (r % 4294967296) t s.new result ⊎ ((r % 4294967296 ≡ 0) × Ends t s.new result))
+    }
+    ensures left { s.new.left ≡ s.old.left }
+    ensures keeps { Keeps s.old.host s.new.host }
+    ensures says { Speaks result }
+{
+    let ptr = (r % 4294967296) as u32;
+    match s.waiting.pop() {
+        None => return wrong(s),
+        Some(Waiting::Value { value }) => {
+            s.held = s.held.saturating_sub(value.len() as u64);
+            if ptr == 0 {
+                return ends(s, HOST);
+            }
+            return work(s, Task::Give { ptr, value }, Vec::new());
+        }
+        Some(Waiting::Room) => {
+            if ptr == 0 {
+                return ends(s, HOST);
+            }
+            return work(s, Task::Argument { ptr }, Vec::new());
+        }
+        Some(Waiting::Entry) => return work(s, Task::Reply { ptr }, Vec::new()),
+        Some(Waiting::Free { data }) => {
+            let mut out = Vec::new();
+            wire::gives(&mut out, 0, s.gas);
+            return over(s, End::Reply { data }, out);
+        }
+    }
+}
+
+/// The program's first message, which says how much gas it has.
+#[total]
+fn begins(s: &mut Session<'_>, message: &[u8]) -> Step
+    ensures does {
+        (gas : ℕ) → U64 gas → message.now ≡ said (Says.Begins gas)
+        → (t : _) × (least : ℕ) × (least ≤ gas) × (least ≤ s.old.gas) × ((least ≡ gas) ⊎ (least ≡ s.old.gas))
+        × Takes_up s.old t s.old.left least × (t.waiting ≡ s.old.waiting) × (Enters t s.new result [] t.ptrs ⊎ Ends t s.new result)
+    }
+    ensures left { s.new.left ≡ s.old.left }
+    ensures host { s.new.host ≡ s.old.host }
+    ensures says { Speaks result }
+{
+    if message.len() != WORDS {
+        return wrong(s);
+    }
+    let [kind, _, _, _, _, gas] = wire::read_words(message);
+    if kind != 255 {
+        return wrong(s);
+    }
+    // The job's limit holds, whatever the program begins with.
+    if gas < s.gas {
+        s.gas = gas;
+    }
+    enter(s)
+}
+
+/// A message from the program's code: it calls a host function, or a function of its own has returned.
+#[total]
+fn hears(s: &mut Session<'_>, message: &[u8]) -> Step
+    ensures asks {
+        (id a b c d gas : ℕ) → (1 ≤ id) × (id ≤ 19) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.old.gas)
+        → message.now ≡ said (Says.Asks id a b c d gas)
+        → (t : _) × Takes_up s.old t s.old.left gas × (t.waiting ≡ s.old.waiting)
+        × Does_step (types.talk-Task.Call id a b c) [] t s.new result
+    }
+    ensures returns {
+        (r gas : ℕ) (before : _) (last : _) → U64 r × U64 gas × (gas ≤ s.old.gas)
+        → s.old.waiting ≡ before ++ [ last ] → message.now ≡ said (Says.Returns r gas)
+        → (t : _) × Takes_up s.old t s.old.left gas × (t.waiting ≡ before)
+        × (Resumes last (r % 4294967296) t s.new result ⊎ ((r % 4294967296 ≡ 0) × Ends t s.new result))
+    }
+    ensures left { s.new.left ≡ s.old.left }
+    ensures keeps { Keeps s.old.host s.new.host }
+    ensures says { Speaks result }
+{
+    if message.len() != WORDS {
+        return wrong(s);
+    }
+    let [id, a, b, c, _, gas] = wire::read_words(message);
+    if gas > s.gas || id > DB_NEXT_VALUE as u64 {
+        return wrong(s);
+    }
+    s.gas = gas;
+    if id == 0 {
+        return returned(s, a);
+    }
+    work(s, Task::Call { id: id as u8, a, b, c }, Vec::new())
+}
+
+/// The part of the memory that the host asked for.
+#[total]
+fn gets(s: &mut Session<'_>, task: Task, pieces: Vec<Piece>, at: u32, n: u32, message: Vec<u8>) -> Step
+    ensures does {
+        length message ≡ n → Does_step task (pieces ++ [ record { at = at; bytes = message } ]) s.old s.new result
+    }
+    ensures left { s.new.left ≡ s.old.left }
+    ensures keeps { Keeps s.old.host s.new.host }
+    ensures says { Speaks result }
+{
+    if message.len() != n as usize {
+        return wrong(s);
+    }
+    let mut pieces = pieces;
+    pieces.push(Piece { at, bytes: message });
+    work(s, task, pieces)
+}
+
+/// Takes the next message, which has as many bytes as the last step wanted.
+#[total]
+pub fn next(s: &mut Session<'_>, message: Vec<u8>) -> Step
+    ensures { Next s.old s.new message result }
+{
+    if s.left == 0 {
+        return ends(s, FUEL);
+    }
+    s.left -= 1;
+    match mem::replace(&mut s.now, Now::Runs) {
+        Now::Over { end } => return over(s, end, Vec::new()),
+        Now::Begin => return begins(s, &message),
+        Now::Runs => return hears(s, &message),
+        Now::Works { task, pieces, at, n } => return gets(s, task, pieces, at, n, message),
+    }
+}

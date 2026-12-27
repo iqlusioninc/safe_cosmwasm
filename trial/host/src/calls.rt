@@ -1,0 +1,293 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The host functions, on the parts of the memory that the program has sent. Each reads its regions as the interpreter's
+//! does, in the same order, and then runs the interpreter's own code on what they hold.
+
+use wasm::exec::{GAS, HOST, Near};
+use wasm::gas;
+use wasm::gas::Meter;
+use wasm::host;
+use wasm::host::Host;
+use wasm::memory::Memory;
+
+use crate::known::{Piece, Stop, bound, fill, or_ends, piece, reaches, read};
+
+ghost { from native.List use get_elem?, length, set };
+ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
+ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
+ghost { from Rattle.wasm.specs.Region use Holds, Valid, capacity, offset, word_bytes };
+ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
+ghost { from Rattle.host.specs.Calls use Does, Keeps, region_or_0 };
+ghost { from Rattle.host.specs.Memory use Known };
+
+/// The most bytes that a run may write to the storage, counting 64 more for each write. The interpreter's fuel
+/// limits this there.
+pub const WRITE_ROOM: u64 = 1 << 28;
+
+/// What a host function comes to.
+#[derive(Drop)]
+pub enum Given {
+    /// It gives r.
+    Number { r: u64 },
+    /// It gives the contract these bytes, in a region that `allocate` has to make.
+    Bytes { value: Vec<u8> },
+    /// These bytes go at `at`, and it gives r.
+    Put { at: u32, bytes: Vec<u8>, r: u64 },
+    /// These bytes go at `at`, which is the data of the region at ptr, and their length to that region. It gives 0.
+    Fill { ptr: u32, at: u32, bytes: Vec<u8>, size: [u8; 4] },
+}
+
+#[total]
+fn lo(x: u64) -> u32
+    ensures { result ≡ x % 4294967296 }
+{
+    (x % 4294967296) as u32
+}
+
+#[total]
+fn db_read(h: &Host<'_>, known: &[Piece], ptr: u32, gas: &mut Meter) -> Result<Given, Stop>
+    ensures {
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → (k : _) × (found : _) × Holds m ptr k × (h.now.store k ≡ found)
+        × (given ≡ region_or_0 found) × (gas.new.left + get_price h.now.prices k found + region_price (length k) ≡ gas.old.left)
+    }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let key = read(known, ptr, host::MAX_KEY, gas)?;
+    match or_ends(host::look_up(h, key, &mut u64::MAX, gas))? {
+        Some(value) => Ok(Given::Bytes { value }),
+        None => Ok(Given::Number { r: 0 }),
+    }
+}
+
+#[total]
+fn db_write(h: &mut Host<'_>, known: &[Piece], key_ptr: u32, value_ptr: u32, room: &mut u64, gas: &mut Meter) -> Result<(), Stop>
+    ensures {
+        (m : List ℕ) → result ≡ Ok tt → Known m known.now → (k : _) × (v : _) × Holds m key_ptr k × Holds m value_ptr v
+        × Sets k v h.old.store h.new.store
+        × (gas.new.left + set_price h.old.prices k v + region_price (length v) + region_price (length k) ≡ gas.old.left)
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if h.read_only {
+        return Err(Stop::Ends { code: HOST });
+    }
+    let key = read(known, key_ptr, host::MAX_KEY, gas)?;
+    let value = read(known, value_ptr, host::MAX_VALUE, gas)?;
+    let size = key.len() as u64 + value.len() as u64 + 64;
+    if *room < size {
+        return Err(Stop::Ends { code: HOST });
+    }
+    *room -= size;
+    or_ends(host::set(h, key, value, &mut u64::MAX, gas))
+}
+
+#[total]
+fn db_remove(h: &mut Host<'_>, known: &[Piece], key_ptr: u32, gas: &mut Meter) -> Result<(), Stop>
+    ensures {
+        (m : List ℕ) → result ≡ Ok tt → Known m known.now → (k : _) × Holds m key_ptr k × Removes k h.old.store h.new.store
+        × (gas.new.left + remove_price h.old.prices k + region_price (length k) ≡ gas.old.left)
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if h.read_only {
+        return Err(Stop::Ends { code: HOST });
+    }
+    let key = read(known, key_ptr, host::MAX_KEY, gas)?;
+    or_ends(host::remove(h, key, &mut u64::MAX, gas))
+}
+
+#[total]
+fn query_chain(h: &mut Host<'_>, known: &[Piece], ptr: u32, gas: &mut Meter) -> Result<Vec<u8>, Stop>
+    ensures {
+        (v : _) (m : List ℕ) → result ≡ Ok v → Known m known.now → (k : _) × (price : _) × Holds m ptr k
+        × (h.old.answers k ≡ Some v) × (h.old.costs k ≡ Some price)
+        × (gas.new.left + number price + region_price (length k) ≡ gas.old.left)
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let request = read(known, ptr, host::MAX_REQUEST, gas)?;
+    or_ends(host::ask(h, request, &mut u64::MAX, gas))
+}
+
+#[total]
+fn db_scan(h: &mut Host<'_>, known: &[Piece], start_ptr: u32, end_ptr: u32, order: u32, gas: &mut Meter) -> Result<u32, Stop>
+    ensures {
+        (id : _) (m : List ℕ) → result ≡ Ok id → Known m known.now → (it : _) × (s : _) × (e : _)
+        × (h.new.iterators ≡ h.old.iterators ++ [ it ]) × (id ≡ length h.new.iterators)
+        × Bound start_ptr m s × Bound end_ptr m e
+        × Scans s e (not (eqb end_ptr 0)) h.old.store it.entries × (it.back ≡ eqb order 2) × (it.at ≡ 0)
+        × (gas.new.left + h.old.prices.scan + bound_price end_ptr (length e) + bound_price start_ptr (length s) ≡ gas.old.left)
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let start = bound(known, start_ptr, gas)?;
+    let end = bound(known, end_ptr, gas)?;
+    or_ends(host::scan(h, start, end, end_ptr != 0, order, &mut u64::MAX, gas))
+}
+
+#[total]
+fn db_next(h: &mut Host<'_>, id: u32, what: u8, gas: &mut Meter) -> Result<Given, Stop>
+    ensures {
+        (given : _) → result ≡ Ok given → (it : _) × (1 ≤ id) × (get_elem? h.old.iterators (id - 1) ≡ Some it)
+        × (given ≡ region_or_0 (shown what (item it.entries it.back it.at)))
+        × (h.new.iterators ≡ cond (ltb it.at (length it.entries))
+            (set h.old.iterators (id - 1) (record { entries = it.entries; back = it.back; at = it.at + 1 })) h.old.iterators)
+        × (gas.new.left + next_price h.old.prices (item it.entries it.back it.at) ≡ gas.old.left)
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    match or_ends(host::db_next(h, id, what, &mut u64::MAX, gas))? {
+        Some(value) => Ok(Given::Bytes { value }),
+        None => Ok(Given::Number { r: 0 }),
+    }
+}
+
+#[total]
+fn address(h: &Host<'_>, known: &[Piece], id: u8, a: u32, b: u32, gas: &mut Meter) -> Result<Given, Stop>
+    ensures paid {
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → (k : _) × Holds m a k
+        × (gas.new.left + region_price (length k) ≤ gas.old.left)
+    }
+    ensures fills {
+        (given : _) (m : List ℕ) (ptr at : ℕ) (bytes size : _) → result ≡ Ok given → Known m known.now → given ≡ types.calls-Given.Fill ptr at bytes size
+        → (ptr ≡ b) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
+    }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    or_ends(host::has_addresses(h, &mut u64::MAX))?;
+    let s = read(known, a, host::longest(id), gas)?;
+    if id == host::ADDR_VALIDATE {
+        return match or_ends(host::validate(h, s, gas))? {
+            Some(why) => Ok(Given::Bytes { value: host::copied(why) }),
+            None => Ok(Given::Number { r: 0 }),
+        };
+    }
+    match or_ends(host::convert(h, id, s, gas))? {
+        Ok(bytes) => {
+            let (at, size) = fill(known, b, &bytes)?;
+            Ok(Given::Fill { ptr: b, at, bytes, size })
+        }
+        Err(why) => Ok(Given::Bytes { value: host::copied(why) }),
+    }
+}
+
+/// A plugin's `print`. If its bytes don't go to the output, it matters only whether the memory has them.
+#[total]
+fn print(h: &mut Host<'_>, known: &[Piece], ptr: u32, len: u32) -> Result<(), Stop>
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+{
+    let end = ptr as u64 + len as u64;
+    if end > u32::MAX as u64 {
+        // Only a memory of all 4 GiB could have them, and a compiled program has at most 32 MiB.
+        return Err(Stop::Ends { code: wasm::exec::OUT_OF_BOUNDS });
+    }
+    reaches(known, end as u32)?;
+    if !h.echo || len == 0 {
+        return Ok(());
+    }
+    or_ends(host::room(h, len as usize))?;
+    let bytes = piece(known, ptr, len)?;
+    or_ends(host::print(h, bytes))
+}
+
+#[total]
+fn input_read(h: &Host<'_>, dst: u32, from: u32, len: u32) -> Given
+    ensures { (ptr at : ℕ) (bytes size : _) → result ≢ types.calls-Given.Fill ptr at bytes size }
+{
+    let (start, n) = host::part(h.input.len(), from as usize, len as usize);
+    Given::Put { at: dst, bytes: host::copied(&h.input[start..start + n]), r: n as u64 }
+}
+
+/// The functions that don't use the memory: the interpreter's own `call`, with an empty one.
+#[total]
+fn plain(h: &mut Host<'_>, id: u8, a: u64, gas: &mut Meter) -> Result<Given, Stop>
+    requires { (id ≢ 8) × (id ≢ 9) }
+    ensures { (given : _) → result ≡ Ok given → (r : ℕ) × (given ≡ types.calls-Given.Number r) }
+    ensures never { (at n : ℕ) → result ≢ Err (types.known-Stop.Wants at n) }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let Some(memory) = Memory::new(0, 0) else { return Err(Stop::Ends { code: HOST }) };
+    let mut memory = memory;
+    let mut stack: Vec<u64> = Vec::new();
+    if id == host::PRINT_I32 || id == host::PRINT_I64 {
+        stack.push(a);
+    }
+    or_ends(host::call(h, &mut memory, &mut Near::new(), id, 0, &mut stack, &mut u64::MAX, gas))?;
+    match stack.pop() {
+        Some(r) => Ok(Given::Number { r }),
+        None => Ok(Given::Number { r: 0 }),
+    }
+}
+
+/// Host function `id` with these arguments. This is `call` of the interpreter's exec.rt, for an import.
+#[total]
+pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64, room: &mut u64, gas: &mut Meter) -> Result<Given, Stop>
+    ensures does {
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → Does id a b c m h.old h.new gas.old.left gas.new.left given
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if id >= host::DB_READ {
+        or_ends(gas::take(gas, gas::HOST_CALL))?;
+    }
+    if id == host::DB_READ {
+        return db_read(h, known, lo(a), gas);
+    }
+    if id == host::DB_WRITE {
+        db_write(h, known, lo(a), lo(b), room, gas)?;
+        return Ok(Given::Number { r: 0 });
+    }
+    if id == host::DB_REMOVE {
+        db_remove(h, known, lo(a), gas)?;
+        return Ok(Given::Number { r: 0 });
+    }
+    if id == host::DEBUG {
+        let _ = read(known, lo(a), host::MAX_DEBUG, gas)?;
+        return Ok(Given::Number { r: 0 });
+    }
+    if id == host::QUERY_CHAIN {
+        let value = query_chain(h, known, lo(a), gas)?;
+        return Ok(Given::Bytes { value });
+    }
+    if id == host::DB_SCAN {
+        let number = db_scan(h, known, lo(a), lo(b), lo(c), gas)?;
+        return Ok(Given::Number { r: number as u64 });
+    }
+    if id == host::DB_NEXT || id == host::DB_NEXT_KEY || id == host::DB_NEXT_VALUE {
+        return db_next(h, lo(a), id, gas);
+    }
+    if id == host::ADDR_VALIDATE || id == host::ADDR_CANONICALIZE || id == host::ADDR_HUMANIZE {
+        return address(h, known, id, lo(a), lo(b), gas);
+    }
+    if id == host::PRINT {
+        print(h, known, lo(a), lo(b))?;
+        return Ok(Given::Number { r: 0 });
+    }
+    if id == host::INPUT_READ {
+        return Ok(input_read(h, lo(a), lo(b), lo(c)));
+    }
+    plain(h, id, a, gas)
+}

@@ -1,0 +1,260 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the host does with a message from the program: `Next` is the contract of `talk::next`, and `Outcome` says what a
+-- whole task comes to if the program's memory is m. `proofs/Whole.antt` proves the second from the first.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from RattleGenerated.Prelude use List, [], cond, eqb, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_or, length
+from Rattle.wasm.specs.Access use slice
+from Rattle.wasm.specs.Gas use region_price
+from Rattle.wasm.specs.Region use Bytes, Holds, Valid, capacity, offset, word_bytes
+from Rattle.host.specs.Calls use Does, Host, Keeps
+from Rattle.host.specs.Memory use Known
+from Rattle.host.specs.Messages use Says, Tells, said, told
+from Rattle.host.types use
+    calls-Given as Given, known-Piece as Piece, talk-Done as Done, talk-End as End, talk-Now as Now, talk-Session as Session, talk-Step as Step,
+    talk-Task as Task, talk-Waiting as Waiting
+
+-- The bytes of several messages
+abbrev pub all_told : List Tells → Bytes
+all_told [] = []
+all_told (one ∷ rest) = told one ++ all_told rest
+
+-- The two messages that fill the region at p of memory m with d
+abbrev pub filling : (m : Bytes) (p : ℕ) (d : Bytes) → List Tells
+filling m p d = [ Tells.Put (offset m p) d, Tells.Put (p + 8) (word_bytes (length d)) ]
+
+abbrev pub Fits : (m : Bytes) (p : ℕ) (d : Bytes) → Type 0
+Fits m p d = Valid m p × (length d ≤ capacity m p)
+
+-- What a step sends is some messages, whole ones.
+abbrev pub Speaks : Step → Type 0
+Speaks step = (tells : List Tells) × (step.out ≡ all_told tells)
+
+-- ---- One step
+
+-- What a turn leaves as it is, but for the host, the gas and the calls that wait
+pub record Same (s s' : Session) : Type 0 where
+  pub args : s'.args ≡ s.args
+  pub allocates : s'.allocates ≡ s.allocates
+  pub frees : s'.frees ≡ s.frees
+  pub fits : s'.fits ≡ s.fits
+  pub left : s'.left ≡ s.left
+
+-- The host ends the run with one of the interpreter's codes. 17 is the one for gas. The storage stays as it was.
+abbrev pub Ends : (s s' : Session) → Step → Type 0
+Ends s s' step = (code : ℕ) × (s'.now ≡ Now.Over (End.Code code)) × (step.out ≡ told (cond (eqb code 17) Tells.Spends Tells.Traps))
+    × (step.wants ≡ 0) × (s'.host.store ≡ s.host.store)
+
+-- The host says this, and the program's code runs on.
+pub record Runs (s s' : Session) (step : Step) (says : List Tells) : Type 0 where
+  pub now : s'.now ≡ Now.Runs
+  pub out : step.out ≡ all_told says
+  pub wants : step.wants ≡ 48
+  pub host : s'.host ≡ s.host
+  pub gas : s'.gas ≡ s.gas
+
+-- It has the program call one of its functions, for `for`.
+abbrev pub Has_call : (s s' : Session) → Step → (before : List Tells) (which a b c : ℕ) (for : Waiting) → Type 0
+Has_call s s' step before which a b c for =
+    Runs s s' step (before ++ [ Tells.Calls which a b c s.gas ]) × (s'.waiting ≡ s.waiting ++ [ for ])
+
+-- The entry point is next, or one more region for an argument. `ptrs` are the regions so far.
+abbrev pub Enters : (s s' : Session) → Step → (before : List Tells) (ptrs : List ℕ) → Type 0
+Enters s s' step before ptrs =
+    ((length ptrs < length s.args) × Has_call s s' step before 0 (length (get_or s.args (length ptrs) [])) 0 0 Waiting.Room)
+    ⊎ ((length s.args ≤ length ptrs) × Has_call s s' step before 1 (get_or ptrs 0 0) (get_or ptrs 1 0) (get_or ptrs 2 0) Waiting.Entry)
+
+-- The host still sends what it had to, and then ends the run.
+abbrev pub Halts : (s s' : Session) → Step → (before : List Tells) → Type 0
+Halts s s' step before = (code : ℕ) × (s'.now ≡ Now.Over (End.Code code))
+    × (step.out ≡ all_told (before ++ [ cond (eqb code 17) Tells.Spends Tells.Traps ])) × (step.wants ≡ 0) × (s'.host ≡ s.host)
+
+-- What only talks: the host functions haven't run, and no region was added.
+pub record Quiet (s s' : Session) : Type 0 where
+  pub same : Same s s'
+  pub host : s'.host ≡ s.host
+  pub gas : s'.gas ≡ s.gas
+  pub ptrs : s'.ptrs ≡ s.ptrs
+
+-- ---- A task that is done
+
+-- A host function came to this.
+abbrev pub Goes_on : (given : Given) (s s' : Session) → Step → Type 0
+Goes_on (Given.Number r) s s' step = Runs s s' step [ Tells.Gives r s.gas ] × (s'.waiting ≡ s.waiting)
+Goes_on (Given.Bytes value) s s' step = Has_call s s' step [] 0 (length value) 0 0 (Waiting.Value value) ⊎ Ends s s' step
+Goes_on (Given.Put at bytes r) s s' step = Runs s s' step [ Tells.Put at bytes, Tells.Gives r s.gas ] × (s'.waiting ≡ s.waiting)
+Goes_on (Given.Fill ptr at bytes size) s s' step =
+    Runs s s' step [ Tells.Put at bytes, Tells.Put (ptr + 8) size, Tells.Gives 0 s.gas ] × (s'.waiting ≡ s.waiting)
+
+-- The task is done, if the program's memory is m. In `t`, the host and the gas are those after it.
+abbrev pub Achieves : Task → (m : Bytes) (s s' : Session) → Step → Type 0
+Achieves (Task.Call id a b c) m s s' step =
+    (t : Session) × (given : Given) × Same s t × (t.waiting ≡ s.waiting) × (t.ptrs ≡ s.ptrs) × (s'.ptrs ≡ s.ptrs)
+    × Does id a b c m s.host t.host s.gas t.gas given × Goes_on given t s' step
+Achieves (Task.Give ptr value) m s s' step =
+    Fits m ptr value × Runs s s' step (filling m ptr value ++ [ Tells.Gives ptr s.gas ]) × (s'.waiting ≡ s.waiting) × (s'.ptrs ≡ s.ptrs)
+Achieves (Task.Argument ptr) m s s' step =
+    let value = get_or s.args (length s.ptrs) [] in
+    Fits m ptr value × (s'.ptrs ≡ s.ptrs ++ [ ptr ])
+    × (Enters s s' step (filling m ptr value) (s.ptrs ++ [ ptr ]) ⊎ Halts s s' step (filling m ptr value))
+Achieves (Task.Reply ptr) m s s' step =
+    (t : Session) × (reply : Bytes) × Holds m ptr reply × (t.gas + region_price (length reply) ≡ s.gas) × (t.host ≡ s.host)
+    × (t.waiting ≡ s.waiting) × (s'.ptrs ≡ s.ptrs) × (Has_call t s' step [] 2 ptr 0 0 (Waiting.Free reply) ⊎ Ends s s' step)
+
+-- What `attempt` finds, before the host answers
+abbrev pub as_done : Given → Done
+as_done (Given.Number r) = Done.Gives [] r
+as_done (Given.Bytes value) = Done.Bytes value
+as_done (Given.Put at bytes r) = Done.Gives (all_told [ Tells.Put at bytes ]) r
+as_done (Given.Fill ptr at bytes size) = Done.Gives (all_told [ Tells.Put at bytes, Tells.Put (ptr + 8) size ]) 0
+
+abbrev pub Finds : Task → (m : Bytes) (h h' : Host) (args : List Bytes) (ptrs : List ℕ) (gas gas' : ℕ) → Done → Type 0
+Finds (Task.Call id a b c) m h h' args ptrs gas gas' done = (given : Given) × (done ≡ as_done given) × Does id a b c m h h' gas gas' given
+Finds (Task.Give ptr value) m h h' args ptrs gas gas' done =
+    Fits m ptr value × (done ≡ Done.Gives (all_told (filling m ptr value)) ptr) × (h' ≡ h) × (gas' ≡ gas)
+Finds (Task.Argument ptr) m h h' args ptrs gas gas' done =
+    let value = get_or args (length ptrs) [] in
+    Fits m ptr value × (done ≡ Done.Stored (all_told (filling m ptr value)) ptr) × (h' ≡ h) × (gas' ≡ gas)
+Finds (Task.Reply ptr) m h h' args ptrs gas gas' done =
+    (reply : Bytes) × (done ≡ Done.Reply ptr reply) × Holds m ptr reply × (gas' + region_price (length reply) ≡ gas) × (h' ≡ h)
+
+-- What the host says for it
+abbrev pub Follows : Done → (s s' : Session) → Step → Type 0
+Follows (Done.Gives out r) s s' step = (s'.now ≡ Now.Runs) × (step.out ≡ out ++ told (Tells.Gives r s.gas)) × (step.wants ≡ 48)
+    × Quiet s s' × (s'.waiting ≡ s.waiting)
+Follows (Done.Bytes value) s s' step = Quiet s s' × (Has_call s s' step [] 0 (length value) 0 0 (Waiting.Value value) ⊎ Ends s s' step)
+Follows (Done.Stored out ptr) s s' step = Same s s' × (s'.host ≡ s.host) × (s'.ptrs ≡ s.ptrs ++ [ ptr ])
+    × (t : Session) × (first : Step) × (step.out ≡ out ++ first.out) × (step.wants ≡ first.wants) × Quiet t s' × (t.args ≡ s.args)
+    × (t.gas ≡ s.gas) × (t.host ≡ s.host) × (t.waiting ≡ s.waiting) × (Enters t s' first [] (s.ptrs ++ [ ptr ]) ⊎ Ends t s' first)
+Follows (Done.Reply ptr reply) s s' step = Quiet s s' × (Has_call s s' step [] 2 ptr 0 0 (Waiting.Free reply) ⊎ Ends s s' step)
+
+abbrev pub Said : Done → Type 0
+Said (Done.Gives out r) = (tells : List Tells) × (out ≡ all_told tells)
+Said (Done.Stored out ptr) = (tells : List Tells) × (out ≡ all_told tells)
+Said _ = ⊤
+
+-- ---- Any step of a task
+
+-- The host needs n bytes from `at` on. Nothing else has happened yet.
+pub record Waits (task : Task) (pieces : List Piece) (s s' : Session) (step : Step) (at n : ℕ) : Type 0 where
+  pub now : s'.now ≡ Now.Works task pieces at n
+  pub out : step.out ≡ told (Tells.Take at n)
+  pub wants : step.wants ≡ n
+  pub not_empty : n ≢ 0
+  pub host : s'.host ≡ s.host
+  pub gas : s'.gas ≡ s.gas
+  pub waiting : s'.waiting ≡ s.waiting
+  pub ptrs : s'.ptrs ≡ s.ptrs
+
+-- What the host does for a task, if the program has sent these parts of its memory
+abbrev pub Does_step : Task → List Piece → (s s' : Session) → Step → Type 0
+Does_step task pieces s s' step = Same s s' × (((at n : ℕ) × Waits task pieces s s' step at n) ⊎ Ends s s' step
+    ⊎ ((m : Bytes) → Known m pieces → Achieves task m s s' step))
+
+-- ---- The contract of `next`
+
+abbrev pub U64 : ℕ → Type 0
+U64 x = x < 18446744073709551616
+
+-- The state in which the host takes up a message, with so much gas, and so many messages left
+pub record Takes_up (s t : Session) (left gas : ℕ) : Type 0 where
+  pub args : t.args ≡ s.args
+  pub allocates : t.allocates ≡ s.allocates
+  pub frees : t.frees ≡ s.frees
+  pub fits : t.fits ≡ s.fits
+  pub left_is : t.left ≡ left
+  pub host : t.host ≡ s.host
+  pub gas_is : t.gas ≡ gas
+  pub ptrs : t.ptrs ≡ s.ptrs
+
+-- What follows once a function of the program has given r to the one that waits for it
+abbrev pub Resumes : Waiting → (r : ℕ) (t s' : Session) → Step → Type 0
+Resumes (Waiting.Value value) r t s' step = Does_step (Task.Give r value) [] t s' step
+Resumes Waiting.Room r t s' step = Does_step (Task.Argument r) [] t s' step
+Resumes Waiting.Entry r t s' step = Does_step (Task.Reply r) [] t s' step
+Resumes (Waiting.Free reply) r t s' step =
+    (s'.now ≡ Now.Over (End.Reply reply)) × (step.out ≡ told (Tells.Gives 0 t.gas)) × (step.wants ≡ 0) × (s'.host ≡ t.host)
+
+pub record Next (s s' : Session) (message : Bytes) (step : Step) : Type 0 where
+  -- The program begins with some gas, and has no more than the job gave.
+  pub begins : (gas : ℕ) → s.now ≡ Now.Begin → s.left ≢ 0 → U64 gas → message ≡ said (Says.Begins gas)
+      → (t : Session) × (least : ℕ) × (least ≤ gas) × (least ≤ s.gas) × ((least ≡ gas) ⊎ (least ≡ s.gas)) × Takes_up s t (s.left - 1) least
+          × (t.waiting ≡ s.waiting) × (Enters t s' step [] t.ptrs ⊎ Ends t s' step)
+  -- It calls a host function.
+  pub asks : (id a b c d gas : ℕ) → s.now ≡ Now.Runs → s.left ≢ 0 → (1 ≤ id) × (id ≤ 19) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.gas)
+      → message ≡ said (Says.Asks id a b c d gas)
+      → (t : Session) × Takes_up s t (s.left - 1) gas × (t.waiting ≡ s.waiting) × Does_step (Task.Call id a b c) [] t s' step
+  -- It sends the part of its memory that the host asked for.
+  pub sends : (task : Task) (pieces : List Piece) (at n : ℕ) (bytes : Bytes) → s.now ≡ Now.Works task pieces at n → s.left ≢ 0
+      → length bytes ≡ n → message ≡ said (Says.Sends bytes)
+      → (t : Session) × Takes_up s t (s.left - 1) s.gas × (t.waiting ≡ s.waiting)
+          × Does_step task (pieces ++ [ record { at = at; bytes = bytes } ]) t s' step
+  -- The function that the host had called last gives r. Of a region, only 0 is refused here.
+  pub returns : (r gas : ℕ) (before : List Waiting) (last : Waiting) → s.now ≡ Now.Runs → s.left ≢ 0 → U64 r × U64 gas × (gas ≤ s.gas)
+      → s.waiting ≡ before ++ [ last ] → message ≡ said (Says.Returns r gas)
+      → (t : Session) × Takes_up s t (s.left - 1) gas × (t.waiting ≡ before) × (Resumes last (r % 4294967296) t s' step ⊎ ((r % 4294967296 ≡ 0) × Ends t s' step))
+  -- After too many messages the run ends.
+  pub spent : s.left ≡ 0 → Ends s s' step
+  -- Whatever the message is, the run gets nearer to its end, and a query leaves the storage alone.
+  pub nearer : step.wants ≢ 0 → s'.left + 1 ≡ s.left
+  pub keeps : Keeps s.host s'.host
+  -- After an end nothing is sent any more.
+  pub over : (end : End) → s.now ≡ Now.Over end → step.wants ≡ 0
+  pub says : Speaks step
+
+-- ---- A whole conversation about one task
+
+-- The host doesn't wait for a part of the memory.
+abbrev pub Not_waiting : Session → Type 0
+Not_waiting s = (task : Task) (pieces : List Piece) (at n : ℕ) → s.now ≢ Now.Works task pieces at n
+
+-- The host is in state s after `first`. As long as it asks for parts of the memory, the program answers from m, which stays
+-- as it is, since the program's code doesn't run meanwhile. The last step is `step`, which leads to s'.
+pub data Serves (m : Bytes) : (s : Session) (first : Step) (s' : Session) (step : Step) → Type 0 where
+  no_more : (s : Session) (step : Step) → Not_waiting s → Serves m s step s step
+  one_more : (s t s' : Session) (first second step : Step) (task : Task) (pieces : List Piece) (at n : ℕ)
+      → s.now ≡ Now.Works task pieces at n → at + n ≤ length m → Next s t (said (Says.Sends (slice m at n))) second
+      → Serves m t second s' step → Serves m s first s' step
+
+-- The states agree on all that a task depends on.
+pub record Like (s t : Session) : Type 0 where
+  pub args : t.args ≡ s.args
+  pub allocates : t.allocates ≡ s.allocates
+  pub frees : t.frees ≡ s.frees
+  pub fits : t.fits ≡ s.fits
+  pub host : t.host ≡ s.host
+  pub gas : t.gas ≡ s.gas
+  pub ptrs : t.ptrs ≡ s.ptrs
+  pub waiting : t.waiting ≡ s.waiting
+
+-- What a task that begins in state s comes to, if the program's memory is m
+abbrev pub Outcome : Task → (m : Bytes) (s s' : Session) → Step → Type 0
+Outcome task m s s' step = (t : Session) × Like s t × (Ends t s' step ⊎ Achieves task m t s' step)
+
+-- ---- All that is said in a run
+
+-- The host waits for the program's first message, or there is nothing to run.
+abbrev pub opening : Now → ℕ
+opening Now.Begin = 48
+opening _ = 0
+
+-- From state s, in which the host waited for n bytes, the program sent `heard` and the host answered with `sent`. Now it is in
+-- state t and waits for w bytes.
+pub data Talked (s : Session) (n : ℕ) : (heard sent : Bytes) (t : Session) (w : ℕ) → Type 0 where
+  nothing_yet : Talked s n [] [] s n
+  one_turn : (heard sent message : Bytes) (t u : Session) (w : ℕ) (step : Step) → Talked s n heard sent t w → w ≢ 0 → length message ≡ w
+      → Next t u message step → Talked s n (heard ++ message) (sent ++ step.out) u step.wants
+
+-- How a run went that began in state s and is over in state s'. `heard` and `sent` are the bytes that came and went on the socket.
+-- If the program ends early, then the last message may have come in part, or gone in part.
+abbrev pub Whole_run : (s s' : Session) (heard sent : Bytes) → Type 0
+Whole_run s s' heard sent = (t : Session) × (w : ℕ) × (all said : Bytes) × (more unsent : Bytes)
+    × Talked s (opening s.now) all said t w × (heard ≡ all ++ more) × (sent ++ unsent ≡ said)
+    × (((s' ≡ t) × (w ≡ 0) × (more ≡ [])) ⊎ ((asked : _) × (s' ≡ record t { now = Now.Over (End.Gone asked) })))
+
+-- What came and went on the socket is a run of some session, or there was nothing to run.
+abbrev pub Conversation : (heard sent : Bytes) → Type 0
+Conversation heard sent = ((heard ≡ []) × (sent ≡ [])) ⊎ ((s : Session) × (s' : Session) × Whole_run s s' heard sent)

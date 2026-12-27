@@ -1,0 +1,107 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bytes of the messages, as `specs/Messages.antt` defines them. That file is the compiler's.
+
+ghost { from native.List use drop, length, take };
+ghost { from Rattle.host.specs.Messages use Tells, told, words };
+
+/// How many bytes the words of a message have.
+pub const WORDS: usize = 48;
+
+#[total]
+fn push_word(out: &mut Vec<u8>, w: u64)
+    ensures { out.new ≡ out.old ++ words [ w ] }
+{
+    out.extend_from_slice(&w.to_le_bytes());
+}
+
+#[total]
+fn push_words(out: &mut Vec<u8>, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64)
+    ensures { out.new ≡ out.old ++ words [ a, b, c, d, e, f ] }
+{
+    push_word(out, a);
+    push_word(out, b);
+    push_word(out, c);
+    push_word(out, d);
+    push_word(out, e);
+    push_word(out, f);
+}
+
+/// Send me n bytes of the memory from p on.
+#[total]
+pub fn take(p: u64, n: u64) -> Vec<u8>
+    ensures { result ≡ told (Tells.Take p n) }
+{
+    let mut out = Vec::new();
+    push_words(&mut out, 1, p, n, 0, 0, 0);
+    out
+}
+
+/// Put these bytes at p.
+#[total]
+pub fn put(out: &mut Vec<u8>, p: u64, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ told (Tells.Put p bytes.now) }
+{
+    push_words(out, 2, p, bytes.len() as u64, 0, 0, 0);
+    out.extend_from_slice(bytes);
+}
+
+/// Call your function `which`.
+#[total]
+pub fn calls(which: u64, a: u64, b: u64, c: u64, gas: u64) -> Vec<u8>
+    ensures { result ≡ told (Tells.Calls which a b c gas) }
+{
+    let mut out = Vec::new();
+    push_words(&mut out, 3, which, a, b, c, gas);
+    out
+}
+
+/// The call gives r.
+#[total]
+pub fn gives(out: &mut Vec<u8>, r: u64, gas: u64)
+    ensures { out.new ≡ out.old ++ told (Tells.Gives r gas) }
+{
+    push_words(out, 4, r, 0, 0, 0, gas);
+}
+
+#[total]
+pub fn traps() -> Vec<u8>
+    ensures { result ≡ told Tells.Traps }
+{
+    let mut out = Vec::new();
+    push_words(&mut out, 5, 0, 0, 0, 0, 0);
+    out
+}
+
+#[total]
+pub fn spends() -> Vec<u8>
+    ensures { result ≡ told Tells.Spends }
+{
+    let mut out = Vec::new();
+    push_words(&mut out, 6, 0, 0, 0, 0, 0);
+    out
+}
+
+#[total]
+fn read_word(message: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length message.now }
+    ensures { take 8 (drop at message.now) ≡ words [ result ] }
+{
+    u64::from_le_bytes([
+        message[at], message[at + 1], message[at + 2], message[at + 3],
+        message[at + 4], message[at + 5], message[at + 6], message[at + 7],
+    ])
+}
+
+/// The six words of a message.
+#[total]
+pub fn read_words(message: &[u8]) -> [u64; 6]
+    requires { length message.now ≡ 48 }
+    ensures { message.now ≡ words result }
+{
+    [
+        read_word(message, 0), read_word(message, 8), read_word(message, 16),
+        read_word(message, 24), read_word(message, 32), read_word(message, 40),
+    ]
+}

@@ -1,0 +1,67 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a host function does, if the program's memory is m. The words are those of the interpreter's contracts in its
+-- `host.rt` and `exec.rt`, from its `specs/`. Here the key that a function looks up is also the one that it pays for.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some, [], cond, eqb, false, length, ltb, not, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?, set
+from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price
+from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown
+from Rattle.wasm.specs.Region use Bytes, Holds, Valid, capacity, offset, word_bytes
+from Rattle.wasm.specs.Storage use Removes, Sets, Storage
+from Rattle.wasm.types use host-Host, iterator-Iter
+from Rattle.host.types use calls-Given as Given
+
+abbrev pub Host : Type 0
+Host = host-Host Storage
+
+-- An argument of a host function is a u32, which has a word of a message.
+abbrev pub u32 : ℕ → ℕ
+u32 x = x % 4294967296
+
+-- A function with nothing to give gives 0. Bytes go to a region that `allocate` makes.
+abbrev pub region_or_0 : Option Bytes → Given
+region_or_0 None = Given.Number 0
+region_or_0 (Some v) = Given.Bytes v
+
+-- What stays as it is in any host function.
+pub record Keeps (h h' : Host) : Type 0 where
+  pub input : h'.input ≡ h.input
+  pub read_only : h'.read_only ≡ h.read_only
+  pub prices : h'.prices ≡ h.prices
+  pub in_query : h.read_only ≡ true → h'.store ≡ h.store
+
+-- Host function `id` with arguments a, b and c comes to `given`, and takes h to h' and the gas to gas'. 18,000 is the price of any call.
+pub record Does (id a b c : ℕ) (m : Bytes) (h h' : Host) (gas gas' : ℕ) (given : Given) : Type 0 where
+  pub db_read : id ≡ 7 → (k : Bytes) × (found : Option Bytes) × Holds m (u32 a) k × (h.store k ≡ found)
+      × (given ≡ region_or_0 found)
+      × (gas' + get_price h.prices k found + region_price (length k) + 18000 ≡ gas)
+  pub db_write : id ≡ 8 → (k : Bytes) × (v : Bytes) × Holds m (u32 a) k × Holds m (u32 b) v
+      × Sets k v h.store h'.store × (given ≡ Given.Number 0)
+      × (gas' + set_price h.prices k v + region_price (length v) + region_price (length k) + 18000 ≡ gas)
+  pub db_remove : id ≡ 9 → (k : Bytes) × Holds m (u32 a) k × Removes k h.store h'.store × (given ≡ Given.Number 0)
+      × (gas' + remove_price h.prices k + region_price (length k) + 18000 ≡ gas)
+  pub debug : id ≡ 11 → (k : Bytes) × Holds m (u32 a) k × (given ≡ Given.Number 0) × (gas' + region_price (length k) + 18000 ≡ gas)
+  pub query_chain : id ≡ 13 → (k : Bytes) × (v : Bytes) × (price : Bytes) × Holds m (u32 a) k
+      × (h.answers k ≡ Some v) × (h.costs k ≡ Some price) × (given ≡ Given.Bytes v)
+      × (gas' + number price + region_price (length k) + 18000 ≡ gas)
+  pub db_scan : id ≡ 16 → (it : iterator-Iter) × (s : Bytes) × (e : Bytes)
+      × (h'.iterators ≡ h.iterators ++ [ it ]) × (given ≡ Given.Number (length h'.iterators))
+      × Bound (u32 a) m s × Bound (u32 b) m e
+      × Scans s e (not (eqb (u32 b) 0)) h.store it.entries × (it.back ≡ eqb (u32 c) 2) × (it.at ≡ 0)
+      × (gas' + h.prices.scan + bound_price (u32 b) (length e) + bound_price (u32 a) (length s) + 18000 ≡ gas)
+  pub db_next : (id ≡ 17) ⊎ (id ≡ 18) ⊎ (id ≡ 19) → (it : iterator-Iter) × (1 ≤ u32 a) × (get_elem? h.iterators (u32 a - 1) ≡ Some it)
+      × (given ≡ region_or_0 (shown id (item it.entries it.back it.at)))
+      × (h'.iterators ≡ cond (ltb it.at (length it.entries))
+          (set h.iterators (u32 a - 1) (record { entries = it.entries; back = it.back; at = it.at + 1 })) h.iterators)
+      × (gas' + next_price h.prices (item it.entries it.back it.at) + 18000 ≡ gas)
+  -- An address that is right gives 0, and `addr_canonicalize` and `addr_humanize` fill the contract's region b. A wrong one gives a message.
+  pub address : (id ≡ 10) ⊎ (id ≡ 14) ⊎ (id ≡ 15) → (k : Bytes) × Holds m (u32 a) k
+      × (gas' + region_price (length k) + 18000 ≤ gas)
+  pub fill : (ptr at : ℕ) (bytes size : Bytes) → given ≡ Given.Fill ptr at bytes size
+      → (ptr ≡ u32 b) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
+  pub store : id ≢ 8 → id ≢ 9 → h'.store ≡ h.store
+  pub keeps : Keeps h h'
+  pub no_more : gas' ≤ gas

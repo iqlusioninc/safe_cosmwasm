@@ -81,7 +81,7 @@ agree.
 
 ## Comparing compiled contracts with the interpreter
 
-Compiled contracts can't call their host yet ([the design](compiler/HOST.md)). These tools are ready for when they can. A compiled contract plugs in at one
+Compiled contracts can't call their host yet ([the design](compiler/HOST.md)). [`host`](host/README.md) is the program that they will call: proved, and with the interpreter's outcome, gas and storage in 33,650 jobs. These tools are ready for when they can. A compiled contract plugs in at one
 place, the class `Compiled` in `tools/runners.py`, whose docstring says what it has to give.
 
 - `tools/survey.py WASMC INTERPRETER CONTRACT..` says for each contract what it imports, how many of its functions `wasmc` compiles, and why not the others.

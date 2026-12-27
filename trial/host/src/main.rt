@@ -1,0 +1,69 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! wasm-host: the host of a contract that `wasmc` has compiled. It reads a job from standard input, talks to the compiled
+//! program on descriptor 3, and writes to standard output what the interpreter would for the same job.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod calls;
+mod io;
+mod known;
+mod start;
+mod talk;
+mod wire;
+
+use talk::{Now, Session};
+use wire::WORDS;
+
+ghost { from Rattle.host.specs.Filter use Exits, Moved, OnCourse, sent_out };
+ghost { from Rattle.host.specs.Talk use Conversation, Whole_run };
+ghost { from Rattle.std.specs.System.Io use Own, all_calls, bytes_in };
+
+/// Talks to the program until the run is over.
+fn converse(s: &mut Session<'_>)
+    requires io { Moved io.old (bytes_in 0 io.old) [] × (bytes_in 3 io.old ≡ []) × (sent_out io.old ≡ []) }
+    always io { Own OnCourse io.log }
+    ensures io { Moved io.new (bytes_in 0 io.old) [] × Whole_run s.old s.new (bytes_in 3 io.new) (sent_out io.new) }
+{
+    let mut wants = match &s.now {
+        Now::Begin => WORDS,
+        _ => 0,
+    };
+    while wants > 0 {
+        let Some(message) = io::receive(wants) else {
+            talk::gone(s);
+            return;
+        };
+        let step = talk::next(s, message);
+        if !io::send(&step.out) {
+            // After the last message it doesn't matter.
+            if step.wants > 0 {
+                talk::gone(s);
+            }
+            return;
+        }
+        wants = step.wants;
+    }
+}
+
+fn main() -> u8
+    always io { Own OnCourse io.log }
+    ensures io {
+        Exits (all_calls io.log) result
+        × Conversation (bytes_in 3 (all_calls io.log)) (sent_out (all_calls io.log))
+    }
+{
+    let Some(job) = io::read_input() else {
+        return io::CALL_FAILED
+    };
+    match start::begin(&job) {
+        Err(out) => io::write_output(&out),
+        Ok(plan) => {
+            let mut plan = plan;
+            converse(&mut plan.session);
+            io::write_output(&start::finish(&job, plan))
+        }
+    }
+}

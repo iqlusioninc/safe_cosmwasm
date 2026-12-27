@@ -44,21 +44,21 @@ ghost { from Rattle.wasm.specs.Blocks use AllWhole };
 ghost { from Rattle.wasm.specs.Gas use AllPriced };
 
 #[total]
-fn u32_le(b: &[u8], pos: &mut usize) -> Option<u32> {
+pub fn u32_le(b: &[u8], pos: &mut usize) -> Option<u32> {
     let Some(s) = bytes(b, pos, 4) else { return None };
     if s.len() != 4 { return None }
     Some((s[0] as u32) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24))
 }
 
 #[total]
-fn u64_le(b: &[u8], pos: &mut usize) -> Option<u64> {
+pub fn u64_le(b: &[u8], pos: &mut usize) -> Option<u64> {
     let Some(low) = u32_le(b, pos) else { return None };
     let Some(high) = u32_le(b, pos) else { return None };
     Some((low as u64) | ((high as u64) << 32))
 }
 
 #[total]
-fn decode_error(out: &mut Vec<u8>, code: u8) {
+pub fn decode_error(out: &mut Vec<u8>, code: u8) {
     push_str(out, b"module: error: ");
     push_str(out, if code == module::MALFORMED { b"malformed" as &[u8] }
         else if code == module::UNSUPPORTED { b"unsupported feature" }
@@ -91,7 +91,7 @@ pub fn trap_message(code: u8) -> &'static [u8] {
 }
 
 #[total]
-fn trap(out: &mut Vec<u8>, code: u8) {
+pub fn trap(out: &mut Vec<u8>, code: u8) {
     push_str(out, b"trap: ");
     push_str(out, trap_message(code));
     out.push(b'\n');
@@ -174,12 +174,12 @@ fn invoke(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>) ->
 
 /// More gas than any run can use before its fuel ends.
 #[total]
-fn unlimited() -> Meter {
+pub fn unlimited() -> Meter {
     Meter { left: u64::MAX }
 }
 
 /// The most that an entry point may give, as in cosmwasm-vm.
-const MAX_RESULT: u32 = 1 << 26;
+pub const MAX_RESULT: u32 = 1 << 26;
 
 /// Puts data into a new region of the contract's memory, and gives the region's address.
 #[total]
@@ -284,14 +284,14 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>, 
 
 /// A u32 length, and then so many bytes.
 #[total]
-fn sized<'a>(job: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+pub fn sized<'a>(job: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let Some(n) = u32_le(job, pos) else { return None };
     bytes(job, pos, n as usize)
 }
 
 /// The storage that a job starts with.
 #[total]
-fn storage(job: &[u8], pos: &mut usize) -> Option<Store> {
+pub fn storage(job: &[u8], pos: &mut usize) -> Option<Store> {
     let Some(n) = u32_le(job, pos) else { return None };
     let mut store = Store::new();
     for _ in 0..n {
@@ -337,7 +337,7 @@ fn free(answers: &Store) -> Store {
 }
 
 #[total]
-fn write_storage(store: &Store, out: &mut Vec<u8>) {
+pub fn write_storage(store: &Store, out: &mut Vec<u8>) {
     let entries = store.entries();
     for i in 0..entries.len() {
         push_str(out, b"entry ");
@@ -368,62 +368,90 @@ fn get(job: &[u8], pos: &mut usize, inst: &Instance, out: &mut Vec<u8>) -> bool 
     true
 }
 
+/// What a job gives before its calls.
+#[derive(Drop)]
+pub struct Job<'a> {
+    pub wasm: &'a [u8],
+    pub input: &'a [u8],
+    pub cap: u32,
+    pub flags: u8,
+    pub start_fuel: u64,
+    pub max_module: usize,
+    pub store: Store,
+    pub prefix: &'a [u8],
+    pub answers: Store,
+    pub prices: Prices,
+    pub costs: Store,
+    pub count: u32,
+}
+
+/// Reads a job up to its calls. Gives nothing if it is malformed.
+#[total]
+pub fn head<'a>(job: &'a [u8], pos: &mut usize) -> Option<Job<'a>> {
+    let Some(mlen) = u32_le(job, pos) else { return None };
+    let Some(wasm) = bytes(job, pos, mlen as usize) else { return None };
+    let Some(ilen) = u32_le(job, pos) else { return None };
+    let Some(input) = bytes(job, pos, ilen as usize) else { return None };
+    let Some(cap) = u32_le(job, pos) else { return None };
+    let Some(flags) = byte(job, pos) else { return None };
+    let Some(start_fuel) = u64_le(job, pos) else { return None };
+    if flags & !63 != 0 {
+        return None;
+    }
+    let mut max_module = module::MAX_MODULE;
+    if flags & 2 != 0 {
+        let Some(limit) = u32_le(job, pos) else { return None };
+        max_module = limit as usize;
+    }
+    let mut store = Store::new();
+    if flags & 4 != 0 {
+        let Some(given) = storage(job, pos) else { return None };
+        store = given;
+    }
+    let mut prefix: &'a [u8] = b"";
+    let mut answers = Store::new();
+    if flags & 16 != 0 {
+        let Some(p) = sized(job, pos) else { return None };
+        let Some(given) = storage(job, pos) else { return None };
+        if !address::is_prefix(p) {
+            return None;
+        }
+        prefix = p;
+        answers = given;
+    }
+    let mut costs = free(&answers);
+    let mut given_prices = Prices {read_flat: 0, read_key: 0, read_value: 0, write_flat: 0, write_key: 0, write_value: 0, remove_flat: 0, remove_key: 0, scan: 0, next_flat: 0, next_key: 0, next_value: 0, end: 0, canonicalize: 0, humanize: 0 };
+    if flags & 32 != 0 {
+        let Some(p) = prices(job, pos) else { return None };
+        let Some(given) = storage(job, pos) else { return None };
+        given_prices = p;
+        costs = given;
+    }
+    let Some(count) = u32_le(job, pos) else { return None };
+    Some(Job { wasm, input, cap, flags, start_fuel, max_module, store, prefix, answers, prices: given_prices, costs, count })
+}
+
+/// Whether the bytes begin as a job does.
+#[total]
+pub fn is_job(job: &[u8], pos: &mut usize) -> bool {
+    match bytes(job, pos, 4) {
+        Some(magic) => module::same(magic, b"WJOB"),
+        None => false,
+    }
+}
+
 /// Runs a job and gives its output.
 #[total]
 pub fn run(job: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 0;
-    let Some(magic) = bytes(job, &mut pos, 4) else {
-        push_str(&mut out, b"error: not a job\n");
-        return out;
-    };
-    if !module::same(magic, b"WJOB") {
+    if !is_job(job, &mut pos) {
         push_str(&mut out, b"error: not a job\n");
         return out;
     }
-    let Some(mlen) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Some(wasm) = bytes(job, &mut pos, mlen as usize) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Some(ilen) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Some(input) = bytes(job, &mut pos, ilen as usize) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Some(cap) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Some(flags) = byte(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Some(start_fuel) = u64_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    if flags & !63 != 0 {
-        push_str(&mut out, b"error: bad job\n");
-        return out;
-    }
-    let mut max_module = module::MAX_MODULE;
-    if flags & 2 != 0 {
-        let Some(limit) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-        max_module = limit as usize;
-    }
-    let mut store = Store::new();
-    if flags & 4 != 0 {
-        let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-        store = given;
-    }
-    let mut prefix: &[u8] = b"";
-    let mut answers = Store::new();
-    if flags & 16 != 0 {
-        let Some(p) = sized(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-        let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-        if !address::is_prefix(p) {
-            push_str(&mut out, b"error: bad job\n");
-            return out;
-        }
-        prefix = p;
-        answers = given;
-    }
+    let Some(it) = head(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
+    let Job { wasm, input, cap, flags, start_fuel, max_module, store, prefix, answers, prices: given_prices, costs, count } = it;
     let priced = flags & 32 != 0;
-    let mut costs = free(&answers);
-    let mut given_prices = Prices {read_flat: 0, read_key: 0, read_value: 0, write_flat: 0, write_key: 0, write_value: 0, remove_flat: 0, remove_key: 0, scan: 0, next_flat: 0, next_key: 0, next_value: 0, end: 0, canonicalize: 0, humanize: 0 };
-    if priced {
-        let Some(p) = prices(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-        let Some(given) = storage(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-        given_prices = p;
-        costs = given;
-    }
-    let Some(count) = u32_le(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
 
     let m = match module::decode(wasm, max_module) {
         Ok(m) => m,

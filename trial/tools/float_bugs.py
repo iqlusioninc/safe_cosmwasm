@@ -44,8 +44,8 @@ def tried(bug):
             capture_output=True, text=True, env={**os.environ, 'THREADS': str(8 // workers)})
         said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     finally: free.put(i)
-    errors = [x for x in said if x.startswith('error')]
-    weak = bool(errors) and all(re.search('has no field|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
+    errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
+    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
     fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
     return not fine

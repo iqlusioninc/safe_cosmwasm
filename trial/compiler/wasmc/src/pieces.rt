@@ -281,6 +281,70 @@ pub fn keep(slot: usize) -> Piece
     })
 }
 
+/// Whether slot `to` is a register to compute in, as it doesn't have the second number
+fn is_aimed(to: usize, b: usize) -> bool
+    ensures { result ≡ model.aimed to b }
+{
+    if to == 0 {
+        false
+    } else if to < HELD {
+        to != b
+    } else {
+        false
+    }
+}
+
+/// An operation in register `dst`
+fn direct(how: Calc, s: Size, dst: Reg, src: Rm) -> Option<Does>
+    ensures { result ≡ model.direct how s dst src }
+{
+    match how {
+        Calc::Alu { op } => Some(Does::Alu { op: alu(op), w: wide(s), dst, src }),
+        Calc::Mul => Some(Does::Imul { s, dst, src }),
+        _ => None,
+    }
+}
+
+fn push_binary(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, b: usize)
+    requires { (to < 1000000) × (a < 1000000) × (b < 1000000) }
+    ensures { out.new ≡ out.old ++ model.binary how s to a b }
+{
+    let here = is_aimed(to, b);
+    let at = if here { Reg { n: to as u32 + 4 } } else { RAX };
+    match direct(how, s, at, place(b)) {
+        Some(op) => {
+            if !here {
+                out.push(load(RAX, a));
+                out.push(act(op));
+                out.push(keep(to));
+            } else {
+                if a != to {
+                    out.push(load(at, a));
+                }
+                out.push(act(op));
+            }
+        }
+        None => {
+            out.push(load(RAX, a));
+            out.push(load(RCX, b));
+            push_calc(out, s, how);
+            out.push(keep(to));
+        }
+    }
+}
+
+fn push_move(out: &mut Vec<Piece>, to: usize, from: usize)
+    requires { (to < 1000000) × (from < 1000000) }
+    ensures { out.new ≡ out.old ++ model.moving to from }
+{
+    if to > 0 && to < HELD {
+        out.push(load(Reg { n: to as u32 + 4 }, from));
+    } else {
+        out.push(load(RAX, from));
+        out.push(keep(to));
+    }
+}
+
 /// Adds the code of an operation on the first `limit` slots, or gives false if there is none.
 pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
     requires { limit ≤ 1000000 }
@@ -300,8 +364,7 @@ pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
             if to >= limit || from >= limit {
                 return false;
             }
-            out.push(load(RAX, from));
-            out.push(keep(to));
+            push_move(out, to, from);
             true
         }
         Op::Un { op, to, from } => {
@@ -323,10 +386,7 @@ pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
             let Some((s, how)) = calc(op) else {
                 return false
             };
-            out.push(load(RAX, a));
-            out.push(load(RCX, b));
-            push_calc(out, s, how);
-            out.push(keep(to));
+            push_binary(out, s, how, to, a, b);
             true
         }
         Op::Select { to, a, b, c } => {

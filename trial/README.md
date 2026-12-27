@@ -14,7 +14,7 @@ against 208 ms in wasmi and 39 ms in Wasmer's singlepass.
 
 `compiler/` is a small compiler to machine code, proved against the same rules as the interpreter in `runtime/`. So far
 it takes instructions on integers and floats, blocks, loops, branches, calls, also by the table and of the host, a memory, globals and gas.
-An argon2 call of a real contract that needs no host takes 50 to 59 ms in it. See its README.
+An argon2 call of a real contract that needs no host takes 48 to 56 ms in it. See its README.
 
 ## Storage
 

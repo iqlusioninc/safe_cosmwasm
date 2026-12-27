@@ -11,9 +11,11 @@ from Rattle.wasmc.crate.proofs.Machine.Calculations use
 from Rattle.wasm.specs.Access use loaded
 from Rattle.wasmc.crate.proofs.Machine.Above use Turns, grow_gives, load_gives, put_turns, set_turns, size_gives, store_turns, word_gives
 from Rattle.wasmc.crate.proofs.Machine.Bytes use copy_leaves, fill_leaves
+use Rattle.wasmc.crate.proofs.Machine.Direct
+from Rattle.wasmc.crate.proofs.Machine.Direct use in_place_puts, moves
 from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, far_bytes, fits_word, flagged, keeps, loads, scratch
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, acts_then, acts_trap
-from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, calculated, calculating, changed, changing, bytes_in, copying, cut, filling, fetched, fetching, growing, keep, keep_above, load, load_above, loading, moved, rax, rcx, reached_mem, reaching, reg, storing
+from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, by_rax, calculated, calculating, direct, in_place, place, target, changed, changing, bytes_in, copying, cut, filling, fetched, fetching, growing, keep, keep_above, load, load_above, loading, moved, rax, rcx, reached_mem, reaching, reg, storing
 from Rattle.wasmc.specs.Starts use after_all
 from Rattle.wasmc.specs.Slots use Slots, does, far, given, global_at, reached, with, with_far, word_at
 from Rattle.wasmc.types use elf-BASE, elf-ROOM, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
@@ -95,9 +97,7 @@ mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth 
           scratch limit size few room fits e c 0 (v % 2 ^ 64) holds omega omega,
           update_same c.gpr 0 (v % 2 ^ 64) ∙ word))
   one (Op.Move to from) ps e c (near, near_from, is) holds =
-      let (acts, kept, small) = fetch 0 from e c holds omega near_from in
-      rw is (stores [ load (reg 0) from ] to e c (some (e from)) near
-        (_, acts, kept, update_same c.gpr 0 (e from)))
+      rw is (moves limit size few room fits to from e c holds near near_from (fits_word limit size few room fits from e c holds near_from))
   one (Op.Un op to from) ps e c (near, near_from, how, same, is) holds =
       let (acts, kept, small) = fetch 0 from e c holds omega near_from in
       let c₁ = set_gpr c 0 (e from) in
@@ -105,12 +105,24 @@ mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth 
       rw (is, same (e from)) (stores (load (reg 0) from ∷ changing how) to e c (changed how (e from)) near
         (rw (update_same c.gpr 0 (e from)) at gives))
   one (Op.Bin op to a b) ps e c (near, near_a, near_b, s, how, same, is) holds =
-      let (d, acts, kept, a_is, b_is) = both a b e c holds near_a near_b in
-      let gives = follows_on [ load (reg 0) a, load (reg 1) b ] (calculating how s) e c d
-          (calculated how s (cut s (d.gpr 0)) (cut s (d.gpr 1))) acts
-          (calculates limit size few room fits e how s d kept) in
-      rw (is, same (e a) (e b)) (stores (load (reg 0) a ∷ load (reg 1) b ∷ calculating how s) to e c
-        (calculated how s (cut s (e a)) (cut s (e b))) near (rw (a_is, b_is) at gives))
+      rw (is, same (e a) (e b)) (which (direct how s (target to b) (place b)) refl)
+    where
+      which : (it : Option Inst) → direct how s (target to b) (place b) ≡ it
+          → Leaves (elim it [ | some i ↦ in_place to a b i | none ↦ by_rax how s to a b ]) c (given e to (calculated how s (cut s (e a)) (cut s (e b))))
+      which (some i) found =
+          put _ (in_place to a b i)
+            (in_place_puts limit size few room fits how s i to a b e c found holds near near_a near_b λ k inside. fits_word limit size few room fits k e c holds inside)
+        where
+          put : (v : Option ℕ) (ps : List Piece) → Rattle.wasmc.crate.proofs.Machine.Direct.Puts limit size few room fits ps c e to v → Leaves ps c (given e to v)
+          put none ps it = it
+          put (some v) ps it = it
+      which none found =
+          let (d, acts, kept, a_is, b_is) = both a b e c holds near_a near_b in
+          let gives = follows_on [ load (reg 0) a, load (reg 1) b ] (calculating how s) e c d
+              (calculated how s (cut s (d.gpr 0)) (cut s (d.gpr 1))) acts
+              (calculates limit size few room fits e how s d kept) in
+          stores (load (reg 0) a ∷ load (reg 1) b ∷ calculating how s) to e c
+            (calculated how s (cut s (e a)) (cut s (e b))) near (rw (a_is, b_is) at gives)
   one (Op.Select to a b c') ps e c (near, near_a, near_b, near_c, is) holds =
       let (first, holds₁, small_a) = fetch 0 a e c holds omega near_a in
       let c₁ = set_gpr c 0 (e a) in

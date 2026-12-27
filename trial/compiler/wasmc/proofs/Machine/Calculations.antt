@@ -154,7 +154,7 @@ by_op Arith.And _ a b = refl
 by_op Arith.Or _ a b = refl
 by_op Arith.Xor _ a b = refl
 
-alu_is : (op : Arith) (s : Size) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+pub alu_is : (op : Arith) (s : Size) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
     → alu_val (alu_of op) 0 (width_of s) (cut s a) (cut s b) ≡ arith op (bits_of s) (cut s a) (cut s b)
 alu_is op s a b small few =
     alu_val_cut (alu_of op) false (width_of s) (cut s a) (cut s b)
@@ -233,6 +233,24 @@ divides Size.S32 a b small few some_left =
 divides Size.S64 a b small few some_left =
     divided_unsigned w64 0 a b
     ∙ rw (cut_word Size.S64 a small, cut_word Size.S64 b few) (one_word w64 a b small some_left)
+
+pub alu_result : (op : Arith) (s : Size) (a b : ℕ) → calculated (Calc.Alu op) s a b ≡ some (arith op (bits_of s) a b)
+alu_result Arith.Add s a b = refl
+alu_result Arith.Sub s a b = refl
+alu_result Arith.And s a b = refl
+alu_result Arith.Or s a b = refl
+alu_result Arith.Xor s a b = refl
+
+pub alu_small : (op : Arith) (s : Size) (a b : ℕ) → alu_val (alu_of op) 0 (width_of s) a b < 2 ^ 64
+alu_small op s a b = word_fits s _ (alu_val-lt (alu_of op) 0 (width_of s) a b)
+
+pub times_small : (s : Size) (n : ℕ) → n % 2 ^ bits_of s < 2 ^ 64
+times_small Size.S32 n = omega
+times_small Size.S64 n = omega
+
+pub product : (s : Size) (a b : ℕ) → low_half Sign.signed (bits_of s) a b ≡ a * b % 2 ^ bits_of s
+product Size.S32 a b = low_half_eq Sign.signed 32 a b
+product Size.S64 a b = low_half_eq Sign.signed 64 a b
 
 -- ---- Whole calculations
 
@@ -325,32 +343,10 @@ mod _ (limit : ℕ) (size : Frame) (few : limit ≤ 1000000) (room : size.depth 
       let small = holds.formed.0 0 in
       let few_b = holds.formed.0 1 in
       rw (alu_result op s (cut s (c.gpr 0)) (cut s (c.gpr 1)))
-        (once _ c _ _ _ holds (alu c op s) (alu_small op s c) (alu_is op s (c.gpr 0) (c.gpr 1) small few_b))
-    where
-      alu_result : (op : Arith) (s : Size) (a b : ℕ)
-          → calculated (Calc.Alu op) s a b ≡ some (arith op (bits_of s) a b)
-      alu_result Arith.Add s a b = refl
-      alu_result Arith.Sub s a b = refl
-      alu_result Arith.And s a b = refl
-      alu_result Arith.Or s a b = refl
-      alu_result Arith.Xor s a b = refl
-
-      alu_small : (op : Arith) (s : Size) (c : Core)
-          → alu_val (alu_of op) 0 (width_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1)) < 2 ^ 64
-      alu_small op s c = word_fits s _ (alu_val-lt (alu_of op) 0 (width_of s) _ _)
+        (once _ c _ _ _ holds (alu c op s) (alu_small op s (cut s (c.gpr 0)) (cut s (c.gpr 1))) (alu_is op s (c.gpr 0) (c.gpr 1) small few_b))
   calculates Calc.Mul s c holds =
       once _ c _ _ _ holds (times c s)
-        (rw (product s c) (within s _)) (product s c)
-    where
-      within : (s : Size) (n : ℕ) → n % 2 ^ bits_of s < 2 ^ 64
-      within Size.S32 n = omega
-      within Size.S64 n = omega
-
-      product : (s : Size) (c : Core)
-          → low_half Sign.signed (bits_of s) (cut s (c.gpr 0)) (cut s (c.gpr 1))
-            ≡ cut s (c.gpr 0) * cut s (c.gpr 1) % 2 ^ bits_of s
-      product Size.S32 c = low_half_eq Sign.signed 32 _ _
-      product Size.S64 c = low_half_eq Sign.signed 64 _ _
+        (rw (product s (cut s (c.gpr 0)) (cut s (c.gpr 1))) (times_small s _)) (product s (cut s (c.gpr 0)) (cut s (c.gpr 1)))
   calculates (Calc.Shift op) s c holds =
       let v = shift_val op (width_of s) (cut s (c.gpr 0)) (c.gpr 1 % bits_of s) in
       subst (λ it. Gives limit size e (calculating (Calc.Shift op) s) c it)

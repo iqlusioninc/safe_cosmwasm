@@ -96,7 +96,8 @@ are fewer than 8,191 globals. A table that indirect calls use has at most 100,00
 `slots.rt` gives every local and every place on the operand stack a fixed slot. `flow.rt` makes one line for each
 instruction: its price, what it does to the slots, and which line comes next. A block's height is the same whenever the code
 gets there, so labels need no code. `pieces.rt` makes instructions for one operation at a time: load the slots into
-scratch registers, compute, store. The first 11 slots are registers, and the others are words of the function's frame. The
+scratch registers, compute, store. If the result's slot is a register and doesn't have the second operand, integer arithmetic is done
+right there, without the store, and it takes the second operand from its slot wherever that is. The first 11 slots are registers, and the others are words of the function's frame. The
 first slot of all has the gas. `emit.rt` puts the lines one after another with the jumps, `assemble.rt` encodes them with Rattle's own encoder, and
 `link.rt` adds the code that prints and makes the ELF file.
 
@@ -150,7 +151,8 @@ with a branch in it, 1,000 times around; and a loop of 1,000 times five float op
 | one call, and against singlepass | straight line | mixing in a loop | mixing in memory | small loop | floats |
 |---|---|---|---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 2.98 us | 2.79 us | 1.03 us | 1.78 us | 15.5 to 15.9 us |
-| `wasmc`, with gas | 6.5 us, 2.2 times | 6.6 us, 2.4 times | 1.35 us, 1.3 times | 2.9 us, 1.7 times | 21.9 us, 1.4 times |
+| `wasmc`, with gas | 6.5 us, 2.2 times | 6.5 us, 2.3 times | 1.36 us, 1.3 times | 2.2 us, 1.3 times | 21.8 us, 1.4 times |
+| `wasmc` before it computed in the slots' registers | 6.5 us, 2.2 times | 6.6 us, 2.4 times | 1.35 us, 1.3 times | 2.9 us, 1.7 times | 21.9 us, 1.4 times |
 | `wasmc` before `tidy.rt` | 12.1 to 12.4 us, 4.1 times | 12.1 to 12.4 us, 4.4 times | 2.7 us, 2.6 times | 3.2 us, 1.8 times | 22.0 us, 1.4 times |
 | the interpreter | 98 to 148 us | 139 to 142 us | 27 to 38 us | 108 to 121 us | 87 to 129 us |
 
@@ -161,14 +163,15 @@ All three give the same reply. `wasmc` and the interpreter take the same gas, 39
 | one message | time | against singlepass |
 |---|---|---|
 | Wasmer 7.6.0's singlepass, without gas | 34 to 35 ms | |
-| `wasmc`, with gas and starting the process | 50 to 59 ms | 1.4 to 1.7 times |
+| `wasmc`, with gas and starting the process | 48 to 56 ms | 1.4 to 1.6 times |
+| `wasmc` before it computed in the slots' registers | 50 to 59 ms | 1.4 to 1.7 times |
 | `wasmc` before `tidy.rt` | 75 to 82 ms | 2.2 to 2.3 times |
 | the interpreter, with starting the process | 1,050 to 1,060 ms | 30 to 31 times |
 
 `wasmc` takes about 70 ms to compile it, to a program of 2.1 MB.
 
-Singlepass puts constants into the instructions and computes in the registers where the operands are. `wasmc` has a slot for each constant, and
-loads every operand into a scratch register and stores the result from one. In the mixing most slots are in memory.
+Singlepass puts constants into the instructions. `wasmc` has a slot for each constant. It computes integer arithmetic in the registers of slots, but not yet
+shifts, comparisons, loads and stores: they go through scratch registers. In the mixing most slots are in memory.
 
 ## Building and checking
 
@@ -182,7 +185,7 @@ loads every operand into a scratch register and stores the result from one. In t
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own results and with singlepass, and
   runs WebAssembly's own tests for floats: 12,513 assertions pass, and 46 aren't tried since they depend on earlier calls.
-- `../tools/compiler_bugs.py` puts 340 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 348 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names. For some of them the compiler's own description of its code has the same error, so that the proofs about the processor have to refuse it.
 - `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

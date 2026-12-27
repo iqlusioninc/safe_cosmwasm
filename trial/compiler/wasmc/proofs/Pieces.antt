@@ -7,9 +7,12 @@ mod Pieces {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, ◌+◌
 from Rattle.wasmc.crate.proofs.Lists use appended, then
 use Rattle.wasmc.crate.needs {𝓁} as needs
-from Rattle.wasmc.specs.Pieces use repeated
+from Rattle.wasmc.specs.Pieces use aimed, direct, keep, load, place, reg, repeated, target
+from native.Bool use eqb, ltb
 from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
+from std.Bool use false, true
+from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub pieces-push_flag-returns : needs.pieces-push_flag-returns-goal
@@ -270,31 +273,85 @@ pieces-push_filling-returns it = let old = it.args.out.old in
         (then it.borrow-extend_from_slice.new [ _ ] _ it.push.ensures.value
         (then it.borrow-push.new [ _ ] [ _ ] it.push-2.ensures.value it.push-3.ensures.value)))
 
+pub pieces-push_move-returns : needs.pieces-push_move-returns-goal
+pieces-push_move-returns it = let old = it.args.out.old in elim it.after-if-to-gt0.branch [
+  | inl way ↦
+      let some_there : eqb it.args.to 0 ≡ false = grind_qf only way.if-to-gt0.is in
+      let low : ltb it.args.to 11 ≡ true = grind_qf only way.if-to-lt11.is in
+      way.push.ensures.value ∙ rw (some_there, low, way.load.ensures.value) refl
+  | inr way ↦
+      let both : it.args.out.new ≡ old ++ [ load (reg 0) it.args.from, keep it.args.to ] =
+        rw (way.load-else-to-gt0.ensures.value, way.keep.ensures.value) at
+          (then old [ _ ] [ _ ] way.push-else-to-gt0.ensures.value way.push-else-to-gt0-2.ensures.value) in
+      both ∙ ap (old ++◌) (elim way.not-then-to-gt0.branch [
+        | inl zero_ ↦ let first : eqb it.args.to 0 ≡ true = grind_qf only zero_.if-to-gt0.is in rw first refl
+        | inr past ↦
+            let some_there : eqb it.args.to 0 ≡ false = grind_qf only past.if-to-gt0.is in
+            let high : ltb it.args.to 11 ≡ false = grind_qf only past.if-to-lt11.is in
+            rw (some_there, high) refl
+      ])
+]
+
+pub pieces-push_binary-returns : needs.pieces-push_binary-returns-goal
+pieces-push_binary-returns it =
+    let old = it.args.out.old in
+    let to = it.args.to in
+    let a = it.args.a in
+    let b = it.args.b in
+    let at_is : it.if-here.at ≡ target to b = elim it.if-here.branch [
+      | inl way ↦ way.at-is ∙ rw (sym it.is_aimed-here.ensures.value ∙ way.if-here.is) refl
+      | inr way ↦ way.at-is ∙ rw (sym it.is_aimed-here.ensures.value ∙ way.if-here.is) refl
+    ] in
+    let found : it.direct.result ≡ direct it.args.how it.args.s (target to b) (place b) = it.direct.ensures.value ∙ rw (at_is, it.place.ensures.value) refl in
+    elim it.match-direct.branch [
+      | inl way ↦
+          let is : direct it.args.how it.args.s (target to b) (place b) ≡ some way.in-Some.field-0 = sym found ∙ way.in-Some.is in
+          elim way.if-not-here.branch [
+            | inl not ↦
+                let far_ : aimed to b ≡ false = sym it.is_aimed-here.ensures.value ∙ not.if-not-here.is in
+                rw (not.load.ensures.value, not.act.ensures.value, not.keep.ensures.value) at
+                  (then old [ _, _ ] [ _ ] (then old [ _ ] [ _ ] not.push.ensures.value not.push-then-not-here.ensures.value) not.push-then-not-here-2.ensures.value)
+                ∙ ap (old ++◌) (rw (is, far_) refl)
+            | inr here ↦
+                let near : aimed to b ≡ true = sym it.is_aimed-here.ensures.value ∙ here.if-not-here.is in
+                elim here.if-a-to.branch [
+                  | inl differs ↦
+                      let other : eqb a to ≡ false = grind_qf only differs.if-a-to.is in
+                      let at_is : it.if-here.at ≡ reg (to + 4) = at_is ∙ rw near refl in
+                      rw (differs.load-then-a-to.ensures.value, here.act-else-not-here.ensures.value, at_is) at
+                        (then old [ _ ] [ _ ] differs.push-then-a-to.ensures.value (here.push-else-not-here.ensures.value ∙ ap (λ l. l ++ [ here.act-else-not-here.result ]) differs.out-is))
+                      ∙ ap (old ++◌) (rw (is, near, other) refl)
+                  | inr equal ↦
+                      let one : eqb a to ≡ true = grind_qf only equal.if-a-to.is in
+                      rw (here.act-else-not-here.ensures.value, equal.out-is) at here.push-else-not-here.ensures.value
+                      ∙ ap (old ++◌) (rw (is, near, one) refl)
+                ]
+          ]
+      | inr way ↦
+          let is : direct it.args.how it.args.s (target to b) (place b) ≡ none = sym found ∙ way.in-None.is in
+          rw (way.load-in-None.ensures.value, way.load-in-None-2.ensures.value, way.keep-in-None.ensures.value) at
+            (then old _ [ _ ] (then old [ _, _ ] _ (then old [ _ ] [ _ ] way.push-in-None.ensures.value way.push-in-None-2.ensures.value) way.push_calc.ensures.value)
+              way.push-in-None-3.ensures.value)
+          ∙ ap (old ++◌) (rw is refl)
+    ]
+
 pub pieces-generate-returns : needs.pieces-generate-returns-goal
 pieces-generate-returns it _ = let old = it.args.out.old in elim it.match-op.branch [
   | inl way ↦ rw way.in-Keep.is ([], way.end-out ∙ sym (append-nil old), refl)
   | inr (inl way) ↦ rw way.in-Const.is (_,
       then old [ _ ] [ _ ] way.push.ensures.value way.push-in-Const.ensures.value,
       (way.if-to-limit.is, way.ranges-value.value, rw (way.act.ensures.value, way.keep.ensures.value) refl))
-  | inr (inr (inl way)) ↦ rw way.in-Move.is (_,
-      then old [ _ ] [ _ ] way.push-in-Move.ensures.value way.push-in-Move-2.ensures.value,
-      (way.if-to-limit-in-Move.is, way.if-from-limit.is,
-      rw (way.load.ensures.value, way.keep-in-Move.ensures.value) refl))
+  | inr (inr (inl way)) ↦ rw way.in-Move.is (_, way.push_move.ensures.value,
+      (way.if-to-limit-in-Move.is, way.if-from-limit.is, refl))
   | inr (inr (inr (inl way))) ↦ rw way.in-Un.is (_,
       then old _ [ _ ] (then old [ _ ] _ way.push-in-Un.ensures.value way.push_change.ensures.value)
         way.push-in-Un-2.ensures.value,
       (way.if-to-limit-in-Un.is, way.if-from-limit-else-to-limit.is,
       way.in-Some.field-0, way.change-how.ensures.value _ way.in-Some.is,
-      rw (way.load-in-Un.ensures.value, way.keep-in-Un.ensures.value) refl))
-  | inr (inr (inr (inr (inl way)))) ↦ rw way.in-Bin.is (_,
-      then old _ [ _ ]
-        (then old [ _, _ ] _
-          (then old [ _ ] [ _ ] way.push-in-Bin.ensures.value way.push-in-Bin-2.ensures.value)
-          way.push_calc.ensures.value)
-        way.push-in-Bin-3.ensures.value,
+      rw (way.load.ensures.value, way.keep-in-Un.ensures.value) refl))
+  | inr (inr (inr (inr (inl way)))) ↦ rw way.in-Bin.is (_, way.push_binary.ensures.value,
       (way.if-to-limit-in-Bin.is, way.if-a-limit.is, way.if-b-limit.is,
-      way.in-Some-calc.field-0.0, way.in-Some-calc.field-0.1, way.calc-s.ensures.value _ _ way.in-Some-calc.is,
-      rw (way.load-in-Bin.ensures.value, way.load-in-Bin-2.ensures.value, way.keep-in-Bin.ensures.value) refl))
+      way.in-Some-calc.field-0.0, way.in-Some-calc.field-0.1, way.calc-s.ensures.value _ _ way.in-Some-calc.is, refl))
   | inr (inr (inr (inr (inr (inl way))))) ↦ rw way.in-Select.is (_,
       then old [ _, _, _, _, _ ] [ _ ]
         (then old [ _, _, _, _ ] [ _ ]

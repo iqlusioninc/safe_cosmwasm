@@ -433,6 +433,46 @@ calculating (Calc.Float op) s = summing op s
 calculating (Calc.Compare how) s = relating how s
 calculating (Calc.Pick least) s = picking least s
 
+-- An operation that computes in any register r, with its second number wherever that is
+abbrev pub direct : Calc → Size → Reg → Rm → Option Does
+direct (Calc.Alu op) s r m = Some (Does.Alu (alu_of op) (wide s) r m)
+direct Calc.Mul s r m = Some (Does.Imul s r m)
+direct (Calc.Shift op) s r m = None
+direct Calc.RotateRight s r m = None
+direct (Calc.Is t) s r m = None
+direct Calc.Div s r m = None
+direct Calc.Rem s r m = None
+direct Calc.DivSigned s r m = None
+direct Calc.RemSigned s r m = None
+direct Calc.CopySign s r m = None
+direct (Calc.Float op) s r m = None
+direct (Calc.Compare how) s r m = None
+direct (Calc.Pick least) s r m = None
+
+-- Whether slot `to` is a register in which that can be done, as it doesn't have the second number
+abbrev pub aimed : (to b : ℕ) → Bool
+aimed to b = cond (eqb to 0) false (cond (ltb to 11) (cond (eqb to b) false true) false)
+
+abbrev pub target : (to b : ℕ) → Reg
+target to b = cond (aimed to b) (reg (to + 4)) (reg 0)
+
+abbrev pub in_place : (to a b : ℕ) → Does → List Piece
+in_place to a b op =
+    cond (aimed to b) (cond (eqb a to) [ act op ] [ load (reg (to + 4)) a, act op ]) [ load (reg 0) a, act op, keep to ]
+
+abbrev pub by_rax : Calc → Size → (to a b : ℕ) → List Piece
+by_rax how s to a b = load (reg 0) a ∷ load (reg 1) b ∷ calculating how s ++ [ keep to ]
+
+abbrev pub binary : Calc → Size → (to a b : ℕ) → List Piece
+binary how s to a b = elim (direct how s (target to b) (place b)) [
+  | Some op ↦ in_place to a b op
+  | None ↦ by_rax how s to a b
+]
+
+abbrev pub moving : (to from : ℕ) → List Piece
+moving to from =
+    cond (eqb to 0) [ load (reg 0) from, keep to ] (cond (ltb to 11) [ load (reg (to + 4)) from ] [ load (reg 0) from, keep to ])
+
 -- ---- The memory and the globals. `r15` has where the memory begins.
 
 abbrev pub above : (at : ℕ) → Mem
@@ -598,7 +638,7 @@ filling to value count = bounding to count ++ (acts (halved 1 count) ++ [ Piece.
 abbrev pub Codes : (limit : ℕ) → Op → List Piece → Type 0
 Codes limit Op.Keep ps = ps ≡ []
 Codes limit (Op.Const to v) ps = (to < limit) × (v < 2 ^ 64) × (ps ≡ [ act (Does.Const (reg 0) v), keep to ])
-Codes limit (Op.Move to from) ps = (to < limit) × (from < limit) × (ps ≡ [ load (reg 0) from, keep to ])
+Codes limit (Op.Move to from) ps = (to < limit) × (from < limit) × (ps ≡ moving to from)
 Codes limit (Op.Un op to from) ps =
     (to < limit) × (from < limit)
     × (how : Change) × ((a : ℕ) → N.unop op a ≡ changed how a)
@@ -606,7 +646,7 @@ Codes limit (Op.Un op to from) ps =
 Codes limit (Op.Bin op to a b) ps =
     (to < limit) × (a < limit) × (b < limit)
     × (s : Size) × (how : Calc) × ((x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y))
-    × (ps ≡ load (reg 0) a ∷ load (reg 1) b ∷ calculating how s ++ [ keep to ])
+    × (ps ≡ binary how s to a b)
 Codes limit (Op.Select to a b c) ps =
     (to < limit) × (a < limit) × (b < limit) × (c < limit)
     × (ps ≡ [ load (reg 0) a, load (reg 2) b, load (reg 1) c, act (Does.Test Width.W32 rcx (reg 1)),

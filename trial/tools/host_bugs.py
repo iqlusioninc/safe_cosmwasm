@@ -89,8 +89,8 @@ for name, file, old, new in BUGS:
         capture_output=True, text=True)
     said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     # A proof that only names what isn't there any more says nothing of the bug: it has to be put another way.
-    errors = [x for x in said if x.startswith('error')]
-    weak = bool(errors) and all(re.search('has no field|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
+    errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
+    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
     fine = (p.returncode == 0) == (name == 'control' or name.startswith('not refused')) and (p.returncode == 0 or said) and not weak; bad += not fine
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
 print('wrong:', bad); sys.exit(bool(bad))

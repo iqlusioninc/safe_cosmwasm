@@ -3,7 +3,7 @@
 `wasm-engine` runs contracts at machine speed in its own process. It has [the compiler](../inside/README.md), [the host](../host/README.md) and
 [the interpreter's](../runtime) decoder as libraries, so there is no file of code to trust: it runs only what its own proved compiler gave.
 
-For each job it compiles the contract, unless it did so before, makes a new place for the run, and goes back and forth between the contract's code and the host until the code ends. The jobs are the
+For each job it decodes the contract and compiles it for the entry point, unless it did so before, makes a new place for the run, and goes back and forth between the contract's code and the host until the code ends. The jobs are the
 interpreter's. Each comes on standard input after its length, a u32. For each, standard output gets a u32 length, one byte for the code's status (255 if no code ran), and what the interpreter would write.
 
 ## What is proved
@@ -22,7 +22,7 @@ The engine also has no undefined behavior in its own code, never reads or writes
 3. `guest_resume` is the same for each later call.
 
 `specs/Foreign.antt` has the words of 2 and 3. Nothing in them says what compiled code does: that comes from the compiler's theorem, and the engine has to prove that each call comes back before it may make it.
-`guest.c` is 44 lines. It writes five words into a new place, and calls the proved switch. It ends the process if the thread's float settings aren't the default, if the processor has no SSE4.1, or if the place or the code has moved.
+`guest.c` is 40 lines. It writes five words into a new place, and calls the proved switch. It ends the process if the thread's float settings aren't the default, if the processor has no SSE4.1, or if the place or the code has moved.
 
 ## What isn't
 
@@ -31,6 +31,7 @@ The engine also has no undefined behavior in its own code, never reads or writes
 - **That a run ends.** A run whose host answers and whose gas is finite does end by the compiler's theorem, but the engine's own contract speaks only of runs that did.
 - **What comes in and goes out.** That the job is read right, that the code is of the module and the entry point in the job, and that the output says how the run ended are only tested. `main` has no contract, so the verdict on it says only that it is safe.
 - **A theorem without the back and forth.** For the two separate programs, `../joined` shows that a reply is the one that the contract gives by rules that know no messages. There isn't one for the engine yet.
+- **What it keeps.** It keeps every contract that it has seen, decoded and compiled, until it ends. Its caller has to bound how many those are. That what it finds again is the right contract is only tested.
 - **Several threads.** It runs one job at a time. The model has one thread.
 - All that [the compiler](../inside/README.md) and [the host](../host/README.md) leave out, such as signatures, timing and speculation.
 
@@ -45,17 +46,19 @@ The verified engine against the interpreter, with the tools of `../tools`. How a
 | addresses and requests, good and bad | 12,023 | 3,000 |
 | calls that compute much, of 4 contracts | 8 | 40 |
 
+`../tools/engine_many.py` gives one engine 764 jobs of 27 contracts, mixed, some of them bad, and each output is that of a new engine with only this job.
+
 `tests/guest.c` tests `src/guest.c`, which no proof covers: a question and its answer, and 13 states that it has to refuse, such as another rounding mode, or a place or code that has moved.
 
-`../tools/engine_bugs.py` puts 42 errors into the engine, its statement and its assumptions, one at a time, and the proof refuses each. A refusal that only says that a name is gone doesn't count.
+`../tools/engine_bugs.py` puts 43 errors into the engine, its statement and its assumptions, one at a time, and the proof refuses each. A refusal that only says that a name is gone doesn't count.
 
 ## Speed
 
 On a shared machine that was busy with other work, so these are rough:
 
-- A whole job of a recorded message, with the contract compiled before, takes 1.8 ms (median of 29; 0.9 to 3.5 ms). **About 94% of that is the host decoding the module again for each job**, to look up its exports and limits.
-  In a trial without proofs that didn't do this, the same kind of message took about 0.03 ms. The engine should keep what it decoded, as it keeps the code, and doesn't yet.
-- The first job of a contract in a new process, with compiling, takes 86 ms (median of 15; 63 to 128 ms).
+- A whole job of a recorded message, with the contract seen before, takes 0.3 ms (median of 29; 0.05 to 1.8 ms). Most of that is still in proportion to the module, which is in each job: the engine reads it
+  and compares it with the ones that it keeps. A job that gave only the module's hash wouldn't need that. In a trial without proofs that got the module once, the same kind of message took about 0.03 ms.
+- The first job of a contract in a new process, with compiling, takes 88 ms (median of 15; 62 to 129 ms).
 - A call of the host takes about 0.3 us (100,001 of them in 30 ms). The switch there and back is a small part of it. The rest is the proved host.
 
 ## Check it

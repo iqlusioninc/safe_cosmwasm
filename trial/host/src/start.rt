@@ -54,11 +54,26 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
     ensures { (plan : _) → result ≡ Ok plan → Fresh plan.session }
 {
     let mut pos = 0;
-    if !job::is_job(bytes, &mut pos) {
+    let it = open(bytes, &mut pos)?;
+    let m = read(it.wasm, it.max_module)?;
+    Ok(ready(bytes, pos, it, &m))
+}
+
+/// Reads the job up to its calls, or gives the output if it is malformed.
+#[total]
+pub fn open<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<Job<'a>, Vec<u8>> {
+    if !job::is_job(bytes, pos) {
         return Err(says(b"error: not a job\n"));
     }
-    let Some(it) = job::head(bytes, &mut pos) else { return Err(says(b"error: bad job\n")) };
-    let Job { wasm, input, cap: _, flags, start_fuel: _, max_module, store, prefix, answers, prices, costs, count } = it;
+    match job::head(bytes, pos) {
+        Some(it) => Ok(it),
+        None => Err(says(b"error: bad job\n")),
+    }
+}
+
+/// Decodes the module of a job, or gives the output if there is nothing to run in it. It depends on nothing else in the job.
+#[total]
+pub fn read(wasm: &[u8], max_module: usize) -> Result<Module, Vec<u8>> {
     let m = match module::decode(wasm, max_module) {
         Ok(m) => m,
         Err(code) => {
@@ -71,6 +86,15 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
         // A compiled program doesn't run it.
         return Err(says(b"module: error: a start function\n"));
     }
+    Ok(m)
+}
+
+/// Reads the rest of an opened job, up to and with the call of an entry point. The module has to be what `read` gave for the job's.
+#[total]
+pub fn ready<'a>(bytes: &'a [u8], pos: usize, it: Job<'a>, m: &Module) -> Plan<'a>
+    ensures { Fresh result.session }
+{
+    let Job { wasm, input, cap: _, flags, start_fuel: _, max_module: _, store, prefix, answers, prices, costs, count } = it;
     let priced = flags & 32 != 0;
     let host = Host {
         input, out: says(b"module: ok\n"), echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None,
@@ -78,7 +102,7 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
     };
     let session = Session {
         host, args: Vec::new(), ptrs: Vec::new(),
-        allocates: has(&m, b"allocate", &[I32], &[I32]), frees: has(&m, b"deallocate", &[I32], &[]), fits: false,
+        allocates: has(m, b"allocate", &[I32], &[I32]), frees: has(m, b"deallocate", &[I32], &[]), fits: false,
         waiting: Vec::new(), held: 0, now: Now::Over { end: End::Idle }, gas: unlimited().left, spare: 0, left: 0, room: WRITE_ROOM,
     };
     let mut plan = Plan { session, pos, count, priced, wasm, entry: b"" };
@@ -91,14 +115,14 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
         if kind == 3 {
             write_storage(&plan.session.host.store, &mut plan.session.host.out);
         } else {
-            if kind != 4 || !entry(bytes, &mut plan, &m) {
+            if kind != 4 || !entry(bytes, &mut plan, m) {
                 push_str(&mut plan.session.host.out, b"error: bad job\n");
                 plan.count = 0;
             }
             break;
         }
     }
-    Ok(plan)
+    plan
 }
 
 /// Reads the call of an entry point. Gives false if the job is malformed.

@@ -37,6 +37,7 @@ BUGS = [
  ('a compiled contract loses its last byte', N, 'Code::new(&file)?', 'Code::new(&file[..file.len() - 1])?'),
  ('a compiled contract gets a byte more', N, 'let file = wasmc::job::build(&input)?;', 'let mut file = wasmc::job::build(&input)?;\n    file.push(0);'),
  ('a contract that is not there is run', N, 'return Some(k);', 'return Some(k + 1);'),
+ ('a contract that is not there is decoded', N, 'return Ok(k);', 'return Ok(k + 1);'),
  ('a job may be shorter than it says', N, '        if count == 0 {\n            return None;\n        }', '        if count == 0 {\n            return Some(buffer[..filled].to_vec());\n        }'),
  ('a run without code has status 0', N, 'const NOTHING: u64 = 255;', 'const NOTHING: u64 = 0;'),
  # The statement and what is assumed

@@ -13,6 +13,7 @@ mod machine;
 const NOTHING: u64 = 255;
 
 use host::start;
+use wasm::module::Module;
 use host::talk;
 use host::talk::Now;
 use machine::Code;
@@ -23,35 +24,45 @@ ghost { from Rattle.engine.specs.Playing use Has_run };
 ghost { from Rattle.host.specs.Talk use Fresh };
 ghost { from Rattle.host.types use talk-Session as State };
 
-/// A contract that was compiled for one of its entry points
+/// A contract, decoded with this limit on its size, and what was compiled of it so far
+#[derive(Drop)]
+struct Contract {
+    wasm: Vec<u8>,
+    max: usize,
+    module: Module,
+    programs: Vec<Program>,
+}
+
+/// The code for one of a contract's entry points
 #[derive(Drop)]
 struct Program {
-    wasm: Vec<u8>,
     entry: Vec<u8>,
     code: Code,
 }
 
-fn same(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+/// Finds the contract, or decodes it. Gives its place, or the output if there is nothing to run in it.
+fn contract(known: &mut Vec<Contract>, wasm: &[u8], max: usize) -> Result<usize, Vec<u8>>
+    ensures { (k : _) → result ≡ Ok k → k < length known.new }
+{
     let mut k = 0;
-    while k < a.len() {
-        if a[k] != b[k] {
-            return false;
+    while k < known.len() {
+        if known[k].max == max && known[k].wasm.as_slice() == wasm {
+            return Ok(k);
         }
         k += 1;
     }
-    true
+    let module = start::read(wasm, max)?;
+    known.push(Contract { wasm: wasm.to_vec(), max, module, programs: Vec::new() });
+    Ok(k)
 }
 
-/// Finds the contract's code, or compiles it. Gives its place.
+/// Finds the code for the entry point, or compiles it. Gives its place.
 fn program(known: &mut Vec<Program>, wasm: &[u8], entry: &[u8]) -> Option<usize>
     ensures { (k : _) → result ≡ Some k → k < length known.new }
 {
     let mut k = 0;
     while k < known.len() {
-        if same(&known[k].entry, entry) && same(&known[k].wasm, wasm) {
+        if known[k].entry.as_slice() == entry {
             return Some(k);
         }
         k += 1;
@@ -61,28 +72,35 @@ fn program(known: &mut Vec<Program>, wasm: &[u8], entry: &[u8]) -> Option<usize>
     input.extend_from_slice(wasm);
     let file = wasmc::job::build(&input)?;
     let code = Code::new(&file)?;
-    known.push(Program { wasm: wasm.to_vec(), entry: entry.to_vec(), code });
+    known.push(Program { entry: entry.to_vec(), code });
     Some(k)
 }
 
 /// Gives the status and the output.
-fn run(known: &mut Vec<Program>, job: &[u8]) -> (u64, Vec<u8>)
+fn run(known: &mut Vec<Contract>, job: &[u8]) -> (u64, Vec<u8>)
     ensures { (result.0 ≡ 255) ⊎ ((code : List ℕ) × (s s' : State) × Fresh s × Has_run code s s' result.0) }
 {
-    let mut plan = match start::begin(job) {
+    let mut pos = 0;
+    let it = match start::open(job, &mut pos) {
         Err(out) => return (NOTHING, out),
-        Ok(plan) => plan,
+        Ok(it) => it,
     };
+    let at = match contract(known, it.wasm, it.max_module) {
+        Err(out) => return (NOTHING, out),
+        Ok(at) => at,
+    };
+    let contract = &mut known[at];
+    let mut plan = start::ready(job, pos, it, &contract.module);
     let begins = match &plan.session.now {
         Now::Begin => true,
         _ => false,
     };
     let mut status = NOTHING;
     if begins {
-        let Some(k) = program(known, plan.wasm, plan.entry) else {
+        let Some(k) = program(&mut contract.programs, plan.wasm, plan.entry) else {
             return (NOTHING, b"error: can't compile\n".to_vec());
         };
-        status = machine::play(&mut plan.session, known[k].code.bytes());
+        status = machine::play(&mut plan.session, contract.programs[k].code.bytes());
         let over = match &plan.session.now {
             Now::Over { .. } => true,
             _ => false,
@@ -125,7 +143,7 @@ fn write_all(bytes: &[u8]) -> bool {
 #[partial]
 #[unconfined]
 fn main() -> u8 {
-    let mut known: Vec<Program> = Vec::new();
+    let mut known: Vec<Contract> = Vec::new();
     loop {
         let Some(head) = read_all(4) else { return 0 };
         let n = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;

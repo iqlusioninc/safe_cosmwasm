@@ -68,16 +68,26 @@ The 51,300 instruction declarations were checked with `--no-cache`.
 - **In `ArmThread/Proofs`, about the model alone:**
   - `Words`: for each of the 26 classes, a word made of the class's fields decodes to that instruction with those fields.
   - `Running`: a thread at an instruction's bytes takes the step that `execute` gives, and is then at the next bytes. No store changes code, since a store needs an address that the program may write, and code is at addresses that it may only read and run.
-- **In the crate `arm64`, about the compiler's encoder:**
+  - `Straight`: plain-number `State`s, `does`, `taken` showing that the model agrees on the 20 straight-line instruction classes, `state_of`, and `Fits` bounds (register 31 is zero and registers/vectors/bytes fit their widths) preserved by updates.
+- **In the crate `arm64`, about the compiler's encoder and instruction rules:**
   - `encode`: each word that it returns decodes to what the instruction stands for (`specs/Meaning.antt`), and each branch distance is in reach.
   - `add`, `add_all`: the bytes that are added spell the instructions.
   - `constant`: its instructions leave the number in the register, for every number of 64 bits, and change nothing else but the program counter.
   - `exit`: its instructions end the process with the status, and make no other system call.
+  - `invert`, `mov`, `low`, `cset`, `cmp`, `tst`, `shift_by`: each returns the instruction form specified in `specs/Forms.antt`.
+  - Instruction rules under `specs/Lemmas`:
+    - `Blocks`: `block_runs` executes any list of straight-line instructions matching `all`.
+    - `Jumps`: `B`, `BCond` and `Cbnz` (taken and passed), `Ret`, and `Adr`.
+    - `Calls`: `WriteFpcr` (establishing `Stands` once FPCR is cleared), and `Svc` for `exit_group`, `write` and `recvfrom`.
+    - `Values`: comparisons (10 conditions), `tst`, add/sub, signed and unsigned division and remainder (`Msub`), known shifts (left, right, arithmetic), register shifts, rotations (`Ror`/`Rotl`), sign extension (8, 16 and 32 bits), and bit counts (`Clz`, `Rbit`, `Cnt`, `Addv`) in the terms of the runtime's `Numerics`.
+    - `Forms`: state rules for the instruction forms, conditional select, ALU (register and immediate), multiply/divide/remainder, shifts/rotates, bit counts (`clz`, `ctz`, `popcnt` 64 and 32), and `loading`.
+    - `Memory`: loads and stores (register, unscaled down-offset, `Push` and `Pop`, including signed loads) against `load_bytes` and `store_bytes` of `RattleLemmas.Memory`.
 
-`tests/bugs.py` makes 13 deliberate mistakes in the crate, one at a time. The proof refuses each of them. The first run let one through, a branch one instruction out of reach, because the specification did not ask for that. Now it does.
+`tests/bugs.py` makes 20 deliberate mistakes in the crate, one at a time. The proof refuses each of them. The first run let one through, a branch one instruction out of reach, because the specification did not ask for that. Now it does.
 
 ## Not yet
 
-- The rest of the compiler's Arm code is not proved: the operations on slots, calls, the emitter, the messages to the host, the printing, and the file's header. No theorem covers a whole compiled program yet.
+- Floating-point instruction rules are not proved yet.
+- The rest of the compiler's Arm code is not proved: `pieces.rt` (operations on slots), calls, the emitter, the messages to the host, the printing, and the file's header. No theorem covers a whole compiled program yet.
 - The model has not been compared with Arm's own model (Sail), or with a real processor.
 - Two names are x86-only, and nothing in the model needs them: `SampleSource` in the events, and the numbering of `Sysno`.

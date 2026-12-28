@@ -1,0 +1,381 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for `WriteFpcr` and `Svc` (`exit_group`, `write`, `recvfrom`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Decoding use decode
+from ArmThread.Execution use
+    Core, Effect, Machine, Memory, Permissions, can_read, can_write, get_x, next_address, pc_of, set_x,
+    step, write_byte
+from ArmThread.Linux use
+    Call, Outside, Process, Runs, Trace, can_write_all, int_argument, read_bytes, received,
+    request, returning, system_call, write_bytes
+from ArmThread.Proofs.Running use IsAt, Program, at_next, at_word, on_next
+use ArmThread.Proofs.Running as Running
+from ArmThread.Proofs.Straight use Kept, Stands, State, elsewhere, put, put_fits, state_of
+from Rattle.arm64.specs.Lemmas.Blocks use Gets
+from Rattle.arm64.specs.Meaning use meaning
+from Rattle.arm64.types use Inst
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86.Base.Bits use Bits, Byte
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, ExitStatus, SyscallReply
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## WriteFpcr
+
+-- Clearing FPCR establishes `Stands` for the machine's current state without needing it beforehand.
+pub write_fpcr_runs : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (Goal : Process → Type 0) (trace : Trace) (m : Machine) (before rest : List ℕ) (w rt : ℕ)
+    → w < 2 ^ 32
+    → IsAt x m before (Running.word_bytes w ++ rest)
+    → decode w ≡ some (meaning (Inst.WriteFpcr rt))
+    → get_x m.core rt 64 ≡ 0
+    → ((after : Machine)
+        → IsAt x after (before ++ Running.word_bytes w) rest
+        → Stands after (state_of m)
+        → Gets x world Ended Goal trace after)
+    → Gets x world Ended Goal trace m
+write_fpcr_runs x world Ended Goal trace m before rest w rt small here word is_zero then =
+    let core₁ = record m.core { fpcr = Bits.ofNat 64 (get_x m.core rt 64) } in
+    let goes : step x.permissions m ≡ Effect.next (on_next core₁ m.memory) =
+      at_word x m before rest w (meaning (Inst.WriteFpcr rt)) here small word in
+    let fpcr_z : Bits.toNat (Core.fpcr core₁) ≡ 0 =
+      BitVec.toNat_ofNat 64 (get_x m.core rt 64) ∙ rw is_zero refl in
+    let shows : ArmThread.Proofs.Straight.Shows (Core.pc m.core) core₁ m.memory (state_of m) =
+      record {
+        registers = λ r. refl;
+        vectors = λ r. refl;
+        flags = refl;
+        bytes = λ a. refl;
+        fpcr = fpcr_z;
+        at = refl;
+      } in
+    Runs.go goes (then (on_next core₁ m.memory)
+      (at_next x m before rest w core₁ m.memory here refl λ _ _. refl)
+      (elsewhere _ core₁ m.memory (state_of m) _ shows))
+
+pub zero_fpcr_runs : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (Goal : Process → Type 0) (trace : Trace) (m : Machine) (before rest : List ℕ) (w : ℕ)
+    → w < 2 ^ 32
+    → IsAt x m before (Running.word_bytes w ++ rest)
+    → decode w ≡ some (meaning (Inst.WriteFpcr 31))
+    → ((after : Machine)
+        → IsAt x after (before ++ Running.word_bytes w) rest
+        → Stands after (state_of m)
+        → Gets x world Ended Goal trace after)
+    → Gets x world Ended Goal trace m
+zero_fpcr_runs x world Ended Goal trace m before rest w small here word =
+    write_fpcr_runs x world Ended Goal trace m before rest w 31 small here word refl
+
+-- ## Byte helpers for `write` and `recvfrom`
+
+pub ofNat_toNat_byte : (b : Byte) → Bits.ofNat 8 (Bits.toNat b) ≡ b
+ofNat_toNat_byte b =
+    BitVec.ext (Bits.ofNat 8 (Bits.toNat b)) b (BitVec.toNat_ofNat 8 (Bits.toNat b) ∙ mod-eq_of_lt (BitVec.toNat_lt b))
+
+abbrev pub reads_bytes : Permissions → (ℕ → ℕ) → (address count : ℕ) → Option (List Byte)
+reads_bytes p mem a zero = some []
+reads_bytes p mem a (suc k) =
+    cond (can_read (p a))
+      (Option-elim (reads_bytes p mem (next_address a) k) none λ rest. some (Bits.ofNat 8 (mem a) ∷ rest))
+      none
+
+pub same_read_bytes : (p : Permissions) (m : Machine) (s : State)
+    → Stands m s → (a k : ℕ) → read_bytes p m.memory a k ≡ reads_bytes p (State.memory s) a k
+same_read_bytes p m s stands a zero = refl
+same_read_bytes p m s stands a (suc k) =
+    let head : m.memory a ≡ Bits.ofNat 8 (State.memory s a) =
+      sym (ofNat_toNat_byte (m.memory a)) ∙ ap (Bits.ofNat 8) (stands.bytes a) in
+    rw (head, same_read_bytes p m s stands (next_address a) k) refl
+
+abbrev pub writes_bytes : (ℕ → ℕ) → (address : ℕ) → List Byte → (ℕ → ℕ)
+writes_bytes mem a [] = mem
+writes_bytes mem a (b ∷ rest) = writes_bytes (λ p. cond (eqb p a) (Bits.toNat b) (mem p)) (next_address a) rest
+
+pub same_write_bytes : (memory : Memory) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → Bits.toNat (memory a) ≡ bytes a)
+    → (a : ℕ) (bs : List Byte)
+    → (p : ℕ) → Bits.toNat (write_bytes memory a bs p) ≡ writes_bytes bytes a bs p
+same_write_bytes memory bytes alike a [] p = alike p
+same_write_bytes memory bytes alike a (b ∷ rest) p =
+    same_write_bytes (write_byte memory a b) (λ q. cond (eqb q a) (Bits.toNat b) (bytes q))
+      (λ q. step q (eqb q a)) (next_address a) rest p
+  where
+    step : (q : ℕ) (t : Bool) → Bits.toNat (cond t b (memory q)) ≡ cond t (Bits.toNat b) (bytes q)
+    step q true = refl
+    step q false = alike q
+
+pub write_bytes_keeps : (p : Permissions) (memory : Memory) (a : ℕ) (bs : List Byte) (size : ℕ)
+    → can_write_all p a size ≡ true
+    → length bs ≤ size
+    → Kept p memory (write_bytes memory a bs)
+write_bytes_keeps p memory a [] size _ _ q _ = refl
+write_bytes_keeps p memory a (b ∷ rest) zero ok le q shut = absurd omega
+write_bytes_keeps p memory a (b ∷ rest) (suc size) ok le q shut =
+    let (may, rest_ok) = both_true (can_write (p a)) (can_write_all p (next_address a) size) ok in
+    let ne : q ≢ a = λ same. absurd (cc (sym may, ap (λ x. can_write (p x)) same, shut)) in
+    let apart : eqb q a ≡ false = (eqb-eq-false_iff q a).1 ne in
+    write_bytes_keeps p (write_byte memory a b) (next_address a) rest size rest_ok omega q shut ∙ rw apart refl
+  where
+    both_true : (x y : Bool) → (x && y) ≡ true → (x ≡ true) × (y ≡ true)
+    both_true true true _ = (refl, refl)
+    both_true true false e = absurd (cc e)
+    both_true false _ e = absurd (cc e)
+
+-- ## Svc
+
+pub svc_exits : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (Goal : Process → Type 0) (trace : Trace) (s : State) (m : Machine) (before rest : List ℕ) (w : ℕ)
+    → w < 2 ^ 32
+    → IsAt x m before (Running.word_bytes w ++ rest)
+    → Stands m s
+    → decode w ≡ some (meaning Inst.Svc)
+    → State.x s 8 ≡ 94
+    → Ended trace (ExitStatus.exited (Bits.ofNat 8 (State.x s 0)))
+    → Gets x world Ended Goal trace m
+svc_exits x world Ended Goal trace s m before rest w small here stands word is_exit ended =
+    let called : Machine = record { core = ArmThread.Execution.set_pc m.core (pc_of m.core + 4); memory = m.memory } in
+    let goes : step x.permissions m ≡ Effect.call called =
+      at_word x m before rest w (meaning Inst.Svc) here small word in
+    let x8 : get_x m.core 8 64 ≡ 94 = stands.registers 8 ∙ is_exit in
+    let x0_64 : get_x m.core 0 64 % 2 ^ 8 ≡ State.x s 0 % 2 ^ 8 =
+      ap (λ v. v % 2 ^ 8) (stands.registers 0) in
+    let x0 : get_x m.core 0 8 ≡ State.x s 0 % 2 ^ 8 = omega x0_64 in
+    let status : Bits.ofNat 8 (get_x m.core 0 8) ≡ Bits.ofNat 8 (State.x s 0) =
+      BitVec.ext _ _ (BitVec.toNat_ofNat 8 _ ∙ rw x0 omega ∙ sym (BitVec.toNat_ofNat 8 _)) in
+    let calls : system_call x.permissions called ≡ Call.exit (ExitStatus.exited (Bits.ofNat 8 (State.x s 0))) =
+      rw (x8, status) refl in
+    Runs.exit goes calls ended
+
+pub svc_writes : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (Goal : Process → Type 0) (trace : Trace) (s : State) (m : Machine) (before rest : List ℕ) (w : ℕ)
+    (text : List Byte)
+    → w < 2 ^ 32
+    → IsAt x m before (Running.word_bytes w ++ rest)
+    → Stands m s
+    → decode w ≡ some (meaning Inst.Svc)
+    → State.x s 8 ≡ 64
+    → reads_bytes x.permissions (State.memory s) (State.x s 1) (State.x s 2) ≡ some text
+    → let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.input text, Arg.value (Bits.ofNat 64 (State.x s 2)) ] in
+      let req = request Sysno.write args in
+      let admits : SyscallReply → Bool = λ reply.
+        ArmThread.Linux.has_no_outputs reply && (ArmThread.Linux.is_error reply.result || native.Bool.leb (Bits.toNat reply.result) (State.x s 2)) in
+      world.describes tt 0 req ≡ true
+      → world.willReply tt 0 req ≡ true
+      → ((reply : SyscallReply) × (admits reply ≡ true) × world.Replies tt 0 req reply tt)
+      → ((reply : SyscallReply) → admits reply ≡ true → world.Replies tt 0 req reply tt → ArmThread.Linux.has_no_signal reply ≡ false → ⊥)
+      → ((reply : SyscallReply) (after : Machine)
+          → admits reply ≡ true
+          → world.Replies tt 0 req reply tt
+          → IsAt x after (before ++ Running.word_bytes w) rest
+          → Stands after (put s 0 (Bits.toNat reply.result))
+          → Runs x.permissions world Ended Goal (record {
+              machine = after;
+              trace = (trace ++ [ X86User.Machine.Interface.Event.request 0 req ])
+                ++ [ X86User.Machine.Interface.Event.reply 0 req reply ];
+            }))
+      → Gets x world Ended Goal trace m
+unfolding Option-elim
+svc_writes x world Ended Goal trace s m before rest w text small here stands word is_write rb
+    describes willReply some_reply no_sig cont =
+    let called : Machine = record { core = ArmThread.Execution.set_pc m.core (pc_of m.core + 4); memory = m.memory } in
+    let goes : step x.permissions m ≡ Effect.call called =
+      at_word x m before rest w (meaning Inst.Svc) here small word in
+    let x8 : get_x m.core 8 64 ≡ 64 = stands.registers 8 ∙ is_write in
+    let x0 : get_x m.core 0 64 ≡ State.x s 0 = stands.registers 0 in
+    let x1 : get_x m.core 1 64 ≡ State.x s 1 = stands.registers 1 in
+    let x2 : get_x m.core 2 64 ≡ State.x s 2 = stands.registers 2 in
+    let rb' : read_bytes x.permissions m.memory (get_x m.core 1 64) (get_x m.core 2 64) ≡ some text =
+      rw (x1, x2) (same_read_bytes x.permissions m s stands (State.x s 1) (State.x s 2) ∙ rb) in
+    let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.input text, Arg.value (Bits.ofNat 64 (State.x s 2)) ] in
+    let admits : SyscallReply → Bool = λ reply.
+      ArmThread.Linux.has_no_outputs reply && (ArmThread.Linux.is_error reply.result || native.Bool.leb (Bits.toNat reply.result) (State.x s 2)) in
+    let after_fn : SyscallReply → Option Machine = λ reply.
+      cond (ArmThread.Linux.has_no_signal reply) (some (returning called reply)) none in
+    let calls : system_call x.permissions called ≡ Call.ask Sysno.write args admits after_fn =
+      rw (x8, rb', x0, x2) refl in
+    Runs.ask goes calls describes willReply some_reply
+      (λ reply adm rep none_. no_sig reply adm rep (sig_false called reply (ArmThread.Linux.has_no_signal reply) none_))
+      (λ reply next adm rep is_some.
+        let ns : ArmThread.Linux.has_no_signal reply ≡ true = sig_true called reply (ArmThread.Linux.has_no_signal reply) is_some in
+        let eq_next : returning called reply ≡ next = some_is _ _ (rw ns at is_some) in
+        let at_next_ : IsAt x (returning called reply) (before ++ Running.word_bytes w) rest =
+          at_next x m before rest w (set_x m.core 0 (Bits.toNat reply.result)) m.memory here refl λ _ _. refl in
+        let stands_next : Stands (returning called reply) (put s 0 (Bits.toNat reply.result)) =
+          elsewhere _ (set_x m.core 0 (Bits.toNat reply.result)) m.memory (put s 0 (Bits.toNat reply.result)) _
+            (ArmThread.Proofs.Straight.puts (Core.pc m.core) m.core m.memory s stands 0 (Bits.toNat reply.result)) in
+        cont reply next adm rep (subst (λ m₁. IsAt x m₁ (before ++ Running.word_bytes w) rest) eq_next at_next_)
+          (subst (λ m₁. Stands m₁ (put s 0 (Bits.toNat reply.result))) eq_next stands_next))
+  where
+    some_is : {A : Type 0} (a b : A) → some a ≡ some b → a ≡ b
+    some_is a b e = ap (λ o. Option-elim o a λ it. it) e
+    sig_false : (c : Machine) (r : SyscallReply) (b : Bool) → cond b (some (returning c r)) none ≡ none → b ≡ false
+    sig_false c r true e = absurd (cc e)
+    sig_false c r false e = refl
+    sig_true : (c : Machine) (r : SyscallReply) {nxt : Machine} (b : Bool) → cond b (some (returning c r)) none ≡ some nxt → b ≡ true
+    sig_true c r true e = refl
+    sig_true c r false e = absurd (cc e)
+
+pub svc_receives : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (Goal : Process → Type 0) (trace : Trace) (s : State) (m : Machine) (before rest : List ℕ) (w : ℕ)
+    → w < 2 ^ 32
+    → IsAt x m before (Running.word_bytes w ++ rest)
+    → Stands m s
+    → decode w ≡ some (meaning Inst.Svc)
+    → State.x s 8 ≡ 207
+    → State.x s 3 ≡ 256
+    → State.x s 4 ≡ 0
+    → can_write_all x.permissions (State.x s 1) (State.x s 2) ≡ true
+    → let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.output (State.x s 2),
+                   Arg.value (Bits.ofNat 64 (State.x s 2)), Arg.value (Bits.ofNat 64 256), Arg.value (Bits.ofNat 64 0) ] in
+      let req = request Sysno.recvfrom args in
+      let admits : SyscallReply → Bool = λ reply. Option-elim (received reply (State.x s 2)) false λ _. true in
+      world.describes tt 0 req ≡ true
+      → world.willReply tt 0 req ≡ true
+      → ((reply : SyscallReply) × (admits reply ≡ true) × world.Replies tt 0 req reply tt)
+      → ((reply : SyscallReply) → admits reply ≡ true → world.Replies tt 0 req reply tt → ArmThread.Linux.has_no_signal reply ≡ false → ⊥)
+      → ((reply : SyscallReply) (bytes : List Byte) (after : Machine)
+          → received reply (State.x s 2) ≡ some bytes
+          → world.Replies tt 0 req reply tt
+          → IsAt x after (before ++ Running.word_bytes w) rest
+          → Stands after (put (record s { memory = writes_bytes (State.memory s) (State.x s 1) bytes }) 0 (Bits.toNat reply.result))
+          → Runs x.permissions world Ended Goal (record {
+              machine = after;
+              trace = (trace ++ [ X86User.Machine.Interface.Event.request 0 req ])
+                ++ [ X86User.Machine.Interface.Event.reply 0 req reply ];
+            }))
+      → Gets x world Ended Goal trace m
+unfolding Option-elim
+svc_receives x world Ended Goal trace s m before rest w small here stands word is_recv is_wait is_null cw
+    describes willReply some_reply no_sig cont =
+    let called : Machine = record { core = ArmThread.Execution.set_pc m.core (pc_of m.core + 4); memory = m.memory } in
+    let goes : step x.permissions m ≡ Effect.call called =
+      at_word x m before rest w (meaning Inst.Svc) here small word in
+    let x8 : get_x m.core 8 64 ≡ 207 = stands.registers 8 ∙ is_recv in
+    let x0 : get_x m.core 0 64 ≡ State.x s 0 = stands.registers 0 in
+    let x1 : get_x m.core 1 64 ≡ State.x s 1 = stands.registers 1 in
+    let x2 : get_x m.core 2 64 ≡ State.x s 2 = stands.registers 2 in
+    let x3 : get_x m.core 3 64 ≡ 256 = stands.registers 3 ∙ is_wait in
+    let x4 : get_x m.core 4 64 ≡ 0 = stands.registers 4 ∙ is_null in
+    let cw' : can_write_all x.permissions (get_x m.core 1 64) (get_x m.core 2 64) ≡ true = rw (x1, x2) cw in
+    let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.output (State.x s 2),
+                 Arg.value (Bits.ofNat 64 (State.x s 2)), Arg.value (Bits.ofNat 64 256), Arg.value (Bits.ofNat 64 0) ] in
+    let admits : SyscallReply → Bool = λ reply. Option-elim (received reply (State.x s 2)) false λ _. true in
+    let after_fn : SyscallReply → Option Machine = λ reply.
+      cond (ArmThread.Linux.has_no_signal reply)
+        (Option-elim (received reply (State.x s 2)) none λ bytes.
+          some (returning (record { core = Machine.core called; memory = write_bytes m.memory (State.x s 1) bytes }) reply))
+        none in
+    let calls : system_call x.permissions called ≡ Call.ask Sysno.recvfrom args admits after_fn =
+      rw (x8, x3, x4, cw', x0, x1, x2) refl in
+    Runs.ask goes calls describes willReply some_reply
+      (λ reply adm rep none_. no_sig reply adm rep (none_sig called reply adm none_))
+      (λ reply next adm rep is_some.
+        let ns : ArmThread.Linux.has_no_signal reply ≡ true = true_sig called reply next is_some in
+        from_received called refl args refl reply next (received reply (State.x s 2)) refl (rw ns at is_some) rep)
+  where
+    some_is : {A : Type 0} (a b : A) → some a ≡ some b → a ≡ b
+    some_is a b e = ap (λ o. Option-elim o a λ it. it) e
+    none_sig : (c : Machine) (reply : SyscallReply)
+        → Option-elim (received reply (State.x s 2)) false (λ _. true) ≡ true
+        → cond (ArmThread.Linux.has_no_signal reply)
+            (Option-elim (received reply (State.x s 2)) none λ bytes.
+              some (returning (record { core = Machine.core c; memory = write_bytes m.memory (State.x s 1) bytes }) reply))
+            none ≡ none
+        → ArmThread.Linux.has_no_signal reply ≡ false
+    none_sig c reply adm e = by_b (ArmThread.Linux.has_no_signal reply) refl e
+      where
+        by_b : (b : Bool) → ArmThread.Linux.has_no_signal reply ≡ b
+            → cond b (Option-elim (received reply (State.x s 2)) none λ bytes.
+                some (returning (record { core = Machine.core c; memory = write_bytes m.memory (State.x s 1) bytes }) reply))
+              none ≡ none
+            → b ≡ false
+        by_b false _ _ = refl
+        by_b true hb e1 = by_o (received reply (State.x s 2)) adm e1
+          where
+            by_o : (o : Option (List Byte)) → Option-elim o false (λ _. true) ≡ true
+                → Option-elim o none (λ bytes. some (returning (record { core = Machine.core c; memory = write_bytes m.memory (State.x s 1) bytes }) reply)) ≡ none
+                → true ≡ false
+            by_o none a1 _ = absurd (cc a1)
+            by_o (some _) _ e2 = absurd (cc e2)
+    true_sig : (c : Machine) (reply : SyscallReply) (nxt : Machine)
+        → cond (ArmThread.Linux.has_no_signal reply)
+            (Option-elim (received reply (State.x s 2)) none λ bytes.
+              some (returning (record { core = Machine.core c; memory = write_bytes m.memory (State.x s 1) bytes }) reply))
+            none ≡ some nxt
+        → ArmThread.Linux.has_no_signal reply ≡ true
+    true_sig c reply nxt e = by_b (ArmThread.Linux.has_no_signal reply) refl e
+      where
+        by_b : (b : Bool) → ArmThread.Linux.has_no_signal reply ≡ b
+            → cond b (Option-elim (received reply (State.x s 2)) none λ bytes.
+                some (returning (record { core = Machine.core c; memory = write_bytes m.memory (State.x s 1) bytes }) reply))
+              none ≡ some nxt
+            → b ≡ true
+        by_b true _ _ = refl
+        by_b false hb e1 = absurd (cc e1)
+    received_le : (reply : SyscallReply) (sz : ℕ) (bytes : List Byte) → received reply sz ≡ some bytes → length bytes ≤ sz
+    received_le reply sz bytes rec = by_out reply.outputs rec
+      where
+        by_out : (os : List (List Byte)) → ArmThread.Linux.received_of os reply.result sz ≡ some bytes → length bytes ≤ sz
+        by_out [] e = absurd (cc e)
+        by_out (bs ∷ []) e = by_ok (native.Bool.leb (length bs) sz) refl e
+          where
+            by_ok : (b : Bool) → native.Bool.leb (length bs) sz ≡ b
+                → cond (b && (ArmThread.Linux.is_error reply.result || (native.Bool.leb (Bits.toNat reply.result) (length bs) && native.Bool.leb (Bits.toNat reply.result) sz))) (some bs) none ≡ some bytes
+                → length bytes ≤ sz
+            by_ok false _ e1 = absurd (cc e1)
+            by_ok true hb e1 = by_rhs (ArmThread.Linux.is_error reply.result || (native.Bool.leb (Bits.toNat reply.result) (length bs) && native.Bool.leb (Bits.toNat reply.result) sz)) e1
+              where
+                by_rhs : (c : Bool) → cond c (some bs) none ≡ some bytes → length bytes ≤ sz
+                by_rhs false e2 = absurd (cc e2)
+                by_rhs true e2 =
+                    let eq_bs : bs ≡ bytes = some_is bs bytes e2 in
+                    rw (sym eq_bs) grind_qf
+        by_out (bs ∷ _ ∷ _) e = absurd (cc e)
+    from_received : (c : Machine) → Machine.core c ≡ ArmThread.Execution.set_pc m.core (pc_of m.core + 4)
+        → (call_args : List Arg)
+        → call_args ≡ [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.output (State.x s 2),
+                        Arg.value (Bits.ofNat 64 (State.x s 2)), Arg.value (Bits.ofNat 64 256), Arg.value (Bits.ofNat 64 0) ]
+        → (reply : SyscallReply) (next : Machine) (o : Option (List Byte))
+        → received reply (State.x s 2) ≡ o
+        → Option-elim o none (λ bytes. some (returning (record { core = Machine.core c; memory = write_bytes m.memory (State.x s 1) bytes }) reply)) ≡ some next
+        → world.Replies tt 0 (request Sysno.recvfrom call_args) reply tt
+        → Runs x.permissions world Ended Goal (record {
+            machine = next;
+            trace = (trace ++ [ X86User.Machine.Interface.Event.request 0 (request Sysno.recvfrom call_args) ])
+              ++ [ X86User.Machine.Interface.Event.reply 0 (request Sysno.recvfrom call_args) reply ];
+          })
+    from_received c _ call_args _ reply next none _ e _ = absurd (cc e)
+    from_received c eq_c call_args eq_a reply next (some bytes) rec e rep =
+        let mem₁ = write_bytes m.memory (State.x s 1) bytes in
+        let eq_next : returning (record { core = Machine.core c; memory = mem₁ }) reply ≡ next = some_is _ _ e in
+        let len_le : length bytes ≤ State.x s 2 = received_le reply (State.x s 2) bytes rec in
+        let keeps : Kept x.permissions m.memory mem₁ = write_bytes_keeps x.permissions m.memory (State.x s 1) bytes (State.x s 2) cw len_le in
+        let at_next_ : IsAt x (returning (record { core = Machine.core c; memory = mem₁ }) reply) (before ++ Running.word_bytes w) rest =
+          rw eq_c (at_next x m before rest w (set_x m.core 0 (Bits.toNat reply.result)) mem₁ here refl keeps) in
+        let s_mem = record s { memory = writes_bytes (State.memory s) (State.x s 1) bytes } in
+        let shows_mem : ArmThread.Proofs.Straight.Shows (Core.pc m.core) m.core mem₁ s_mem =
+          record {
+            registers = stands.registers;
+            vectors = stands.vectors;
+            flags = stands.flags;
+            bytes = same_write_bytes m.memory (State.memory s) stands.bytes (State.x s 1) bytes;
+            fpcr = stands.fpcr;
+            at = refl;
+          } in
+        let stands_next : Stands (returning (record { core = Machine.core c; memory = mem₁ }) reply) (put s_mem 0 (Bits.toNat reply.result)) =
+          rw eq_c (elsewhere _ (set_x m.core 0 (Bits.toNat reply.result)) mem₁ (put s_mem 0 (Bits.toNat reply.result)) _
+            (ArmThread.Proofs.Straight.puts (Core.pc m.core) m.core mem₁ s_mem shows_mem 0 (Bits.toNat reply.result))) in
+        rw eq_a (cont reply bytes next rec (rw eq_a at rep)
+          (subst (λ m₁. IsAt x m₁ (before ++ Running.word_bytes w) rest) eq_next at_next_)
+          (subst (λ m₁. Stands m₁ (put s_mem 0 (Bits.toNat reply.result))) eq_next stands_next))

@@ -1,0 +1,81 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread at a block of instructions gets past it, with the registers and the memory that `all` works out.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from ArmThread.Decoding use decode
+from ArmThread.Execution use Core, Effect, Machine, execute, step
+from ArmThread.Linux use Outside, Process, Runs, Trace
+from ArmThread.Proofs.Running use IsAt, Program, at_next, at_word, on_next
+use ArmThread.Proofs.Running as Running
+from ArmThread.Proofs.Straight use Stands, State, Takes, does, elsewhere, taken
+from Rattle.arm64.specs.Meaning use Codes, meaning
+from Rattle.arm64.types use Inst
+use X86.Base.Bits
+from X86User.Linux.Interface use ExitStatus
+from std.List use List, [], append_assoc, append-nil, ◌++◌, ◌∷◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the instructions do, one after another. None if one of them isn't straight-line code, or may not be done.
+abbrev pub all : (x : Program) → List Inst → State → Option State
+all x [] s = some s
+all x (i ∷ rest) s = Option-elim (does x.permissions (meaning i) s) none (all x rest)
+
+pub all_append : (x : Program) (a b : List Inst) (s t : State)
+    → all x a s ≡ some t → all x (a ++ b) s ≡ all x b t
+unfolding Option-elim
+all_append x [] b s t is = ap (λ o. Option-elim o (all x b s) (all x b)) is
+all_append x (i ∷ a) b s t is = more (does x.permissions (meaning i) s) is λ u. all_append x a b u t
+  where
+    more : (o : Option State) → Option-elim o none (all x a) ≡ some t
+        → ((u : State) → all x a u ≡ some t → all x (a ++ b) u ≡ all x b t)
+        → Option-elim o none (all x (a ++ b)) ≡ all x b t
+    more none is rest = absurd (cc is)
+    more (some u) is rest = rest u is
+
+mod _ (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0)
+    (trace : Trace) where
+  -- From this machine every run gets to the goal, or ends as it may.
+  abbrev pub Gets : Machine → Type 0
+  Gets m = Runs x.permissions world Ended Goal (record { machine = m; trace = trace })
+
+  pub one_runs : (i : Inst) (s t : State) (m : Machine) (before bytes rest : List ℕ) (w : ℕ)
+      → does x.permissions (meaning i) s ≡ some t
+      → w < 2 ^ 32
+      → decode w ≡ some (meaning i)
+      → IsAt x m before (Running.word_bytes w ++ rest)
+      → Stands m s
+      → ((after : Machine) → IsAt x after (before ++ Running.word_bytes w) rest → Stands after t → Gets after)
+      → Gets m
+  one_runs i s t m before bytes rest w is small word here stands then =
+      let takes : Takes x.permissions m (meaning i) t = taken x.permissions m s stands (meaning i) t is in
+      let next = at_next x m before rest w takes.core takes.memory here (ap Bits.toNat takes.shows.at) takes.keeps in
+      Runs.go (at_word x m before rest w (meaning i) here small word ∙ takes.runs)
+        (then (on_next takes.core takes.memory) next (elsewhere _ takes.core takes.memory t _ takes.shows))
+
+  pub block_runs : (insts : List Inst) (s t : State) (m : Machine) (before bytes rest : List ℕ)
+      → all x insts s ≡ some t
+      → Codes bytes insts
+      → IsAt x m before (bytes ++ rest)
+      → Stands m s
+      → ((after : Machine) → IsAt x after (before ++ bytes) rest → Stands after t → Gets after)
+      → Gets m
+  unfolding Option-elim
+  block_runs [] s t m before bytes rest is none_ here stands then =
+      then m (rw (none_, append-nil) (rw none_ at here))
+        (subst (Stands m) (ap (λ o. Option-elim o s λ it. it) is) stands)
+  block_runs (i ∷ insts) s t m before bytes rest is (w, later, are, ((small, word), _), codes) here stands then =
+      more (does x.permissions (meaning i) s) refl is λ u goes m₁ here₁ stands₁.
+        block_runs insts u t m₁ (before ++ Running.word_bytes w) later rest goes codes here₁ stands₁
+          λ after at_. then after (rw (are, sym (append_assoc before (Running.word_bytes w) later)) at_)
+    where
+      more : (o : Option State) → does x.permissions (meaning i) s ≡ o
+          → Option-elim o none (all x insts) ≡ some t
+          → ((u : State) → all x insts u ≡ some t → (m₁ : Machine)
+              → IsAt x m₁ (before ++ Running.word_bytes w) (later ++ rest) → Stands m₁ u → Gets m₁)
+          → Gets m
+      more none does_ is rest_ = absurd (cc is)
+      more (some u) does_ is rest_ =
+          one_runs i s u m before bytes (later ++ rest) w does_ small word (rw are at here) stands (rest_ u is)

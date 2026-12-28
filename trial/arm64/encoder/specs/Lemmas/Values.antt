@@ -1,0 +1,910 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the model's arithmetic comes to for the instructions as the compiler uses them, said as the rules for
+-- WebAssembly say it. `n` is the size of the registers, and the operands fit in it.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use byte_sum, counts, move_bits, shift_by, signed_divide, size, unsigned_divide
+from ArmThread.Numbers use
+    Flags, add_with_carry, bit, count_ones, holds, invert, leading_zeros, logic_flags, negative, ones, reverse, ror, sign_extend
+from Rattle.arm64.specs.Meaning use cond_bits, one
+from Rattle.arm64.types use Cond, ShiftOp
+from RattleIntegers.Integer use difference, floor_div, ltb_ℤ, modulo, neg_ℤ, negsuc, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-mul, modulo-sub
+from native.Bits use
+    bit_and-bit_not-two-pow-sub-one, bit_and-two-pow-sub-one, bit_and-zero, bit_and_comm, bit_and_self, bit_not,
+    bit_not_of_lt, bit_or-eq-add, bit_or_comm, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos, zero-bit_and, zero-bit_or
+from native.Bool use eq_of_all_below, eqb, ltb
+from RattleLemmas.Proofs.Numbers use mod-two-pow-suc, odd_or_even
+from RattleLemmas.Proofs.Tests use by_order
+from native.Nat use
+    add-mul-mod_self_left, add-mul-mod_self_right, div-add-mod, div-div-eq-div-mul, div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, div-one, mod-eq_of_lt, mod-lt,
+    mod-mod, mod_self,
+    mul-add-div, mul-add-div_right, mul-le-mul_right, pow-add, pow-suc
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Two's complement, as in the runtime's `Numerics`
+abbrev pub signed : (n i : ℕ) → ℤ
+signed n i = cond (ltb i (2 ^ (n - 1))) (pos i) (difference i (2 ^ n))
+
+abbrev pub unsigned : (n : ℕ) → ℤ → ℕ
+unsigned n i = modulo i (2 ^ n)
+
+-- ## Comparing
+
+-- What a condition says after `cmp` of a and b. The compiler asks none of the others then.
+abbrev pub compared : Cond → (n a b : ℕ) → Option Bool
+compared Cond.Eq n a b = some (eqb a b)
+compared Cond.Ne n a b = some (not (eqb a b))
+compared Cond.Lo n a b = some (ltb a b)
+compared Cond.Hs n a b = some (not (ltb a b))
+compared Cond.Hi n a b = some (ltb b a)
+compared Cond.Ls n a b = some (not (ltb b a))
+compared Cond.Lt n a b = some (ltb_ℤ (signed n a) (signed n b))
+compared Cond.Ge n a b = some (not (ltb_ℤ (signed n a) (signed n b)))
+compared Cond.Gt n a b = some (ltb_ℤ (signed n b) (signed n a))
+compared Cond.Le n a b = some (not (ltb_ℤ (signed n b) (signed n a)))
+compared _ n a b = none
+
+abbrev pub difference_flags : (n a b : ℕ) → Flags
+difference_flags n a b = (add_with_carry n a (invert n b) true).1
+
+eq_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 0 (difference_flags 64 a b) ≡ eqb a b
+eq_64 a b small few = grind_qf
+
+ne_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 1 (difference_flags 64 a b) ≡ not (eqb a b)
+ne_64 a b small few = grind_qf
+
+hs_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 2 (difference_flags 64 a b) ≡ not (ltb a b)
+hs_64 a b small few = grind_qf
+
+lo_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 3 (difference_flags 64 a b) ≡ ltb a b
+lo_64 a b small few = grind_qf
+
+hi_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 8 (difference_flags 64 a b) ≡ ltb b a
+hi_64 a b small few = grind_qf
+
+ls_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 9 (difference_flags 64 a b) ≡ not (ltb b a)
+ls_64 a b small few = grind_qf
+
+ge_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 10 (difference_flags 64 a b) ≡ not (ltb_ℤ (signed 64 a) (signed 64 b))
+ge_64 a b small few = grind_qf
+
+lt_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 11 (difference_flags 64 a b) ≡ ltb_ℤ (signed 64 a) (signed 64 b)
+lt_64 a b small few = grind_qf
+
+gt_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 12 (difference_flags 64 a b) ≡ ltb_ℤ (signed 64 b) (signed 64 a)
+gt_64 a b small few = grind_qf
+
+le_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → holds 13 (difference_flags 64 a b) ≡ not (ltb_ℤ (signed 64 b) (signed 64 a))
+le_64 a b small few = grind_qf
+
+eq_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 0 (difference_flags 32 a b) ≡ eqb a b
+eq_32 a b small few = grind_qf
+
+ne_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 1 (difference_flags 32 a b) ≡ not (eqb a b)
+ne_32 a b small few = grind_qf
+
+hs_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 2 (difference_flags 32 a b) ≡ not (ltb a b)
+hs_32 a b small few = grind_qf
+
+lo_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 3 (difference_flags 32 a b) ≡ ltb a b
+lo_32 a b small few = grind_qf
+
+hi_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 8 (difference_flags 32 a b) ≡ ltb b a
+hi_32 a b small few = grind_qf
+
+ls_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 9 (difference_flags 32 a b) ≡ not (ltb b a)
+ls_32 a b small few = grind_qf
+
+ge_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 10 (difference_flags 32 a b) ≡ not (ltb_ℤ (signed 32 a) (signed 32 b))
+ge_32 a b small few = grind_qf
+
+lt_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 11 (difference_flags 32 a b) ≡ ltb_ℤ (signed 32 a) (signed 32 b)
+lt_32 a b small few = grind_qf
+
+gt_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 12 (difference_flags 32 a b) ≡ ltb_ℤ (signed 32 b) (signed 32 a)
+gt_32 a b small few = grind_qf
+
+le_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → holds 13 (difference_flags 32 a b) ≡ not (ltb_ℤ (signed 32 b) (signed 32 a))
+le_32 a b small few = grind_qf
+
+-- After `cmp`, the condition says how the two numbers compare.
+pub compares : (wide : Bool) (c : Cond) (a b : ℕ) (v : Bool)
+    → a < 2 ^ size (one wide) → b < 2 ^ size (one wide)
+    → compared c (size (one wide)) a b ≡ some v
+    → holds (cond_bits c) (difference_flags (size (one wide)) a b) ≡ v
+unfolding Option-elim
+compares true Cond.Eq a b v small few is = eq_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Ne a b v small few is = ne_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Hs a b v small few is = hs_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Lo a b v small few is = lo_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Hi a b v small few is = hi_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Ls a b v small few is = ls_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Ge a b v small few is = ge_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Lt a b v small few is = lt_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Gt a b v small few is = gt_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Le a b v small few is = le_64 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares true Cond.Mi a b v small few is = absurd (cc is)
+compares true Cond.Pl a b v small few is = absurd (cc is)
+compares true Cond.Vs a b v small few is = absurd (cc is)
+compares true Cond.Vc a b v small few is = absurd (cc is)
+compares false Cond.Eq a b v small few is = eq_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Ne a b v small few is = ne_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Hs a b v small few is = hs_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Lo a b v small few is = lo_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Hi a b v small few is = hi_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Ls a b v small few is = ls_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Ge a b v small few is = ge_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Lt a b v small few is = lt_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Gt a b v small few is = gt_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Le a b v small few is = le_32 a b small few ∙ ap (λ o. Option-elim o false λ it. it) is
+compares false Cond.Mi a b v small few is = absurd (cc is)
+compares false Cond.Pl a b v small few is = absurd (cc is)
+compares false Cond.Vs a b v small few is = absurd (cc is)
+compares false Cond.Vc a b v small few is = absurd (cc is)
+
+-- After `tst`, `Eq` says whether the register is zero.
+pub tests : (wide : Bool) (a : ℕ)
+    → holds 0 (logic_flags (size (one wide)) (bit_and a a)) ≡ eqb a 0
+tests true a = rw (bit_and_self a) refl
+tests false a = rw (bit_and_self a) refl
+
+pub tests_not : (wide : Bool) (a : ℕ)
+    → holds 1 (logic_flags (size (one wide)) (bit_and a a)) ≡ not (eqb a 0)
+tests_not true a = rw (bit_and_self a) refl
+tests_not false a = rw (bit_and_self a) refl
+
+-- ## Sums
+
+subtracts_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → (add_with_carry 64 a (invert 64 b) true).0 ≡ (2 ^ 64 + a - b) % 2 ^ 64
+subtracts_64 a b small few = omega
+
+adds_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → (add_with_carry 64 a b false).0 ≡ (a + b) % 2 ^ 64
+adds_64 a b small few = omega
+
+subtracts_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32
+    → (add_with_carry 32 a (invert 32 b) true).0 ≡ (2 ^ 32 + a - b) % 2 ^ 32
+subtracts_32 a b small few = omega
+
+adds_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → (add_with_carry 32 a b false).0 ≡ (a + b) % 2 ^ 32
+adds_32 a b small few = omega
+
+pub subtracts : (wide : Bool) (a b : ℕ) → a < 2 ^ size (one wide) → b < 2 ^ size (one wide)
+    → (add_with_carry (size (one wide)) a (invert (size (one wide)) b) true).0
+      ≡ (2 ^ size (one wide) + a - b) % 2 ^ size (one wide)
+subtracts true = subtracts_64
+subtracts false = subtracts_32
+
+pub adds : (wide : Bool) (a b : ℕ) → a < 2 ^ size (one wide) → b < 2 ^ size (one wide)
+    → (add_with_carry (size (one wide)) a b false).0 ≡ (a + b) % 2 ^ size (one wide)
+adds true = adds_64
+adds false = adds_32
+
+-- ## Shifts
+
+apart : (P Q r q : ℕ) → r < Q → q < P → r * P + q < Q * P
+apart P Q r q low high = omega (mul-le-mul_right {m = suc r} {n = Q} P low, high)
+
+halves : (n c : ℕ) → c ≤ n → 2 ^ c * 2 ^ (n - c) ≡ 2 ^ n
+halves n c few = let sum : c + (n - c) ≡ n = omega in sym (pow-add 2 c (n - c)) ∙ ap (λ m. 2 ^ m) sum
+
+-- With P * Q the modulus: the low digits of a go up by P, and its high ones come down by Q.
+moves_up : (a P Q : ℕ) → 0 < Q → 0 < P → (a * P) % (Q * P) ≡ a % Q * P
+moves_up a P Q some_q some_p =
+    let whole : Q * (a / Q) + a % Q ≡ a = div-add-mod a Q in
+    let parts : a * P ≡ a % Q * P + (Q * P) * (a / Q) = ap (λ a. a * P) (sym whole) ∙ omega in
+    let fits : a % Q * P + 0 < Q * P = apart P Q (a % Q) 0 (mod-lt a some_q) some_p in
+    ap (λ n. n % (Q * P)) parts ∙ add-mul-mod_self_left (a % Q * P) (Q * P) (a / Q) ∙ mod-eq_of_lt (omega fits)
+
+turned_so : (a P Q : ℕ) → 0 < Q → 0 < P → a < Q * P → (a / Q + a * P) % (Q * P) ≡ a / Q + a % Q * P
+turned_so a P Q some_q some_p small =
+    let whole : Q * (a / Q) + a % Q ≡ a = div-add-mod a Q in
+    let high : a / Q < P = (div-lt_iff_lt-mul some_q).1 (omega small) in
+    let parts : a / Q + a * P ≡ (a / Q + a % Q * P) + (Q * P) * (a / Q) =
+      ap (λ b. a / Q + b * P) (sym whole) ∙ omega in
+    let fits : a % Q * P + a / Q < Q * P = apart P Q (a % Q) (a / Q) (mod-lt a some_q) high in
+    ap (λ n. n % (Q * P)) parts ∙ add-mul-mod_self_left (a / Q + a % Q * P) (Q * P) (a / Q)
+    ∙ mod-eq_of_lt (omega fits)
+
+-- (p - 1) * q, for some p
+mul-sub-one_left : (p q : ℕ) → (p - 1) * q ≡ p * q - q
+mul-sub-one_left zero q = omega
+mul-sub-one_left (suc p) q = let one_less : suc p - 1 ≡ p = omega in rw one_less omega
+
+-- A rotation by c places has the high digits at the bottom, and the c low ones above them.
+pub rotated : (n a c : ℕ) → a < 2 ^ n → c < n → ror n a c ≡ a / 2 ^ c + a % 2 ^ c * 2 ^ (n - c)
+rotated n a c small few =
+    let whole : 2 ^ c * 2 ^ (n - c) ≡ 2 ^ n = sym (pow-add 2 c (n - c)) ∙ ap (λ k. 2 ^ k) omega in
+    let low : c % n ≡ c = mod-eq_of_lt few in
+    let same : a % 2 ^ n ≡ a = mod-eq_of_lt small in
+    rw (low, same)
+      (subst (λ M. (a / 2 ^ c + a * 2 ^ (n - c)) % M ≡ a / 2 ^ c + a % 2 ^ c * 2 ^ (n - c)) whole
+        (turned_so a (2 ^ (n - c)) (2 ^ c) (two-pow-pos c) (two-pow-pos (n - c))
+          (subst (λ M. a < M) (sym whole) small)))
+
+high_fits : (n a c : ℕ) → a < 2 ^ n → c < n → a / 2 ^ c < 2 ^ (n - c)
+high_fits n a c small few =
+    let whole : 2 ^ (n - c) * 2 ^ c ≡ 2 ^ n = sym (pow-add 2 (n - c) c) ∙ ap (λ k. 2 ^ k) omega in
+    (div-lt_iff_lt-mul (two-pow-pos c)).1 (subst (λ M. a < M) (sym whole) small)
+
+rotated_low : (n a c : ℕ) → a < 2 ^ n → c < n → ror n a c % 2 ^ (n - c) ≡ a / 2 ^ c
+rotated_low n a c small few =
+    rw (rotated n a c small few)
+      (add-mul-mod_self_right (a / 2 ^ c) (a % 2 ^ c) (2 ^ (n - c)) ∙ mod-eq_of_lt (high_fits n a c small few))
+
+-- What came down is gone, and the rest is a times 2 ^ c.
+cleared : (n a c : ℕ) → 0 < n → a < 2 ^ n → c < n
+    → ror n a ((n - c) % n) / 2 ^ c * 2 ^ c % 2 ^ n ≡ a * 2 ^ c % 2 ^ n
+cleared n a zero some_n small few =
+    let all_ : n - 0 ≡ n = omega in
+    let none_ : (n - 0) % n ≡ 0 = ap (λ m. m % n) all_ ∙ mod_self n in
+    let down : a / 2 ^ 0 ≡ a = div-one a in
+    let left : a % 1 ≡ 0 = omega in
+    let gone : a % 2 ^ 0 ≡ 0 = left in
+    let still : ror n a 0 ≡ a = rotated n a 0 small some_n ∙ rw (down, gone) omega in
+    rw (none_, still) (ap (λ v. v * 2 ^ 0 % 2 ^ n) down)
+cleared n a (suc c) some_n small few =
+    let k = n - suc c in
+    let by : k % n ≡ k = mod-eq_of_lt omega in
+    let back : n - k ≡ suc c = omega in
+    let whole : 2 ^ k * 2 ^ suc c ≡ 2 ^ n = sym (pow-add 2 k (suc c)) ∙ ap (λ m. 2 ^ m) omega in
+    let high : a / 2 ^ k < 2 ^ suc c = subst (λ m. a / 2 ^ k < 2 ^ m) back (high_fits n a k small omega) in
+    let turned_ : ror n a k ≡ a % 2 ^ k * 2 ^ suc c + a / 2 ^ k =
+      rotated n a k small omega ∙ rw back omega in
+    let top : ror n a k / 2 ^ suc c ≡ a % 2 ^ k =
+      rw turned_ (mul-add-div_right (two-pow-pos (suc c)) (a % 2 ^ k) (a / 2 ^ k) ∙ rw (div-eq_of_lt high) omega) in
+    let up : a * 2 ^ suc c % 2 ^ n ≡ a % 2 ^ k * 2 ^ suc c =
+      subst (λ M. a * 2 ^ suc c % M ≡ a % 2 ^ k * 2 ^ suc c) whole
+        (moves_up a (2 ^ suc c) (2 ^ k) (two-pow-pos k) (two-pow-pos (suc c))) in
+    rw (by, top) (ap (λ v. v % 2 ^ n) (sym up) ∙ mod-mod _ _)
+
+-- ## The masks of the shifts, each worked out for every count
+
+all_ones_64 : (c : ℕ) → c < 64 → ror 64 (ones (63 + 1)) c ≡ 2 ^ 64 - 1
+all_ones_64 = eq_of_all_below 64 (λ c. ror 64 (ones (63 + 1)) c) (λ c. 2 ^ 64 - 1) refl
+
+kept_64 : (c : ℕ) → c < 64 → ones ((63 + 64 - c) % 64 + 1) ≡ 2 ^ (64 - c) - 1
+kept_64 = eq_of_all_below 64 (λ c. ones ((63 + 64 - c) % 64 + 1)) (λ c. 2 ^ (64 - c) - 1) refl
+
+above_64 : (c : ℕ) → c < 64 → ror 64 (ones (63 - c + 1)) ((64 - c) % 64) ≡ 2 ^ 64 - 1 - (2 ^ c - 1)
+above_64 = eq_of_all_below 64 (λ c. ror 64 (ones (63 - c + 1)) ((64 - c) % 64)) (λ c. 2 ^ 64 - 1 - (2 ^ c - 1)) refl
+
+every_64 : (c : ℕ) → c < 64 → ones ((63 - c + 64 - (64 - c) % 64) % 64 + 1) ≡ 2 ^ 64 - 1
+every_64 = eq_of_all_below 64 (λ c. ones ((63 - c + 64 - (64 - c) % 64) % 64 + 1)) (λ c. 2 ^ 64 - 1) refl
+
+ror_fits_64 : (a c : ℕ) → ror 64 a c < 2 ^ 64
+ror_fits_64 a c = mod-lt _ (two-pow-pos 64)
+
+-- The part of `move_bits` that holds what was shifted down
+down_64 : (a c : ℕ) → a < 2 ^ 64 → c < 64
+    → bit_and (bit_and (ror 64 a c) (ror 64 (ones (63 + 1)) c)) (ones ((63 + 64 - c) % 64 + 1)) ≡ a / 2 ^ c
+down_64 a c small few =
+    rw (all_ones_64 c few, kept_64 c few, bit_and-two-pow-sub-one 64 (ror 64 a c), mod-eq_of_lt (ror_fits_64 a c))
+      (bit_and-two-pow-sub-one (64 - c) (ror 64 a c) ∙ rotated_low 64 a c small few)
+
+pub lsr_64 : (a c : ℕ) → a < 2 ^ 64 → c < 64 → move_bits false 64 a c 63 ≡ a / 2 ^ c
+lsr_64 a c small few = down_64 a c small few
+
+pub lsl_64 : (a c : ℕ) → a < 2 ^ 64 → c < 64
+    → move_bits false 64 a ((64 - c) % 64) (63 - c) ≡ a * 2 ^ c % 2 ^ 64
+lsl_64 a c small few =
+    let r = ror 64 a ((64 - c) % 64) in
+    let low : 2 ^ c - 1 < 2 ^ 64 = omega (two-pow-lt-two-pow c 64 few) in
+    let mask : ror 64 (ones (63 - c + 1)) ((64 - c) % 64) ≡ bit_not 64 (2 ^ c - 1) =
+      above_64 c few ∙ sym (bit_not_of_lt 64 (2 ^ c - 1) low) in
+    rw (mask, every_64 c few)
+      (bit_and-two-pow-sub-one 64 (bit_and r (bit_not 64 (2 ^ c - 1)))
+      ∙ ap (λ v. v % 2 ^ 64) (bit_and-bit_not-two-pow-sub-one 64 c r (ror_fits_64 a ((64 - c) % 64)))
+      ∙ cleared 64 a c omega small few)
+
+all_ones_32 : (c : ℕ) → c < 32 → ror 32 (ones (31 + 1)) c ≡ 2 ^ 32 - 1
+all_ones_32 = eq_of_all_below 32 (λ c. ror 32 (ones (31 + 1)) c) (λ c. 2 ^ 32 - 1) refl
+
+kept_32 : (c : ℕ) → c < 32 → ones ((31 + 32 - c) % 32 + 1) ≡ 2 ^ (32 - c) - 1
+kept_32 = eq_of_all_below 32 (λ c. ones ((31 + 32 - c) % 32 + 1)) (λ c. 2 ^ (32 - c) - 1) refl
+
+above_32 : (c : ℕ) → c < 32 → ror 32 (ones (31 - c + 1)) ((32 - c) % 32) ≡ 2 ^ 32 - 1 - (2 ^ c - 1)
+above_32 = eq_of_all_below 32 (λ c. ror 32 (ones (31 - c + 1)) ((32 - c) % 32)) (λ c. 2 ^ 32 - 1 - (2 ^ c - 1)) refl
+
+every_32 : (c : ℕ) → c < 32 → ones ((31 - c + 32 - (32 - c) % 32) % 32 + 1) ≡ 2 ^ 32 - 1
+every_32 = eq_of_all_below 32 (λ c. ones ((31 - c + 32 - (32 - c) % 32) % 32 + 1)) (λ c. 2 ^ 32 - 1) refl
+
+ror_fits_32 : (a c : ℕ) → ror 32 a c < 2 ^ 32
+ror_fits_32 a c = mod-lt _ (two-pow-pos 32)
+
+-- The part of `move_bits` that holds what was shifted down
+down_32 : (a c : ℕ) → a < 2 ^ 32 → c < 32
+    → bit_and (bit_and (ror 32 a c) (ror 32 (ones (31 + 1)) c)) (ones ((31 + 32 - c) % 32 + 1)) ≡ a / 2 ^ c
+down_32 a c small few =
+    rw (all_ones_32 c few, kept_32 c few, bit_and-two-pow-sub-one 32 (ror 32 a c), mod-eq_of_lt (ror_fits_32 a c))
+      (bit_and-two-pow-sub-one (32 - c) (ror 32 a c) ∙ rotated_low 32 a c small few)
+
+pub lsr_32 : (a c : ℕ) → a < 2 ^ 32 → c < 32 → move_bits false 32 a c 31 ≡ a / 2 ^ c
+lsr_32 a c small few = down_32 a c small few
+
+pub lsl_32 : (a c : ℕ) → a < 2 ^ 32 → c < 32
+    → move_bits false 32 a ((32 - c) % 32) (31 - c) ≡ a * 2 ^ c % 2 ^ 32
+lsl_32 a c small few =
+    let r = ror 32 a ((32 - c) % 32) in
+    let low : 2 ^ c - 1 < 2 ^ 32 = omega (two-pow-lt-two-pow c 32 few) in
+    let mask : ror 32 (ones (31 - c + 1)) ((32 - c) % 32) ≡ bit_not 32 (2 ^ c - 1) =
+      above_32 c few ∙ sym (bit_not_of_lt 32 (2 ^ c - 1) low) in
+    rw (mask, every_32 c few)
+      (bit_and-two-pow-sub-one 32 (bit_and r (bit_not 32 (2 ^ c - 1)))
+      ∙ ap (λ v. v % 2 ^ 32) (bit_and-bit_not-two-pow-sub-one 32 c r (ror_fits_32 a ((32 - c) % 32)))
+      ∙ cleared 32 a c omega small few)
+
+-- The sign fills the places that the shift leaves.
+filled_64 : (a c : ℕ) → a < 2 ^ 64 → c < 64
+    → move_bits true 64 a c 63 ≡ a / 2 ^ c + cond (bit a 63) (2 ^ 64 - 2 ^ (64 - c)) 0
+filled_64 a c small few =
+    let some_ : 0 < 2 ^ (64 - c) = two-pow-pos (64 - c) in
+    let least_ : 2 ^ (64 - c) ≤ 2 ^ 64 = two-pow-le-two-pow (64 - c) 64 omega in
+    let high : a / 2 ^ c < 2 ^ (64 - c) = high_fits 64 a c small few in
+    let fits : 2 ^ (64 - c) - 1 < 2 ^ 64 = omega (some_, least_) in
+    let flip : invert 64 (2 ^ (64 - c) - 1) ≡ 2 ^ 64 - 2 ^ (64 - c) = rw (mod-eq_of_lt fits) omega in
+    rw (down_64 a c small few, kept_64 c few, flip) (by_sign (bit a 63))
+  where
+    by_sign : (b : Bool)
+        → bit_or (bit_and (cond b (ones 64) 0) (2 ^ 64 - 2 ^ (64 - c))) (a / 2 ^ c)
+          ≡ a / 2 ^ c + cond b (2 ^ 64 - 2 ^ (64 - c)) 0
+    by_sign true =
+        let k = 64 - c in
+        let whole : 2 ^ c * 2 ^ k ≡ 2 ^ 64 = halves 64 c omega in
+        let parts : (2 ^ c - 1) * 2 ^ k ≡ 2 ^ 64 - 2 ^ k = mul-sub-one_left (2 ^ c) (2 ^ k) ∙ rw whole refl in
+        let all_ : bit_and (2 ^ 64 - 1) (2 ^ 64 - 2 ^ k) ≡ 2 ^ 64 - 2 ^ k =
+          bit_and_comm (2 ^ 64 - 1) (2 ^ 64 - 2 ^ k) ∙ bit_and-two-pow-sub-one 64 (2 ^ 64 - 2 ^ k)
+          ∙ mod-eq_of_lt (omega (two-pow-pos k)) in
+        rw all_ (ap (λ v. bit_or v (a / 2 ^ c)) (sym parts)
+          ∙ mul-two-pow-bit_or k (2 ^ c - 1) (a / 2 ^ c) (high_fits 64 a c small few) ∙ rw parts omega)
+    by_sign false = rw (zero-bit_and (2 ^ 64 - 2 ^ (64 - c)), zero-bit_or (a / 2 ^ c)) omega
+
+-- The sign fills the places that the shift leaves.
+filled_32 : (a c : ℕ) → a < 2 ^ 32 → c < 32
+    → move_bits true 32 a c 31 ≡ a / 2 ^ c + cond (bit a 31) (2 ^ 32 - 2 ^ (32 - c)) 0
+filled_32 a c small few =
+    let some_ : 0 < 2 ^ (32 - c) = two-pow-pos (32 - c) in
+    let least_ : 2 ^ (32 - c) ≤ 2 ^ 32 = two-pow-le-two-pow (32 - c) 32 omega in
+    let high : a / 2 ^ c < 2 ^ (32 - c) = high_fits 32 a c small few in
+    let fits : 2 ^ (32 - c) - 1 < 2 ^ 32 = omega (some_, least_) in
+    let flip : invert 32 (2 ^ (32 - c) - 1) ≡ 2 ^ 32 - 2 ^ (32 - c) = rw (mod-eq_of_lt fits) omega in
+    rw (down_32 a c small few, kept_32 c few, flip) (by_sign (bit a 31))
+  where
+    by_sign : (b : Bool)
+        → bit_or (bit_and (cond b (ones 32) 0) (2 ^ 32 - 2 ^ (32 - c))) (a / 2 ^ c)
+          ≡ a / 2 ^ c + cond b (2 ^ 32 - 2 ^ (32 - c)) 0
+    by_sign true =
+        let k = 32 - c in
+        let whole : 2 ^ c * 2 ^ k ≡ 2 ^ 32 = halves 32 c omega in
+        let parts : (2 ^ c - 1) * 2 ^ k ≡ 2 ^ 32 - 2 ^ k = mul-sub-one_left (2 ^ c) (2 ^ k) ∙ rw whole refl in
+        let all_ : bit_and (2 ^ 32 - 1) (2 ^ 32 - 2 ^ k) ≡ 2 ^ 32 - 2 ^ k =
+          bit_and_comm (2 ^ 32 - 1) (2 ^ 32 - 2 ^ k) ∙ bit_and-two-pow-sub-one 32 (2 ^ 32 - 2 ^ k)
+          ∙ mod-eq_of_lt (omega (two-pow-pos k)) in
+        rw all_ (ap (λ v. bit_or v (a / 2 ^ c)) (sym parts)
+          ∙ mul-two-pow-bit_or k (2 ^ c - 1) (a / 2 ^ c) (high_fits 32 a c small few) ∙ rw parts omega)
+    by_sign false = rw (zero-bit_and (2 ^ 32 - 2 ^ (32 - c)), zero-bit_or (a / 2 ^ c)) omega
+
+-- The digits of what is missing from p * q, shifted down
+missing : (a p q : ℕ) → 0 < p → a < p * q → (p * q - suc a) / p ≡ q - suc (a / p)
+missing a p q some_ small =
+    let h = a / p in
+    let r = a % p in
+    let whole : p * h + r ≡ a = div-add-mod a p in
+    let low : r < p = mod-lt a some_ in
+    let few : h < q = (div-lt_iff_lt-mul some_).1 (omega small) in
+    let t = q - suc h in
+    let all_ : q ≡ h + 1 + t = omega in
+    let product : p * q ≡ p * h + p + p * t = ap (λ q. p * q) all_ ∙ omega in
+    let parts : p * q - suc a ≡ p * t + (p - suc r) = omega (product, whole, low) in
+    let rest : (p - suc r) / p ≡ 0 = div-eq_of_lt (omega (some_)) in
+    ap (λ n. n / p) parts ∙ mul-add-div some_ t (p - suc r) ∙ rw rest omega
+
+pub asr_64 : (a c : ℕ) → a < 2 ^ 64 → c < 64
+    → move_bits true 64 a c 63 ≡ unsigned 64 (floor_div (signed 64 a) (2 ^ c))
+asr_64 a c small few = filled_64 a c small few ∙ by_order a (2 ^ 63) low high
+  where
+    down : a / 2 ^ c ≤ a
+    down = div-le_self a (2 ^ c)
+    low : a < 2 ^ 63
+        → a / 2 ^ c + cond (bit a 63) (2 ^ 64 - 2 ^ (64 - c)) 0 ≡ unsigned 64 (floor_div (signed 64 a) (2 ^ c))
+    low is =
+        let sign : bit a 63 ≡ false = grind_qf in
+        let positive : signed 64 a ≡ pos a = grind_qf in
+        rw (sign, positive) (omega down)
+    high : 2 ^ 63 ≤ a
+        → a / 2 ^ c + cond (bit a 63) (2 ^ 64 - 2 ^ (64 - c)) 0 ≡ unsigned 64 (floor_div (signed 64 a) (2 ^ c))
+    high is =
+        let sign : bit a 63 ≡ true = grind_qf in
+        let negative_ : signed 64 a ≡ negsuc (2 ^ 64 - suc a) = grind_qf in
+        let whole : 2 ^ c * 2 ^ (64 - c) ≡ 2 ^ 64 = halves 64 c omega in
+        let shifted : (2 ^ 64 - suc a) / 2 ^ c ≡ 2 ^ (64 - c) - suc (a / 2 ^ c) =
+          subst (λ M. a < M → (M - suc a) / 2 ^ c ≡ 2 ^ (64 - c) - suc (a / 2 ^ c)) whole
+            (missing a (2 ^ c) (2 ^ (64 - c)) (two-pow-pos c)) small in
+        let least_ : 2 ^ (64 - c) ≤ 2 ^ 64 = two-pow-le-two-pow (64 - c) 64 omega in
+        rw (sign, negative_, shifted) (omega (least_, high_fits 64 a c small few))
+
+pub asr_32 : (a c : ℕ) → a < 2 ^ 32 → c < 32
+    → move_bits true 32 a c 31 ≡ unsigned 32 (floor_div (signed 32 a) (2 ^ c))
+asr_32 a c small few = filled_32 a c small few ∙ by_order a (2 ^ 31) low high
+  where
+    down : a / 2 ^ c ≤ a
+    down = div-le_self a (2 ^ c)
+    low : a < 2 ^ 31
+        → a / 2 ^ c + cond (bit a 31) (2 ^ 32 - 2 ^ (32 - c)) 0 ≡ unsigned 32 (floor_div (signed 32 a) (2 ^ c))
+    low is =
+        let sign : bit a 31 ≡ false = grind_qf in
+        let positive : signed 32 a ≡ pos a = grind_qf in
+        rw (sign, positive) (omega down)
+    high : 2 ^ 31 ≤ a
+        → a / 2 ^ c + cond (bit a 31) (2 ^ 32 - 2 ^ (32 - c)) 0 ≡ unsigned 32 (floor_div (signed 32 a) (2 ^ c))
+    high is =
+        let sign : bit a 31 ≡ true = grind_qf in
+        let negative_ : signed 32 a ≡ negsuc (2 ^ 32 - suc a) = grind_qf in
+        let whole : 2 ^ c * 2 ^ (32 - c) ≡ 2 ^ 32 = halves 32 c omega in
+        let shifted : (2 ^ 32 - suc a) / 2 ^ c ≡ 2 ^ (32 - c) - suc (a / 2 ^ c) =
+          subst (λ M. a < M → (M - suc a) / 2 ^ c ≡ 2 ^ (32 - c) - suc (a / 2 ^ c)) whole
+            (missing a (2 ^ c) (2 ^ (32 - c)) (two-pow-pos c)) small in
+        let least_ : 2 ^ (32 - c) ≤ 2 ^ 32 = two-pow-le-two-pow (32 - c) 32 omega in
+        rw (sign, negative_, shifted) (omega (least_, high_fits 32 a c small few))
+
+-- A rotation as the rules have it
+abbrev pub turned_right : (n a c : ℕ) → ℕ
+turned_right n a c = a / 2 ^ c + a * 2 ^ (n - c) % 2 ^ n
+
+pub rotates : (n a c : ℕ) → a < 2 ^ n → c < n → ror n a c ≡ turned_right n a c
+rotates n a c small few =
+    let whole : 2 ^ c * 2 ^ (n - c) ≡ 2 ^ n = halves n c omega in
+    rotated n a c small few ∙ ap (λ v. a / 2 ^ c + v)
+      (sym (subst (λ M. a * 2 ^ (n - c) % M ≡ a % 2 ^ c * 2 ^ (n - c)) whole
+        (moves_up a (2 ^ (n - c)) (2 ^ c) (two-pow-pos c) (two-pow-pos (n - c)))))
+
+-- EXTR with both operands the same register
+pub extracts : (n a c : ℕ) → a < 2 ^ n → c < n → (a * 2 ^ n + a) / 2 ^ c % 2 ^ n ≡ turned_right n a c
+extracts n a c small few =
+    let whole : 2 ^ c * 2 ^ (n - c) ≡ 2 ^ n = halves n c omega in
+    let parts : a * 2 ^ n ≡ 2 ^ c * (a * 2 ^ (n - c)) = ap (λ M. a * M) (sym whole) ∙ omega in
+    let shifted : (a * 2 ^ n + a) / 2 ^ c ≡ a / 2 ^ c + a * 2 ^ (n - c) =
+      ap (λ v. (v + a) / 2 ^ c) parts ∙ mul-add-div (two-pow-pos c) (a * 2 ^ (n - c)) a ∙ omega in
+    let low : c % n ≡ c = mod-eq_of_lt few in
+    let same : a % 2 ^ n ≡ a = mod-eq_of_lt small in
+    let as_ror : ror n a c ≡ (a / 2 ^ c + a * 2 ^ (n - c)) % 2 ^ n = rw (low, same) refl in
+    ap (λ v. v % 2 ^ n) shifted ∙ sym as_ror ∙ rotates n a c small few
+
+-- The arithmetic shift by a register's count
+pub filled_by_64 : (a c : ℕ) → a < 2 ^ 64 → c < 64
+    → shift_by 10 64 a c ≡ unsigned 64 (floor_div (signed 64 a) (2 ^ c))
+filled_by_64 a c small few =
+    let fits : a % 2 ^ 64 ≡ a = mod-eq_of_lt small in
+    let least_ : 2 ^ (64 - c) ≤ 2 ^ 64 = two-pow-le-two-pow (64 - c) 64 omega in
+    let same : ones 64 - ones (64 - c) ≡ 2 ^ 64 - 2 ^ (64 - c) = omega (two-pow-pos (64 - c), least_) in
+    rw (fits, same) refl ∙ sym (filled_64 a c small few) ∙ asr_64 a c small few
+
+pub filled_by_32 : (a c : ℕ) → a < 2 ^ 32 → c < 32
+    → shift_by 10 32 a c ≡ unsigned 32 (floor_div (signed 32 a) (2 ^ c))
+filled_by_32 a c small few =
+    let fits : a % 2 ^ 32 ≡ a = mod-eq_of_lt small in
+    let least_ : 2 ^ (32 - c) ≤ 2 ^ 32 = two-pow-le-two-pow (32 - c) 32 omega in
+    let same : ones 32 - ones (32 - c) ≡ 2 ^ 32 - 2 ^ (32 - c) = omega (two-pow-pos (32 - c), least_) in
+    rw (fits, same) refl ∙ sym (filled_32 a c small few) ∙ asr_32 a c small few
+
+-- ## Sign extension: SBFM from bit 0
+
+pub extends_8_64 : (a : ℕ) → a < 2 ^ 64
+    → move_bits true 64 a 0 7 ≡ unsigned 64 (signed 8 (a % 2 ^ 8))
+extends_8_64 a small =
+    let still : ror 64 a 0 ≡ a = omega in
+    let top : bit_and (2 ^ 64 - 1) (2 ^ 64 - 2 ^ 8) ≡ 2 ^ 64 - 2 ^ 8 = refl in
+    let low : bit_and (bit_and a (2 ^ 8 - 1)) (2 ^ 8 - 1) ≡ a % 2 ^ 8 =
+      rw (bit_and-two-pow-sub-one 8 a, bit_and-two-pow-sub-one 8 (a % 2 ^ 8)) omega in
+    let joined : bit_or (2 ^ 64 - 2 ^ 8) (a % 2 ^ 8) ≡ 2 ^ 64 - 2 ^ 8 + a % 2 ^ 8 =
+      mul-two-pow-bit_or 8 (2 ^ 56 - 1) (a % 2 ^ 8) omega in
+    rw (still, low) (by_order (a % 2 ^ 8) (2 ^ 7)
+      (λ is. let sign : bit a 7 ≡ false = grind_qf in
+        rw sign (zero-bit_or (a % 2 ^ 8) ∙ grind_qf))
+      (λ is. let sign : bit a 7 ≡ true = grind_qf in
+        rw sign (joined ∙ grind_qf)))
+
+pub extends_16_64 : (a : ℕ) → a < 2 ^ 64
+    → move_bits true 64 a 0 15 ≡ unsigned 64 (signed 16 (a % 2 ^ 16))
+extends_16_64 a small =
+    let still : ror 64 a 0 ≡ a = omega in
+    let top : bit_and (2 ^ 64 - 1) (2 ^ 64 - 2 ^ 16) ≡ 2 ^ 64 - 2 ^ 16 = refl in
+    let low : bit_and (bit_and a (2 ^ 16 - 1)) (2 ^ 16 - 1) ≡ a % 2 ^ 16 =
+      rw (bit_and-two-pow-sub-one 16 a, bit_and-two-pow-sub-one 16 (a % 2 ^ 16)) omega in
+    let joined : bit_or (2 ^ 64 - 2 ^ 16) (a % 2 ^ 16) ≡ 2 ^ 64 - 2 ^ 16 + a % 2 ^ 16 =
+      mul-two-pow-bit_or 16 (2 ^ 48 - 1) (a % 2 ^ 16) omega in
+    rw (still, low) (by_order (a % 2 ^ 16) (2 ^ 15)
+      (λ is. let sign : bit a 15 ≡ false = grind_qf in
+        rw sign (zero-bit_or (a % 2 ^ 16) ∙ grind_qf))
+      (λ is. let sign : bit a 15 ≡ true = grind_qf in
+        rw sign (joined ∙ grind_qf)))
+
+pub extends_32_64 : (a : ℕ) → a < 2 ^ 64
+    → move_bits true 64 a 0 31 ≡ unsigned 64 (signed 32 (a % 2 ^ 32))
+extends_32_64 a small =
+    let still : ror 64 a 0 ≡ a = omega in
+    let top : bit_and (2 ^ 64 - 1) (2 ^ 64 - 2 ^ 32) ≡ 2 ^ 64 - 2 ^ 32 = refl in
+    let low : bit_and (bit_and a (2 ^ 32 - 1)) (2 ^ 32 - 1) ≡ a % 2 ^ 32 =
+      rw (bit_and-two-pow-sub-one 32 a, bit_and-two-pow-sub-one 32 (a % 2 ^ 32)) omega in
+    let joined : bit_or (2 ^ 64 - 2 ^ 32) (a % 2 ^ 32) ≡ 2 ^ 64 - 2 ^ 32 + a % 2 ^ 32 =
+      mul-two-pow-bit_or 32 (2 ^ 32 - 1) (a % 2 ^ 32) omega in
+    rw (still, low) (by_order (a % 2 ^ 32) (2 ^ 31)
+      (λ is. let sign : bit a 31 ≡ false = grind_qf in
+        rw sign (zero-bit_or (a % 2 ^ 32) ∙ grind_qf))
+      (λ is. let sign : bit a 31 ≡ true = grind_qf in
+        rw sign (joined ∙ grind_qf)))
+
+pub extends_8_32 : (a : ℕ) → a < 2 ^ 32
+    → move_bits true 32 a 0 7 ≡ unsigned 32 (signed 8 (a % 2 ^ 8))
+extends_8_32 a small =
+    let still : ror 32 a 0 ≡ a = omega in
+    let top : bit_and (2 ^ 32 - 1) (2 ^ 32 - 2 ^ 8) ≡ 2 ^ 32 - 2 ^ 8 = refl in
+    let low : bit_and (bit_and a (2 ^ 8 - 1)) (2 ^ 8 - 1) ≡ a % 2 ^ 8 =
+      rw (bit_and-two-pow-sub-one 8 a, bit_and-two-pow-sub-one 8 (a % 2 ^ 8)) omega in
+    let joined : bit_or (2 ^ 32 - 2 ^ 8) (a % 2 ^ 8) ≡ 2 ^ 32 - 2 ^ 8 + a % 2 ^ 8 =
+      mul-two-pow-bit_or 8 (2 ^ 24 - 1) (a % 2 ^ 8) omega in
+    rw (still, low) (by_order (a % 2 ^ 8) (2 ^ 7)
+      (λ is. let sign : bit a 7 ≡ false = grind_qf in
+        rw sign (zero-bit_or (a % 2 ^ 8) ∙ grind_qf))
+      (λ is. let sign : bit a 7 ≡ true = grind_qf in
+        rw sign (joined ∙ grind_qf)))
+
+pub extends_16_32 : (a : ℕ) → a < 2 ^ 32
+    → move_bits true 32 a 0 15 ≡ unsigned 32 (signed 16 (a % 2 ^ 16))
+extends_16_32 a small =
+    let still : ror 32 a 0 ≡ a = omega in
+    let top : bit_and (2 ^ 32 - 1) (2 ^ 32 - 2 ^ 16) ≡ 2 ^ 32 - 2 ^ 16 = refl in
+    let low : bit_and (bit_and a (2 ^ 16 - 1)) (2 ^ 16 - 1) ≡ a % 2 ^ 16 =
+      rw (bit_and-two-pow-sub-one 16 a, bit_and-two-pow-sub-one 16 (a % 2 ^ 16)) omega in
+    let joined : bit_or (2 ^ 32 - 2 ^ 16) (a % 2 ^ 16) ≡ 2 ^ 32 - 2 ^ 16 + a % 2 ^ 16 =
+      mul-two-pow-bit_or 16 (2 ^ 16 - 1) (a % 2 ^ 16) omega in
+    rw (still, low) (by_order (a % 2 ^ 16) (2 ^ 15)
+      (λ is. let sign : bit a 15 ≡ false = grind_qf in
+        rw sign (zero-bit_or (a % 2 ^ 16) ∙ grind_qf))
+      (λ is. let sign : bit a 15 ≡ true = grind_qf in
+        rw sign (joined ∙ grind_qf)))
+
+-- ## Division
+
+below_zero_64 : (q : ℕ) → q < 2 ^ 64 → unsigned 64 (neg_ℤ (pos q)) ≡ (2 ^ 64 - q % 2 ^ 64) % 2 ^ 64
+below_zero_64 zero small = omega
+below_zero_64 (suc q) small = omega
+
+pub divides_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → 0 < b
+    → signed_divide 64 a b ≡ unsigned 64 (signed 64 a /ℤ signed 64 b)
+divides_64 a b small few some_ =
+    let nz : eqb (b % 2 ^ 64) 0 ≡ false = grind_qf in
+    let am : a % 2 ^ 64 ≡ a = omega in
+    let bm : b % 2 ^ 64 ≡ b = omega in
+    by_order a (2 ^ 63)
+      (λ la. by_order b (2 ^ 63)
+        (λ lb.
+          let sa : bit a 63 ≡ false = grind_qf in
+          let sb : bit b 63 ≡ false = grind_qf in
+          let pa : signed 64 a ≡ pos a = grind_qf in
+          let pb : signed 64 b ≡ pos b = grind_qf in
+          rw (nz, sa, sb, pa, pb, am, bm) refl)
+        (λ hb.
+          let sa : bit a 63 ≡ false = grind_qf in
+          let sb : bit b 63 ≡ true = grind_qf in
+          let pa : signed 64 a ≡ pos a = grind_qf in
+          let nb : signed 64 b ≡ negsuc (2 ^ 64 - suc b) = grind_qf in
+          let mb : suc (2 ^ 64 - suc b) ≡ 2 ^ 64 - b = omega in
+          let q_lt : a / (2 ^ 64 - b) < 2 ^ 64 = omega (div-le_self a (2 ^ 64 - b)) in
+          rw (nz, sa, sb, pa, nb, am, bm) (rw mb (sym (below_zero_64 (a / (2 ^ 64 - b)) q_lt)))))
+      (λ ha. by_order b (2 ^ 63)
+        (λ lb.
+          let sa : bit a 63 ≡ true = grind_qf in
+          let sb : bit b 63 ≡ false = grind_qf in
+          let na : signed 64 a ≡ negsuc (2 ^ 64 - suc a) = grind_qf in
+          let pb : signed 64 b ≡ pos b = grind_qf in
+          let ma : suc (2 ^ 64 - suc a) ≡ 2 ^ 64 - a = omega in
+          let q_lt : (2 ^ 64 - a) / b < 2 ^ 64 = omega (div-le_self (2 ^ 64 - a) b) in
+          rw (nz, sa, sb, na, pb, am, bm) (rw ma (sym (below_zero_64 ((2 ^ 64 - a) / b) q_lt))))
+        (λ hb.
+          let sa : bit a 63 ≡ true = grind_qf in
+          let sb : bit b 63 ≡ true = grind_qf in
+          let na : signed 64 a ≡ negsuc (2 ^ 64 - suc a) = grind_qf in
+          let nb : signed 64 b ≡ negsuc (2 ^ 64 - suc b) = grind_qf in
+          let ma : suc (2 ^ 64 - suc a) ≡ 2 ^ 64 - a = omega in
+          let mb : suc (2 ^ 64 - suc b) ≡ 2 ^ 64 - b = omega in
+          rw (nz, sa, sb, na, nb, am, bm) (rw (ma, mb) refl)))
+
+below_zero_32 : (q : ℕ) → q < 2 ^ 32 → unsigned 32 (neg_ℤ (pos q)) ≡ (2 ^ 32 - q % 2 ^ 32) % 2 ^ 32
+below_zero_32 zero small = omega
+below_zero_32 (suc q) small = omega
+
+pub divides_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → 0 < b
+    → signed_divide 32 a b ≡ unsigned 32 (signed 32 a /ℤ signed 32 b)
+divides_32 a b small few some_ =
+    let nz : eqb (b % 2 ^ 32) 0 ≡ false = grind_qf in
+    let am : a % 2 ^ 32 ≡ a = omega in
+    let bm : b % 2 ^ 32 ≡ b = omega in
+    by_order a (2 ^ 31)
+      (λ la. by_order b (2 ^ 31)
+        (λ lb.
+          let sa : bit a 31 ≡ false = grind_qf in
+          let sb : bit b 31 ≡ false = grind_qf in
+          let pa : signed 32 a ≡ pos a = grind_qf in
+          let pb : signed 32 b ≡ pos b = grind_qf in
+          rw (nz, sa, sb, pa, pb, am, bm) refl)
+        (λ hb.
+          let sa : bit a 31 ≡ false = grind_qf in
+          let sb : bit b 31 ≡ true = grind_qf in
+          let pa : signed 32 a ≡ pos a = grind_qf in
+          let nb : signed 32 b ≡ negsuc (2 ^ 32 - suc b) = grind_qf in
+          let mb : suc (2 ^ 32 - suc b) ≡ 2 ^ 32 - b = omega in
+          let q_lt : a / (2 ^ 32 - b) < 2 ^ 32 = omega (div-le_self a (2 ^ 32 - b)) in
+          rw (nz, sa, sb, pa, nb, am, bm) (rw mb (sym (below_zero_32 (a / (2 ^ 32 - b)) q_lt)))))
+      (λ ha. by_order b (2 ^ 31)
+        (λ lb.
+          let sa : bit a 31 ≡ true = grind_qf in
+          let sb : bit b 31 ≡ false = grind_qf in
+          let na : signed 32 a ≡ negsuc (2 ^ 32 - suc a) = grind_qf in
+          let pb : signed 32 b ≡ pos b = grind_qf in
+          let ma : suc (2 ^ 32 - suc a) ≡ 2 ^ 32 - a = omega in
+          let q_lt : (2 ^ 32 - a) / b < 2 ^ 32 = omega (div-le_self (2 ^ 32 - a) b) in
+          rw (nz, sa, sb, na, pb, am, bm) (rw ma (sym (below_zero_32 ((2 ^ 32 - a) / b) q_lt))))
+        (λ hb.
+          let sa : bit a 31 ≡ true = grind_qf in
+          let sb : bit b 31 ≡ true = grind_qf in
+          let na : signed 32 a ≡ negsuc (2 ^ 32 - suc a) = grind_qf in
+          let nb : signed 32 b ≡ negsuc (2 ^ 32 - suc b) = grind_qf in
+          let ma : suc (2 ^ 32 - suc a) ≡ 2 ^ 32 - a = omega in
+          let mb : suc (2 ^ 32 - suc b) ≡ 2 ^ 32 - b = omega in
+          rw (nz, sa, sb, na, nb, am, bm) (rw (ma, mb) refl)))
+
+pub divides : (wide : Bool) (a b : ℕ) → a < 2 ^ size (one wide) → b < 2 ^ size (one wide) → 0 < b
+    → signed_divide (size (one wide)) a b ≡ unsigned (size (one wide)) (signed (size (one wide)) a /ℤ signed (size (one wide)) b)
+divides true = divides_64
+divides false = divides_32
+
+-- ## Unsigned division and remainders
+
+pub udiv_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → 0 < b → unsigned_divide 64 a b ≡ a / b
+udiv_64 a b small few some_ =
+    let nz : eqb (b % 2 ^ 64) 0 ≡ false = grind_qf in
+    rw (nz, mod-eq_of_lt small, mod-eq_of_lt few) refl
+
+pub udiv_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → 0 < b → unsigned_divide 32 a b ≡ a / b
+udiv_32 a b small few some_ =
+    let nz : eqb (b % 2 ^ 32) 0 ≡ false = grind_qf in
+    rw (nz, mod-eq_of_lt small, mod-eq_of_lt few) refl
+
+pub udiv : (wide : Bool) (a b : ℕ) → a < 2 ^ size (one wide) → b < 2 ^ size (one wide) → 0 < b
+    → unsigned_divide (size (one wide)) a b ≡ a / b
+udiv true = udiv_64
+udiv false = udiv_32
+
+pub urem_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → 0 < b
+    → (a + 2 ^ 64 - unsigned_divide 64 a b * b % 2 ^ 64) % 2 ^ 64 ≡ a - b * (a / b)
+urem_64 a b small few some_ =
+    let whole : b * (a / b) + a % b ≡ a = div-add-mod a b in
+    let prod_lt : a / b * b < 2 ^ 64 = omega whole in
+    rw (udiv_64 a b small few some_, mod-eq_of_lt prod_lt) (omega whole)
+
+pub urem_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → 0 < b
+    → (a + 2 ^ 32 - unsigned_divide 32 a b * b % 2 ^ 32) % 2 ^ 32 ≡ a - b * (a / b)
+urem_32 a b small few some_ =
+    let whole : b * (a / b) + a % b ≡ a = div-add-mod a b in
+    let prod_lt : a / b * b < 2 ^ 32 = omega whole in
+    rw (udiv_32 a b small few some_, mod-eq_of_lt prod_lt) (omega whole)
+
+pub urem : (wide : Bool) (a b : ℕ) → a < 2 ^ size (one wide) → b < 2 ^ size (one wide) → 0 < b
+    → (a + 2 ^ size (one wide) - unsigned_divide (size (one wide)) a b * b % 2 ^ size (one wide)) % 2 ^ size (one wide)
+      ≡ a - b * (a / b)
+urem true = urem_64
+urem false = urem_32
+
+signed_modulo_64 : (a : ℕ) → a < 2 ^ 64 → modulo (signed 64 a) (2 ^ 64) ≡ a
+signed_modulo_64 a small = grind_qf
+
+signed_modulo_32 : (a : ℕ) → a < 2 ^ 32 → modulo (signed 32 a) (2 ^ 32) ≡ a
+signed_modulo_32 a small = grind_qf
+
+pub srem_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → 0 < b
+    → (a + 2 ^ 64 - signed_divide 64 a b * b % 2 ^ 64) % 2 ^ 64
+      ≡ unsigned 64 (signed 64 a -ℤ signed 64 b *ℤ (signed 64 a /ℤ signed 64 b))
+srem_64 a b small few some_ =
+    let j = signed 64 a in
+    let k = signed 64 b in
+    let q = j /ℤ k in
+    let mul_mod : modulo (k *ℤ q) (2 ^ 64) ≡ signed_divide 64 a b * b % 2 ^ 64 =
+      modulo-mul (2 ^ 64) (two-pow-pos 64) k q
+      ∙ rw (signed_modulo_64 b few, sym (divides_64 a b small few some_)) omega in
+    let sub_mod : modulo (j -ℤ k *ℤ q) (2 ^ 64)
+        ≡ (a + (2 ^ 64 - signed_divide 64 a b * b % 2 ^ 64)) % 2 ^ 64 =
+      modulo-sub (2 ^ 64) (two-pow-pos 64) j (k *ℤ q)
+      ∙ rw (signed_modulo_64 a small, mul_mod) refl in
+    let p_lt : signed_divide 64 a b * b % 2 ^ 64 < 2 ^ 64 = mod-lt _ (two-pow-pos 64) in
+    let assoc : a + 2 ^ 64 - signed_divide 64 a b * b % 2 ^ 64
+        ≡ a + (2 ^ 64 - signed_divide 64 a b * b % 2 ^ 64) = omega p_lt in
+    ap (λ v. v % 2 ^ 64) assoc ∙ sym sub_mod
+
+pub srem_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → 0 < b
+    → (a + 2 ^ 32 - signed_divide 32 a b * b % 2 ^ 32) % 2 ^ 32
+      ≡ unsigned 32 (signed 32 a -ℤ signed 32 b *ℤ (signed 32 a /ℤ signed 32 b))
+srem_32 a b small few some_ =
+    let j = signed 32 a in
+    let k = signed 32 b in
+    let q = j /ℤ k in
+    let mul_mod : modulo (k *ℤ q) (2 ^ 32) ≡ signed_divide 32 a b * b % 2 ^ 32 =
+      modulo-mul (2 ^ 32) (two-pow-pos 32) k q
+      ∙ rw (signed_modulo_32 b few, sym (divides_32 a b small few some_)) omega in
+    let sub_mod : modulo (j -ℤ k *ℤ q) (2 ^ 32)
+        ≡ (a + (2 ^ 32 - signed_divide 32 a b * b % 2 ^ 32)) % 2 ^ 32 =
+      modulo-sub (2 ^ 32) (two-pow-pos 32) j (k *ℤ q)
+      ∙ rw (signed_modulo_32 a small, mul_mod) refl in
+    let p_lt : signed_divide 32 a b * b % 2 ^ 32 < 2 ^ 32 = mod-lt _ (two-pow-pos 32) in
+    let assoc : a + 2 ^ 32 - signed_divide 32 a b * b % 2 ^ 32
+        ≡ a + (2 ^ 32 - signed_divide 32 a b * b % 2 ^ 32) = omega p_lt in
+    ap (λ v. v % 2 ^ 32) assoc ∙ sym sub_mod
+
+pub srem : (wide : Bool) (a b : ℕ) → a < 2 ^ size (one wide) → b < 2 ^ size (one wide) → 0 < b
+    → (a + 2 ^ size (one wide) - signed_divide (size (one wide)) a b * b % 2 ^ size (one wide)) % 2 ^ size (one wide)
+      ≡ unsigned (size (one wide)) (signed (size (one wide)) a -ℤ signed (size (one wide)) b *ℤ (signed (size (one wide)) a /ℤ signed (size (one wide)) b))
+srem true = srem_64
+srem false = srem_32
+
+-- ## Rotate left
+
+abbrev pub turned_left : (n a c : ℕ) → ℕ
+turned_left n a c = a * 2 ^ c % 2 ^ n + a / 2 ^ (n - c)
+
+pub rotates_left : (n a c : ℕ) → 0 < n → a < 2 ^ n → c < n → ror n a ((n - c) % n) ≡ turned_left n a c
+rotates_left n a zero some_n small few =
+    let all_ : n - 0 ≡ n = omega in
+    let none_ : (n - 0) % n ≡ 0 = ap (λ m. m % n) all_ ∙ mod_self n in
+    let down : a / 2 ^ 0 ≡ a = div-one a in
+    let gone : a % 2 ^ 0 ≡ 0 = omega in
+    let still : ror n a 0 ≡ a = rotated n a 0 small some_n ∙ rw (down, gone) omega in
+    let hi_gone : a / 2 ^ n ≡ 0 = div-eq_of_lt small in
+    let mul1 : a * 2 ^ 0 ≡ a = omega in
+    rw (none_, still, all_, hi_gone, mul1) (sym (mod-eq_of_lt small) ∙ omega)
+rotates_left n a (suc c) some_n small few =
+    let k = n - suc c in
+    let by : k % n ≡ k = mod-eq_of_lt omega in
+    let back : n - k ≡ suc c = omega in
+    let whole : 2 ^ suc c * 2 ^ k ≡ 2 ^ n = halves n (suc c) omega in
+    let up : a * 2 ^ suc c % 2 ^ n ≡ a % 2 ^ k * 2 ^ suc c =
+      subst (λ M. a * 2 ^ suc c % M ≡ a % 2 ^ k * 2 ^ suc c) (omega whole)
+        (moves_up a (2 ^ suc c) (2 ^ k) (two-pow-pos k) (two-pow-pos (suc c))) in
+    rw by (rotated n a k small omega ∙ rw (back, up) omega)
+
+pub neg_mod_64 : (b : ℕ) → b < 2 ^ 64 → (2 ^ 64 + 0 - b) % 2 ^ 64 % 64 ≡ (64 - b % 64) % 64
+neg_mod_64 b small = omega
+
+pub neg_mod_32 : (b : ℕ) → b < 2 ^ 32 → (2 ^ 32 + 0 - b) % 2 ^ 32 % 32 ≡ (32 - b % 32) % 32
+neg_mod_32 b small = omega
+
+-- ## Bit counts
+
+abbrev pub trailing_zeros : (n a : ℕ) → ℕ
+trailing_zeros zero _ = 0
+trailing_zeros (suc n) a = cond (eqb (a % 2) 1) 0 (1 + trailing_zeros n (a / 2))
+
+pub reverse_lt : (n x : ℕ) → reverse n x < 2 ^ n
+reverse_lt zero x = omega
+reverse_lt (suc n) x =
+    let rest : reverse n (x / 2) < 2 ^ n = reverse_lt n (x / 2) in
+    elim (odd_or_even x) [
+      | inl odd ↦ rw odd (omega (pow-suc 2 n, rest))
+      | inr even ↦ rw even (omega (pow-suc 2 n, rest))
+    ]
+
+pub trailing_by_reverse : (n x : ℕ) → leading_zeros n (reverse n x) ≡ trailing_zeros n x
+trailing_by_reverse zero x = refl
+trailing_by_reverse (suc n) x = elim (odd_or_even x) [
+  | inl odd ↦
+      let top : (1 * 2 ^ n + reverse n (x / 2)) / 2 ^ n ≡ 1 =
+        mul-add-div_right (two-pow-pos n) 1 (reverse n (x / 2))
+        ∙ rw (div-eq_of_lt (reverse_lt n (x / 2))) omega in
+      let b : bit (1 * 2 ^ n + reverse n (x / 2)) n ≡ true = ap (λ q. eqb (q % 2) 1) top in
+      rw (odd, b) refl
+  | inr even ↦
+      let top : (0 * 2 ^ n + reverse n (x / 2)) / 2 ^ n ≡ 0 =
+        ap (λ v. v / 2 ^ n) omega ∙ div-eq_of_lt (reverse_lt n (x / 2)) in
+      let b : bit (0 * 2 ^ n + reverse n (x / 2)) n ≡ false = ap (λ q. eqb (q % 2) 1) top in
+      let z0 : 0 * 2 ^ n + reverse n (x / 2) ≡ reverse n (x / 2) = omega in
+      rw (even, b, z0) (ap (λ k. 1 + k) (trailing_by_reverse n (x / 2)))
+]
+
+pub count_ones_le : (n x : ℕ) → count_ones n x ≤ n
+count_ones_le zero x = omega
+count_ones_le (suc n) x = omega (count_ones_le n (x / 2))
+
+pub count_ones_zero : (n : ℕ) → count_ones n 0 ≡ 0
+count_ones_zero zero = refl
+count_ones_zero (suc n) = omega (count_ones_zero n)
+
+pub count_ones_split : (a b v : ℕ) → count_ones (a + b) v ≡ count_ones a (v % 2 ^ a) + count_ones b (v / 2 ^ a)
+count_ones_split zero b v =
+    let one_ : v / 2 ^ 0 ≡ v = div-one v in
+    let add0 : 0 + b ≡ b = omega in
+    rw (one_, add0) omega
+count_ones_split (suc a) b v =
+    let step : v % 2 ^ suc a ≡ v % 2 + 2 * (v / 2 % 2 ^ a) = mod-two-pow-suc v a in
+    let lo : v % 2 ^ suc a % 2 ≡ v % 2 = rw step omega in
+    let hi : v % 2 ^ suc a / 2 ≡ v / 2 % 2 ^ a = rw step omega in
+    let tail : v / 2 / 2 ^ a ≡ v / 2 ^ suc a =
+      div-div-eq-div-mul v 2 (2 ^ a) ∙ ap (λ d. v / d) (omega (pow-suc 2 a)) in
+    let add_s : suc a + b ≡ suc (a + b) = omega in
+    let step_lhs : count_ones (suc a + b) v ≡ v % 2 + count_ones (a + b) (v / 2) =
+      ap (λ m. count_ones m v) add_s in
+    let ih : count_ones (a + b) (v / 2) ≡ count_ones a (v / 2 % 2 ^ a) + count_ones b (v / 2 / 2 ^ a) =
+      count_ones_split a b (v / 2) in
+    rw (lo, hi) (step_lhs ∙ ap (λ k. v % 2 + k) (ih ∙ ap (λ t. count_ones a (v / 2 % 2 ^ a) + count_ones b t) tail) ∙ omega)
+
+pub counts_lt : (k v : ℕ) → counts k v < 256 ^ k
+counts_lt zero v = omega
+counts_lt (suc k) v =
+    let head : count_ones 8 (v % 256) ≤ 8 = count_ones_le 8 (v % 256) in
+    let tail : counts k (v / 256) < 256 ^ k = counts_lt k (v / 256) in
+    omega (pow-suc 256 k, head, tail)
+
+pub byte_sum_counts : (k v : ℕ) → byte_sum k (counts k v) ≡ count_ones (8 * k) v
+byte_sum_counts zero v = refl
+byte_sum_counts (suc k) v =
+    let c = count_ones 8 (v % 256) in
+    let r = counts k (v / 256) in
+    let c_lt : c < 256 = omega (count_ones_le 8 (v % 256)) in
+    let mod_c : (c + 256 * r) % 256 ≡ c = omega c_lt in
+    let div_r : (c + 256 * r) / 256 ≡ r = omega c_lt in
+    let split : count_ones (8 + 8 * k) v ≡ c + count_ones (8 * k) (v / 256) = count_ones_split 8 (8 * k) v in
+    let eight : 8 * suc k ≡ 8 + 8 * k = omega in
+    rw (mod_c, div_r) (ap (λ m. c + m) (byte_sum_counts k (v / 256)) ∙ sym split ∙ ap (λ m. count_ones m v) (sym eight))
+
+pub popcnt_64 : (v : ℕ) → byte_sum 8 (counts 8 v % 2 ^ 64) % 256 ≡ count_ones 64 v
+popcnt_64 v =
+    let fits : counts 8 v < 2 ^ 64 = counts_lt 8 v in
+    let le : count_ones 64 v ≤ 64 = count_ones_le 64 v in
+    rw (mod-eq_of_lt fits, byte_sum_counts 8 v) (omega le)
+
+pub popcnt_32 : (v : ℕ) → v < 2 ^ 32 → byte_sum 8 (counts 8 v % 2 ^ 64) % 256 ≡ count_ones 32 v
+popcnt_32 v small =
+    let split : count_ones 64 v ≡ count_ones 32 (v % 2 ^ 32) + count_ones 32 (v / 2 ^ 32) =
+      count_ones_split 32 32 v in
+    popcnt_64 v ∙ split ∙ rw (mod-eq_of_lt small, div-eq_of_lt small, count_ones_zero 32) omega
+
+-- ## Sign extension from `sign_extend` (for signed loads)
+
+pub sign_extend_8_32 : (v : ℕ) → v < 2 ^ 8 → sign_extend 8 32 v ≡ unsigned 32 (signed 8 v)
+sign_extend_8_32 v small = grind_qf
+
+pub sign_extend_16_32 : (v : ℕ) → v < 2 ^ 16 → sign_extend 16 32 v ≡ unsigned 32 (signed 16 v)
+sign_extend_16_32 v small = grind_qf
+
+pub sign_extend_8_64 : (v : ℕ) → v < 2 ^ 8 → sign_extend 8 64 v ≡ unsigned 64 (signed 8 v)
+sign_extend_8_64 v small = grind_qf
+
+pub sign_extend_16_64 : (v : ℕ) → v < 2 ^ 16 → sign_extend 16 64 v ≡ unsigned 64 (signed 16 v)
+sign_extend_16_64 v small = grind_qf
+
+pub sign_extend_32_64 : (v : ℕ) → v < 2 ^ 32 → sign_extend 32 64 v ≡ unsigned 64 (signed 32 v)
+sign_extend_32_64 v small = grind_qf

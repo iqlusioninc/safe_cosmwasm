@@ -1,0 +1,229 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores on `State`, related to `load_bytes` and `store_bytes` of `RattleLemmas.Memory`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, can_read, can_write, next_address
+from ArmThread.Numbers use offset_by
+from ArmThread.Proofs.Straight use Fits, State, does, loads, put, read_64_fits, stores
+from Rattle.arm64.specs.Lemmas.Values use
+    sign_extend_16_32, sign_extend_16_64, sign_extend_32_64, sign_extend_8_32, sign_extend_8_64,
+    signed, unsigned
+from Rattle.arm64.specs.Meaning use meaning
+from Rattle.arm64.types use Inst, Load, Store
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Nat use div-div-eq-div-mul, pow-succ'
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Permissions over a contiguous range
+
+abbrev pub Readable : Permissions → (address count : ℕ) → Type 0
+Readable p a count = (k : ℕ) → k < count → can_read (p (a + k)) ≡ true
+
+abbrev pub Writable : Permissions → (address count : ℕ) → Type 0
+Writable p a count = (k : ℕ) → k < count → can_write (p (a + k)) ≡ true
+
+-- ## Equivalence with `RattleLemmas.Memory`
+
+pub loads_is : (p : Permissions) (mem : ℕ → ℕ) (a count : ℕ)
+    → a + count < 2 ^ 64
+    → Readable p a count
+    → loads p mem a count ≡ some (load_bytes mem count a)
+unfolding load_bytes Option-elim
+loads_is p mem a zero low ok = refl
+loads_is p mem a (suc k) low ok =
+    let head : can_read (p a) ≡ true = subst (λ x. can_read (p x) ≡ true) omega (ok 0 omega) in
+    let nxt : next_address a ≡ suc a = omega in
+    let tail : loads p mem (suc a) k ≡ some (load_bytes mem k (suc a)) =
+      loads_is p mem (suc a) k omega (λ j lt. subst (λ x. can_read (p x) ≡ true) omega (ok (suc j) omega)) in
+    rw (head, nxt, tail) refl
+
+pub stores_is : (p : Permissions) (mem : ℕ → ℕ) (a value count : ℕ)
+    → a + count < 2 ^ 64
+    → Writable p a count
+    → stores p mem a value count ≡ some (store_bytes mem count a value)
+unfolding store_bytes
+stores_is p mem a value zero low ok =
+    ap some (fun_ext λ place. grind_qf)
+stores_is p mem a value (suc k) low ok =
+    let head : can_write (p a) ≡ true = subst (λ x. can_write (p x) ≡ true) omega (ok 0 omega) in
+    let nxt : next_address a ≡ suc a = omega in
+    let mem' : ℕ → ℕ = λ b. cond (eqb b a) (value % 256) (mem b) in
+    let tail : stores p mem' (suc a) (value / 256) k ≡ some (store_bytes mem' k (suc a) (value / 256)) =
+      stores_is p mem' (suc a) (value / 256) k omega (λ j lt. subst (λ x. can_write (p x) ≡ true) omega (ok (suc j) omega)) in
+    rw (head, nxt, tail) (ap some (fun_ext λ place. step place))
+  where
+    step : (place : ℕ)
+        → store_bytes (λ b. cond (eqb b a) (value % 256) (mem b)) k (suc a) (value / 256) place
+          ≡ store_bytes mem (suc k) a value place
+    step place = by_place (eqb place a) refl
+      where
+        by_place : (b : Bool) → eqb place a ≡ b
+            → store_bytes (λ q. cond (eqb q a) (value % 256) (mem q)) k (suc a) (value / 256) place
+              ≡ store_bytes mem (suc k) a value place
+        by_place true e =
+            let same : place ≡ a = (eqb-eq-true_iff place a).0 e in
+            let sub : a - a ≡ 0 = omega in
+            let eq_a : eqb a a ≡ true = (eqb-eq-true_iff a a).1 refl in
+            rw same (rw (eq_a, sub) grind_qf)
+        by_place false e =
+            let ne : place ≢ a = (eqb-eq-false_iff place a).0 e in
+            by_in (native.Bool.leb (suc a) place && native.Bool.ltb place (suc a + k)) refl
+          where
+            by_in : (in_ : Bool) → (native.Bool.leb (suc a) place && native.Bool.ltb place (suc a + k)) ≡ in_
+                → cond in_ (value / 256 / 256 ^ (place - suc a) % 256) (cond (eqb place a) (value % 256) (mem place))
+                  ≡ cond (native.Bool.leb a place && native.Bool.ltb place (a + suc k)) (value / 256 ^ (place - a) % 256) (mem place)
+            by_in true hi =
+                let hi2 : (native.Bool.leb a place && native.Bool.ltb place (a + suc k)) ≡ true = grind_qf in
+                let le_ : suc a ≤ place = grind_qf in
+                let d_eq : value / 256 / 256 ^ (place - suc a) ≡ value / 256 ^ (place - a) =
+                  div-div-eq-div-mul value 256 (256 ^ (place - suc a))
+                  ∙ ap (λ d. value / d) (sym (pow-succ' 256 (place - suc a)) ∙ ap (λ m. 256 ^ m) omega) in
+                rw hi2 (ap (λ q. q % 256) d_eq)
+            by_in false hi =
+                let lo2 : (native.Bool.leb a place && native.Bool.ltb place (a + suc k)) ≡ false = grind_qf in
+                rw (lo2, e) refl
+
+-- ## Load and store helpers
+
+abbrev pub load_size : Load → ℕ
+load_size Load.X = 8
+load_size Load.W = 4
+load_size Load.H = 2
+load_size Load.B = 1
+load_size Load.SbX = 1
+load_size Load.SbW = 1
+load_size Load.ShX = 2
+load_size Load.ShW = 2
+load_size Load.Sw = 4
+
+abbrev pub load_value : Load → ℕ → ℕ
+load_value Load.X v = v
+load_value Load.W v = v
+load_value Load.H v = v
+load_value Load.B v = v
+load_value Load.SbX v = unsigned 64 (signed 8 v)
+load_value Load.SbW v = unsigned 32 (signed 8 v)
+load_value Load.ShX v = unsigned 64 (signed 16 v)
+load_value Load.ShW v = unsigned 32 (signed 16 v)
+load_value Load.Sw v = unsigned 64 (signed 32 v)
+
+abbrev pub store_bytes_count : Store → ℕ
+store_bytes_count Store.X = 8
+store_bytes_count Store.W = 4
+store_bytes_count Store.H = 2
+store_bytes_count Store.B = 1
+
+-- ## Instruction rules
+
+pub load_reg_does : (p : Permissions) (how : Load) (rt rn rm : ℕ) (s : State) → Fits s
+    → let addr = (State.x s rn + State.x s rm) % 2 ^ 64 in
+      addr + load_size how < 2 ^ 64
+      → Readable p addr (load_size how)
+      → does p (meaning (Inst.LoadReg how rt rn rm)) s
+        ≡ some (put s rt (load_value how (load_bytes (State.memory s) (load_size how) addr)))
+unfolding Option-elim
+load_reg_does p Load.X rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 8 low ok) refl
+load_reg_does p Load.W rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 4 low ok) refl
+load_reg_does p Load.H rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 2 low ok) refl
+load_reg_does p Load.B rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 1 low ok) refl
+load_reg_does p Load.SbX rt rn rm s fits low ok =
+    let lt : load_bytes (State.memory s) 1 _ < 256 ^ 1 = load_bytes-lt (State.memory s) fits.bytes 1 _ in
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 1 low ok)
+      (ap (λ v. some (put s rt v)) (sign_extend_8_64 _ lt))
+load_reg_does p Load.SbW rt rn rm s fits low ok =
+    let lt : load_bytes (State.memory s) 1 _ < 256 ^ 1 = load_bytes-lt (State.memory s) fits.bytes 1 _ in
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 1 low ok)
+      (ap (λ v. some (put s rt v)) (sign_extend_8_32 _ lt))
+load_reg_does p Load.ShX rt rn rm s fits low ok =
+    let lt : load_bytes (State.memory s) 2 _ < 256 ^ 2 = load_bytes-lt (State.memory s) fits.bytes 2 _ in
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 2 low ok)
+      (ap (λ v. some (put s rt v)) (sign_extend_16_64 _ lt))
+load_reg_does p Load.ShW rt rn rm s fits low ok =
+    let lt : load_bytes (State.memory s) 2 _ < 256 ^ 2 = load_bytes-lt (State.memory s) fits.bytes 2 _ in
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 2 low ok)
+      (ap (λ v. some (put s rt v)) (sign_extend_16_32 _ lt))
+load_reg_does p Load.Sw rt rn rm s fits low ok =
+    let lt : load_bytes (State.memory s) 4 _ < 256 ^ 4 = load_bytes-lt (State.memory s) fits.bytes 4 _ in
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, loads_is p (State.memory s) _ 4 low ok)
+      (ap (λ v. some (put s rt v)) (sign_extend_32_64 _ lt))
+
+pub store_reg_does : (p : Permissions) (how : Store) (rt rn rm : ℕ) (s : State) → Fits s
+    → let addr = (State.x s rn + State.x s rm) % 2 ^ 64 in
+      addr + store_bytes_count how < 2 ^ 64
+      → Writable p addr (store_bytes_count how)
+      → does p (meaning (Inst.StoreReg how rt rn rm)) s
+        ≡ some (record s { memory = store_bytes (State.memory s) (store_bytes_count how) addr (State.x s rt) })
+unfolding Option-elim
+store_reg_does p Store.X rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, read_64_fits s fits rt,
+        stores_is p (State.memory s) _ (State.x s rt) 8 low ok) refl
+store_reg_does p Store.W rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, read_64_fits s fits rt,
+        stores_is p (State.memory s) _ (State.x s rt) 4 low ok) refl
+store_reg_does p Store.H rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, read_64_fits s fits rt,
+        stores_is p (State.memory s) _ (State.x s rt) 2 low ok) refl
+store_reg_does p Store.B rt rn rm s fits low ok =
+    rw (read_64_fits s fits rn, read_64_fits s fits rm, read_64_fits s fits rt,
+        stores_is p (State.memory s) _ (State.x s rt) 1 low ok) refl
+
+pub offset_down : (x by : ℕ) → x < 2 ^ 64 → 1 ≤ by → by ≤ 256 → by ≤ x
+    → offset_by x 9 (512 - by) 1 ≡ x - by
+offset_down x by x_lt ge1 le256 le_x =
+    let sign : (512 - by) / 2 ^ 8 % 2 ^ 1 ≡ 1 = omega in
+    rw sign omega
+
+pub load_down_does : (p : Permissions) (rt rn by : ℕ) (s : State) → Fits s
+    → 1 ≤ by → by ≤ 256 → by ≤ State.x s rn → State.x s rn - by + 8 < 2 ^ 64
+    → Readable p (State.x s rn - by) 8
+    → does p (meaning (Inst.LoadDown rt rn by)) s
+      ≡ some (put s rt (load_bytes (State.memory s) 8 (State.x s rn - by)))
+unfolding Option-elim
+load_down_does p rt rn by s fits ge1 le256 le_x fits_end ok =
+    let off = offset_down (State.x s rn) by (fits.registers rn) ge1 le256 le_x in
+    rw (read_64_fits s fits rn, off, loads_is p (State.memory s) (State.x s rn - by) 8 fits_end ok) refl
+
+pub store_down_does : (p : Permissions) (rt rn by : ℕ) (s : State) → Fits s
+    → 1 ≤ by → by ≤ 256 → by ≤ State.x s rn → State.x s rn - by + 8 < 2 ^ 64
+    → Writable p (State.x s rn - by) 8
+    → does p (meaning (Inst.StoreDown rt rn by)) s
+      ≡ some (record s { memory = store_bytes (State.memory s) 8 (State.x s rn - by) (State.x s rt) })
+unfolding Option-elim
+store_down_does p rt rn by s fits ge1 le256 le_x fits_end ok =
+    let off = offset_down (State.x s rn) by (fits.registers rn) ge1 le256 le_x in
+    rw (read_64_fits s fits rn, read_64_fits s fits rt, off,
+        stores_is p (State.memory s) (State.x s rn - by) (State.x s rt) 8 fits_end ok) refl
+
+pub push_does : (p : Permissions) (rt rn : ℕ) (s : State) → Fits s
+    → 8 ≤ State.x s rn
+    → Writable p (State.x s rn - 8) 8
+    → does p (meaning (Inst.Push rt rn)) s
+      ≡ some (put (record s { memory = store_bytes (State.memory s) 8 (State.x s rn - 8) (State.x s rt) })
+          rn (State.x s rn - 8))
+unfolding Option-elim
+push_does p rt rn s fits ge8 ok =
+    let fits_rn = fits.registers rn in
+    let off : offset_by (State.x s rn) 9 504 1 ≡ State.x s rn - 8 = offset_down (State.x s rn) 8 fits_rn omega omega ge8 in
+    rw (read_64_fits s fits rn, read_64_fits s fits rt, off,
+        stores_is p (State.memory s) (State.x s rn - 8) (State.x s rt) 8 omega ok) refl
+
+pub pop_does : (p : Permissions) (rt rn : ℕ) (s : State) → Fits s
+    → State.x s rn + 8 < 2 ^ 64
+    → Readable p (State.x s rn) 8
+    → does p (meaning (Inst.Pop rt rn)) s
+      ≡ some (put (put s rt (load_bytes (State.memory s) 8 (State.x s rn))) rn (State.x s rn + 8))
+unfolding Option-elim
+pop_does p rt rn s fits low ok =
+    let off : offset_by (State.x s rn) 9 8 1 ≡ State.x s rn + 8 = omega in
+    rw (read_64_fits s fits rn, off, loads_is p (State.memory s) (State.x s rn) 8 low ok) refl

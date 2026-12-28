@@ -1,0 +1,53 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that `mov`, `low`, `cmp` and the like stand for.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌
+from Rattle.arm64.types use AluOp, Cond, Inst, ShiftOp
+from std.Bool use Bool, cond, false, true
+
+abbrev pub opposite : Cond → Cond
+opposite Cond.Eq = Cond.Ne
+opposite Cond.Ne = Cond.Eq
+opposite Cond.Hs = Cond.Lo
+opposite Cond.Lo = Cond.Hs
+opposite Cond.Mi = Cond.Pl
+opposite Cond.Pl = Cond.Mi
+opposite Cond.Vs = Cond.Vc
+opposite Cond.Vc = Cond.Vs
+opposite Cond.Hi = Cond.Ls
+opposite Cond.Ls = Cond.Hi
+opposite Cond.Ge = Cond.Lt
+opposite Cond.Lt = Cond.Ge
+opposite Cond.Gt = Cond.Le
+opposite Cond.Le = Cond.Gt
+
+abbrev pub moving : (rd rn : ℕ) → Inst
+moving rd rn = Inst.Alu AluOp.Orr true rd 31 rn
+
+abbrev pub lowering : (rd rn : ℕ) → Inst
+lowering rd rn = Inst.Alu AluOp.Orr false rd 31 rn
+
+abbrev pub setting : (rd : ℕ) → Cond → Inst
+setting rd c = Inst.Csinc true rd 31 31 (opposite c)
+
+abbrev pub comparing : (wide : Bool) → (rn rm : ℕ) → Inst
+comparing wide rn rm = Inst.Alu AluOp.Subs wide 31 rn rm
+
+abbrev pub testing : (wide : Bool) → (rn : ℕ) → Inst
+testing wide rn = Inst.Alu AluOp.Ands wide 31 rn rn
+
+abbrev pub bits_of : Bool → ℕ
+bits_of wide = cond wide 64 32
+
+abbrev pub shifting : ShiftOp → (wide : Bool) → (rd rn count : ℕ) → Inst
+shifting op wide rd rn count =
+    let n = bits_of wide in
+    let c = count % n in
+    elim op [
+      | ShiftOp.Lsl ↦ Inst.Ubfm wide rd rn ((n - c) % n) (n - 1 - c)
+      | ShiftOp.Lsr ↦ Inst.Ubfm wide rd rn c (n - 1)
+      | ShiftOp.Asr ↦ Inst.Sbfm wide rd rn c (n - 1)
+      | ShiftOp.Ror ↦ Inst.Extr wide rd rn rn c
+    ]

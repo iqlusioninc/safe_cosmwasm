@@ -10,6 +10,7 @@
 ghost { from ArmThread.Decoding use Instruction };
 ghost { from Rattle.arm64.specs.Constants use begins, exiting, loading, part_of, still };
 ghost { from Rattle.arm64.specs.Meaning use Codes, In_reach, IsWord, Reaches, alu_meaning, load_meaning, meaning, one, wrapped };
+ghost { from Rattle.arm64.specs.Forms use comparing, lowering, moving, opposite, setting, shifting, testing };
 ghost { from Prim.Native.Nat use ℕ };
 ghost { from Rattle.arm64.specs.Meaning use cond_bits as bits_of_cond };
 
@@ -187,7 +188,9 @@ pub fn cond_bits(c: Cond) -> u32
 }
 
 /// The condition that holds when this one doesn't
-pub fn invert(c: Cond) -> Cond {
+pub fn invert(c: Cond) -> Cond
+    ensures { result ≡ opposite c }
+{
     match c {
         Cond::Eq => Cond::Ne,
         Cond::Ne => Cond::Eq,
@@ -701,32 +704,44 @@ fn part(out: &mut Vec<Inst>, rd: u32, imm: u32, hw: u32, inverted: bool, first: 
 }
 
 /// `rd = rn`, all 64 bits
-pub fn mov(rd: u32, rn: u32) -> Inst {
+pub fn mov(rd: u32, rn: u32) -> Inst
+    ensures { result ≡ moving rd rn }
+{
     Inst::Alu { op: AluOp::Orr, wide: true, rd, rn: ZR, rm: rn }
 }
 
 /// `rd` gets the low 32 bits of `rn`, and zeros above them.
-pub fn low(rd: u32, rn: u32) -> Inst {
+pub fn low(rd: u32, rn: u32) -> Inst
+    ensures { result ≡ lowering rd rn }
+{
     Inst::Alu { op: AluOp::Orr, wide: false, rd, rn: ZR, rm: rn }
 }
 
 /// `rd` is 1 if the condition holds, and otherwise 0.
-pub fn cset(rd: u32, c: Cond) -> Inst {
+pub fn cset(rd: u32, c: Cond) -> Inst
+    ensures { result ≡ setting rd c }
+{
     Inst::Csinc { wide: true, rd, rn: ZR, rm: ZR, cond: invert(c) }
 }
 
 /// Compares the two registers.
-pub fn cmp(wide: bool, rn: u32, rm: u32) -> Inst {
+pub fn cmp(wide: bool, rn: u32, rm: u32) -> Inst
+    ensures { result ≡ comparing wide rn rm }
+{
     Inst::Alu { op: AluOp::Subs, wide, rd: ZR, rn, rm }
 }
 
 /// Tests the register's bits.
-pub fn tst(wide: bool, rn: u32) -> Inst {
+pub fn tst(wide: bool, rn: u32) -> Inst
+    ensures { result ≡ testing wide rn }
+{
     Inst::Alu { op: AluOp::Ands, wide, rd: ZR, rn, rm: rn }
 }
 
 /// A shift by a known count, from 1 to the size less 1
-pub fn shift_by(op: ShiftOp, wide: bool, rd: u32, rn: u32, count: u32) -> Inst {
+pub fn shift_by(op: ShiftOp, wide: bool, rd: u32, rn: u32, count: u32) -> Inst
+    ensures { result ≡ shifting op wide rd rn count }
+{
     let bits = if wide { 64 } else { 32 };
     let c = count % bits;
     match op {

@@ -1,0 +1,487 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules on `State` for the instruction forms and the straight-line integer and bit instructions.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, size
+from ArmThread.Numbers use Flags, count_ones, holds, invert, leading_zeros, logic_flags, reverse
+from ArmThread.Proofs.Running use Program
+from ArmThread.Proofs.Straight use
+    Fits, State, does, flagged, put, put_put_same, put_v, read, read_31_fits, read_64_fits, read_lt,
+    put_other, put_same
+from Rattle.arm64.specs.Constants use loading
+from Rattle.arm64.specs.Forms use comparing, lowering, moving, opposite, setting, shifting, testing
+from Rattle.arm64.specs.Lemmas.Blocks use all
+from Rattle.arm64.specs.Lemmas.Constants use all_moved, loads, moved
+from Rattle.arm64.specs.Lemmas.Moves use Is_move, Moves, loading_moves
+from Rattle.arm64.specs.Lemmas.Values use
+    adds, asr_32, asr_64, difference_flags, divides, extracts, filled_by_32, filled_by_64, lsl_32, lsl_64,
+    lsr_32, lsr_64, neg_mod_32, neg_mod_64, popcnt_32, popcnt_64, rotates, rotates_left, signed,
+    srem, subtracts, trailing_by_reverse, trailing_zeros, turned_left, turned_right, udiv,
+    unsigned, urem
+from Rattle.arm64.specs.Meaning use cond_bits, meaning, one
+from Rattle.arm64.types use AluOp, Cond, ImmOp, Inst, ShiftOp
+from RattleIntegers.Integer use floor_div, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from native.Bits use bit_and_self, bit_or_comm, two-pow-pos, zero-bit_or
+from native.Bool use eqb, eqb-eq-false_iff
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Opposite condition
+
+pub holds_opposite : (c : Cond) (f : Flags) → holds (cond_bits (opposite c)) f ≡ not (holds (cond_bits c) f)
+holds_opposite Cond.Eq f = grind_qf
+holds_opposite Cond.Ne f = grind_qf
+holds_opposite Cond.Hs f = grind_qf
+holds_opposite Cond.Lo f = grind_qf
+holds_opposite Cond.Mi f = grind_qf
+holds_opposite Cond.Pl f = grind_qf
+holds_opposite Cond.Vs f = grind_qf
+holds_opposite Cond.Vc f = grind_qf
+holds_opposite Cond.Hi f = grind_qf
+holds_opposite Cond.Ls f = grind_qf
+holds_opposite Cond.Ge f = grind_qf
+holds_opposite Cond.Lt f = grind_qf
+holds_opposite Cond.Gt f = grind_qf
+holds_opposite Cond.Le f = grind_qf
+
+-- ## Forms
+
+pub moving_does : (p : Permissions) (rd rn : ℕ) (s : State) → Fits s
+    → does p (meaning (moving rd rn)) s ≡ some (put s rd (State.x s rn))
+moving_does p rd rn s fits =
+    let r64 = read_64_fits s fits rn in
+    rw (read_31_fits s fits 64, zero-bit_or (read s rn 64), r64, r64) refl
+
+pub lowering_does : (p : Permissions) (rd rn : ℕ) (s : State) → Fits s
+    → does p (meaning (lowering rd rn)) s ≡ some (put s rd (State.x s rn % 2 ^ 32))
+lowering_does p rd rn s fits =
+    rw (read_31_fits s fits 32, zero-bit_or (read s rn 32)) refl
+
+pub setting_does : (p : Permissions) (rd : ℕ) (c : Cond) (s : State) → Fits s
+    → does p (meaning (setting rd c)) s ≡ some (put s rd (one (holds (cond_bits c) (State.flags s))))
+setting_does p rd c s fits =
+    let opp = holds_opposite c (State.flags s) in
+    let z = read_31_fits s fits 64 in
+    rw (opp, z) (by_cond (holds (cond_bits c) (State.flags s)))
+  where
+    by_cond : (b : Bool) → some (put s rd (cond (not b) 0 1)) ≡ some (put s rd (one b))
+    by_cond true = refl
+    by_cond false = refl
+
+pub comparing_does : (p : Permissions) (wide : Bool) (rn rm : ℕ) (s : State)
+    → does p (meaning (comparing wide rn rm)) s
+      ≡ some (flagged s (difference_flags (size (one wide)) (read s rn (size (one wide))) (read s rm (size (one wide)))))
+comparing_does p true rn rm s = refl
+comparing_does p false rn rm s = refl
+
+pub testing_does : (p : Permissions) (wide : Bool) (rn : ℕ) (s : State)
+    → does p (meaning (testing wide rn)) s
+      ≡ some (flagged s (logic_flags (size (one wide)) (read s rn (size (one wide)))))
+testing_does p true rn s = rw (bit_and_self (read s rn 64)) refl
+testing_does p false rn s = rw (bit_and_self (read s rn 32)) refl
+
+-- What a shift produces, in the terms of the runtime's `Numerics`
+abbrev pub shifted_value : ShiftOp → (n a c : ℕ) → ℕ
+shifted_value ShiftOp.Lsl n a c = a * 2 ^ (c % n) % 2 ^ n
+shifted_value ShiftOp.Lsr n a c = a / 2 ^ (c % n)
+shifted_value ShiftOp.Asr n a c = unsigned n (floor_div (signed n a) (2 ^ (c % n)))
+shifted_value ShiftOp.Ror n a c = turned_right n a (c % n)
+
+pub shifting_does : (op : ShiftOp) (wide : Bool) (p : Permissions) (rd rn count : ℕ) (s : State)
+    → does p (meaning (shifting op wide rd rn count)) s
+      ≡ some (put s rd (shifted_value op (size (one wide)) (read s rn (size (one wide))) count))
+shifting_does ShiftOp.Lsl true p rd rn count s =
+    ap (λ v. some (put s rd v)) (lsl_64 (read s rn 64) (count % 64) (read_lt s rn 64) (mod-lt count omega))
+shifting_does ShiftOp.Lsl false p rd rn count s =
+    ap (λ v. some (put s rd v)) (lsl_32 (read s rn 32) (count % 32) (read_lt s rn 32) (mod-lt count omega))
+shifting_does ShiftOp.Lsr true p rd rn count s =
+    ap (λ v. some (put s rd v)) (lsr_64 (read s rn 64) (count % 64) (read_lt s rn 64) (mod-lt count omega))
+shifting_does ShiftOp.Lsr false p rd rn count s =
+    ap (λ v. some (put s rd v)) (lsr_32 (read s rn 32) (count % 32) (read_lt s rn 32) (mod-lt count omega))
+shifting_does ShiftOp.Asr true p rd rn count s =
+    ap (λ v. some (put s rd v)) (asr_64 (read s rn 64) (count % 64) (read_lt s rn 64) (mod-lt count omega))
+shifting_does ShiftOp.Asr false p rd rn count s =
+    ap (λ v. some (put s rd v)) (asr_32 (read s rn 32) (count % 32) (read_lt s rn 32) (mod-lt count omega))
+shifting_does ShiftOp.Ror true p rd rn count s =
+    ap (λ v. some (put s rd v)) (extracts 64 (read s rn 64) (count % 64) (read_lt s rn 64) (mod-lt count omega))
+shifting_does ShiftOp.Ror false p rd rn count s =
+    ap (λ v. some (put s rd v)) (extracts 32 (read s rn 32) (count % 32) (read_lt s rn 32) (mod-lt count omega))
+
+-- ## Conditional select
+
+pub csel_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (c : Cond) (s : State)
+    → does p (meaning (Inst.Csel wide rd rn rm c)) s
+      ≡ some (put s rd (cond (holds (cond_bits c) (State.flags s)) (read s rn (size (one wide))) (read s rm (size (one wide)))))
+csel_does p true rd rn rm c s = refl
+csel_does p false rd rn rm c s = refl
+
+-- ## ALU register instructions
+
+pub alu_add_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Alu AluOp.Add wide rd rn rm)) s
+      ≡ some (put s rd ((read s rn (size (one wide)) + read s rm (size (one wide))) % 2 ^ size (one wide)))
+alu_add_does p wide rd rn rm s =
+    ap (λ v. some (put s rd v)) (adds wide (read s rn (size (one wide))) (read s rm (size (one wide)))
+      (read_lt s rn (size (one wide))) (read_lt s rm (size (one wide))))
+
+pub alu_sub_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Alu AluOp.Sub wide rd rn rm)) s
+      ≡ some (put s rd ((2 ^ size (one wide) + read s rn (size (one wide)) - read s rm (size (one wide))) % 2 ^ size (one wide)))
+alu_sub_does p wide rd rn rm s =
+    ap (λ v. some (put s rd v)) (subtracts wide (read s rn (size (one wide))) (read s rm (size (one wide)))
+      (read_lt s rn (size (one wide))) (read_lt s rm (size (one wide))))
+
+pub alu_and_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Alu AluOp.And wide rd rn rm)) s
+      ≡ some (put s rd (bit_and (read s rn (size (one wide))) (read s rm (size (one wide)))))
+alu_and_does p true rd rn rm s = refl
+alu_and_does p false rd rn rm s = refl
+
+pub alu_orr_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Alu AluOp.Orr wide rd rn rm)) s
+      ≡ some (put s rd (bit_or (read s rn (size (one wide))) (read s rm (size (one wide)))))
+alu_orr_does p true rd rn rm s = refl
+alu_orr_does p false rd rn rm s = refl
+
+pub alu_eor_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Alu AluOp.Eor wide rd rn rm)) s
+      ≡ some (put s rd (bit_xor (read s rn (size (one wide))) (read s rm (size (one wide)))))
+alu_eor_does p true rd rn rm s = refl
+alu_eor_does p false rd rn rm s = refl
+
+pub alu_subs_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Alu AluOp.Subs wide rd rn rm)) s
+      ≡ some (flagged (put s rd ((2 ^ size (one wide) + read s rn (size (one wide)) - read s rm (size (one wide))) % 2 ^ size (one wide)))
+          (difference_flags (size (one wide)) (read s rn (size (one wide))) (read s rm (size (one wide)))))
+alu_subs_does p wide rd rn rm s =
+    ap (λ v. some (flagged (put s rd v)
+        (difference_flags (size (one wide)) (read s rn (size (one wide))) (read s rm (size (one wide))))))
+      (subtracts wide (read s rn (size (one wide))) (read s rm (size (one wide)))
+        (read_lt s rn (size (one wide))) (read_lt s rm (size (one wide))))
+
+-- ## ALU immediate instructions (unshifted)
+
+pub alu_imm_add_does : (p : Permissions) (wide : Bool) (rd rn imm : ℕ) (s : State)
+    → imm < 4096
+    → does p (meaning (Inst.AluImm ImmOp.Add wide rd rn imm false)) s
+      ≡ some (put s rd ((read s rn (size (one wide)) + imm) % 2 ^ size (one wide)))
+alu_imm_add_does p true rd rn imm s small =
+    let mul1 : imm * 1 ≡ imm = omega in
+    ap (λ v. some (put s rd v)) (rw mul1 (adds true (read s rn 64) imm (read_lt s rn 64) omega))
+alu_imm_add_does p false rd rn imm s small =
+    let mul1 : imm * 1 ≡ imm = omega in
+    ap (λ v. some (put s rd v)) (rw mul1 (adds false (read s rn 32) imm (read_lt s rn 32) omega))
+
+pub alu_imm_sub_does : (p : Permissions) (wide : Bool) (rd rn imm : ℕ) (s : State)
+    → imm < 4096
+    → does p (meaning (Inst.AluImm ImmOp.Sub wide rd rn imm false)) s
+      ≡ some (put s rd ((2 ^ size (one wide) + read s rn (size (one wide)) - imm) % 2 ^ size (one wide)))
+alu_imm_sub_does p true rd rn imm s small =
+    let mul1 : imm * 1 ≡ imm = omega in
+    ap (λ v. some (put s rd v)) (rw mul1 (subtracts true (read s rn 64) imm (read_lt s rn 64) omega))
+alu_imm_sub_does p false rd rn imm s small =
+    let mul1 : imm * 1 ≡ imm = omega in
+    ap (λ v. some (put s rd v)) (rw mul1 (subtracts false (read s rn 32) imm (read_lt s rn 32) omega))
+
+pub alu_imm_subs_does : (p : Permissions) (wide : Bool) (rd rn imm : ℕ) (s : State)
+    → imm < 4096
+    → does p (meaning (Inst.AluImm ImmOp.Subs wide rd rn imm false)) s
+      ≡ some (flagged (put s rd ((2 ^ size (one wide) + read s rn (size (one wide)) - imm) % 2 ^ size (one wide)))
+          (difference_flags (size (one wide)) (read s rn (size (one wide))) imm))
+alu_imm_subs_does p true rd rn imm s small =
+    let mul1 : imm * 1 ≡ imm = omega in
+    rw mul1 (ap (λ v. some (flagged (put s rd v) (difference_flags 64 (read s rn 64) imm)))
+      (subtracts true (read s rn 64) imm (read_lt s rn 64) omega))
+alu_imm_subs_does p false rd rn imm s small =
+    let mul1 : imm * 1 ≡ imm = omega in
+    rw mul1 (ap (λ v. some (flagged (put s rd v) (difference_flags 32 (read s rn 32) imm)))
+      (subtracts false (read s rn 32) imm (read_lt s rn 32) omega))
+
+-- ## Multiply, divide and remainder
+
+pub mul_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State) → Fits s
+    → does p (meaning (Inst.Madd wide rd rn rm 31)) s
+      ≡ some (put s rd (read s rn (size (one wide)) * read s rm (size (one wide)) % 2 ^ size (one wide)))
+mul_does p true rd rn rm s fits = rw (read_31_fits s fits 64) (ap (λ v. some (put s rd v)) omega)
+mul_does p false rd rn rm s fits = rw (read_31_fits s fits 32) (ap (λ v. some (put s rd v)) omega)
+
+pub udiv_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → 0 < read s rm (size (one wide))
+    → does p (meaning (Inst.Udiv wide rd rn rm)) s
+      ≡ some (put s rd (read s rn (size (one wide)) / read s rm (size (one wide))))
+udiv_does p wide rd rn rm s pos_ =
+    ap (λ v. some (put s rd v)) (udiv wide (read s rn (size (one wide))) (read s rm (size (one wide)))
+      (read_lt s rn (size (one wide))) (read_lt s rm (size (one wide))) pos_)
+
+pub sdiv_does : (p : Permissions) (wide : Bool) (rd rn rm : ℕ) (s : State)
+    → 0 < read s rm (size (one wide))
+    → does p (meaning (Inst.Sdiv wide rd rn rm)) s
+      ≡ some (put s rd (unsigned (size (one wide))
+          (signed (size (one wide)) (read s rn (size (one wide))) /ℤ signed (size (one wide)) (read s rm (size (one wide))))))
+sdiv_does p wide rd rn rm s pos_ =
+    ap (λ v. some (put s rd v)) (divides wide (read s rn (size (one wide))) (read s rm (size (one wide)))
+      (read_lt s rn (size (one wide))) (read_lt s rm (size (one wide))) pos_)
+
+read_put_same : (s : State) (r v n : ℕ) → r < 31 → v < 2 ^ n → n ≤ 64 → read (put s r v) r n ≡ v
+read_put_same s r v n lt small le =
+    let is_64 : v < 2 ^ 64 = omega (small, native.Bits.two-pow-le-two-pow n 64 le) in
+    ap (λ x. x % 2 ^ n) (put_same s r v lt ∙ mod-eq_of_lt is_64) ∙ mod-eq_of_lt small
+
+pub urem_all : (x : Program) (wide : Bool) (rd tmp rn rm : ℕ) (s : State)
+    → tmp < 31 → tmp ≢ rn → tmp ≢ rm → 0 < read s rm (size (one wide))
+    → all x [ Inst.Udiv wide tmp rn rm, Inst.Msub wide rd tmp rm rn ] s
+      ≡ some (put (put s tmp (read s rn (size (one wide)) / read s rm (size (one wide))))
+          rd (read s rn (size (one wide)) - read s rm (size (one wide)) * (read s rn (size (one wide)) / read s rm (size (one wide)))))
+unfolding Option-elim
+urem_all x wide rd tmp rn rm s tmp_lt ne_n ne_m pos_ =
+    let n = size (one wide) in
+    let a = read s rn n in
+    let b = read s rm n in
+    let q = a / b in
+    let d1 = udiv_does x.permissions wide tmp rn rm s pos_ in
+    let q_lt : q < 2 ^ n = omega (native.Nat.div-le_self a b, read_lt s rn n) in
+    let s1 = put s tmp q in
+    let r_tmp : read s1 tmp n ≡ q = read_put_same s tmp q n tmp_lt q_lt (by_n wide) in
+    let r_rn : read s1 rn n ≡ a = ap (λ v. v % 2 ^ n) (put_other s tmp rn q (λ e. ne_n (sym e))) in
+    let r_rm : read s1 rm n ≡ b = ap (λ v. v % 2 ^ n) (put_other s tmp rm q (λ e. ne_m (sym e))) in
+    let u = urem wide a b (read_lt s rn n) (read_lt s rm n) pos_ in
+    let u2 = rw (udiv wide a b (read_lt s rn n) (read_lt s rm n) pos_) at u in
+    let step1 : all x [ Inst.Udiv wide tmp rn rm, Inst.Msub wide rd tmp rm rn ] s ≡ does x.permissions (meaning (Inst.Msub wide rd tmp rm rn)) s1 =
+      ap (λ o. Option-elim o none (λ s'. Option-elim (does x.permissions (meaning (Inst.Msub wide rd tmp rm rn)) s') none some)) d1 in
+    step1 ∙ rw (r_tmp, r_rn, r_rm) (ap (λ v. some (put s1 rd v)) u2)
+  where
+    by_n : (w : Bool) → size (one w) ≤ 64
+    by_n true = omega
+    by_n false = omega
+
+pub srem_all : (x : Program) (wide : Bool) (rd tmp rn rm : ℕ) (s : State)
+    → tmp < 31 → tmp ≢ rn → tmp ≢ rm → 0 < read s rm (size (one wide))
+    → all x [ Inst.Sdiv wide tmp rn rm, Inst.Msub wide rd tmp rm rn ] s
+      ≡ some (put (put s tmp (unsigned (size (one wide))
+              (signed (size (one wide)) (read s rn (size (one wide))) /ℤ signed (size (one wide)) (read s rm (size (one wide))))))
+          rd (unsigned (size (one wide))
+              (signed (size (one wide)) (read s rn (size (one wide)))
+                -ℤ signed (size (one wide)) (read s rm (size (one wide)))
+                *ℤ (signed (size (one wide)) (read s rn (size (one wide))) /ℤ signed (size (one wide)) (read s rm (size (one wide)))))))
+unfolding Option-elim
+srem_all x wide rd tmp rn rm s tmp_lt ne_n ne_m pos_ =
+    let n = size (one wide) in
+    let a = read s rn n in
+    let b = read s rm n in
+    let q = unsigned n (signed n a /ℤ signed n b) in
+    let d1 = sdiv_does x.permissions wide tmp rn rm s pos_ in
+    let q_lt : q < 2 ^ n = RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ n) (two-pow-pos n) (signed n a /ℤ signed n b) in
+    let s1 = put s tmp q in
+    let r_tmp : read s1 tmp n ≡ q = read_put_same s tmp q n tmp_lt q_lt (by_n wide) in
+    let r_rn : read s1 rn n ≡ a = ap (λ v. v % 2 ^ n) (put_other s tmp rn q (λ e. ne_n (sym e))) in
+    let r_rm : read s1 rm n ≡ b = ap (λ v. v % 2 ^ n) (put_other s tmp rm q (λ e. ne_m (sym e))) in
+    let sr = srem wide a b (read_lt s rn n) (read_lt s rm n) pos_ in
+    let sr2 = rw (divides wide a b (read_lt s rn n) (read_lt s rm n) pos_) at sr in
+    let step1 : all x [ Inst.Sdiv wide tmp rn rm, Inst.Msub wide rd tmp rm rn ] s ≡ does x.permissions (meaning (Inst.Msub wide rd tmp rm rn)) s1 =
+      ap (λ o. Option-elim o none (λ s'. Option-elim (does x.permissions (meaning (Inst.Msub wide rd tmp rm rn)) s') none some)) d1 in
+    step1 ∙ rw (r_tmp, r_rn, r_rm) (ap (λ v. some (put s1 rd v)) sr2)
+  where
+    by_n : (w : Bool) → size (one w) ≤ 64
+    by_n true = omega
+    by_n false = omega
+
+-- ## Shifts and rotates by a register
+
+pub shift_reg_does : (op : ShiftOp) (wide : Bool) (p : Permissions) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Shift op wide rd rn rm)) s
+      ≡ some (put s rd (shifted_value op (size (one wide)) (read s rn (size (one wide))) (read s rm (size (one wide)))))
+shift_reg_does ShiftOp.Lsl true p rd rn rm s = refl
+shift_reg_does ShiftOp.Lsl false p rd rn rm s = refl
+shift_reg_does ShiftOp.Lsr true p rd rn rm s =
+    ap (λ v. some (put s rd (v / 2 ^ (read s rm 64 % 64)))) (mod-eq_of_lt (read_lt s rn 64))
+shift_reg_does ShiftOp.Lsr false p rd rn rm s =
+    ap (λ v. some (put s rd (v / 2 ^ (read s rm 32 % 32)))) (mod-eq_of_lt (read_lt s rn 32))
+shift_reg_does ShiftOp.Asr true p rd rn rm s =
+    ap (λ v. some (put s rd v)) (filled_by_64 (read s rn 64) (read s rm 64 % 64) (read_lt s rn 64) (mod-lt _ omega))
+shift_reg_does ShiftOp.Asr false p rd rn rm s =
+    ap (λ v. some (put s rd v)) (filled_by_32 (read s rn 32) (read s rm 32 % 32) (read_lt s rn 32) (mod-lt _ omega))
+shift_reg_does ShiftOp.Ror true p rd rn rm s =
+    ap (λ v. some (put s rd v)) (rotates 64 (read s rn 64) (read s rm 64 % 64) (read_lt s rn 64) (mod-lt _ omega))
+shift_reg_does ShiftOp.Ror false p rd rn rm s =
+    ap (λ v. some (put s rd v)) (rotates 32 (read s rn 32) (read s rm 32 % 32) (read_lt s rn 32) (mod-lt _ omega))
+
+pub rotl_all : (x : Program) (wide : Bool) (rd rn rm : ℕ) (s : State) → Fits s
+    → rm < 31 → rm ≢ rn
+    → all x [ Inst.Alu AluOp.Sub wide rm 31 rm, Inst.Shift ShiftOp.Ror wide rd rn rm ] s
+      ≡ some (put (put s rm ((2 ^ size (one wide) - read s rm (size (one wide))) % 2 ^ size (one wide)))
+          rd (turned_left (size (one wide)) (read s rn (size (one wide))) (read s rm (size (one wide)) % size (one wide))))
+unfolding Option-elim
+rotl_all x true rd rn rm s fits rm_lt ne_n =
+    let a = read s rn 64 in
+    let b = read s rm 64 in
+    let neg_b = (2 ^ 64 + 0 - b) % 2 ^ 64 in
+    let s1 = put s rm neg_b in
+    let d1 = alu_sub_does x.permissions true rm 31 rm s in
+    let z = read_31_fits s fits 64 in
+    let r_rm : read s1 rm 64 ≡ neg_b = read_put_same s rm neg_b 64 rm_lt (mod-lt _ (two-pow-pos 64)) omega in
+    let r_rn : read s1 rn 64 ≡ a = ap (λ v. v % 2 ^ 64) (put_other s rm rn neg_b (λ e. ne_n (sym e))) in
+    let m_eq : neg_b % 64 ≡ (64 - b % 64) % 64 = neg_mod_64 b (read_lt s rm 64) in
+    let rot_eq : ArmThread.Numbers.ror 64 a ((64 - b % 64) % 64) ≡ turned_left 64 a (b % 64) =
+      rotates_left 64 a (b % 64) omega (read_lt s rn 64) (mod-lt b omega) in
+    let d1' : does x.permissions (meaning (Inst.Alu AluOp.Sub true rm 31 rm)) s ≡ some s1 =
+      rw z (ap (λ v. some (put s rm v)) (subtracts true 0 b omega (read_lt s rm 64))) in
+    let step1 : all x [ Inst.Alu AluOp.Sub true rm 31 rm, Inst.Shift ShiftOp.Ror true rd rn rm ] s
+        ≡ does x.permissions (meaning (Inst.Shift ShiftOp.Ror true rd rn rm)) s1 =
+      ap (λ o. Option-elim o none (λ s'. Option-elim (does x.permissions (meaning (Inst.Shift ShiftOp.Ror true rd rn rm)) s') none some)) d1' in
+    step1 ∙ rw (r_rm, r_rn, m_eq) (ap (λ v. some (put s1 rd v)) rot_eq)
+rotl_all x false rd rn rm s fits rm_lt ne_n =
+    let a = read s rn 32 in
+    let b = read s rm 32 in
+    let neg_b = (2 ^ 32 + 0 - b) % 2 ^ 32 in
+    let s1 = put s rm neg_b in
+    let d1 = alu_sub_does x.permissions false rm 31 rm s in
+    let z = read_31_fits s fits 32 in
+    let r_rm : read s1 rm 32 ≡ neg_b = read_put_same s rm neg_b 32 rm_lt (mod-lt _ (two-pow-pos 32)) omega in
+    let r_rn : read s1 rn 32 ≡ a = ap (λ v. v % 2 ^ 32) (put_other s rm rn neg_b (λ e. ne_n (sym e))) in
+    let m_eq : neg_b % 32 ≡ (32 - b % 32) % 32 = neg_mod_32 b (read_lt s rm 32) in
+    let rot_eq : ArmThread.Numbers.ror 32 a ((32 - b % 32) % 32) ≡ turned_left 32 a (b % 32) =
+      rotates_left 32 a (b % 32) omega (read_lt s rn 32) (mod-lt b omega) in
+    let d1' : does x.permissions (meaning (Inst.Alu AluOp.Sub false rm 31 rm)) s ≡ some s1 =
+      rw z (ap (λ v. some (put s rm v)) (subtracts false 0 b omega (read_lt s rm 32))) in
+    let step1 : all x [ Inst.Alu AluOp.Sub false rm 31 rm, Inst.Shift ShiftOp.Ror false rd rn rm ] s
+        ≡ does x.permissions (meaning (Inst.Shift ShiftOp.Ror false rd rn rm)) s1 =
+      ap (λ o. Option-elim o none (λ s'. Option-elim (does x.permissions (meaning (Inst.Shift ShiftOp.Ror false rd rn rm)) s') none some)) d1' in
+    step1 ∙ rw (r_rm, r_rn, m_eq) (ap (λ v. some (put s1 rd v)) rot_eq)
+
+-- ## Bit counts
+
+pub clz_does : (p : Permissions) (wide : Bool) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.Clz wide rd rn)) s
+      ≡ some (put s rd (leading_zeros (size (one wide)) (read s rn (size (one wide)))))
+clz_does p true rd rn s = refl
+clz_does p false rd rn s = refl
+
+pub ctz_all : (x : Program) (wide : Bool) (rd rn : ℕ) (s : State) → rd < 31
+    → all x [ Inst.Rbit wide rd rn, Inst.Clz wide rd rd ] s
+      ≡ some (put s rd (trailing_zeros (size (one wide)) (read s rn (size (one wide)))))
+unfolding Option-elim
+ctz_all x true rd rn s rd_lt =
+    let a = read s rn 64 in
+    let r = reverse 64 a in
+    let r_lt : r < 2 ^ 64 = Rattle.arm64.specs.Lemmas.Values.reverse_lt 64 a in
+    let rd_eq : read (put s rd r) rd 64 ≡ r = read_put_same s rd r 64 rd_lt r_lt omega in
+    let lead : leading_zeros 64 r ≡ trailing_zeros 64 a = trailing_by_reverse 64 a in
+    rw (rd_eq, lead) (ap some (put_put_same s rd r (trailing_zeros 64 a)))
+ctz_all x false rd rn s rd_lt =
+    let a = read s rn 32 in
+    let r = reverse 32 a in
+    let r_lt : r < 2 ^ 32 = Rattle.arm64.specs.Lemmas.Values.reverse_lt 32 a in
+    let rd_eq : read (put s rd r) rd 32 ≡ r = read_put_same s rd r 32 rd_lt r_lt omega in
+    let lead : leading_zeros 32 r ≡ trailing_zeros 32 a = trailing_by_reverse 32 a in
+    rw (rd_eq, lead) (ap some (put_put_same s rd r (trailing_zeros 32 a)))
+
+all_step : (x : Program) (i : Inst) (rest : List Inst) (s t : State) (o : Option State)
+    → does x.permissions (meaning i) s ≡ some t
+    → all x rest t ≡ o
+    → all x (i ∷ rest) s ≡ o
+unfolding Option-elim
+all_step x i rest s t o d1 rest_ = ap (λ u. Option-elim u none (all x rest)) d1 ∙ rest_
+
+put_v_put_v_same : (s : State) (r v₁ v₂ : ℕ) → put_v (put_v s r v₁) r v₂ ≡ put_v s r v₂
+put_v_put_v_same s r v₁ v₂ =
+    ap (λ v. record s { v = v }) (std.Path.fun_ext λ k. entry k (eqb k r))
+  where
+    entry : (k : ℕ) (b : Bool)
+        → cond b (v₂ % 2 ^ 128) (cond b (v₁ % 2 ^ 128) (State.v s k)) ≡ cond b (v₂ % 2 ^ 128) (State.v s k)
+    entry k true = refl
+    entry k false = refl
+
+pub popcnt_64_all : (x : Program) (rd rn vd : ℕ) (s : State) → Fits s
+    → all x [ Inst.ToFloat true vd rn, Inst.Cnt vd vd, Inst.Addv vd vd, Inst.FromFloat false rd vd ] s
+      ≡ some (put (put_v s vd (count_ones 64 (State.x s rn))) rd (count_ones 64 (State.x s rn)))
+popcnt_64_all x rd rn vd s fits =
+    let v = State.x s rn in
+    let cnt = ArmThread.Execution.counts 8 v in
+    let sum = ArmThread.Execution.byte_sum 8 (cnt % 2 ^ 64) % 256 in
+    let p = popcnt_64 v in
+    let r_n = read_64_fits s fits rn in
+    let s1 = put_v s vd v in
+    let d1 : does x.permissions (meaning (Inst.ToFloat true vd rn)) s ≡ some s1 =
+      rw r_n refl in
+    let v1 : ArmThread.Proofs.Straight.read_v s1 vd 64 ≡ v =
+      ap (λ u. u % 2 ^ 64) (ArmThread.Proofs.Straight.put_v_same s vd v ∙ mod-eq_of_lt (omega (fits.registers rn)))
+      ∙ mod-eq_of_lt (fits.registers rn) in
+    let s2 = put_v s1 vd cnt in
+    let d2 : does x.permissions (meaning (Inst.Cnt vd vd)) s1 ≡ some s2 =
+      rw v1 refl in
+    let v2 : ArmThread.Proofs.Straight.read_v s2 vd 64 ≡ cnt % 2 ^ 64 =
+      ap (λ u. u % 2 ^ 64) (ArmThread.Proofs.Straight.put_v_same s1 vd cnt) ∙ omega in
+    let s3 = put_v s2 vd sum in
+    let d3 : does x.permissions (meaning (Inst.Addv vd vd)) s2 ≡ some s3 =
+      rw v2 refl in
+    let v3 : ArmThread.Proofs.Straight.read_v s3 vd 32 ≡ sum =
+      ap (λ u. u % 2 ^ 32) (ArmThread.Proofs.Straight.put_v_same s2 vd sum) ∙ omega in
+    let d4 : does x.permissions (meaning (Inst.FromFloat false rd vd)) s3 ≡ some (put s3 rd sum) =
+      rw v3 refl in
+    let collapse : s3 ≡ put_v s vd sum =
+      ap (λ t. put_v t vd sum) (put_v_put_v_same s vd v cnt) ∙ put_v_put_v_same s vd cnt sum in
+    all_step x (Inst.ToFloat true vd rn) [ Inst.Cnt vd vd, Inst.Addv vd vd, Inst.FromFloat false rd vd ] s s1 _ d1
+      (all_step x (Inst.Cnt vd vd) [ Inst.Addv vd vd, Inst.FromFloat false rd vd ] s1 s2 _ d2
+        (all_step x (Inst.Addv vd vd) [ Inst.FromFloat false rd vd ] s2 s3 _ d3
+          (all_step x (Inst.FromFloat false rd vd) [] s3 (put s3 rd sum) _ d4
+            (ap (λ t. some (put t rd sum)) collapse ∙ rw p refl))))
+
+pub popcnt_32_all : (x : Program) (rd rn vd : ℕ) (s : State) → Fits s → rn < 31
+    → all x [ lowering rn rn, Inst.ToFloat true vd rn, Inst.Cnt vd vd, Inst.Addv vd vd, Inst.FromFloat false rd vd ] s
+      ≡ some (put (put_v (put s rn (State.x s rn % 2 ^ 32)) vd (count_ones 32 (State.x s rn % 2 ^ 32)))
+          rd (count_ones 32 (State.x s rn % 2 ^ 32)))
+popcnt_32_all x rd rn vd s fits rn_lt =
+    let lo = State.x s rn % 2 ^ 32 in
+    let s1 = put s rn lo in
+    let d1 = lowering_does x.permissions rn rn s fits in
+    let f1 = ArmThread.Proofs.Straight.put_fits s fits rn lo in
+    let x1 : State.x s1 rn ≡ lo = put_same s rn lo rn_lt ∙ mod-eq_of_lt (omega (mod-lt (State.x s rn) (two-pow-pos 32))) in
+    let p32 : count_ones 64 lo ≡ count_ones 32 lo =
+      sym (popcnt_64 lo) ∙ popcnt_32 lo (mod-lt (State.x s rn) (two-pow-pos 32)) in
+    all_step x (lowering rn rn)
+      [ Inst.ToFloat true vd rn, Inst.Cnt vd vd, Inst.Addv vd vd, Inst.FromFloat false rd vd ] s s1 _ d1
+      (popcnt_64_all x rd rn vd s1 f1 ∙ rw (x1, p32) refl)
+
+-- ## Constants
+
+move_does : (p : Permissions) (rd : ℕ) (i : Inst) (s : State) → Fits s → rd < 31 → Is_move rd i
+    → does p (meaning i) s ≡ some (put s rd (moved i (State.x s rd)))
+move_does p rd _ s fits lt (Is_move.zeros_first imm hw small few) = refl
+move_does p rd _ s fits lt (Is_move.ones_first imm hw small few) = refl
+move_does p rd _ s fits lt (Is_move.keeps_others imm hw small few) = rw (read_64_fits s fits rd) refl
+
+moves_all : (x : Program) (rd : ℕ) (insts : List Inst) (s : State) → Fits s → rd < 31 → Moves rd insts
+    → all x insts s ≡ some (put s rd (all_moved insts (State.x s rd)))
+unfolding Option-elim
+moves_all x rd [] s fits lt _ =
+    -- put s rd (State.x s rd) ≡ s when fits
+    ap some (sym (put_same_val s rd fits lt))
+  where
+    put_same_val : (s : State) (r : ℕ) → Fits s → r < 31 → put s r (State.x s r) ≡ s
+    put_same_val s r fits lt =
+        let f : eqb r 31 ≡ false = (eqb-eq-false_iff r 31).1 omega in
+        rw f (ap (λ m. record s { x = m }) (std.Path.fun_ext λ k. entry k (eqb k r) refl))
+      where
+        entry : (k : ℕ) (b : Bool) → eqb k r ≡ b → cond b (State.x s r % 2 ^ 64) (State.x s k) ≡ State.x s k
+        entry k true e = rw (read_64_fits s fits r, (native.Bool.eqb-eq-true_iff k r).0 e) refl
+        entry k false e = refl
+moves_all x rd (i ∷ rest) s fits lt (m, ms) =
+    let v = moved i (State.x s rd) in
+    let s1 = put s rd v in
+    let d1 = move_does x.permissions rd i s fits lt m in
+    let v_fit : State.x s1 rd ≡ v % 2 ^ 64 = ArmThread.Proofs.Straight.put_same s rd v lt in
+    let v_lt : v < 2 ^ 64 = Rattle.arm64.specs.Lemmas.Moves.moved_lt rd i (State.x s rd) (fits.registers rd) m in
+    let r1 = moves_all x rd rest s1 (ArmThread.Proofs.Straight.put_fits s fits rd v) lt ms in
+    rw d1 (r1 ∙ rw (v_fit ∙ mod-eq_of_lt v_lt) (ap some (put_put_same s rd v (all_moved rest v))))
+
+pub loading_does : (x : Program) (rd value : ℕ) (s : State) → Fits s → rd < 31 → value < 2 ^ 64
+    → all x (loading rd value) s ≡ some (put s rd value)
+loading_does x rd value s fits lt small =
+    moves_all x rd (loading rd value) s fits lt (loading_moves rd value)
+    ∙ ap (λ v. some (put s rd v)) (loads rd value (State.x s rd) small)

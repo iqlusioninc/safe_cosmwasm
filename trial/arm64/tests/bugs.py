@@ -18,7 +18,14 @@ BUGS = [('none', '', ''),
  ('signed is unsigned', '0, 3 - flag(signed)', '0, 2 + flag(signed)'),
  ('part is not inverted', 'imm: 0xffff - imm, hw', 'imm, hw'),
  ('exit is exit_group of x86', 'EXIT_GROUP: u64 = 94', 'EXIT_GROUP: u64 = 231'),
- ('bytes the other way', 'code.push((w % 256) as u8);\n    code.push((w / 256 % 256) as u8);', 'code.push((w / 256 % 256) as u8);\n    code.push((w % 256) as u8);')]
+ ('bytes the other way', 'code.push((w % 256) as u8);\n    code.push((w / 256 % 256) as u8);', 'code.push((w / 256 % 256) as u8);\n    code.push((w % 256) as u8);'),
+ ('invert wrong cond', 'Cond::Eq => Cond::Ne,', 'Cond::Eq => Cond::Eq,'),
+ ('mov is 32 bits', 'Inst::Alu { op: AluOp::Orr, wide: true, rd, rn: ZR, rm: rn }', 'Inst::Alu { op: AluOp::Orr, wide: false, rd, rn: ZR, rm: rn }'),
+ ('low is 64 bits', 'Inst::Alu { op: AluOp::Orr, wide: false, rd, rn: ZR, rm: rn }', 'Inst::Alu { op: AluOp::Orr, wide: true, rd, rn: ZR, rm: rn }'),
+ ('cset not inverted', 'Inst::Csinc { wide: true, rd, rn: ZR, rm: ZR, cond: invert(c) }', 'Inst::Csinc { wide: true, rd, rn: ZR, rm: ZR, cond: c }'),
+ ('cmp without flags', 'Inst::Alu { op: AluOp::Subs, wide, rd: ZR, rn, rm }', 'Inst::Alu { op: AluOp::Sub, wide, rd: ZR, rn, rm }'),
+ ('tst without flags', 'Inst::Alu { op: AluOp::Ands, wide, rd: ZR, rn, rm: rn }', 'Inst::Alu { op: AluOp::And, wide, rd: ZR, rn, rm: rn }'),
+ ('lsr is asr', 'ShiftOp::Lsr => Inst::Ubfm { wide, rd, rn, immr: c, imms: bits - 1 },', 'ShiftOp::Lsr => Inst::Sbfm { wide, rd, rn, immr: c, imms: bits - 1 },')]
 src = open(here + '/../encoder/src/lib.rt').read()
 def run(bug):
     name, a, b = bug

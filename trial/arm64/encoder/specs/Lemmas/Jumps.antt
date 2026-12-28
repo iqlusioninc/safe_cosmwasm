@@ -1,0 +1,201 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The jumps go to the instruction that their distance says, and leave the registers and the memory alone.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from ArmThread.Decoding use Instruction, decode
+from ArmThread.Execution use Core, Effect, Machine, execute, get_x, pc_of, set_pc, size
+from ArmThread.Linux use Outside, Process, Runs, Trace
+from ArmThread.Numbers use holds, negative, offset_by
+from ArmThread.Proofs.Running use IsAt, Program, at_next, at_word, on_next, sized
+use ArmThread.Proofs.Running as Running
+from ArmThread.Proofs.Straight use Stands, State, elsewhere, put, read, reads
+from Rattle.arm64.specs.Lemmas.Blocks use Gets
+from Rattle.arm64.specs.Meaning use Reaches, cond_bits, meaning, one, wrapped
+from Rattle.arm64.types use Cond, Inst
+from RattleIntegers.Integer use negsuc, pos, ℤ
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86User.Linux.Interface use ExitStatus
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- So many instructions on from one place in the code is the other.
+abbrev pub Lands : (from : ℕ) → ℤ → (to : ℕ) → Type 0
+Lands from (pos n) to = from + 4 * n ≡ to
+Lands from (negsuc n) to = from ≡ to + 4 * suc n
+
+-- Both are places in the code, which is all below 2^63.
+pub reaches_19 : (base from to : ℕ) (by : ℤ)
+    → base + from < 2 ^ 63 → base + to < 2 ^ 63 → Reaches 19 by → Lands from by to
+    → offset_by (base + from) 19 (wrapped 19 by) 4 ≡ base + to
+reaches_19 base from to (pos n) low₁ low₂ near lands =
+    let sign : n / 2 ^ 18 % 2 ^ 1 ≡ 0 = omega in rw sign omega
+reaches_19 base from to (negsuc n) low₁ low₂ near lands =
+    let sign : (2 ^ 19 - suc n) / 2 ^ 18 % 2 ^ 1 ≡ 1 = omega in rw sign omega
+
+pub reaches_26 : (base from to : ℕ) (by : ℤ)
+    → base + from < 2 ^ 63 → base + to < 2 ^ 63 → Reaches 26 by → Lands from by to
+    → offset_by (base + from) 26 (wrapped 26 by) 4 ≡ base + to
+reaches_26 base from to (pos n) low₁ low₂ near lands =
+    let sign : n / 2 ^ 25 % 2 ^ 1 ≡ 0 = omega in rw sign omega
+reaches_26 base from to (negsuc n) low₁ low₂ near lands =
+    let sign : (2 ^ 26 - suc n) / 2 ^ 25 % 2 ^ 1 ≡ 1 = omega in rw sign omega
+
+pub reaches_21 : (base from to : ℕ) (by : ℤ)
+    → base + from < 2 ^ 63 → base + to < 2 ^ 63 → Reaches 19 by → Lands from by to
+    → offset_by (base + from) 21 (wrapped 19 by * 4 + 0) 1 ≡ base + to
+reaches_21 base from to (pos n) low₁ low₂ near lands =
+    let sign : (n * 4 + 0) / 2 ^ 20 % 2 ^ 1 ≡ 0 = omega in rw sign omega
+reaches_21 base from to (negsuc n) low₁ low₂ near lands =
+    let sign : ((2 ^ 19 - suc n) * 4 + 0) / 2 ^ 20 % 2 ^ 1 ≡ 1 = omega in rw sign omega
+
+-- The place in the code that the bytes `to` lead to, before the bytes `on`
+pub record Place (x : Program) (to on : List ℕ) : Type 0 where
+  pub whole : x.code ≡ to ++ on
+  pub in_step : length to % 4 ≡ 0
+
+pub is_low : (x : Program) (to on : List ℕ) → Place x to on → x.base + length to < 2 ^ 63
+is_low x to on place = let sizes = ap length place.whole ∙ length-append to on in omega (sizes, x.low)
+
+abbrev pub sent : Machine → ℕ → Machine
+sent m to = record { core = set_pc m.core to; memory = m.memory }
+
+pub lands_at : (x : Program) (m : Machine) (before rest to on : List ℕ) (target : ℕ)
+    → IsAt x m before rest
+    → Place x to on
+    → target ≡ x.base + length to
+    → IsAt x (sent m target) to on
+lands_at x m before rest to on target here place is =
+    let low = is_low x to on place in
+    record {
+      whole = place.whole;
+      in_step = place.in_step;
+      at = BitVec.toNat_ofNat 64 target ∙ omega (is, low);
+      has = here.has;
+    }
+
+mod _ (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0)
+    (trace : Trace) (s : State) (m : Machine) (before rest : List ℕ) (w : ℕ) (small : w < 2 ^ 32)
+    (here : IsAt x m before (Running.word_bytes w ++ rest)) (stands : Stands m s) where
+  abbrev Goes : Machine → Type 0
+  Goes = Gets x world Ended Goal trace
+
+  from_low : x.base + length before < 2 ^ 63
+  from_low = omega (sized x.code before rest w here.whole, x.low)
+
+  -- The instruction sends the thread to a place in the code.
+  jumps : (i : Instruction) (to on : List ℕ) (target : ℕ)
+      → decode w ≡ some i
+      → execute x.permissions m i ≡ Effect.next (sent m target)
+      → Place x to on
+      → target ≡ x.base + length to
+      → ((after : Machine) → IsAt x after to on → Stands after s → Goes after)
+      → Goes m
+  jumps i to on target word does_ place is then =
+      Runs.go (at_word x m before rest w i here small word ∙ does_)
+        (then (sent m target) (lands_at x m before _ to on target here place is)
+          (elsewhere _ m.core m.memory s target stands))
+
+  -- It goes on to the next one.
+  passes : (i : Instruction)
+      → decode w ≡ some i
+      → execute x.permissions m i ≡ Effect.next (on_next m.core m.memory)
+      → ((after : Machine) → IsAt x after (before ++ Running.word_bytes w) rest → Stands after s → Goes after)
+      → Goes m
+  passes i word does_ then =
+      Runs.go (at_word x m before rest w i here small word ∙ does_)
+        (then (on_next m.core m.memory) (at_next x m before rest w m.core m.memory here refl λ _ _. refl)
+          (elsewhere _ m.core m.memory s _ stands))
+
+  near : (to on : List ℕ) (by : ℤ) → Place x to on → Reaches 19 by → Lands (length before) by (length to)
+      → offset_by (pc_of m.core) 19 (wrapped 19 by) 4 ≡ x.base + length to
+  near to on by place reach lands =
+      rw here.at (reaches_19 x.base (length before) (length to) by from_low (is_low x to on place) reach lands)
+
+  pub b_runs : (by : ℤ) (to on : List ℕ)
+      → decode w ≡ some (meaning (Inst.B by))
+      → Reaches 26 by → Place x to on → Lands (length before) by (length to)
+      → ((after : Machine) → IsAt x after to on → Stands after s → Goes after)
+      → Goes m
+  b_runs by to on word reach place lands =
+      jumps (meaning (Inst.B by)) to on _ word refl place
+        (rw here.at (reaches_26 x.base (length before) (length to) by from_low (is_low x to on place) reach lands))
+
+  abbrev either_way : ℤ → Bool → Effect
+  either_way by b =
+      cond b (Effect.next (sent m (offset_by (pc_of m.core) 19 (wrapped 19 by) 4)))
+        (Effect.next (on_next m.core m.memory))
+
+  pub bcond_taken : (c : Cond) (by : ℤ) (to on : List ℕ)
+      → decode w ≡ some (meaning (Inst.BCond c by))
+      → holds (cond_bits c) (State.flags s) ≡ true
+      → Reaches 19 by → Place x to on → Lands (length before) by (length to)
+      → ((after : Machine) → IsAt x after to on → Stands after s → Goes after)
+      → Goes m
+  bcond_taken c by to on word goes_ reach place lands =
+      let is : holds (cond_bits c) (Core.flags m.core) ≡ true = ap (holds (cond_bits c)) stands.flags ∙ goes_ in
+      jumps (meaning (Inst.BCond c by)) to on _ word (ap (either_way by) is) place (near to on by place reach lands)
+
+  pub bcond_passed : (c : Cond) (by : ℤ)
+      → decode w ≡ some (meaning (Inst.BCond c by))
+      → holds (cond_bits c) (State.flags s) ≡ false
+      → ((after : Machine) → IsAt x after (before ++ Running.word_bytes w) rest → Stands after s → Goes after)
+      → Goes m
+  bcond_passed c by word no_ =
+      let is : holds (cond_bits c) (Core.flags m.core) ≡ false = ap (holds (cond_bits c)) stands.flags ∙ no_ in
+      passes (meaning (Inst.BCond c by)) word (ap (either_way by) is)
+
+  pub cbnz_taken : (wide : Bool) (r : ℕ) (by : ℤ) (to on : List ℕ)
+      → decode w ≡ some (meaning (Inst.Cbnz wide r by))
+      → eqb (read s r (size (one wide))) 0 ≡ false
+      → Reaches 19 by → Place x to on → Lands (length before) by (length to)
+      → ((after : Machine) → IsAt x after to on → Stands after s → Goes after)
+      → Goes m
+  cbnz_taken wide r by to on word goes_ reach place lands =
+      let is : eqb (get_x m.core r (size (one wide))) 0 ≡ false = ap (λ v. eqb v 0) (reads m s stands r (one wide)) ∙ goes_ in
+      jumps (meaning (Inst.Cbnz wide r by)) to on _ word (rw is refl) place (near to on by place reach lands)
+
+  pub cbnz_passed : (wide : Bool) (r : ℕ) (by : ℤ)
+      → decode w ≡ some (meaning (Inst.Cbnz wide r by))
+      → eqb (read s r (size (one wide))) 0 ≡ true
+      → ((after : Machine) → IsAt x after (before ++ Running.word_bytes w) rest → Stands after s → Goes after)
+      → Goes m
+  cbnz_passed wide r by word no_ =
+      let is : eqb (get_x m.core r (size (one wide))) 0 ≡ true = ap (λ v. eqb v 0) (reads m s stands r (one wide)) ∙ no_ in
+      passes (meaning (Inst.Cbnz wide r by)) word (rw is refl)
+
+  -- The register has the address of a place in the code, as `Adr` puts it there.
+  pub ret_runs : (r : ℕ) (to on : List ℕ)
+      → decode w ≡ some (meaning (Inst.Ret r))
+      → State.x s r ≡ x.base + length to
+      → Place x to on
+      → ((after : Machine) → IsAt x after to on → Stands after s → Goes after)
+      → Goes m
+  ret_runs r to on word is place = jumps (meaning (Inst.Ret r)) to on _ word refl place (stands.registers r ∙ is)
+
+  -- `Adr` puts the address of a place in the code into `rd`, and goes on to the next instruction.
+  pub adr_runs : (rd : ℕ) (by : ℤ) (to on : List ℕ)
+      → decode w ≡ some (meaning (Inst.Adr rd by))
+      → Reaches 19 by → Place x to on → Lands (length before) by (length to)
+      → ((after : Machine)
+          → IsAt x after (before ++ Running.word_bytes w) rest
+          → Stands after (put s rd (x.base + length to))
+          → Goes after)
+      → Goes m
+  adr_runs rd by to on word reach place lands then =
+      let target : offset_by (pc_of m.core) 21 (wrapped 19 by * 4 + 0) 1 ≡ x.base + length to =
+        rw here.at (reaches_21 x.base (length before) (length to) by from_low (is_low x to on place) reach lands) in
+      let after = ArmThread.Execution.set_x m.core rd (x.base + length to) in
+      let does_ : execute x.permissions m (meaning (Inst.Adr rd by)) ≡ Effect.next (on_next after m.memory) =
+        rw target refl in
+      let there = ArmThread.Proofs.Straight.puts (Core.pc m.core) m.core m.memory s stands rd (x.base + length to) in
+      Runs.go (at_word x m before rest w (meaning (Inst.Adr rd by)) here small word ∙ does_)
+        (then (on_next after m.memory) (at_next x m before rest w after m.memory here (ap Bits.toNat there.at) λ _ _. refl)
+          (elsewhere _ after m.memory (put s rd (x.base + length to)) _ there))

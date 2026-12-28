@@ -1,0 +1,654 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that go on to the next one, as what they do to plain numbers: the registers, the flags and
+-- the memory. Nothing here is to be trusted: `taken` says that the model does the same.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from ArmThread.Decoding use Instruction
+use ArmThread.Decoding.Instruction.{
+  add_across, add_sub_immediate, add_sub_register, bitfield, branch, branch_conditional, compare_branch,
+  conditional_select, count_bits, extract, float_compare, float_integer, float_one, float_two,
+  load_store_indexed, load_store_register, load_store_unscaled, logical_register, move_wide, multiply_add,
+  one_source, pc_relative, return, supervisor_call, two_source, write_fpcr,
+}
+from ArmThread.Execution use
+    Core, Effect, Machine, Memory, Permissions, access, byte_sum, can_read, can_write, counts, execute, floats, get_v, get_x, load,
+    loaded, move_bits, next_address, set_flags, set_pc, set_v, set_x, shift_by, signed_divide, size, store, then_on,
+    unsigned_divide, write_byte
+from ArmThread.Floats use
+    compare, narrow, of_signed, of_unsigned, round_whole, to_signed_bits, to_unsigned_bits, two, unary, widen,
+    width
+from ArmThread.Numbers use
+    Flags, add_with_carry, field, holds, invert, leading_zeros, logic_flags, offset_by, reverse, sign_extend
+from ArmThread.Proofs.Running use on_next, store_keeps
+from X86User.Machine.Interface use U64
+from RattleIeee.Arithmetic use sqrt
+use X86.Base.Bits
+use X86.Std.BitVec
+from native.Bits use two-pow-pos
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- X31 is zero in every state that shows a thread.
+pub record State : Type 0 where
+  pub x : ℕ → ℕ
+  pub v : ℕ → ℕ
+  pub flags : Flags
+  pub memory : ℕ → ℕ
+
+abbrev pub read : State → (r bits : ℕ) → ℕ
+read s r n = State.x s r % 2 ^ n
+
+abbrev pub read_v : State → (r bits : ℕ) → ℕ
+read_v s r n = State.v s r % 2 ^ n
+
+abbrev pub put : State → (r value : ℕ) → State
+put s r value = cond (eqb r 31) s (record s { x = λ k. cond (eqb k r) (value % 2 ^ 64) (State.x s k) })
+
+abbrev pub put_v : State → (r value : ℕ) → State
+put_v s r value = record s { v = λ k. cond (eqb k r) (value % 2 ^ 128) (State.v s k) }
+
+abbrev pub flagged : State → Flags → State
+flagged s f = record s { flags = f }
+
+abbrev pub loads : Permissions → (memory : ℕ → ℕ) → (address count : ℕ) → Option ℕ
+loads p memory a zero = some 0
+loads p memory a (suc k) =
+    cond (can_read (p a))
+      (Option-elim (loads p memory (next_address a) k) none λ rest. some (memory a + 256 * rest)) none
+
+abbrev pub stores : Permissions → (memory : ℕ → ℕ) → (address value count : ℕ) → Option (ℕ → ℕ)
+stores p memory a value zero = some memory
+stores p memory a value (suc k) =
+    cond (can_write (p a))
+      (stores p (λ b. cond (eqb b a) (value % 256) (memory b)) (next_address a) (value / 256) k) none
+
+-- A load or store, as `access` has it
+abbrev pub accesses : Permissions → State → (opc bytes t address : ℕ) → Option State
+accesses p s opc bytes t address =
+    cond (eqb opc 0)
+      (Option-elim (stores p (State.memory s) address (read s t 64) bytes) none λ written.
+        some (record s { memory = written }))
+      (Option-elim (loads p (State.memory s) address bytes) none λ value.
+        some (put s t (
+          cond (eqb opc 2) (sign_extend (8 * bytes) 64 value) (
+            cond (eqb opc 3) (sign_extend (8 * bytes) 32 value) value))))
+
+-- None if the instruction may go elsewhere, if the program may not do it, or if it isn't covered here.
+abbrev pub does : Permissions → Instruction → State → Option State
+does p (move_wide sf opc hw imm d) s =
+    let n = size sf in
+    let at = 16 * hw in
+    let old = read s d n in
+    some (put s d (
+      cond (eqb opc 0) (invert n (imm * 2 ^ at)) (
+        cond (eqb opc 2) (imm * 2 ^ at) (old - field old at 16 * 2 ^ at + imm * 2 ^ at))))
+does p (add_sub_register sf op set m n d) s =
+    let w = size sf in
+    let b = read s m w in
+    let r = add_with_carry w (read s n w) (cond (eqb op 1) (invert w b) b) (eqb op 1) in
+    some (cond (eqb set 1) (flagged (put s d r.0) r.1) (put s d r.0))
+does p (logical_register sf opc m n d) s =
+    let w = size sf in
+    let a = read s n w in
+    let b = read s m w in
+    let r = cond (eqb opc 1) (bit_or a b) (cond (eqb opc 2) (bit_xor a b) (bit_and a b)) in
+    some (cond (eqb opc 3) (flagged (put s d r) (logic_flags w r)) (put s d r))
+does p (add_sub_immediate sf op set sh imm n d) s =
+    let w = size sf in
+    let b = imm * cond (eqb sh 1) 4096 1 in
+    let r = add_with_carry w (read s n w) (cond (eqb op 1) (invert w b) b) (eqb op 1) in
+    some (cond (eqb set 1) (flagged (put s d r.0) r.1) (put s d r.0))
+does p (multiply_add sf o0 m a n d) s =
+    let w = size sf in
+    let product = read s n w * read s m w % 2 ^ w in
+    let c = read s a w in
+    some (put s d (cond (eqb o0 1) ((c + 2 ^ w - product) % 2 ^ w) ((c + product) % 2 ^ w)))
+does p (two_source sf opcode m n d) s =
+    let w = size sf in
+    let a = read s n w in
+    let b = read s m w in
+    some (put s d (
+      cond (eqb opcode 2) (unsigned_divide w a b) (
+        cond (eqb opcode 3) (signed_divide w a b) (shift_by opcode w a (b % w)))))
+does p (one_source sf opcode n d) s =
+    let w = size sf in
+    let a = read s n w in
+    some (put s d (cond (eqb opcode 0) (reverse w a) (leading_zeros w a)))
+does p (bitfield sf opc immr imms n d) s =
+    let w = size sf in some (put s d (move_bits (eqb opc 0) w (read s n w) immr imms))
+does p (extract sf m imms n d) s =
+    let w = size sf in some (put s d ((read s n w * 2 ^ w + read s m w) / 2 ^ imms % 2 ^ w))
+does p (conditional_select sf m condition op2 n d) s =
+    let w = size sf in
+    let other = read s m w in
+    some (put s d (
+      cond (holds condition (State.flags s)) (read s n w) (cond (eqb op2 0) other ((other + 1) % 2 ^ w))))
+does p (load_store_register size opc m n t) s =
+    accesses p s opc (2 ^ size) t ((read s n 64 + read s m 64) % 2 ^ 64)
+does p (load_store_unscaled opc imm9 n t) s = accesses p s opc 8 t (offset_by (read s n 64) 9 imm9 1)
+does p (load_store_indexed opc imm9 pre n t) s =
+    let base = read s n 64 in
+    let moved = offset_by base 9 imm9 1 in
+    Option-elim (accesses p s opc 8 t (cond (eqb pre 1) moved base)) none λ after. some (put after n moved)
+does p (float_integer sf ftype rmode opcode n d) s =
+    let k = size sf in
+    let w = width ftype in
+    some (
+      cond (eqb opcode 6) (put s d (read_v s n w)) (
+        cond (eqb opcode 7) (put_v s d (read s n w)) (
+          cond (eqb rmode 0)
+            (put_v s d (cond (eqb opcode 2) (of_signed k ftype (read s n k)) (of_unsigned k ftype (read s n k))))
+            (put s d (
+              cond (eqb opcode 0) (to_signed_bits k ftype (read_v s n w)) (to_unsigned_bits k ftype (read_v s n w)))))))
+does p (float_two ftype m opcode n d) s =
+    let w = width ftype in some (put_v s d (two opcode ftype (read_v s n w) (read_v s m w)))
+does p (float_one ftype opcode n d) s =
+    let a = read_v s n (width ftype) in
+    some (put_v s d (
+      cond (eqb opcode 3) (unary sqrt ftype a) (
+        cond (eqb opcode 4) (narrow a) (cond (eqb opcode 5) (widen a) (round_whole opcode ftype a)))))
+does p (float_compare ftype m n) s =
+    let w = width ftype in some (flagged s (compare ftype (read_v s n w) (read_v s m w)))
+does p (count_bits n d) s = some (put_v s d (counts 8 (read_v s n 64)))
+does p (add_across n d) s = some (put_v s d (byte_sum 8 (read_v s n 64) % 256))
+does p _ s = none
+
+-- ## The model does the same
+
+-- These registers and this memory are what the state says, and the program counter is still `pc`.
+pub record Shows (pc : U64) (c : Core) (memory : Memory) (s : State) : Type 0 where
+  pub registers : (r : ℕ) → get_x c r 64 ≡ State.x s r
+  pub vectors : (r : ℕ) → Bits.toNat (Core.v c r) ≡ State.v s r
+  pub flags : Core.flags c ≡ State.flags s
+  pub bytes : (a : ℕ) → Bits.toNat (memory a) ≡ State.memory s a
+  pub fpcr : Bits.toNat (Core.fpcr c) ≡ 0
+  pub at : Core.pc c ≡ pc
+
+abbrev pub Kept : Permissions → (before after : Memory) → Type 0
+Kept p before after = (a : ℕ) → can_write (p a) ≡ false → after a ≡ before a
+
+-- The model takes the instruction, to a thread at the next one that is as the state says.
+pub record Takes (p : Permissions) (m : Machine) (i : Instruction) (s : State) : Type 0 where
+  pub core : Core
+  pub memory : Memory
+  pub runs : execute p m i ≡ Effect.next (on_next core memory)
+  pub shows : Shows (Core.pc m.core) core memory s
+  pub keeps : Kept p m.memory memory
+
+some_is : {X : Type 0} (a b : X) → some a ≡ some b → a ≡ b
+unfolding Option-elim
+some_is a b same = ap (λ o. Option-elim o a λ it. it) same
+
+mod _ (pc : U64) (c : Core) (memory : Memory) (s : State) (shows : Shows pc c memory s) where
+  read_64 : (r : ℕ) → State.x s r % 2 ^ 64 ≡ get_x c r 64
+  read_64 r = by_zero (eqb r 31) refl
+    where
+      by_zero : (b : Bool) → eqb r 31 ≡ b → State.x s r % 2 ^ 64 ≡ get_x c r 64
+      by_zero true e = let is = rw e at (shows.registers r) in rw e omega
+      by_zero false e = let is = rw e at (shows.registers r) in rw e omega
+
+  read_32 : (r : ℕ) → State.x s r % 2 ^ 32 ≡ get_x c r 32
+  read_32 r = by_zero (eqb r 31) refl
+    where
+      by_zero : (b : Bool) → eqb r 31 ≡ b → State.x s r % 2 ^ 32 ≡ get_x c r 32
+      by_zero true e = let is = rw e at (shows.registers r) in rw e omega
+      by_zero false e = let is = rw e at (shows.registers r) in rw e omega
+
+  read_sized : (r sf : ℕ) → State.x s r % 2 ^ size sf ≡ get_x c r (size sf)
+  read_sized r sf = by_size (eqb sf 1) refl
+    where
+      by_size : (b : Bool) → eqb sf 1 ≡ b → State.x s r % 2 ^ size sf ≡ get_x c r (size sf)
+      by_size true e = rw e (read_64 r)
+      by_size false e = rw e (read_32 r)
+
+  read_vector : (r n : ℕ) → State.v s r % 2 ^ n ≡ get_v c r n
+  read_vector r n = ap (λ v. v % 2 ^ n) (sym (shows.vectors r))
+
+  pub puts : (d v : ℕ) → Shows pc (set_x c d v) memory (put s d v)
+  puts d v = by_zero (eqb d 31) refl
+    where
+      other : eqb d 31 ≡ false → (r : ℕ) (z b : Bool) → eqb r 31 ≡ z → eqb r d ≡ b
+          → cond z 0 (Bits.toNat (cond b (Bits.ofNat 64 v) (Core.x c r)) % 2 ^ 64) ≡ cond b (v % 2 ^ 64) (State.x s r)
+      other e r true true z b =
+          let same : r ≡ d = (eqb-eq-true_iff r d).0 b in
+          let is : r ≡ 31 = (eqb-eq-true_iff r 31).0 z in
+          absurd ((eqb-eq-false_iff d 31).0 e (sym same ∙ is))
+      other e r true false z b = rw z at (shows.registers r)
+      other e r false true z b = let is = BitVec.toNat_ofNat 64 v in omega
+      other e r false false z b = rw z at (shows.registers r)
+      by_zero : (b : Bool) → eqb d 31 ≡ b → Shows pc (set_x c d v) memory (put s d v)
+      by_zero true e = rw e shows
+      by_zero false e = rw e (record {
+        registers = λ r. other e r (eqb r 31) (eqb r d) refl refl;
+        vectors = shows.vectors; flags = shows.flags; bytes = shows.bytes; fpcr = shows.fpcr; at = shows.at;
+      })
+
+  puts_v : (d v : ℕ) → Shows pc (set_v c d v) memory (put_v s d v)
+  puts_v d v = record {
+      registers = shows.registers;
+      vectors = λ r. by_same r (eqb r d);
+      flags = shows.flags; bytes = shows.bytes; fpcr = shows.fpcr; at = shows.at;
+    }
+    where
+      by_same : (r : ℕ) (b : Bool)
+          → Bits.toNat (cond b (Bits.ofNat 128 v) (Core.v c r)) ≡ cond b (v % 2 ^ 128) (State.v s r)
+      by_same r true = BitVec.toNat_ofNat 128 v
+      by_same r false = shows.vectors r
+
+  flags_too : (f : Flags) → Shows pc (set_flags c f) memory (flagged s f)
+  flags_too f = record {
+      registers = shows.registers; vectors = shows.vectors; flags = refl; bytes = shows.bytes;
+      fpcr = shows.fpcr; at = shows.at;
+    }
+
+either : (pc : U64) (memory : Memory) (b : Bool) (c d : Core) (s t : State)
+    → Shows pc c memory s → Shows pc d memory t → Shows pc (cond b c d) memory (cond b s t)
+either pc memory true c d s t one other = one
+either pc memory false c d s t one other = other
+
+-- ## Memory
+
+same_loads : (p : Permissions) (memory : Memory) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → Bits.toNat (memory a) ≡ bytes a)
+    → (a k : ℕ) → load p memory a k ≡ loads p bytes a k
+same_loads p memory bytes alike a zero = refl
+same_loads p memory bytes alike a (suc k) = rw (alike a, same_loads p memory bytes alike (next_address a) k) refl
+
+byte_there : (memory : Memory) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → Bits.toNat (memory a) ≡ bytes a)
+    → (value b : ℕ) (t : Bool)
+    → Bits.toNat (cond t (Bits.ofNat 8 value) (memory b)) ≡ cond t (value % 256) (bytes b)
+byte_there memory bytes alike value b true = BitVec.toNat_ofNat 8 value
+byte_there memory bytes alike value b false = alike b
+
+more_stores : (p : Permissions) (memory : Memory) (bytes after : ℕ → ℕ)
+    → ((a : ℕ) → Bits.toNat (memory a) ≡ bytes a)
+    → (a value k : ℕ)
+    → stores p bytes a value (suc k) ≡ some after
+    → (may : Bool) → can_write (p a) ≡ may
+    → (stores p (λ b. cond (eqb b a) (value % 256) (bytes b)) (next_address a) (value / 256) k ≡ some after
+        → (written : Memory)
+          × (store p (write_byte memory a (Bits.ofNat 8 value)) (next_address a) (value / 256) k ≡ some written)
+          × ((b : ℕ) → Bits.toNat (written b) ≡ after b))
+    → (written : Memory) × (store p memory a value (suc k) ≡ some written)
+      × ((b : ℕ) → Bits.toNat (written b) ≡ after b)
+more_stores p memory bytes after alike a value k is false may rest = absurd (cc (rw may at is))
+more_stores p memory bytes after alike a value k is true may rest = rw may (rest (rw may at is))
+
+same_stores : (p : Permissions) (memory : Memory) (bytes after : ℕ → ℕ)
+    → ((a : ℕ) → Bits.toNat (memory a) ≡ bytes a)
+    → (a value k : ℕ)
+    → stores p bytes a value k ≡ some after
+    → (written : Memory) × (store p memory a value k ≡ some written)
+      × ((b : ℕ) → Bits.toNat (written b) ≡ after b)
+same_stores p memory bytes after alike a value zero is =
+    (memory, refl, λ b. alike b ∙ ap (λ f. f b) (some_is bytes after is))
+same_stores p memory bytes after alike a value (suc k) is =
+    more_stores p memory bytes after alike a value k is (can_write (p a)) refl
+      λ rest. same_stores p (write_byte memory a (Bits.ofNat 8 value)) (λ b. cond (eqb b a) (value % 256) (bytes b))
+        after (λ b. byte_there memory bytes alike value b (eqb b a)) (next_address a) (value / 256) k rest
+
+-- ## Each instruction
+
+mod _ (p : Permissions) (m : Machine) (s : State) (shows : Shows (Core.pc m.core) m.core m.memory s) where
+  abbrev pc : U64
+  pc = Core.pc m.core
+
+  abbrev c : Core
+  c = m.core
+
+  -- One that leaves the memory alone
+  quiet : (i : Instruction) (after : Core) (t t2 : State)
+      → execute p m i ≡ Effect.next (on_next after m.memory)
+      → Shows pc after m.memory t
+      → some t ≡ some t2
+      → Takes p m i t2
+  quiet i after t t2 runs there is =
+      subst (Takes p m i) (some_is t t2 is)
+        (record { core = after; memory = m.memory; runs = runs; shows = there; keeps = λ a shut. refl })
+
+  float_runs : (e : Effect) → floats c e ≡ e
+  float_runs e = rw shows.fpcr refl
+
+  sized_x : (r sf : ℕ) → State.x s r % 2 ^ size sf ≡ get_x c r (size sf)
+  sized_x = read_sized pc c m.memory s shows
+
+  whole_x : (r : ℕ) → State.x s r % 2 ^ 64 ≡ get_x c r 64
+  whole_x = read_64 pc c m.memory s shows
+
+  wide_x : (r ftype : ℕ) → State.x s r % 2 ^ width ftype ≡ get_x c r (width ftype)
+  wide_x r ftype = by_width (eqb ftype 1) refl
+    where
+      by_width : (b : Bool) → eqb ftype 1 ≡ b → State.x s r % 2 ^ width ftype ≡ get_x c r (width ftype)
+      by_width true e = rw e (whole_x r)
+      by_width false e = rw e (read_32 pc c m.memory s shows r)
+
+  some_v : (r n : ℕ) → State.v s r % 2 ^ n ≡ get_v c r n
+  some_v = read_vector pc c m.memory s shows
+
+  to_x : (d v : ℕ) → Shows pc (set_x c d v) m.memory (put s d v)
+  to_x = puts pc c m.memory s shows
+
+  to_v : (d v : ℕ) → Shows pc (set_v c d v) m.memory (put_v s d v)
+  to_v = puts_v pc c m.memory s shows
+
+  maybe_flags : (b : Bool) (d v : ℕ) (f : Flags)
+      → Shows pc (cond b (set_flags (set_x c d v) f) (set_x c d v)) m.memory
+          (cond b (flagged (put s d v) f) (put s d v))
+  maybe_flags b d v f =
+      either pc m.memory b (set_flags (set_x c d v) f) (set_x c d v) (flagged (put s d v) f) (put s d v)
+        (flags_too pc (set_x c d v) m.memory (put s d v) (to_x d v) f) (to_x d v)
+
+  -- A load or store, and then the core and the state that `more` makes of theirs
+  record Accessed (opc bytes t address : ℕ) (after : State) : Type 0 where
+    machine : Machine
+    is : access p m.memory c opc bytes t address ≡ some machine
+    there : Shows pc machine.core machine.memory after
+    keeps : Kept p m.memory machine.memory
+
+  loaded_so : (opc bytes t address : ℕ) (after : State) (got : Option ℕ)
+      → eqb opc 0 ≡ false
+      → load p m.memory address bytes ≡ got
+      → (Option-elim got none λ value.
+          some (put s t (
+            cond (eqb opc 2) (sign_extend (8 * bytes) 64 value) (
+              cond (eqb opc 3) (sign_extend (8 * bytes) 32 value) value)))) ≡ some after
+      → Accessed opc bytes t address after
+  unfolding Option-elim
+  loaded_so opc bytes t address after none load_ got is = absurd (cc is)
+  loaded_so opc bytes t address after (some value) load_ got is =
+      record {
+        machine = record { core = loaded m.memory c t opc bytes value; memory = m.memory };
+        is = rw (load_, got) refl;
+        there = subst (Shows pc (loaded m.memory c t opc bytes value) m.memory) (some_is _ after is) (to_x t _);
+        keeps = λ a shut. refl;
+      }
+
+  stored_so : (opc bytes t address : ℕ) (after : State) (got : Option (ℕ → ℕ))
+      → eqb opc 0 ≡ true
+      → stores p (State.memory s) address (get_x c t 64) bytes ≡ got
+      → (Option-elim got none λ written. some (record s { memory = written })) ≡ some after
+      → Accessed opc bytes t address after
+  unfolding Option-elim
+  stored_so opc bytes t address after none store_ got is = absurd (cc is)
+  stored_so opc bytes t address after (some now) store_ got is =
+      let (written, does_, alike) =
+        same_stores p m.memory (State.memory s) now shows.bytes address (get_x c t 64) bytes got in
+      record {
+        machine = record { core = c; memory = written };
+        is = rw (store_, does_) refl;
+        there = subst (Shows pc c written) (some_is (record s { memory = now }) after is) (record {
+          registers = shows.registers; vectors = shows.vectors; flags = shows.flags; bytes = alike;
+          fpcr = shows.fpcr; at = refl;
+        });
+        keeps = store_keeps p m.memory written address (get_x c t 64) bytes does_;
+      }
+
+  accessed : (opc bytes t address : ℕ) (after : State)
+      → accesses p s opc bytes t address ≡ some after
+      → Accessed opc bytes t address after
+  accessed opc bytes t address after is = by_way (eqb opc 0) refl
+    where
+      by_way : (b : Bool) → eqb opc 0 ≡ b → Accessed opc bytes t address after
+      by_way true way =
+          stored_so opc bytes t address after _ way refl (rw (way, whole_x t) at is)
+      by_way false way =
+          loaded_so opc bytes t address after _ way refl
+            (rw (way, sym (same_loads p m.memory (State.memory s) shows.bytes address bytes)) at is)
+
+  memory_too : (i : Instruction) (opc bytes t address : ℕ) (after : State)
+      → execute p m i ≡ then_on (access p m.memory c opc bytes t address)
+      → Accessed opc bytes t address after
+      → Takes p m i after
+  unfolding Option-elim
+  memory_too i opc bytes t address after runs one =
+      record {
+        core = one.machine.core; memory = one.machine.memory; runs = runs ∙ rw one.is refl;
+        shows = one.there; keeps = one.keeps;
+      }
+
+  indexed : (opc imm9 pre n t : ℕ) (after : State) (got : Option State)
+      → accesses p s opc 8 t
+          (cond (eqb pre 1) (offset_by (get_x c n 64) 9 imm9 1) (get_x c n 64)) ≡ got
+      → (Option-elim got none λ then. some (put then n (offset_by (get_x c n 64) 9 imm9 1))) ≡ some after
+      → Takes p m (load_store_indexed opc imm9 pre n t) after
+  unfolding Option-elim
+  indexed opc imm9 pre n t after none got is = absurd (cc is)
+  indexed opc imm9 pre n t after (some then) got is =
+      let moved = offset_by (get_x c n 64) 9 imm9 1 in
+      let one = accessed opc 8 t (cond (eqb pre 1) moved (get_x c n 64)) then got in
+      record {
+        core = set_x one.machine.core n moved; memory = one.machine.memory;
+        runs = rw one.is refl;
+        shows = subst (Shows pc (set_x one.machine.core n moved) one.machine.memory)
+          (some_is (put then n moved) after is)
+          (puts pc one.machine.core one.machine.memory then one.there n moved);
+        keeps = one.keeps;
+      }
+
+  abbrev selected : Flags → (sf k condition op2 n : ℕ) → ℕ
+  selected f sf k condition op2 n =
+      cond (holds condition f) (get_x c n (size sf))
+        (cond (eqb op2 0) (get_x c k (size sf)) ((get_x c k (size sf) + 1) % 2 ^ size sf))
+
+  selects : (sf k condition op2 n : ℕ)
+      → selected (Core.flags c) sf k condition op2 n
+        ≡ cond (holds condition (State.flags s)) (read s n (size sf))
+            (cond (eqb op2 0) (read s k (size sf)) ((read s k (size sf) + 1) % 2 ^ size sf))
+  selects sf k condition op2 n =
+      rw (sized_x n sf, sized_x k sf) (ap (λ f. selected f sf k condition op2 n) shows.flags)
+
+  pub taken : (i : Instruction) (t : State) → does p i s ≡ some t → Takes p m i t
+  taken (move_wide sf opc hw imm d) t is =
+      quiet (move_wide sf opc hw imm d) _ _ t refl (to_x d _) (rw (sized_x d sf) at is)
+  taken (add_sub_register sf op set k n d) t is =
+      quiet (add_sub_register sf op set k n d) _ _ t refl (maybe_flags (eqb set 1) d _ _)
+        (rw (sized_x n sf, sized_x k sf) at is)
+  taken (logical_register sf opc k n d) t is =
+      quiet (logical_register sf opc k n d) _ _ t refl (maybe_flags (eqb opc 3) d _ _)
+        (rw (sized_x n sf, sized_x k sf) at is)
+  taken (add_sub_immediate sf op set sh imm n d) t is =
+      quiet (add_sub_immediate sf op set sh imm n d) _ _ t refl (maybe_flags (eqb set 1) d _ _)
+        (rw (sized_x n sf) at is)
+  taken (multiply_add sf o0 k a n d) t is =
+      quiet (multiply_add sf o0 k a n d) _ _ t refl (to_x d _)
+        (rw (sized_x n sf, sized_x k sf, sized_x a sf) at is)
+  taken (two_source sf opcode k n d) t is =
+      quiet (two_source sf opcode k n d) _ _ t refl (to_x d _) (rw (sized_x n sf, sized_x k sf) at is)
+  taken (one_source sf opcode n d) t is =
+      quiet (one_source sf opcode n d) _ _ t refl (to_x d _) (rw (sized_x n sf) at is)
+  taken (bitfield sf opc immr imms n d) t is =
+      quiet (bitfield sf opc immr imms n d) _ _ t refl (to_x d _) (rw (sized_x n sf) at is)
+  taken (extract sf k imms n d) t is =
+      quiet (extract sf k imms n d) _ _ t refl (to_x d _) (rw (sized_x n sf, sized_x k sf) at is)
+  taken (conditional_select sf k condition op2 n d) t is =
+      quiet (conditional_select sf k condition op2 n d) _ _ t refl
+        (subst (λ v. Shows pc (set_x c d (selected (Core.flags c) sf k condition op2 n)) m.memory (put s d v))
+          (selects sf k condition op2 n) (to_x d (selected (Core.flags c) sf k condition op2 n))) is
+  taken (load_store_register size_ opc k n t) after is =
+      memory_too (load_store_register size_ opc k n t) opc (2 ^ size_) t _ after refl
+        (accessed opc (2 ^ size_) t _ after (rw (whole_x n, whole_x k) at is))
+  taken (load_store_unscaled opc imm9 n t) after is =
+      memory_too (load_store_unscaled opc imm9 n t) opc 8 t _ after refl
+        (accessed opc 8 t _ after (rw (whole_x n) at is))
+  taken (load_store_indexed opc imm9 pre n t) after is =
+      indexed opc imm9 pre n t after _ refl (rw (whole_x n) at is)
+  taken (float_two ftype k opcode n d) t is =
+      quiet (float_two ftype k opcode n d) _ _ t (float_runs _) (to_v d _)
+        (rw (some_v n (width ftype), some_v k (width ftype)) at is)
+  taken (float_one ftype opcode n d) t is =
+      quiet (float_one ftype opcode n d) _ _ t (float_runs _) (to_v d _) (rw (some_v n (width ftype)) at is)
+  taken (float_compare ftype k n) t is =
+      quiet (float_compare ftype k n) _ _ t (float_runs _) (flags_too pc c m.memory s shows _)
+        (rw (some_v n (width ftype), some_v k (width ftype)) at is)
+  taken (count_bits n d) t is =
+      quiet (count_bits n d) _ _ t refl (to_v d _) (rw (some_v n 64) at is)
+  taken (add_across n d) t is =
+      quiet (add_across n d) _ _ t refl (to_v d _) (rw (some_v n 64) at is)
+  taken (float_integer sf ftype rmode opcode n d) t is =
+      quiet (float_integer sf ftype rmode opcode n d) _ _ t (float_runs _)
+        (either pc m.memory (eqb opcode 6) _ _ _ _ (to_x d _)
+          (either pc m.memory (eqb opcode 7) _ _ _ _ (to_v d _)
+            (either pc m.memory (eqb rmode 0) _ _ _ _ (to_v d _) (to_x d _))))
+        (rw (some_v n (width ftype), sized_x n sf, wide_x n ftype) at is)
+  taken (branch imm26) t is = absurd (cc is)
+  taken (branch_conditional imm19 condition) t is = absurd (cc is)
+  taken (compare_branch sf op imm19 k) t is = absurd (cc is)
+  taken (pc_relative immlo immhi d) t is = absurd (cc is)
+  taken (return n) t is = absurd (cc is)
+  taken (supervisor_call imm16) t is = absurd (cc is)
+  taken (write_fpcr k) t is = absurd (cc is)
+
+-- ## A thread and its state
+
+-- The thread's registers and memory are what the state says, wherever in the code it is.
+abbrev pub Stands : Machine → State → Type 0
+Stands m s = Shows (Core.pc m.core) m.core m.memory s
+
+pub elsewhere : (pc : U64) (c : Core) (memory : Memory) (s : State) (to : ℕ)
+    → Shows pc c memory s
+    → Stands (record { core = set_pc c to; memory = memory }) s
+elsewhere pc c memory s to shows =
+    record {
+      registers = shows.registers; vectors = shows.vectors; flags = shows.flags; bytes = shows.bytes;
+      fpcr = shows.fpcr; at = refl;
+    }
+
+pub reads : (m : Machine) (s : State) → Stands m s → (r sf : ℕ) → get_x m.core r (size sf) ≡ read s r (size sf)
+reads m s stands r sf = sym (read_sized (Core.pc m.core) m.core m.memory s stands r sf)
+
+-- ## State bounds and algebra
+
+-- Register 31 is zero, and every register, vector and byte fits its width.
+pub record Fits (s : State) : Type 0 where
+  pub zero : State.x s 31 ≡ 0
+  pub registers : (r : ℕ) → State.x s r < 2 ^ 64
+  pub vectors : (r : ℕ) → State.v s r < 2 ^ 128
+  pub bytes : (a : ℕ) → State.memory s a < 256
+
+pub shows_fits : (pc : U64) (c : Core) (memory : Memory) (s : State) → Shows pc c memory s → Fits s
+shows_fits pc c memory s shows =
+    record {
+      zero = sym (shows.registers 31);
+      registers = λ r. reg_lt r (eqb r 31) refl;
+      vectors = λ r. rw (sym (shows.vectors r)) (BitVec.toNat_lt (Core.v c r));
+      bytes = λ a. rw (sym (shows.bytes a)) (BitVec.toNat_lt (memory a));
+    }
+  where
+    reg_lt : (r : ℕ) (b : Bool) → eqb r 31 ≡ b → State.x s r < 2 ^ 64
+    reg_lt r true e = rw (sym (shows.registers r), e) omega
+    reg_lt r false e =
+        let h : Bits.toNat (Core.x c r) % 2 ^ 64 < 2 ^ 64 = mod-lt _ (two-pow-pos 64) in
+        rw (sym (shows.registers r), e) h
+
+pub stands_fits : (m : Machine) (s : State) → Stands m s → Fits s
+stands_fits m s stands = shows_fits (Core.pc m.core) m.core m.memory s stands
+
+pub put_fits : (s : State) → Fits s → (r v : ℕ) → Fits (put s r v)
+put_fits s fits r v = by_zero (eqb r 31) refl
+  where
+    reg_lt : eqb r 31 ≡ false → (k : ℕ) (b : Bool) → eqb k r ≡ b
+        → cond b (v % 2 ^ 64) (State.x s k) < 2 ^ 64
+    reg_lt _ k true _ = mod-lt v (two-pow-pos 64)
+    reg_lt _ k false _ = fits.registers k
+    by_zero : (b : Bool) → eqb r 31 ≡ b → Fits (put s r v)
+    by_zero true e = rw e fits
+    by_zero false e =
+        let ne : 31 ≢ r = λ same. (eqb-eq-false_iff r 31).0 e (sym same) in
+        let f : eqb 31 r ≡ false = (eqb-eq-false_iff 31 r).1 ne in
+        rw e (record {
+          zero = rw f fits.zero;
+          registers = λ k. reg_lt e k (eqb k r) refl;
+          vectors = fits.vectors;
+          bytes = fits.bytes;
+        })
+
+pub put_v_fits : (s : State) → Fits s → (r v : ℕ) → Fits (put_v s r v)
+put_v_fits s fits r v =
+    record {
+      zero = fits.zero;
+      registers = fits.registers;
+      vectors = λ k. vec_lt k (eqb k r);
+      bytes = fits.bytes;
+    }
+  where
+    vec_lt : (k : ℕ) (b : Bool) → cond b (v % 2 ^ 128) (State.v s k) < 2 ^ 128
+    vec_lt k true = mod-lt v (two-pow-pos 128)
+    vec_lt k false = fits.vectors k
+
+pub flagged_fits : (s : State) → Fits s → (f : Flags) → Fits (flagged s f)
+flagged_fits s fits f =
+    record {
+      zero = fits.zero;
+      registers = fits.registers;
+      vectors = fits.vectors;
+      bytes = fits.bytes;
+    }
+
+pub memory_fits : (s : State) (mem : ℕ → ℕ) → Fits s → ((a : ℕ) → mem a < 256)
+    → Fits (record s { memory = mem })
+memory_fits s mem fits all =
+    record {
+      zero = fits.zero;
+      registers = fits.registers;
+      vectors = fits.vectors;
+      bytes = all;
+    }
+
+pub read_64_fits : (s : State) → Fits s → (r : ℕ) → read s r 64 ≡ State.x s r
+read_64_fits s fits r = mod-eq_of_lt (fits.registers r)
+
+pub read_31_fits : (s : State) → Fits s → (n : ℕ) → read s 31 n ≡ 0
+read_31_fits s fits n = rw fits.zero omega
+
+pub read_lt : (s : State) (r n : ℕ) → read s r n < 2 ^ n
+read_lt s r n = mod-lt (State.x s r) (two-pow-pos n)
+
+pub put_31 : (s : State) (v : ℕ) → put s 31 v ≡ s
+put_31 s v = refl
+
+pub put_same : (s : State) (r v : ℕ) → r < 31 → State.x (put s r v) r ≡ v % 2 ^ 64
+put_same s r v lt =
+    let ne : r ≢ 31 = omega in
+    let f : eqb r 31 ≡ false = (eqb-eq-false_iff r 31).1 ne in
+    let eq : eqb r r ≡ true = (eqb-eq-true_iff r r).1 refl in
+    rw (f, eq) refl
+
+pub put_other : (s : State) (r k v : ℕ) → k ≢ r → State.x (put s r v) k ≡ State.x s k
+put_other s r k v ne = by_zero (eqb r 31) refl
+  where
+    by_zero : (b : Bool) → eqb r 31 ≡ b → State.x (put s r v) k ≡ State.x s k
+    by_zero true e = rw e refl
+    by_zero false e = rw (e, (eqb-eq-false_iff k r).1 ne) refl
+
+pub put_put_same : (s : State) (r v₁ v₂ : ℕ) → put (put s r v₁) r v₂ ≡ put s r v₂
+put_put_same s r v₁ v₂ = by_zero (eqb r 31) refl
+  where
+    entry : (k : ℕ) (b : Bool) → eqb k r ≡ b
+        → cond b (v₂ % 2 ^ 64) (cond b (v₁ % 2 ^ 64) (State.x s k)) ≡ cond b (v₂ % 2 ^ 64) (State.x s k)
+    entry k true _ = refl
+    entry k false _ = refl
+    by_zero : (b : Bool) → eqb r 31 ≡ b → put (put s r v₁) r v₂ ≡ put s r v₂
+    by_zero true e = rw e refl
+    by_zero false e = rw e (ap (λ x. record s { x = x }) (fun_ext λ k. entry k (eqb k r) refl))
+
+pub put_v_same : (s : State) (r v : ℕ) → State.v (put_v s r v) r ≡ v % 2 ^ 128
+put_v_same s r v = rw ((eqb-eq-true_iff r r).1 refl) refl
+
+pub put_v_other : (s : State) (r k v : ℕ) → k ≢ r → State.v (put_v s r v) k ≡ State.v s k
+put_v_other s r k v ne = rw ((eqb-eq-false_iff k r).1 ne) refl
+
+-- The plain state read directly from a machine (used when FPCR is first cleared).
+abbrev pub state_of : Machine → State
+state_of m = record {
+  x = λ r. get_x m.core r 64;
+  v = λ r. Bits.toNat (Core.v m.core r);
+  flags = Core.flags m.core;
+  memory = λ a. Bits.toNat (m.memory a);
+}

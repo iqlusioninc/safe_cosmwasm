@@ -11,13 +11,11 @@ use crate::flow::{Body, Carry, Exit, Line, Step, callee, depths, is_deep, lines}
 use crate::serve::import;
 use crate::slots::{Shape, Sig};
 use wasm::module::{FuncType, Ins, Module, same};
+use wasm::stack::indirect_words;
 
 ghost { from native.List use get_elem?, length };
 ghost { from Rattle.wasmc.specs.Module use Part, aim, aims_of, func_of, hand_of };
 ghost { from Rattle.wasmc.specs.Suits use Lands, Passes, Sound, Suits, Tried, Tried_hands, Ways, Whole_known };
-
-/// The machine code keeps so many slots in registers, and their words in the frame are where it saves them.
-const SAVED: usize = 10;
 
 const CALL_INDIRECT: u8 = 17;
 const NULL: usize = usize::MAX;
@@ -30,7 +28,7 @@ fn function(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
     requires { Sound m.now }
     ensures {
         (b : _) → result ≡ Option.some b
-        → (f : _) × (func_of m.now k b.words ≡ Some (Part.Code f)) × Suits shape f b × (g ≡ record { params = f.params; gives = f.gives })
+        → (f : _) × (func_of m.now k ≡ Some (Part.Code f)) × Suits shape f b × (g ≡ record { params = f.params; gives = f.gives })
     }
 {
     let imports = m.imports.len();
@@ -56,8 +54,7 @@ fn function(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
     let lines = lines(&f.code, &f.targets, count, &depths, shape)?;
     // Nothing is claimed of these numbers: code for any slot past them is refused.
     let limit = most(&depths).saturating_add(1);
-    let words = if limit > SAVED { limit - 1 } else { SAVED };
-    Some(Body { lines, params, locals: f.locals, gives, limit, words, depths })
+    Some(Body { lines, params, locals: f.locals, gives, limit, words: f.words, depths })
 }
 
 /// The functions that can be called, when they are what `calls` says and call only those.
@@ -137,7 +134,7 @@ fn ways(many: usize) -> Vec<Exit>
 fn hand(m: &Module, table: &[usize], t: usize, h: Sig, calls: &[Option<Sig>]) -> Option<Body>
     ensures {
         (b : _) → result ≡ Option.some b → (base : _) → base.calls ≡ calls
-        → (it : _) × (hand_of m.now table.now t b.words ≡ Some it) × Passes base it b × (h ≡ record { params = it.params; gives = it.gives })
+        → (it : _) × (hand_of m.now table.now t ≡ Some it) × Passes base it b × (h ≡ record { params = it.params; gives = it.gives })
     }
 {
     if t >= m.types.len() {
@@ -161,7 +158,7 @@ fn hand(m: &Module, table: &[usize], t: usize, h: Sig, calls: &[Option<Sig>]) ->
     }
     lines.push(Line { cost: 0, step: Step::Trap });
     let limit = params + 3;
-    let words = if limit > SAVED { limit - 1 } else { SAVED };
+    let words = indirect_words(params);
     Some(Body { lines, params: params + 1, locals: 0, gives, limit, words, depths: Vec::new() })
 }
 

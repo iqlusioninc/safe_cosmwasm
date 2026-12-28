@@ -16,7 +16,7 @@ N calls (by default all of seq and 200 of the others) again with exactly the gas
              - both came to a host function that neither has (signatures, `abort`), and all is the same up to there;
              - the compiled code called a function that wasmc left out, or wasmc refused the whole module. survey.py has to find such a function where the
                call can reach it, or a reason for refusing. Otherwise it is a mismatch;
-             - the first runner, the interpreter, came to the end of its fuel or to its limit of open calls. The other's own limit isn't an excuse.
+             - the first runner, the interpreter, came to the end of its fuel. The limit of open calls is the same for both, so that isn't an excuse.
   not told   the second runner couldn't tell the gas that is left, and the rest is the same
   MISMATCH   anything else, with the fields that differ
 The first runner is also compared with what cosmwasm-vm gave when the inputs were made, so that a mistake that both runners share shows.
@@ -55,7 +55,6 @@ def judge(plans, call, a, b):
     """The verdict on one call, and the reason or the fields that differ."""
     if R.BROKEN in (a.end, b.end): return MISMATCH, ['ending']
     if a.end == R.FUEL_GONE: return EXPECTED, "the interpreter's fuel"
-    if a.end == R.DEEP: return EXPECTED, "the interpreter's limit of open calls"
     if b.end == R.OUTSIDE: return (EXPECTED, 'a function that wasmc left out') if plans.left_out(call) else (MISMATCH, ['ending'])
     differ = fields(a, b)
     if differ == ['gas'] and b.left is None: return UNTOLD, 'the gas that is left'
@@ -153,15 +152,16 @@ def compare(a):
 
 # ---- Trying the tool itself
 
-def tiny(body, imports=(), extra=()):
-    """A contract with `allocate`, which `execute` with this body, an i32 on the stack at the end. Function 0 is the import, if there is one."""
+def tiny(body, imports=(), extra=(), data=False):
+    """A contract with `allocate`, which `execute` with this body, an i32 on the stack at the end. Function 0 is the import, if there is one.
+    With `data` it has a segment of data for `memory.init`."""
     u, sec = survey.u, survey.section; n = len(imports); func = lambda local, code: (lambda b: u(len(b)) + b)(local + code + b'\x0b')
     store = lambda off, value: b'\x20\1' + value + b'\x36\2' + u(off)
     allocate = b'\x23\0\x22\1\x41\x0c\x6a\x20\0\x6a\x24\0' + store(0, b'\x20\1\x41\x0c\x6a') + store(4, b'\x20\0') + store(8, b'\x41\0') + b'\x20\1'
     codes = [func(b'\1\1\x7f', allocate), func(b'\0', b''), func(b'\0', body), *(func(b'\0', x) for x in extra)]; name = lambda s: u(len(s)) + s
     return (b'\0asm\1\0\0\0' + sec(1, b'\3\x60\1\x7f\1\x7f\x60\1\x7f\0\x60\3\x7f\x7f\x7f\1\x7f') + (sec(2, u(n) + b''.join(name(b'env') + name(i) + b'\0\0' for i in imports)) if n else b'')
         + sec(3, u(len(codes)) + b'\0\1\2' + b'\0' * len(extra)) + sec(5, b'\1\0\2') + sec(6, b'\1\x7f\1\x41\x80\x08\x0b')
-        + sec(7, b'\3' + name(b'allocate') + b'\0' + u(n) + name(b'deallocate') + b'\0' + u(n + 1) + name(b'execute') + b'\0' + u(n + 2)) + sec(10, u(len(codes)) + b''.join(codes)))
+        + sec(7, b'\3' + name(b'allocate') + b'\0' + u(n) + name(b'deallocate') + b'\0' + u(n + 1) + name(b'execute') + b'\0' + u(n + 2)) + (sec(12, b'\1') if data else b'') + sec(10, u(len(codes)) + b''.join(codes)) + (sec(11, b'\1\1\1x') if data else b''))
 
 class Says:
     """A runner that ends each call as told, for trying `judge`."""
@@ -187,7 +187,7 @@ def selftest(a):
         # Differences that are expected, with contracts made for it, and the same excuses where they don't hold
         call = lambda wasm: R.Call('made', '0', wasm, 'execute', (b'{}', b'{}', b'{}'), {b'k': b'v'}, {}, False)
         reply = b'\x20\2'; signature = call(tiny(b'\x41\0\x10\0', [b'secp256k1_verify'])); again = call(tiny(b'\x20\0\x20\1\x20\2\x10\2'))
-        floats = call(tiny(b'\x41\1\x10\3\x1a' + reply, extra=[b'\x20\0\xb2\xa8'])); plain = call(tiny(reply)); idle = call(tiny(reply, extra=[b'\x20\0\xb2\xa8']))
+        init = b'\x41\0' * 3 + b'\xfc\x08\0\0\x20\0'; left_out = call(tiny(b'\x41\1\x10\3\x1a' + reply, extra=[init], data=True)); plain = call(tiny(reply)); idle = call(tiny(reply, extra=[init], data=True))
         def verdict(call, one, two):
             c = Comparison(one, two, plans, show=0).run([(call, None, False)]); return next(iter(c.verdicts))
         slow = R.Interpreter(a.interpreter, fuel=1)
@@ -196,11 +196,12 @@ def selftest(a):
                 ('a signature check in both', EXPECTED, verdict(signature, first, first)),
                 ('a signature check, and then a reply in one', MISMATCH, verdict(signature, first, Says(first, end=R.REPLY, reply=b''))),
                 ('a signature check, and another storage', MISMATCH, verdict(signature, first, Says(first, storage={}))),
-                ("the interpreter's limit of open calls", EXPECTED, verdict(again, first, Says(first, end=R.SPENT, left=0))),
+                ("the interpreter's limit of open calls, and another end", MISMATCH, verdict(again, first, Says(first, end=R.SPENT, left=0))),
+                ('the limit of open calls in both', UNTOLD, verdict(again, first, Says(first, left=None))),
                 ("the interpreter's fuel", EXPECTED, verdict(plain, slow, first)),
-                ('a function with floats is called', EXPECTED, verdict(floats, first, Says(first, end=R.OUTSIDE, reply=None))),
-                ('a function with floats is there and not reached', MISMATCH, verdict(idle, first, Says(first, end=R.OUTSIDE, reply=None))),
-                ('a function with floats is called, and another reply', MISMATCH, verdict(floats, first, Says(first, reply=b'x'))),
+                ('a function with `memory.init` is called', EXPECTED, verdict(left_out, first, Says(first, end=R.OUTSIDE, reply=None))),
+                ('a function with `memory.init` is there and not reached', MISMATCH, verdict(idle, first, Says(first, end=R.OUTSIDE, reply=None))),
+                ('a function with `memory.init` is called, and another reply', MISMATCH, verdict(left_out, first, Says(first, reply=b'x'))),
                 ('the module is refused without a reason', MISMATCH, verdict(plain, first, Says(first, refusal='no'))),
                 ('the module is refused for its 600 pages', EXPECTED, (verdict_pages(plans, first, plain))),
                 ("the second runner's own limit of open calls", MISMATCH, verdict(plain, first, Says(first, end=R.DEEP))),

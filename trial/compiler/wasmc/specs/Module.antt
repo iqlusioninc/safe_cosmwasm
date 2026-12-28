@@ -227,13 +227,13 @@ abbrev pub Named : module-Module → Type 0
 Named m = (k : ℕ) (i : module-Import) → get_elem? m.imports k ≡ Some i → (1 ≤ i.host) × (i.host ≤ 19)
 
 -- Function k of the module, by its place among all functions, of which the imports come first. A frame of it takes so many words.
-abbrev pub func_of : module-Module → (k words : ℕ) → Option Part
-func_of m k words = cond (ltb k (length m.imports)) (elim (get_elem? m.imports k) [
+abbrev pub func_of : module-Module → (k : ℕ) → Option Part
+func_of m k = cond (ltb k (length m.imports)) (elim (get_elem? m.imports k) [
   | None ↦ None
   | Some i ↦ elim (get_elem? m.types i.ty) [
       | None ↦ None
       | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (Part.Host (record {
-          id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = words;
+          id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = 20;
         })))
     ]
 ]) (elim (get_elem? m.funcs (k - length m.imports)) [
@@ -241,15 +241,15 @@ func_of m k words = cond (ltb k (length m.imports)) (elim (get_elem? m.imports k
   | Some f ↦ elim (get_elem? m.types f.ty) [
       | None ↦ None
       | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (Part.Code (record {
-          code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = words;
+          code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = f.words;
         })))
     ]
 ])
 
--- All of them from k on. `sizes` has the words of each one's frame, or nothing for a function that isn't compiled.
-abbrev pub funcs_of : module-Module → (k : ℕ) (sizes : List (Option ℕ)) → List (Option Part)
+-- All of them from k on. `made` says of each whether it is compiled.
+abbrev pub funcs_of : module-Module → (k : ℕ) (made : List Bool) → List (Option Part)
 funcs_of m k [] = []
-funcs_of m k (size ∷ rest) = (elim size [ Some words ↦ func_of m k words | None ↦ None ]) ∷ funcs_of m (suc k) rest
+funcs_of m k (it ∷ rest) = cond it (func_of m k) None ∷ funcs_of m (suc k) rest
 
 abbrev pub same_values : List ℕ → List ℕ → Bool
 same_values [] [] = true
@@ -271,14 +271,18 @@ abbrev pub aims_of : module-Module → module-FuncType → (table : List ℕ) �
 aims_of m ty [] = []
 aims_of m ty (f ∷ rest) = aim m ty f ∷ aims_of m ty rest
 
-abbrev pub hand_of : module-Module → (table : List ℕ) (t words : ℕ) → Option Hand
-hand_of m table t words = elim (get_elem? m.types t) [
+-- The frame for an indirect call, by the number of parameters
+abbrev pub hand_words : ℕ → ℕ
+hand_words params = cond (ltb 8 params) (params + 2) 10
+
+abbrev pub hand_of : module-Module → (table : List ℕ) (t : ℕ) → Option Hand
+hand_of m table t = elim (get_elem? m.types t) [
   | None ↦ None
   | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (record {
-      params = length ty.params; gives = eqb (length ty.results) 1; words = words; aims = aims_of m ty table;
+      params = length ty.params; gives = eqb (length ty.results) 1; words = hand_words (length ty.params); aims = aims_of m ty table;
     }))
 ]
 
-abbrev pub hands_of : module-Module → (table : List ℕ) (t : ℕ) (sizes : List (Option ℕ)) → List (Option Hand)
+abbrev pub hands_of : module-Module → (table : List ℕ) (t : ℕ) (made : List Bool) → List (Option Hand)
 hands_of m table t [] = []
-hands_of m table t (size ∷ rest) = (elim size [ Some words ↦ hand_of m table t words | None ↦ None ]) ∷ hands_of m table (suc t) rest
+hands_of m table t (it ∷ rest) = cond it (hand_of m table t) None ∷ hands_of m table (suc t) rest

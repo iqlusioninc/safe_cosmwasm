@@ -39,7 +39,7 @@ stopped result = elim result [ Ok _ ↦ Ok tt | Err code ↦ Err code ]
 abbrev pub with_stack : exec-Machine → List ℕ → exec-Machine
 with_stack m stack = record {
   stack = stack; frames = m.frames; labels = m.labels; fi = m.fi; pc = m.pc; locals = m.locals; nlocals = m.nlocals;
-  label_base = m.label_base; near = m.near; waiting = m.waiting;
+  label_base = m.label_base; used = m.used; near = m.near; waiting = m.waiting;
 }
 
 -- What blocks, calls and returns leave alone.
@@ -98,7 +98,7 @@ Calls m k before after result =
         (after.stack ≡ s ++ args ++ replicate f.locals 0) × (after.fi ≡ k) × (after.pc ≡ 0) × (after.locals ≡ length s)
         × (after.nlocals ≡ length args + f.locals) × (after.label_base ≡ length before.labels) × (after.waiting ≡ before.waiting)
         × (after.frames ≡ before.frames ++ [ record {
-              fi = before.fi; pc = before.pc; locals = before.locals; nlocals = before.nlocals; labels = before.label_base;
+              fi = before.fi; pc = before.pc; locals = before.locals; nlocals = before.nlocals; labels = before.label_base; used = before.used;
             } ])
         × (after.labels ≡ before.labels ++ [ record {
               cont = length f.code - 1; height = length after.stack; arity = length ty.results; again = false;
@@ -134,7 +134,7 @@ type_of m f = cond (ltb f (length m.imports))
     (get_elem? m.func_types (f - length m.imports))
 
 -- `call_indirect`, after its two rules. The trap is error 5 past the table's end, 6 at an empty place, and 7 where the
--- function's type is another.
+-- function's type is another, or 8 where the stack is full.
 pub record Indirect (i : module-Ins) (m : module-Module) (table : List ℕ) (before after : exec-Machine) (result : Result ⊤ ℕ)
     : Type 0 where
   pub calls : (s : List ℕ) (c f t : ℕ) (ty : module-FuncType) → before.stack ≡ s ++ [ c ]
@@ -144,10 +144,11 @@ pub record Indirect (i : module-Ins) (m : module-Module) (table : List ℕ) (bef
   pub other_type : (s : List ℕ) (c f t : ℕ) (ty wanted : module-FuncType) → before.stack ≡ s ++ [ c ]
       → get_elem? table (c % 4294967296) ≡ Some f → f ≢ 18446744073709551615
       → type_of m f ≡ Some t → get_elem? m.types t ≡ Some ty → get_elem? m.types i.a ≡ Some wanted → ty ≢ wanted
-      → (result ≡ Err 7) ⊎ (result ≡ Err 11)
+      → (result ≡ Err 7) ⊎ ((result ≡ Err 11) ⊎ (result ≡ Err 8))
   pub empty : (s : List ℕ) (c : ℕ) → before.stack ≡ s ++ [ c ] → get_elem? table (c % 4294967296) ≡ Some 18446744073709551615
-      → (result ≡ Err 6) ⊎ (result ≡ Err 11)
-  pub outside : (s : List ℕ) (c : ℕ) → before.stack ≡ s ++ [ c ] → length table ≤ c % 4294967296 → result ≡ Err 5
+      → (result ≡ Err 6) ⊎ ((result ≡ Err 11) ⊎ (result ≡ Err 8))
+  pub outside : (s : List ℕ) (c : ℕ) → before.stack ≡ s ++ [ c ] → length table ≤ c % 4294967296
+      → (result ≡ Err 5) ⊎ (result ≡ Err 8)
 
 -- A branch. If it goes to the function's own label, the first one from `label_base` on, that is a return.
 pub record Goes (m : module-Module) (depth : ℕ) (before after : exec-Machine) (result : Result Bool ℕ) : Type 0 where
@@ -173,5 +174,5 @@ is_branch op = (op ≡ 12) ⊎ (op ≡ 13) ⊎ (op ≡ 14)
 abbrev pub past : exec-Machine → exec-Machine
 past m = record {
   stack = m.stack; frames = m.frames; labels = m.labels; fi = m.fi; pc = m.pc + 1; locals = m.locals;
-  nlocals = m.nlocals; label_base = m.label_base; near = m.near; waiting = m.waiting;
+  nlocals = m.nlocals; label_base = m.label_base; used = m.used; near = m.near; waiting = m.waiting;
 }

@@ -1,0 +1,141 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! How deeply calls can nest. It depends only on the module, so the interpreter and compiled code stop at the same call, on every processor.
+//!
+//! Each open call has a cost in words of 8 bytes, and those of all open calls can have 512 KiB together:
+//!
+//! - a function of the module: 32, and 1 for each parameter and local, and 3 for each operand when it has the most of them,
+//! - a call of the host: 21, also while the host calls `allocate`,
+//! - an indirect call, beyond what the function costs that it calls: 3 and 1 for each parameter, and at least 11.
+//!
+//! The first is the rule of CosmWasm's pull request 2726. The other two are for frames that `wasmc` makes.
+
+use crate::module::{Ins, Module};
+
+ghost { from native.List use length };
+
+/// The words for all open calls. They include the frame of the code that a run begins with, which is like a call of the host. The last call's
+/// return address isn't counted, so 65,536 words are for the calls.
+pub const STACK_WORDS: usize = 65_556;
+
+/// What a frame for a call of the host has, without the word for its return address
+pub const HOST_WORDS: usize = 20;
+
+/// How many blocks can be open in a function, one in another. The most in 63 real contracts was 178. With as many calls as the stack has room for,
+/// the interpreter's list of labels is then never full first.
+pub const MAX_NESTED: usize = 1000;
+
+/// The frame for an indirect call of a function with so many parameters, without the word for its return address
+#[total]
+pub fn indirect_words(params: usize) -> usize
+    ensures { params ≤ 1000000 → result ≡ cond (ltb 8 params) (params + 2) 10 }
+{
+    if params > 8 { params.saturating_add(2) } else { 10 }
+}
+
+/// A block that is open
+#[derive(Clone, Copy)]
+struct Open {
+    /// How many operands are under the block's own
+    base: usize,
+    takes: usize,
+    gives: usize,
+    /// How many a branch to it carries
+    carries: usize,
+}
+
+/// How many operands an instruction takes and gives that is no call and changes no block
+#[total]
+fn arity(op: u8) -> (usize, usize) {
+    if op == 0x01 || op == 0xF3 { (0, 0) }
+    else if op == 0x1a || op == 0x21 || op == 0x24 { (1, 0) }
+    else if op == 0x1b { (3, 1) }
+    else if op == 0x20 || op == 0x23 || op == 0x3f || (op >= 0x41 && op <= 0x44) { (0, 1) }
+    else if op >= 0x36 && op <= 0x3e { (2, 0) }
+    else if op == 0xF0 || op == 0xF1 || op == 0xF2 { (3, 0) }
+    else if op == 0x22 || (op >= 0x28 && op <= 0x35) || op == 0x40 || op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69)
+        || (op >= 0x79 && op <= 0x7b) || (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) || op >= 0xa7 { (1, 1) }
+    else { (2, 1) }
+}
+
+/// What is left of `now` operands without so many. In code that can't be reached, an instruction may take more than there are.
+#[total]
+fn without(now: usize, base: usize, takes: usize) -> usize {
+    if now > base && now - base > takes { now - takes } else { base }
+}
+
+/// How many values a function of this type takes and gives
+#[total]
+fn sizes(m: &Module, ty: usize) -> (usize, usize) {
+    if ty < m.types.len() { (m.types[ty].params.len(), m.types[ty].results.len()) } else { (0, 0) }
+}
+
+/// The type of function `f`. The imported ones come first.
+#[total]
+fn type_of(m: &Module, f: usize) -> usize {
+    let n = m.imports.len();
+    if f < n { m.imports[f].ty } else if f - n < m.func_types.len() { m.func_types[f - n] } else { usize::MAX }
+}
+
+/// The most operands that the code has at once, after any of its instructions. Where the code can't be reached, this counts as WebAssembly's validation
+/// does: a block then goes on without its own operands.
+#[total]
+pub fn most_operands(code: &[Ins], m: &Module, gives: usize) -> usize {
+    let mut open: Vec<Open> = Vec::new();
+    let mut at = Open { base: 0, takes: 0, gives, carries: gives };
+    let mut now: usize = 0;
+    let mut most: usize = 0;
+    let mut pc = 0;
+    while pc < code.len() {
+        let i: Ins = code[pc];
+        let op = i.op;
+        if op == 0x02 || op == 0x03 || op == 0x04 {
+            if op == 0x04 {
+                now = without(now, at.base, 1);
+            }
+            let takes = i.a as usize;
+            let gives = i.b as usize;
+            now = without(now, at.base, takes);
+            open.push(at);
+            at = Open { base: now, takes, gives, carries: if op == 0x03 { takes } else { gives } };
+            now = now.saturating_add(takes);
+        } else if op == 0x05 {
+            now = at.base.saturating_add(at.takes);
+        } else if op == 0x0b {
+            now = at.base.saturating_add(at.gives);
+            if let Some(outer) = open.pop() {
+                at = outer;
+            }
+        } else if op == 0x00 || op == 0x0c || op == 0x0e || op == 0x0f {
+            now = at.base;
+        } else {
+            let (takes, gives) = if op == 0x0d {
+                now = without(now, at.base, 1);
+                let depth = i.a as usize;
+                let n = open.len();
+                let carries = if depth == 0 { at.carries } else if depth <= n { open[n - depth].carries } else { 0 };
+                (carries, carries)
+            } else if op == 0x10 {
+                sizes(m, type_of(m, i.a as usize))
+            } else if op == 0x11 {
+                now = without(now, at.base, 1);
+                sizes(m, i.a as usize)
+            } else {
+                arity(op)
+            };
+            now = without(now, at.base, takes).saturating_add(gives);
+        }
+        if now > most {
+            most = now;
+        }
+        pc += 1;
+    }
+    most
+}
+
+/// What a frame has of a function with so many parameters and locals together, and at most so many operands, without the word for its return address
+#[total]
+pub fn function_words(locals: usize, operands: usize) -> usize {
+    operands.saturating_mul(3).saturating_add(locals).saturating_add(31)
+}

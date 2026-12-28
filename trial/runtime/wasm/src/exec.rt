@@ -6,6 +6,7 @@
 //! instructions' worth of fuel. Every function here is `#[total]`: Rattle proves that each call ends and never panics.
 //! A plugin's memory is reached only through `Memory`'s methods.
 
+use crate::stack::{HOST_WORDS, STACK_WORDS, indirect_words};
 use crate::float;
 use crate::gas;
 use crate::gas::Meter;
@@ -32,7 +33,7 @@ ghost { from Rattle.wasm.specs.Iterator use item, shown };
 /// How many values, calls and open blocks a run may hold at once.
 pub const MAX_STACK: usize = 1 << 20;
 pub const MAX_FRAMES: usize = 20_000;
-pub const MAX_LABELS: usize = 1 << 20;
+pub const MAX_LABELS: usize = 1 << 21;
 
 /// Why a run stopped early.
 pub const UNREACHABLE: u8 = 1;
@@ -88,6 +89,7 @@ struct Frame {
     locals: usize,
     nlocals: usize,
     labels: usize,
+    used: usize,
 }
 
 /// An open block: where a branch to it goes, the stack's height under it, and how many values a
@@ -114,6 +116,8 @@ struct Machine {
     nlocals: usize,
     /// The first of its labels.
     label_base: usize,
+    /// The words of the stack that the open calls have, with this one.
+    used: usize,
     near: Near,
     waiting: Vec<Waiting>,
 }
@@ -949,6 +953,7 @@ fn results_of(module: &Module, fi: usize) -> Result<usize, u8>
 /// Returns from the running function. Gives true if that was the outermost call.
 #[total]
 fn ret(m: &mut Machine, module: &Module, fuel: &mut u64) -> Result<bool, u8>
+    ensures room { (frames : _) (caller : _) (done : _) → m.old.frames ≡ frames ++ [ caller ] → result ≡ Ok done → m.new.used ≡ caller.used }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures runs { (funcs : _) → Runs funcs m.old → result ≡ Ok false → Runs funcs m.new }
     ensures returned { Returned module.now m.old m.new result }
@@ -963,12 +968,14 @@ fn ret(m: &mut Machine, module: &Module, fuel: &mut u64) -> Result<bool, u8>
     m.locals = f.locals;
     m.nlocals = f.nlocals;
     m.label_base = f.labels;
+    m.used = f.used;
     Ok(m.frames.is_empty())
 }
 
-/// Calls the module's own function k, whose arguments are on the stack.
+/// Calls the module's own function k, whose arguments are on the stack. `between` is what the stack has between the caller's frame and this one.
 #[total]
-fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(), u8>
+fn enter(m: &mut Machine, module: &Module, k: usize, between: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures room { (f : _) → get_elem? module.now.funcs k ≡ Some f → result ≡ Ok tt → (m.new.used ≡ m.old.used + between + f.words + 1) × (m.new.used ≤ 65557) }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures waiting { m.new.waiting ≡ m.old.waiting }
     ensures runs { Runs module.now.funcs m.old → result ≡ Ok tt → Runs module.now.funcs m.new }
@@ -995,6 +1002,10 @@ fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(
     if len > MAX_STACK || func.locals > MAX_STACK - len {
         return Err(CALL_STACK);
     }
+    let used = m.used.saturating_add(between).saturating_add(func.words);
+    if used > STACK_WORDS {
+        return Err(CALL_STACK);
+    }
     // Its record, its type and its code are apart.
     m.near.place(FUNCTION, k as u64, 2 * FAR, fuel)?;
     // A call is more work than other instructions, and each local is zeroed: 8 bytes.
@@ -1005,7 +1016,8 @@ fn enter(m: &mut Machine, module: &Module, k: usize, fuel: &mut u64) -> Result<(
         m.stack.push(0);
         i += 1;
     }
-    m.frames.push(Frame { fi: m.fi, pc: m.pc, locals: m.locals, nlocals: m.nlocals, labels: m.label_base });
+    m.frames.push(Frame { fi: m.fi, pc: m.pc, locals: m.locals, nlocals: m.nlocals, labels: m.label_base, used: m.used });
+    m.used = used + 1;
     m.label_base = m.labels.len();
     m.labels.push(Label { cont: func.code.len() - 1, height: m.stack.len(), arity: nr, again: false });
     m.fi = k;
@@ -1047,7 +1059,7 @@ fn same_type(module: &Module, a: usize, b: usize) -> bool
 /// Starts CosmWasm's `db_read`. If the key has a value, this enters the contract's `allocate` like any
 /// other call, and `finish_read` does the rest once that returns. So it doesn't recurse.
 #[total]
-fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
     ensures gas { gas.new.left ≤ gas.old.left }
     ensures starts {
@@ -1062,12 +1074,12 @@ fn db_read(m: &mut Machine, inst: &Instance, h: &Host<'_>, fuel: &mut u64, gas: 
 {
     let ptr = lo(pop(&mut m.stack)?);
     let Some(value) = host::db_look_up(h, &inst.memory, ptr, fuel, gas)? else { return push(&mut m.stack, 0) };
-    give(m, inst, value, fuel)
+    give(m, inst, value, between, fuel)
 }
 
 /// Starts to give the contract these bytes, in a region that its `allocate` makes.
 #[total]
-fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, fuel: &mut u64) -> Result<(), u8>
+fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, between: usize, fuel: &mut u64) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
     ensures waits {
         result ≡ Ok tt → m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = value } ]
@@ -1080,12 +1092,12 @@ fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, fuel: &mut u64) -> Res
     }
     push(&mut m.stack, value.len() as u64)?;
     m.waiting.push(Waiting { depth: m.frames.len(), value });
-    enter(m, &inst.module, inst.allocate - nimports, fuel)
+    enter(m, &inst.module, inst.allocate - nimports, between.saturating_add(HOST_WORDS + 1), fuel)
 }
 
 /// Starts CosmWasm's `query_chain`, as `db_read` does.
 #[total]
-fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures starts {
         (s : _) (p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
         → (v : _) × Reads (p % 4294967296) inst.now.memory h.old.answers (Some v)
@@ -1101,12 +1113,12 @@ fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, fuel: &mut u6
 {
     let ptr = lo(pop(&mut m.stack)?);
     let answer = host::query_chain(h, &inst.memory, ptr, fuel, gas)?;
-    give(m, inst, answer, fuel)
+    give(m, inst, answer, between, fuel)
 }
 
 /// Starts CosmWasm's `db_next`, `db_next_key` or `db_next_value`, as `db_read` does.
 #[total]
-fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures starts {
         (s : _) (p : ℕ) (it : _) → result ≡ Ok tt → m.old.stack ≡ s ++ [ p ]
         → get_elem? h.old.iterators (p % 4294967296 - 1) ≡ Some it
@@ -1126,13 +1138,13 @@ fn db_next(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, what: u8, fuel: &
     let id = lo(pop(&mut m.stack)?);
     match host::db_next(h, id, what, fuel, gas)? {
         None => push(&mut m.stack, 0),
-        Some(value) => give(m, inst, value, fuel),
+        Some(value) => give(m, inst, value, between, fuel),
     }
 }
 
 /// CosmWasm's functions on addresses, which give 0, or a region with what is wrong.
 #[total]
-fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures fuel { fuel.new ≤ fuel.old }
     ensures gas { gas.new.left ≤ gas.old.left }
     ensures code { inst.new.module ≡ inst.old.module }
@@ -1141,7 +1153,7 @@ fn address(m: &mut Machine, inst: &mut Instance, h: &Host<'_>, id: u8, fuel: &mu
 {
     match host::address(h, &mut inst.memory, id, &mut m.stack, fuel, gas)? {
         None => push(&mut m.stack, 0),
-        Some(why) => give(m, inst, host::copied(why), fuel),
+        Some(why) => give(m, inst, host::copied(why), between, fuel),
     }
 }
 
@@ -1205,9 +1217,9 @@ fn go_out(m: &mut Machine, inst: &mut Instance, depth: usize, fuel: &mut u64) ->
     Ok(false)
 }
 
-/// Calls function f, imported or defined.
+/// Calls function f, imported or defined. `between` is what the stack has between the caller's frame and that of f.
 #[total]
-fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
     ensures own { length inst.old.module.imports ≤ f → gas.new ≡ gas.old }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures gas { gas.new.left ≤ gas.old.left }
@@ -1227,24 +1239,27 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, fuel: 
             return Err(INVALID_CODE);
         }
         let np = inst.module.types[imp.ty].params.len();
+        if m.used.saturating_add(between).saturating_add(HOST_WORDS) > STACK_WORDS {
+            return Err(CALL_STACK);
+        }
         if imp.host >= host::DB_READ {
             gas::take(gas, gas::HOST_CALL)?;
         }
         if imp.host == host::DB_READ {
-            return db_read(m, inst, h, fuel, gas);
+            return db_read(m, inst, h, between, fuel, gas);
         }
         if imp.host == host::QUERY_CHAIN {
-            return query_chain(m, inst, h, fuel, gas);
+            return query_chain(m, inst, h, between, fuel, gas);
         }
         if imp.host == host::DB_NEXT || imp.host == host::DB_NEXT_KEY || imp.host == host::DB_NEXT_VALUE {
-            return db_next(m, inst, h, imp.host, fuel, gas);
+            return db_next(m, inst, h, imp.host, between, fuel, gas);
         }
         if imp.host == host::ADDR_VALIDATE || imp.host == host::ADDR_CANONICALIZE || imp.host == host::ADDR_HUMANIZE {
-            return address(m, inst, h, imp.host, fuel, gas);
+            return address(m, inst, h, imp.host, between, fuel, gas);
         }
         return host::call(h, &mut inst.memory, &mut m.near, imp.host, np, &mut m.stack, fuel, gas);
     }
-    enter(m, &inst.module, f - nimports, fuel)
+    enter(m, &inst.module, f - nimports, between, fuel)
 }
 
 /// One instruction. Gives true when the outermost call has returned.
@@ -1565,10 +1580,17 @@ fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &
                 return leave(m, inst, fuel);
             }
             0x10 => {
-                call(m, inst, h, ins.a as usize, fuel, gas)?;
+                call(m, inst, h, ins.a as usize, 0, fuel, gas)?;
                 return Ok(false);
             }
             0x11 => {
+                // Compiled code goes through a function for the type, and first of all checks that its frame fits.
+                let ty = ins.a as usize;
+                let params = if ty < inst.module.types.len() { inst.module.types[ty].params.len() } else { 0 };
+                let between = indirect_words(params);
+                if m.used.saturating_add(between) > STACK_WORDS {
+                    return Err(CALL_STACK);
+                }
                 let i = lo(pop(&mut m.stack)?) as usize;
                 if i >= inst.table.len() {
                     return Err(UNDEFINED_ELEMENT);
@@ -1584,7 +1606,7 @@ fn act(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, ins: Ins, fuel: &
                 if !same_type(&inst.module, t, ins.a as usize) {
                     return Err(SIGNATURE);
                 }
-                call(m, inst, h, f, fuel, gas)?;
+                call(m, inst, h, f, between.saturating_add(1), fuel, gas)?;
                 return Ok(false);
             }
             _ => {
@@ -1618,6 +1640,7 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
         locals: 0,
         nlocals: 0,
         label_base: 0,
+        used: HOST_WORDS + 1,
         near: Near::new(),
         waiting: Vec::new(),
     };
@@ -1629,19 +1652,19 @@ pub fn invoke(inst: &mut Instance, h: &mut Host<'_>, f: usize, values: &[u64], f
     let nimports = inst.module.imports.len();
     let mut left = fuel;
     if f < nimports {
-        call(&mut m, inst, h, f, &mut left, gas)?;
+        call(&mut m, inst, h, f, 0, &mut left, gas)?;
         // A `db_read` that isn't called from the contract's code has nothing to return to.
         if !m.frames.is_empty() {
             return Err(HOST);
         }
-        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
+        let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, used: _, near: _, waiting: _ } = m;
         return Ok(stack);
     }
-    enter(&mut m, &inst.module, f - nimports, &mut left)?;
+    enter(&mut m, &inst.module, f - nimports, 0, &mut left)?;
     while left > 0 {
         left -= 1;
         if step(&mut m, inst, h, &mut left, gas)? {
-            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, near: _, waiting: _ } = m;
+            let Machine { stack, frames: _, labels: _, fi: _, pc: _, locals: _, nlocals: _, label_base: _, used: _, near: _, waiting: _ } = m;
             return Ok(stack);
         }
     }

@@ -9,9 +9,9 @@ from Rattle.wasm.specs.Machine use type_of
 from Rattle.wasm.types use module-FuncType, module-Module
 use Rattle.wasmc.crate.needs {𝓁} as needs
 from Rattle.wasmc.crate.proofs.Nesting use get_front, get_last
-from Rattle.wasmc.specs.Module use Func, Hand, Import, Part, aim, aims_of, func_of, funcs_of, gives_of, hand_of, hands_of, params_of, same_values
+from Rattle.wasmc.specs.Module use Func, Hand, Import, Part, aim, aims_of, func_of, funcs_of, gives_of, hand_of, hand_words, hands_of, params_of, same_values
 from Rattle.wasmc.specs.Lines use free
-from Rattle.wasmc.specs.Suits use Filled, Handed_as, Hosts, Known, Known_as, Lands, Made, Made_hand, Passes, Suits, Tried, Tried_hands, sizes
+from Rattle.wasmc.specs.Suits use Filled, Handed_as, Hosts, Known, Known_as, Lands, Made, Made_hand, Passes, Suits, Tried, Tried_hands, compiled
 from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
 from RattleLemmas.Proofs.Tests use by_order
 from native.List use get_elem?, length, length-append
@@ -73,11 +73,11 @@ functions-settled-returns it is k g found =
     it.loop-k.invariant k g (omega (there _ k (some g) found, it.loop-k-test.is, it.len.ensures.value)) found
 
 pub funcs_at : (m : module-Module) (bodies : List (Option Body)) (j k : ℕ) → (k' : ℕ) → k' ≡ j + k
-    → get_elem? (funcs_of m j (sizes bodies)) k
-      ≡ elim (get_elem? bodies k) [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k' b.words) ]
+    → get_elem? (funcs_of m j (compiled bodies)) k
+      ≡ elim (get_elem? bodies k) [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k') ]
 funcs_at m [] j k k' is = refl
 funcs_at m (none ∷ rest) j zero k' is = refl
-funcs_at m (some b ∷ rest) j zero k' is = ap (λ k. some (func_of m k b.words)) (omega is)
+funcs_at m (some b ∷ rest) j zero k' is = ap (λ k. some (func_of m k)) (omega is)
 funcs_at m (it ∷ rest) j (suc k) k' is = funcs_at m rest (suc j) k k' (omega is)
 
 get_back : {A : Type 0} (s more : List A) (k : ℕ) → get_elem? (s ++ more) (length s + k) ≡ get_elem? more k
@@ -238,7 +238,7 @@ aims_at m ty (f ∷ table) (suc k) it is = aims_at m ty table k it is
 
 pub functions-hand-returns : needs.functions-hand-returns-goal
 functions-hand-returns it b is base calls_are =
-    subst (λ b. (h : Hand) × (hand_of m table it.args.t b.words ≡ some h) × Passes base h b × (it.args.h ≡ record { params = h.params; gives = h.gives })) (same is)
+    subst (λ b. (h : Hand) × (hand_of m table it.args.t ≡ some h) × Passes base h b × (it.args.h ≡ record { params = h.params; gives = h.gives })) (same is)
       (made, made_is, passes, h_is)
   where
     m : module-Module
@@ -250,11 +250,13 @@ functions-hand-returns it b is base calls_are =
     typed : get_elem? m.types it.args.t ≡ some ty
     typed = rw it.deref-ty.ensures.value at it.element-value.is
     made : Hand
-    made = record { params = length ty.params; gives = eqb (length ty.results) 1; words = it.if-limit-gt10.words; aims = aims_of m ty table }
-    made_is : hand_of m table it.args.t it.if-limit-gt10.words ≡ some made
+    made = record { params = length ty.params; gives = eqb (length ty.results) 1; words = it.indirect_words-words.result; aims = aims_of m ty table }
+    made_is : hand_of m table it.args.t ≡ some made
     made_is =
         let few : ltb 1 (length ty.results) ≡ false = grind_qf only (it.if-len-gt1.is, it.len-3.ensures.value) in
-        rw (typed, few) refl
+        let small : it.len-params.result ≤ 1000000 = omega (it.if-params-gt100000.is) in
+        let words_are : it.indirect_words-words.result ≡ hand_words (length ty.params) = it.indirect_words-words.ensures.value small ∙ ap hand_words it.len-params.ensures.value in
+        rw (typed, few, words_are) refl
     params_are : it.args.h.params ≡ length ty.params
     params_are = omega (it.if-params-params.is, it.len-params.ensures.value)
     gives_are : it.args.h.gives ≡ eqb (length ty.results) 1
@@ -269,12 +271,12 @@ functions-hand-returns it b is base calls_are =
     done = omega (it.loop-k.invariant.0, it.loop-k-test.is, it.len-6.ensures.value)
 
     passes : Passes base made (record {
-      lines = it.borrow-push-2.new; params = it.len-params.result + 1; locals = 0; gives = it.gives.result; limit = it.limit.result; words = it.if-limit-gt10.words; depths = it.new.result;
+      lines = it.borrow-push-2.new; params = it.len-params.result + 1; locals = 0; gives = it.gives.result; limit = it.limit.result; words = it.indirect_words-words.result; depths = it.new.result;
     })
     passes = made_of it.loop-k.invariant.1
       where
         made_of : Filled m table it.args.t it.args.h it.args.calls.now it.loop-k.k it.loop-k.lines → Passes base made (record {
-          lines = it.borrow-push-2.new; params = it.len-params.result + 1; locals = 0; gives = it.gives.result; limit = it.limit.result; words = it.if-limit-gt10.words; depths = it.new.result;
+          lines = it.borrow-push-2.new; params = it.len-params.result + 1; locals = 0; gives = it.gives.result; limit = it.limit.result; words = it.indirect_words-words.result; depths = it.new.result;
         })
         made_of (ws, rest, lines_are, (many, at_each), long, all) = record {
           params = omega it.len-params.ensures.value; locals = refl;
@@ -338,18 +340,18 @@ functions-attempt_hands-loop-t-preserved it =
     ]
 
 hands_at : (m : module-Module) (table : List ℕ) (bodies : List (Option Body)) (j t : ℕ) → (t' : ℕ) → t' ≡ j + t
-    → get_elem? (hands_of m table j (sizes bodies)) t
-      ≡ elim (get_elem? bodies t) [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t' b.words) ]
+    → get_elem? (hands_of m table j (compiled bodies)) t
+      ≡ elim (get_elem? bodies t) [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t') ]
 hands_at m table [] j t t' is = refl
 hands_at m table (none ∷ rest) j zero t' is = refl
-hands_at m table (some b ∷ rest) j zero t' is = ap (λ t. some (hand_of m table t b.words)) (omega is)
+hands_at m table (some b ∷ rest) j zero t' is = ap (λ t. some (hand_of m table t)) (omega is)
 hands_at m table (it ∷ rest) j (suc t) t' is = hands_at m table rest (suc j) t t' (omega is)
 
 known : (m : module-Module) (table : List ℕ) (base : Shape) (fs hs : List (Option Body))
     → Tried m base (length base.calls.now) fs → Tried_hands m table base (length base.hands.now) hs
     → ((k : ℕ) (g : Sig) → get_elem? base.calls.now k ≡ some (some g) → (b : Body) × (get_elem? (fs ++ hs) (0 + k) ≡ some (some b)))
     → ((t : ℕ) (g : Sig) → get_elem? base.hands.now t ≡ some (some g) → (b : Body) × (get_elem? (fs ++ hs) (length base.calls.now + t) ≡ some (some b)))
-    → Known base (record { funcs = funcs_of m 0 (sizes fs); hands = hands_of m table 0 (sizes hs); offers = base.offers.now }) (fs ++ hs)
+    → Known base (record { funcs = funcs_of m 0 (compiled fs); hands = hands_of m table 0 (compiled hs); offers = base.offers.now }) (fs ++ hs)
 known m table base fs hs (long, all) (long', all') settled settled' = record {
     offers = refl;
     direct = λ k. rw (funcs_at m fs 0 k k omega) (which k (get_elem? fs k) refl);
@@ -365,7 +367,7 @@ known m table base fs hs (long, all) (long', all') settled settled' = record {
     in_back t g has = let (b, found) = settled' t g has in (b, sym (get_back fs hs t) ∙ rw (← long) at found)
 
     which : (k : ℕ) (it : Option (Option Body)) → get_elem? fs k ≡ it
-        → Known_as base (fs ++ hs) k (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k b.words) ])
+        → Known_as base (fs ++ hs) k (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (func_of m k) ])
     which k none is = λ g has. let (b, found) = in_front k g has in never (sym is ∙ found)
     which k (some none) is = λ g has. let (b, found) = in_front k g has in never (same (sym is ∙ found))
     which k (some (some b)) is =
@@ -380,7 +382,7 @@ known m table base fs hs (long, all) (long', all') settled settled' = record {
         either (Part.Host h) (low, hosts) has = (b, low, found_, hosts, has)
 
     which' : (t : ℕ) (it : Option (Option Body)) → get_elem? hs t ≡ it
-        → Handed_as base (fs ++ hs) t (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t b.words) ])
+        → Handed_as base (fs ++ hs) t (elim it [ | none ↦ none | some none ↦ some none | some (some b) ↦ some (hand_of m table t) ])
     which' t none is = λ g has. let (b, found) = in_back t g has in never (sym is ∙ found)
     which' t (some none) is = λ g has. let (b, found) = in_back t g has in never (same (sym is ∙ found))
     which' t (some (some b)) is =

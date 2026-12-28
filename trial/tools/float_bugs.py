@@ -1,9 +1,17 @@
-"""den1-heavy float_bugs.py TOOLCHAIN WORK [PATTERN] [WORKERS]: puts one bug at a time into what the interpreter does with floats, and
-shows what its proof says. Every bug has to be refused, and the control proved. WORK is a folder for its files."""
+"""den1-heavy float_bugs.py TOOLCHAIN WORK [PATTERN] [WORKERS]: puts one bug at a time into what the interpreter does with floats and with the stack
+of calls, and shows what its proof says. Every bug has to be refused, and the control proved. WORK is a folder for its files."""
 import concurrent.futures as cf, os, queue, re, shutil, subprocess, sys, time
 toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern, workers = (sys.argv[3:] + [''] * 2)[:2]; workers = int(workers or 2)
 here = os.path.dirname(os.path.abspath(__file__)); runtime = f'{here}/../runtime'
 BUGS = [('control', '', ''),
+ ('a call takes nothing of the stack', 'm.used = used + 1;', 'm.used = m.used;', 'exec.rt'),
+ ('a call forgets its return address', 'm.used = used + 1;', 'm.used = used;', 'exec.rt'),
+ ('a return gives nothing back', 'm.used = f.used;', '', 'exec.rt'),
+ ('a return gives back what the caller has as well', 'm.used = f.used;', 'm.used = 0;', 'exec.rt'),
+ ('the frame forgets what was in use', 'labels: m.label_base, used: m.used }', 'labels: m.label_base, used: 0 }', 'exec.rt'),
+ ('nothing is too deep', 'let used = m.used.saturating_add(between).saturating_add(func.words);\n    if used > STACK_WORDS {', 'let used = m.used.saturating_add(between).saturating_add(func.words);\n    if false {', 'exec.rt'),
+ ('two words too many fit', 'saturating_add(func.words);\n    if used > STACK_WORDS {', 'saturating_add(func.words);\n    if used > STACK_WORDS + 2 {', 'exec.rt'),
+ ('an indirect call costs no more than another', 'm.used.saturating_add(between).saturating_add(func.words)', 'm.used.saturating_add(func.words)', 'exec.rt'),
  ('f32.lt is le', 'op == 0x5d { x < y }', 'op == 0x5d { x <= y }'),
  ('f64.ne is eq', 'op == 0x62 { x != y }', 'op == 0x62 { x == y }'),
  ('f64.ge is gt', 'op == 0x65 { x <= y } else { x >= y }', 'op == 0x65 { x <= y } else { x > y }'),
@@ -29,15 +37,16 @@ BUGS = [('control', '', ''),
  ('a cast that saturates traps', 'k >= 4, sat)', 'k >= 4, false)'),
  ('the operands change places', 'let b = pop(stack)?;\n        let a = pop(stack)?;\n        let r = two', 'let a = pop(stack)?;\n        let b = pop(stack)?;\n        let r = two'),
  ('the result is there twice', '        stack.push(r);\n        return Ok(());', '        stack.push(r);\n        stack.push(r);\n        return Ok(());')]
-source = open(f'{runtime}/wasm/src/float.rt').read()
-lost = [name for name, old, new in BUGS if old and source.count(old) != 1]
+BUGS = [(*b, 'float.rt')[:4] for b in BUGS]
+source = {f: open(f'{runtime}/wasm/src/{f}').read() for f in {b[3] for b in BUGS}}
+lost = [name for name, old, new, f in BUGS if old and source[f].count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')
 free = queue.Queue(); [free.put(i) for i in range(workers)]
 def tried(bug):
-    name, old, new = bug; i = free.get(); at = f'{work}/float{i}'
+    name, old, new, file = bug; i = free.get(); at = f'{work}/float{i}'
     try:
         shutil.rmtree(at, ignore_errors=True); shutil.copytree(runtime, f'{at}/runtime')
-        if old: open(f'{at}/runtime/wasm/src/float.rt', 'w').write(source.replace(old, new))
+        if old: open(f'{at}/runtime/wasm/src/{file}', 'w').write(source[file].replace(old, new))
         script = open(f'{at}/runtime/scripts/prove-program.sh').read(); cut = script.index('echo "[$(date -u +%T)] $name: verdict"')
         open(f'{at}/runtime/scripts/theorem.sh', 'w').write(script[:cut]); began = time.time()
         p = subprocess.run([f'{here}/jail', toolchain, at, 'bash', '/w/runtime/scripts/theorem.sh', '/w/runtime/wasm', 'wasm', '/w/out'],

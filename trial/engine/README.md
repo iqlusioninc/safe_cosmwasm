@@ -33,6 +33,7 @@ The engine also has no undefined behavior in its own code, never reads or writes
 - **A theorem without the back and forth.** For the two separate programs, `../joined` shows that a reply is the one that the contract gives by rules that know no messages. There isn't one for the engine yet.
 - **What it keeps.** It keeps every contract that it has seen, decoded and compiled, until it ends. Its caller has to bound how many those are. That what it finds again is the right contract is only tested.
 - **Several threads.** It runs one job at a time. The model has one thread.
+- **The gas after too many calls.** Compiled code that stops for lack of stack doesn't say how much gas is left.
 - All that [the compiler](../inside/README.md) and [the host](../host/README.md) leave out, such as signatures, timing and speculation.
 
 ## What is tested
@@ -51,6 +52,8 @@ The verified engine against the interpreter, with the tools of `../tools`. How a
 `tests/guest.c` tests `src/guest.c`, which no proof covers: a question and its answer, and 13 states that it has to refuse, such as another rounding mode, or a place or code that has moved.
 
 `../tools/engine_bugs.py` puts 43 errors into the engine, its statement and its assumptions, one at a time, and the proof refuses each. A refusal that only says that a name is gone doesn't count.
+
+`../tools/depth.py` tries [how deeply calls can nest](../README.md#how-deeply-calls-can-nest): 5,000 random contracts with as many calls as fit, and with one more. The engine and the interpreter stopped at the same call each time.
 
 ## Speed
 

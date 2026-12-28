@@ -15,7 +15,7 @@ from Rattle.wasmc.crate.proofs.Machine.Passing use Called, Restored, called, liv
 from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Holds, Sized, below, flagged, foot, held, keeping, keeps, scratch, spot, writable_there
 from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_then
 from Rattle.wasmc.crate.proofs.Machine.Shifted use Has
-from Rattle.wasmc.specs.Emitted use calling, checking, live, lowering, raising, restores, taking, target
+from Rattle.wasmc.specs.Emitted use calling, checking, least, live, lowering, raising, restores, taking, target
 from Rattle.wasmc.specs.Pieces use CodesAll, act, keep, reg
 from Rattle.wasmc.specs.Ran use Enters, Returns
 from Rattle.wasmc.specs.Slots use FAR, Slots, far, with, with_far
@@ -122,11 +122,15 @@ raises words c small =
     (_, record { baseline = inl refl; legacy = refl; ran = λ next. refl }, ap (λ v. some (set_gpr c 4 v)) omega)
 
 -- So far below where the memory begins
-drops : (n v : ℕ) (c : Core) → 1 ≤ n → c.gpr 15 ≡ v + n → c.gpr 15 < 2 ^ 64
+drops : (n v : ℕ) (c : Core) → c.gpr 15 ≡ v + n → c.gpr 15 < 2 ^ 64
     → Acts [ act (Op.Lea Size.S64 (reg 0) (Mem.Base (reg 15) (neg_ℤ (pos n)))) ] c (some (set_gpr c 0 v))
 unfolding exec meaning perform
-drops zero v c some_there there small = absurd omega
-drops (suc n) v c some_there there small =
+drops zero v c there small =
+    (_, record { baseline = inl refl; legacy = refl; ran = λ next. refl }, ap (λ v. some (set_gpr c 0 v)) same_place)
+  where
+    same_place : v ≡ (c.gpr 15 + 0) % 2 ^ 64
+    same_place = omega
+drops (suc n) v c there small =
     (_, record { baseline = inl refl; legacy = refl; ran = λ next. refl },
       ap (λ v. some (set_gpr c 0 v)) (there_is ∙ sym (below (c.gpr 15) (suc n) omega omega small)))
   where
@@ -136,50 +140,75 @@ drops (suc n) v c some_there there small =
 -- The borrow says whether there is too little of the stack left.
 pub checks : (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (fit : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
     (fits : Fits F.place) (words inner room gas : ℕ) (e : Slots) (c : Core)
-    → words ≤ 400000 → inner ≤ 400000 → F.depth + room ≡ elf-STACK_WORDS + 1
+    → words ≤ 400000 → inner ≤ 400000 → F.depth + room ≡ elf-STACK_WORDS + 1 → 1 ≤ F.depth
     → Has limit F few fit fits gas e c
     → (d : Core) × Acts (checking words inner) c (some d) × Has limit F few fit fits gas e d
       × (holds Cond.B d.flags ≡ some (ltb room (words + 1 + inner)))
 unfolding exec meaning perform
-checks limit F few fit fits words inner room gas e c low₁ low₂ all_of_it has =
-    let v = F.place.top - elf-STACK + 8 * (words + 1 + inner) in
+checks limit F few fit fits words inner room gas e c low₁ low₂ all_of_it inside has =
+    let v = F.place.top - elf-STACK + 8 * n in
     let c₁ = set_gpr c 0 v in
-    let held₁ = scratch limit F few fit fits has.slots c 0 v has.holds omega omega in
+    let held₁ = scratch limit F few fit fits has.slots c 0 v has.holds omega (omega (few_enough)) in
     let flags = alu_flags AluOp.Cmp 0 w64 (c₁.gpr 4) (c₁.gpr 0) in
     let v_is : c₁.gpr 0 ≡ v = update_same c.gpr 0 v in
     let top_is : c₁.gpr 4 ≡ F.place.top - elf-STACK + 8 * room = held₁.low ∙ omega (all_of_it) in
     let carry : flags.cf ≡ some (ltb room (words + 1 + inner)) =
       ap (λ f. f.cf) (alu_flags_cut AluOp.Cmp false w64 (c₁.gpr 4) (c₁.gpr 0))
-      ∙ rw (top_is, v_is) (as_said) in
+      ∙ rw (top_is, v_is) (as_said) ∙ ap (λ b. some b) as_much in
     (set_flags c₁ flags,
-      acts_then [ least ] [ against ] c c₁ (some (set_flags c₁ flags))
-        (drops (elf-STACK - 8 * (words + 1 + inner)) v c omega (has.holds.base ∙ omega) (rw has.holds.base omega))
+      acts_then [ lea ] [ against ] c c₁ (some (set_flags c₁ flags))
+        (drops (elf-STACK - 8 * n) v c (has.holds.base ∙ omega (few_enough)) (rw has.holds.base (omega (few_enough))))
         (set_flags c₁ flags, record { baseline = inl refl; legacy = refl; ran = λ next. refl }, refl),
       record { slots = has.slots; holds = flagged limit F few fit fits has.slots c₁ flags held₁; over = has.over },
       holds_is Cond.B flags ∙ carry)
   where
+    n : ℕ
+    n = least words inner
+
+    -- More than the whole stack is as much too much as one word more than that.
+    few_enough : n ≤ elf-STACK_WORDS + 1
+    few_enough = capped (ltb elf-STACK_WORDS (words + inner)) refl
+      where
+        capped : (big : Bool) → ltb elf-STACK_WORDS (words + inner) ≡ big → cond big (elf-STACK_WORDS + 1) (words + 1 + inner) ≤ elf-STACK_WORDS + 1
+        capped true _ = omega
+        capped false is = let low : words + inner ≤ elf-STACK_WORDS = grind_qf only is in omega (low)
+
+    as_much : ltb room n ≡ ltb room (words + 1 + inner)
+    as_much = capped (ltb elf-STACK_WORDS (words + inner)) refl
+      where
+        capped : (big : Bool) → ltb elf-STACK_WORDS (words + inner) ≡ big
+            → ltb room (cond big (elf-STACK_WORDS + 1) (words + 1 + inner)) ≡ ltb room (words + 1 + inner)
+        capped true is =
+            let far : elf-STACK_WORDS < words + inner = grind_qf only is in
+            let one : room < elf-STACK_WORDS + 1 = omega (all_of_it, inside) in
+            let two : room < words + 1 + inner = omega (one, far) in
+            let a : ltb room (elf-STACK_WORDS + 1) ≡ true = grind_qf only one in
+            let b : ltb room (words + 1 + inner) ≡ true = grind_qf only two in
+            a ∙ sym b
+        capped false _ = refl
+
     B : ℕ
     B = F.place.top - elf-STACK
 
-    least : Piece
-    least = act (Op.Lea Size.S64 (reg 0) (Mem.Base (reg 15) (neg_ℤ (pos (elf-STACK - 8 * (words + 1 + inner))))))
+    lea : Piece
+    lea = act (Op.Lea Size.S64 (reg 0) (Mem.Base (reg 15) (neg_ℤ (pos (elf-STACK - 8 * n)))))
 
     against : Piece
     against = act (Op.Alu AluOp.Cmp Width.W64 (reg 4) (Rm.Reg (reg 0)))
 
-    as_said : some (ltb ((B + 8 * room) % 2 ^ 64) ((B + 8 * (words + 1 + inner)) % 2 ^ 64)) ≡ some (ltb room (words + 1 + inner))
+    as_said : some (ltb ((B + 8 * room) % 2 ^ 64) ((B + 8 * n) % 2 ^ 64)) ≡ some (ltb room n)
     as_said =
         let one : (B + 8 * room) % 2 ^ 64 ≡ B + 8 * room = omega (all_of_it) in
-        let two : (B + 8 * (words + 1 + inner)) % 2 ^ 64 ≡ B + 8 * (words + 1 + inner) = omega in
-        rw (one, two) (by_order room (words + 1 + inner)
+        let two : (B + 8 * n) % 2 ^ 64 ≡ B + 8 * n = omega (few_enough) in
+        rw (one, two) (by_order room n
           (λ low.
-            let a : ltb room (words + 1 + inner) ≡ true = grind_qf only low in
-            let more : B + 8 * room < B + 8 * (words + 1 + inner) = omega (low) in
-            let b : ltb (B + 8 * room) (B + 8 * (words + 1 + inner)) ≡ true = grind_qf only more in rw (a, b) refl)
+            let a : ltb room n ≡ true = grind_qf only low in
+            let more : B + 8 * room < B + 8 * n = omega (low, few_enough) in
+            let b : ltb (B + 8 * room) (B + 8 * n) ≡ true = grind_qf only more in rw (a, b) refl)
           λ high.
-            let a : ltb room (words + 1 + inner) ≡ false = grind_qf only high in
-            let more : B + 8 * (words + 1 + inner) ≤ B + 8 * room = omega (high) in
-            let b : ltb (B + 8 * room) (B + 8 * (words + 1 + inner)) ≡ false = grind_qf only more in rw (a, b) refl)
+            let a : ltb room n ≡ false = grind_qf only high in
+            let more : B + 8 * n ≤ B + 8 * room = omega (high, few_enough) in
+            let b : ltb (B + 8 * room) (B + 8 * n) ≡ false = grind_qf only more in rw (a, b) refl)
 
 -- ---- Into a function
 

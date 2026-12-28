@@ -282,7 +282,7 @@ def main():
         said = []; differs = lambda what, a, b: said.append((what, a, b)) if a != b else None
         if got.startswith('refused'): return k, got, [('refused', got, end)], m, args
         kind = 'value' if got.isdigit() else got
-        # Each has its own limit of open calls. The interpreter's is the lower one.
+        # Both count the stack of calls by the same rule, but the interpreter runs the function from a few calls of its own, so it can stop slightly earlier.
         if end == 'deep': return k, 'interpreter too deep, compiled ' + kind, [], m, args
         if kind == 'value':
             differs('result', got, interpreted(m, args)); differs('end', 'done', end)

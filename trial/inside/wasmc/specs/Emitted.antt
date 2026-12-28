@@ -10,7 +10,7 @@ from Rattle.parts.specs.Table use Fit
 from Rattle.wasmc.specs.Assembled use Exits, Spelled, Spells, TrapStatus, go
 from Rattle.wasmc.specs.Pieces use Codes, CodesAll, act, acts, bounding, keep, load, rcx, reg
 from Rattle.wasmc.specs.Speech use at_words, hushing, to_host, too_much
-from Rattle.wasmc.types use elf-STACK, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from Rattle.wasmc.types use elf-STACK, elf-STACK_WORDS, flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
 from Rattle.x64.types use AluOp, Cond, Imm, Inst, Mem-Type as Mem, Op-Type as Does, Rel, Rm
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
 from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌+ℤ◌
@@ -64,7 +64,7 @@ giving from = [ load (reg 0) (from + 1) ]
 -- What the compiler checks of a frame's size: it has the slots in memory, and after them ten words, where the slots in
 -- registers go at a call.
 abbrev pub Fair : Body → Type 0
-Fair b = (10 ≤ b.words) × (b.words ≤ 400000) × (b.limit ≤ b.words + 1)
+Fair b = (10 ≤ b.words) × (b.words ≤ elf-STACK_WORDS) × (b.limit ≤ b.words + 1)
 
 -- Slot t of the function that is called, as a slot of the one that calls it from a frame of so many words. Between the
 -- two there is the return address.
@@ -96,10 +96,14 @@ live first = cond (ltb first 10) first 10
 abbrev pub calling : (words first params locals : ℕ) → List Op
 calling words first params locals = saves words (live first) ++ (passes words first 0 params ++ clears words params locals)
 
--- Whether there are fewer words of the stack left than these two frames and the return address need
+-- What these two frames and the return address need of the stack, or one word more than it has if that is less: then it is always too much.
+abbrev pub least : (words inner : ℕ) → ℕ
+least words inner = cond (ltb elf-STACK_WORDS (words + inner)) (elf-STACK_WORDS + 1) (words + 1 + inner)
+
+-- Whether there are fewer words of the stack left than that
 abbrev pub checking : (words inner : ℕ) → List Piece
 checking words inner =
-    [ act (Does.Lea Size.S64 (reg 0) (Mem.Base (reg 15) (neg_ℤ (pos (elf-STACK - 8 * (words + 1 + inner)))))),
+    [ act (Does.Lea Size.S64 (reg 0) (Mem.Base (reg 15) (neg_ℤ (pos (elf-STACK - 8 * least words inner))))),
       act (Does.Alu AluOp.Cmp Width.W64 (reg 4) (Rm.Reg (reg 0))) ]
 
 abbrev pub lowering : (words : ℕ) → Piece

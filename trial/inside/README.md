@@ -16,7 +16,7 @@ The host gives each run a place, which `wasmc/specs/Place.antt` describes:
 
 | from | bytes | what | the code may |
 |---|---|---|---|
-| `top` - 33,554,440 | 33,554,440 | the stack | read and write |
+| `top` - 524,456 | 524,456 | the stack | read and write |
 | `top` | 33,554,432 | the contract's memory, 512 pages | read and write |
 | `top` + 0x2000000 | 65,536 | the memory's size and the globals | read and write |
 | `top` + 0x2010000 | 16 | two addresses in the host: where to ask, and where to end | read |
@@ -58,6 +58,7 @@ If `wasmc` gives code for a contract, then at any place that fits and that the h
 - runs no system call and doesn't fault,
 - reads and writes nothing outside of its place, and doesn't write its own code or the table,
 - says and ends with what the WebAssembly rules say for the same gas, answers and changes,
+- stops for lack of stack just when [the rule](../README.md#how-deeply-calls-can-nest) says so,
 - and has in the contract's memory, each time that it asks, what the rules say is in it.
 
 The last of these was missing until 28 December 2026. Before that, the theorem said nothing of the memory that a host finds at a question, though a host here reads it directly. So a compiler that
@@ -102,7 +103,7 @@ With the prototype host, which calls `go`, the verified `wasmc`'s code gives the
 
 The interpreter's results for the first three are those of `cosmwasm-vm` 2.3.7. The 113 calls also gave the same on 1, 2, 4 and 8 threads at once that shared the code, and with 344 other runs inside of their host calls.
 
-`bugs.py` puts 363 errors into the compiler one at a time, and the proof refused each. 28 of them are in what is new here.
+`bugs.py` puts 369 errors into the compiler one at a time, and the proof refused each. 28 of them are in what is new here, and 6 more in how the stack of calls is counted.
 
 `switch_bugs.py` puts 25 more into the switch, the description of its calls and what is said of the memory at a question, and the proof refused each. 13 of them change the switch's bytes. The proof goes through the switch one instruction at a time, so it would also refuse a
 change that does no harm. Put into the prototype host, each of the 13 made a run of argon2 crash, go on forever or give a wrong end. The bytes are those that GNU as gives for the same instructions.

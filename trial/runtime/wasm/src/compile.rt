@@ -18,6 +18,7 @@ ghost { from Rattle.wasm.specs.Numerics use is_integer };
 ghost { from Rattle.wasm.specs.Blocks use Building, Placed, Whole, is_simple, opener };
 use crate::float::is_float;
 use crate::reader::{byte, bytes, s32_leb, s64_leb, u32_leb};
+use crate::stack::{MAX_NESTED, STACK_WORDS, function_words, most_operands};
 
 #[total]
 fn ins(op: u8) -> Ins
@@ -224,6 +225,9 @@ fn instruction(op: u8, s: &[u8], pos: &mut usize, m: &Module, cx: Context, b: &m
         add(b, ins(op));
     } else if op == 0x02 || op == 0x03 || op == 0x04 {
         let (np, nr) = block_type(s, pos, &m.types)?;
+        if b.open.len() >= MAX_NESTED {
+            return Err(TOO_LARGE);
+        }
         start(b, op, np, nr);
     } else if op == 0x05 {
         turn(b)?;
@@ -457,5 +461,10 @@ pub fn function(s: &[u8], m: &Module, k: usize, budget: usize, data_count: Optio
     }
     let code = if room <= SHORT { exact_code(&code) } else { code };
     let targets = if slots <= SHORT { exact(&targets) } else { targets };
-    Ok(Func { ty, locals, code, targets })
+    let words = function_words(all_locals, most_operands(&code, m, m.types[ty].results.len()));
+    // Such a function could never run.
+    if words > STACK_WORDS {
+        return Err(TOO_LARGE);
+    }
+    Ok(Func { ty, locals, words, code, targets })
 }

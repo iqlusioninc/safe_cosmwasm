@@ -15,7 +15,7 @@ The arguments, here 1 and 2, and the result are the numbers' bits. The result is
 | 0 | it printed the number |
 | 2 | the code trapped |
 | 3 | the gas ran out |
-| 4 | the calls that were open needed more than 4,215,304 words of stack |
+| 4 | too many calls were open, by [the rule](../README.md#how-deeply-calls-can-nest) that the interpreter has too |
 | 5 | the code called an imported function, or one that `wasmc` couldn't compile |
 
 ## Contracts
@@ -53,9 +53,9 @@ The same is proved of a contract's program and its host's messages: whatever mes
 rules say. If the host is gone, it may have said only a beginning of that. This is `hosted`'s contract, and `specs/Served.antt` has its words. That the host's messages are right is the host's own theorem.
 [`../joined`](../joined/README.md) has the theorem on the two processes together.
 
-The first is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that there are sizes for the
-functions' frames, and which functions and types of indirect calls are compiled, for which all this holds. It doesn't say which sizes, or that a given function is
-compiled: that shows when a program exits with 4 or 5. It is about the bytes of the program: how Linux loads them,
+The first is `compile`'s contract in `wasmc/src/body.rt`, and `specs/Shows.antt` has its words. The theorem says that all this holds with
+some of the functions and types of indirect calls compiled. It doesn't say that a given function is
+compiled: that shows when a program exits with 5. It is about the bytes of the program: how Linux loads them,
 how the processor decodes them, and what each instruction does, by Rattle's model of x86-64. The program could also be
 stopped from outside or fail to write its output, and then it exits with another status or by a signal.
 
@@ -66,7 +66,7 @@ These are the interpreter's rules:
 - `proofs/Controls.antt` proves the same of blocks, loops, `if`, branches, `br_table` and returns, from the interpreter's
   `specs/Machine.antt`. The interpreter may stop besides, when too many blocks are open or its fuel is gone.
 - `specs/Module.antt` says how a call begins and returns, and what a call of the host does ([HOST.md](HOST.md)). A program without a host has no code for that. `proofs/Entries.antt` proves that it is what the interpreter's theorems say. The
-  interpreter has its own limit of open calls, which is another one.
+  limit of open calls is the interpreter's too. That both stop at the same call is tested. A program for just one function, without a host, begins without the 21 words that a run in the interpreter begins with.
 - It also says which function an indirect call finds in the table, or that it traps. `proofs/Indirects.antt` proves that this is what the
   interpreter's theorems say. The table is the one that `instantiate` gives.
 - `specs/World.antt` says what loads, stores, `memory.size`, `memory.grow`, `memory.copy`, `memory.fill` and globals do. `proofs/Remembers.antt` proves that it is
@@ -88,7 +88,7 @@ memory's most pages right, and that the interpreter's `instantiate` gives the me
 **Not done:** imports with more than 4 arguments, functions that check signatures and `abort`, which the host doesn't have either, tables that change, functions with more results than one, and branches that carry more than one number.
 A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
-400,000 words, the whole module is refused. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
+the 65,556 words that the stack has, the whole module is refused, and the interpreter's decoder refuses it before that. The runtime doesn't check types, and neither does this: for an invalid module the program still does what
 `specs/Flow.antt` says.
 
 ## How it works
@@ -189,7 +189,7 @@ before a branch tests it.
   other functions, the program makes these calls too.
 - `../tools/floats.py` compares the float instructions bit by bit with the interpreter, with Python's own results and with singlepass, and
   runs WebAssembly's own tests for floats: 12,513 assertions pass, and 46 aren't tried since they depend on earlier calls.
-- `../tools/compiler_bugs.py` puts 367 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
+- `../tools/compiler_bugs.py` puts 371 bugs into the compiler one at a time. The proof has to refuse each, and not only because the bug
   removed something that a proof names. For some of them the compiler's own description of its code has the same error, so that the proofs about the processor have to refuse it.
 - `../tools/talk_bugs.py` puts 14 errors into what the proofs and the last theorem say of messages to and from the host.
 - `../tools/rule_bugs.py` puts 12 errors into what `WasmThread`, the rules for a Linux program with one thread, says of receiving bytes. The compiler doesn't use

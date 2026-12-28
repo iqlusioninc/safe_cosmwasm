@@ -11,7 +11,7 @@ from Rattle.wasmc.specs.Lines use Deep, Lined, free
 from Rattle.wasmc.specs.Module use Func, Hand, Import, Part, Parts, aim, func_of, funcs_of, gives_of, hand_of, hands_of, params_of
 from Rattle.wasmc.specs.Serving use callable, serving
 from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Shape as Shape, slots-Sig as Sig
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌
 from native.List use get_elem?, length
 from std.Logic use ◌⊎◌
 
@@ -96,15 +96,15 @@ pub record Known (base : Shape) (all : Parts) (bodies : List (Option Body)) : Ty
 abbrev pub Sound : module-Module → Type 0
 Sound m = (k : ℕ) (f : module-Func) → get_elem? m.funcs k ≡ Some f → Whole f.code × Priced f.code f.locals
 
--- The words of the frames, or nothing for the functions that aren't compiled
-abbrev pub sizes : List (Option Body) → List (Option ℕ)
-sizes [] = []
-sizes (it ∷ rest) = (elim it [ Some b ↦ Some b.words | None ↦ None ]) ∷ sizes rest
+-- Which functions are compiled
+abbrev pub compiled : List (Option Body) → List Bool
+compiled [] = []
+compiled (it ∷ rest) = (elim it [ Some b ↦ true | None ↦ false ]) ∷ compiled rest
 
 -- The body b is that of function k, which is what `calls` says that it is.
 abbrev pub Made : module-Module → (base : Shape) (k : ℕ) → Body → Type 0
 Made m base k b =
-    (g : Part) × (func_of m k b.words ≡ Some g) × elim g [ Part.Code f ↦ (base.imports ≤ k) × Suits base f b | Part.Host h ↦ (k < base.imports) × Hosts base h b ]
+    (g : Part) × (func_of m k ≡ Some g) × elim g [ Part.Code f ↦ (base.imports ≤ k) × Suits base f b | Part.Host h ↦ (k < base.imports) × Hosts base h b ]
     × (get_elem? base.calls.now k ≡ Some (Some (record { params = params_of g; gives = gives_of g })))
 
 abbrev pub Tried : module-Module → (base : Shape) (n : ℕ) → List (Option Body) → Type 0
@@ -112,7 +112,7 @@ Tried m base n bodies = (length bodies ≡ n) × ((k : ℕ) (b : Body) → get_e
 
 abbrev pub Made_hand : module-Module → (table : List ℕ) (base : Shape) (t : ℕ) → Body → Type 0
 Made_hand m table base t b =
-    (h : Hand) × (hand_of m table t b.words ≡ Some h) × Passes base h b
+    (h : Hand) × (hand_of m table t ≡ Some h) × Passes base h b
     × (get_elem? base.hands.now t ≡ Some (Some (record { params = h.params; gives = h.gives })))
 
 abbrev pub Tried_hands : module-Module → (table : List ℕ) (base : Shape) (n : ℕ) → List (Option Body) → Type 0
@@ -123,7 +123,7 @@ abbrev pub Whole_known : module-Module → (table : List ℕ) (globals most : �
 Whole_known m table globals most host offers bodies count calls =
     (funcs hands : List (Option Body)) × (base : Shape) × (bodies ≡ funcs ++ hands) × (count ≡ length funcs)
     × (base.globals ≡ globals) × (base.most ≡ most) × (base.host ≡ host)
-    × Known base (record { funcs = funcs_of m 0 (sizes funcs); hands = hands_of m table 0 (sizes hands); offers = offers }) bodies
+    × Known base (record { funcs = funcs_of m 0 (compiled funcs); hands = hands_of m table 0 (compiled hands); offers = offers }) bodies
     × Tried m base (length funcs) funcs × (base.calls.now ≡ calls) × (base.imports ≡ length m.imports)
 
 -- ---- While a type's body is made

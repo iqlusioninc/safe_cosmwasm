@@ -238,7 +238,7 @@ def broken(jails):
         while f.send(words(id, 16, 0, 0, 0, gas)) and (w := f.hear()) and w[0] == 3: n += 1; gas = w[5]
         depth.append(n)
     check('allocate calls db_read for ever', 'trap: call stack exhausted', nests, fuel=10**6)
-    print('  so deep:', depth[-1]); ok &= depth[-1] == 255
+    print('  so deep:', depth[-1]); ok &= depth[-1] == 1999
     check('and holds large values', 'trap: call stack exhausted', lambda f: nests(f, 13), fuel=10**6, answers={b'abc': bytes(20 << 20)})
     print('  so deep:', depth[-1]); ok &= depth[-1] == 12
     def writes(f):

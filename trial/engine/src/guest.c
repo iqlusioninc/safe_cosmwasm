@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define STACK 33554440u
+#define STACK 524456u
 #define SPACE 0x2010000u
 #define SWITCH 124
 enum { HEARS, LEAVES, HOST_STACK, STACK_AT, GAS_AT, NEXT_AT, QUESTION_AT, STATUS_AT, TOP_AT, WORDS };

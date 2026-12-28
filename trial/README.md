@@ -32,7 +32,7 @@ pushing an ordinary frame, so the interpreter still never recurses.
 - `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
 - `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
-- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions one at a time, and the proof has to refuse each.
+- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions and 8 into how it counts the stack of calls, one at a time, and the proof has to refuse each.
 
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
 all are equal.
@@ -142,6 +142,8 @@ the same as in the interpreter, with the same replies, storage and gas.
 - While a contract runs, each call that is under way has one label for its body and one for each block that is open where
   it stands. Each of those goes just past that block's `end`, or for a loop to its first instruction. So a branch lands
   where the standard says. `specs/Blocks.antt` and `specs/Frames.antt` state these two.
+- Calls nest only as deeply as [a rule](#how-deeply-calls-can-nest) says that depends on nothing but the module: each call takes what its function costs, a return
+  gives it back, and a call that doesn't fit stops the run.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
 
 `specs/Region.antt` and `specs/Database.antt` state these, and for the instructions `specs/Numerics.antt`,
@@ -151,6 +153,7 @@ the integer definitions, in `proofs/Standard.antt`.
 
 **Only tested:**
 
+- That a function's cost is what the rule says. Both the interpreter and the compiled code take it from the decoder, so if it were wrong they would still agree.
 - That `address.rt` is bech32.
 - The two halves of `db_read`, `query_chain` and `db_next`, as one: no theorem follows the value through the run of `allocate` between them.
 - That each call of a contract starts without iterators.
@@ -163,6 +166,28 @@ the integer definitions, in `proofs/Standard.antt`.
 
 One difference from `cosmwasm-vm` with floats is known: `f64.neg` right after an instruction that made a NaN gives `fff8000000000000` here, as the
 standard asks, and `7ff8000000000000` there. Before, `0/0` differed too: it gave the processor's negative NaN here.
+
+## How deeply calls can nest
+
+Compiled code uses the processor's stack, which is finite. In `cosmwasm-vm` today the depth at which a contract is stopped depends on how much of that stack Wasmer's compiler happens to use, and that is another number on x86-64 than on ARM
+([wasmvm #744](https://github.com/CosmWasm/wasmvm/issues/744)). Here it is a rule of its own, in `runtime/wasm/src/stack.rt`. All open calls together can have 65,536 words of 8 bytes, 512 KiB:
+
+| an open call of | has so many words |
+|---|---|
+| a function of the module | 32, and 1 for each parameter and local, and 3 for each operand at the point where it has the most |
+| the host | 21, also while the host has the contract's `allocate` run |
+| a function through the table, besides what that function has | 3 and 1 for each parameter, and at least 11 |
+
+The code that begins a run isn't counted. The interpreter and the compiled code stop at the same call, and this is the same on any processor. The compiled code's
+frames have just these sizes, so the rule costs no time: it is the check that the code made before.
+
+The first line is the rule of our [pull request to CosmWasm](https://github.com/CosmWasm/cosmwasm/pull/2726). The other two aren't in it yet. **This isn't what chains do now.** They allow about 7 times as many calls for a function in the middle, and
+a chain would have to change to this at one height. None of the recorded calls of real contracts reached the limit. The contract of #744 stops after 377 nested calls, as with the pull request.
+
+`tools/depth.py INTERPRETER ENGINE` makes random contracts whose functions call each other in a ring, works out by itself how many calls fit, and tries that many and one more in both. With 5,000 contracts, of 34 to 1,723 calls, both
+stopped where they should each time.
+
+A function that could never run by this rule, and one with more than 1,000 blocks open in one another, is refused when the module is decoded. The most in 63 real contracts was 178.
 
 **Not done:** cryptography and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

@@ -57,7 +57,7 @@ After `ended`, `gas N` is there only if the host was waiting for a part of the m
 | limit | what happens |
 |---|---|
 | 32 messages for each unit of the job's fuel, and 32 more | `trap: out of fuel` |
-| 256 calls that wait for `allocate`, and 256 MiB of values in them | `trap: call stack exhausted` |
+| 2,000 calls that wait for `allocate`, which is more than a contract's stack has room for, and 256 MiB of values in them | `trap: call stack exhausted` |
 | 256 MiB of keys and values written in a run, counting 64 bytes more for each write | `trap: refused by the host` |
 | those of the interpreter: keys, values, requests, iterators, the reply | as there |
 

@@ -1,0 +1,134 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Algorithm` computes is ECDSA on the group of the curve's points, as Mathlib defines it. `Signature` has the proofs.
+--
+-- For any curve: `accepts_is_ecdsa` for signatures, `equation` for keys with two coordinates, and `no_key` and `the_key` for keys with one coordinate
+-- and the other's parity. Below stands what they need of the curve, and that secp256k1 has it.
+
+from Prim.Native.Nat use ◌%◌, suc, zero
+from curves.Algorithm use Curve, accepts, combine, double, add as add_points, add_apart, minus, multiple, nothing, on_curve, plus, root, secp256k1, times, with_parity
+from curves.Flat use no_flat
+from curves.Formulas use short, zero_stands
+from curves.Group use Points, combine_is, nothing_is
+from curves.Primes use secp256k1_n_prime, secp256k1_p_prime
+from curves.Signature use Good, HasX, accepts_is, on_curve_is, parity_finds, parity_fits, parity_is, parity_on_curve, point, point_is, root_fits, root_is
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Monoid use add-zero, zero-nsmul
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Equation
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group, some-ne-zero
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.GroupTheory.OrderOfElement use add_order_of, add_order_of-eq-Prime
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, refl, sym, ℕ, 𝟘, ◌+◌, ◌*◌, ◌•◌, ◌<◌, ◌≡◌, ◌∙◌, ◌⁻¹
+from mathlib.SolverAdapter.Calls use by_default, nat_arith
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use ◌↔◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use val
+
+mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ ⦃order_prime : Fact (Primeᵖ c.order)⦄ (good : Good c) where
+  -- The generator, as a point of the group.
+  abbrev pub generator : Points c
+  generator = point c good.odd good c.gx c.gy good.generates
+
+  -- (r, s) is accepted for a hash and the key Q = (x, y) just if hash / s times the generator plus r / s times Q isn't zero and its x-coordinate, a
+  -- number below the field's order, is r modulo the group's order. The divisions are in the field of the numbers modulo the group's order.
+  pub accepts_is_ecdsa : (hash r s x y : ℕ) (h : on_curve c x y ≡ true) → r < c.order → 0 < s → s < c.order → x < c.field → y < c.field
+      → accepts c hash r s x y ≡ true
+        ↔ HasX c (ZMod.val (ℕ↑ {R = ZMod c.order} hash * (ℕ↑ s) ⁻¹) • generator
+            + ZMod.val (ℕ↑ {R = ZMod c.order} r * (ℕ↑ s) ⁻¹) • point c good.odd good x y h) r
+  accepts_is_ecdsa = accepts_is c good.odd good
+
+  -- The check of a key is Mathlib's equation of the curve y² = x³ + a x + b.
+  pub equation : (x y : ℕ) → on_curve c x y ≡ true ↔ Equation (short (ℕ↑ {R = ZMod c.field} c.a) (ℕ↑ c.b)) (ℕ↑ x) (ℕ↑ y)
+  equation = on_curve_is c good.odd
+
+  mod _ (three : c.field % 4 ≡ 3) (no_flat : (x : ℕ) → on_curve c x 0 ≡ false) where
+    -- If the root isn't on the curve, no point has this x.
+    pub no_key : (x : ℕ) → on_curve c x (root c x) ≡ false → (y : ℕ) → on_curve c x y ≡ false
+    no_key x h y = pick (on_curve c x y) refl where
+      pick : (b : Bool) → on_curve c x y ≡ b → on_curve c x y ≡ false
+      pick false e = e
+      pick true e = absurd (false≢true (sym h ∙ root_is c good.odd three x y e))
+
+    -- If it is, `with_parity` gives the one y below the field's order that is on the curve and odd or even as asked.
+    pub record Key (x : ℕ) (odd : Bool) (y : ℕ) : Type 0 where
+      pub fits : y < c.field
+      pub on : on_curve c x y ≡ true
+      pub parity : y % 2 ≡ cond odd 1 0
+      pub only : (other : ℕ) → other < c.field → on_curve c x other ≡ true → other % 2 ≡ cond odd 1 0 → other ≡ y
+
+    pub the_key : (x : ℕ) (odd : Bool) → on_curve c x (root c x) ≡ true → Key x odd (with_parity c (root c x) odd)
+    the_key x odd h =
+        let uneven : c.field % 2 ≡ 1 = omega (nat_arith, three) in let fits = root_fits c good.odd x in
+        record {
+          fits = parity_fits c good.odd _ odd fits;
+          on = parity_on_curve c good.odd x _ odd fits h;
+          parity = parity_is c good.odd uneven _ odd (some x h) fits;
+          only = λ other k on p.
+            sym (parity_finds c good.odd uneven x other _ k fits on h) ∙ ap (with_parity c (root c x)) (bit (other % 2) odd p) } where
+      some : (x : ℕ) → on_curve c x (root c x) ≡ true → 0 < root c x
+      some x h = pick (root c x) h where
+        pick : (y : ℕ) → on_curve c x y ≡ true → 0 < y
+        pick zero e = absurd (false≢true (sym (no_flat x) ∙ e))
+        pick (suc n) e = omega nat_arith
+      bit : (n : ℕ) (b : Bool) → n ≡ cond b 1 0 → eqb n 1 ≡ b
+      bit n true e = ap (λ m. eqb m 1) e
+      bit n false e = ap (λ m. eqb m 1) e
+
+  -- The generator has the group's order. That `order` times it is zero is one computation, by the same function that checks signatures.
+  pub generator_order : (combine c (record { x = c.gx; y = c.gy; z = 1 }) nothing c.order 0 64).z ≡ 0 → add_order_of generator ≡ c.order
+  unfolding point
+  generator_order end = add_order_of-eq-Prime zero_there (some-ne-zero _) where
+    zero_there : c.order • generator ≡ 𝟘
+    zero_there =
+        let is = combine_is c good.odd _ nothing generator Point.zero (point_is c good.odd good c.gx c.gy good.generates good.gx_fits good.gy_fits)
+          (nothing_is c good.odd) c.order 0 (omega (nat_arith, good.digits)) (omega nat_arith) in
+        sym (ap (λ t. c.order • generator + t) (zero-nsmul 𝟘) ∙ add-zero _) ∙ zero_stands _ is.stands (ap ℕ↑ end ∙ Nat.cast-zero)
+
+-- secp256k1 is such a curve.
+instance pub secp256k1_field : Fact (Primeᵖ secp256k1.field)
+unfolding secp256k1
+secp256k1_field = Fact.mk secp256k1_p_prime
+
+instance pub secp256k1_order : Fact (Primeᵖ secp256k1.order)
+unfolding secp256k1
+secp256k1_order = Fact.mk secp256k1_n_prime
+
+pub secp256k1_good : Good secp256k1
+unfolding mathlib.Prelude.Base.◌<ᵖ◌ mathlib.Algebra.Arithmetic.NatPrelude.Leᵖ secp256k1 on_curve times plus
+secp256k1_good = record {
+  odd = omega nat_arith; smooth = λ e. absurd (omega (nat_arith, e)); below = omega nat_arith; near = omega nat_arith; digits = omega nat_arith;
+  gx_fits = omega nat_arith; gy_fits = omega nat_arith; generates = refl }
+
+pub secp256k1_generator : add_order_of (generator secp256k1 secp256k1_good) ≡ secp256k1.order
+unfolding combine add_points double times minus plus secp256k1 nothing multiple add_apart
+secp256k1_generator = generator_order secp256k1 secp256k1_good refl
+
+-- The three statements above, for secp256k1. No point of it has y = 0 (`Flat`).
+pub secp256k1_accepts : (hash r s x y : ℕ) (h : on_curve secp256k1 x y ≡ true) → r < secp256k1.order → 0 < s → s < secp256k1.order
+    → x < secp256k1.field → y < secp256k1.field
+    → accepts secp256k1 hash r s x y ≡ true
+      ↔ HasX secp256k1 (ZMod.val (ℕ↑ {R = ZMod secp256k1.order} hash * (ℕ↑ s) ⁻¹) • generator secp256k1 secp256k1_good
+          + ZMod.val (ℕ↑ {R = ZMod secp256k1.order} r * (ℕ↑ s) ⁻¹) • point secp256k1 secp256k1_good.odd secp256k1_good x y h) r
+secp256k1_accepts = accepts_is_ecdsa secp256k1 secp256k1_good
+
+pub secp256k1_three : secp256k1.field % 4 ≡ 3
+unfolding secp256k1
+secp256k1_three = refl
+
+pub secp256k1_no_key : (x : ℕ) → on_curve secp256k1 x (root secp256k1 x) ≡ false → (y : ℕ) → on_curve secp256k1 x y ≡ false
+secp256k1_no_key = no_key secp256k1 secp256k1_good secp256k1_three no_flat
+
+pub secp256k1_the_key : (x : ℕ) (odd : Bool) → on_curve secp256k1 x (root secp256k1 x) ≡ true
+    → Key secp256k1 secp256k1_good secp256k1_three no_flat x odd (with_parity secp256k1 (root secp256k1 x) odd)
+secp256k1_the_key = the_key secp256k1 secp256k1_good secp256k1_three no_flat

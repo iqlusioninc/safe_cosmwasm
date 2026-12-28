@@ -1,0 +1,97 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas on remainders, and what one step of Montgomery's method does to the numbers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Nat use add-mod-mod, add-mul-mod_self_right, mod-add-mod, mod-eq_of_lt, le_of_lt, lt_of_mul-lt-mul_right, mod-mul-mod, mul-le-mul_left, mul-le-mul_right, mul-mod-mod, zero-mod
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- a and b leave the same rest.
+abbrev pub Same : ℕ → ℕ → ℕ → Type 0
+Same m a b = a % m ≡ b % m
+
+mod _ (m : ℕ) where
+  pub same_plus : {a b : ℕ} (c : ℕ) → Same m a b → Same m (a + c) (b + c)
+  same_plus {a} {b} c same = sym (mod-add-mod a m c) ∙ ap (λ x. (x + c) % m) same ∙ mod-add-mod b m c
+
+  pub same_times : {a b : ℕ} (c : ℕ) → Same m a b → Same m (a * c) (b * c)
+  same_times {a} {b} c same = sym (mod-mul-mod a c m) ∙ ap (λ x. x * c % m) same ∙ mod-mul-mod b c m
+
+  -- What `reduce_once` gives.
+  pub reduced : (v w less bit borrow : ℕ) → v + bit * w < 2 * m → v < w → less < w → m < w → less + m ≡ v + borrow * w → borrow ≡ bit
+      → (less < m) × (less ≡ (v + bit * w) % m)
+  reduced v w less bit borrow bound _ _ _ taken same =
+      let sum : v + bit * w ≡ less + 1 * m = rw (← same) (omega only taken) in
+      let small : less < m = omega only (bound, sum) in
+      (small, sym (ap (λ x. x % m) sum ∙ add-mul-mod_self_right less 1 m ∙ mod-eq_of_lt small))
+
+pub reduce_once_is : (m v w less : ℕ) (over borrow : Bool)
+    → v + cond over 1 0 * w < 2 * m → v < w → less < w → m < w → less + m ≡ v + cond borrow 1 0 * w
+    → (chosen : ℕ) → chosen ≡ cond over less (cond borrow v less)
+    → (chosen < m) × (chosen ≡ (v + cond over 1 0 * w) % m)
+reduce_once_is m v w less true true bound a b c taken chosen is = rw is (reduced m v w less 1 1 bound a b c taken refl)
+reduce_once_is m v w less true false bound a b c taken chosen is = absurd (omega only (bound, a, b, c, taken))
+reduce_once_is m v w less false false bound a b c taken chosen is = rw is (reduced m v w less 0 0 bound a b c taken refl)
+reduce_once_is m v w less false true bound a b c taken chosen is =
+    let small : v < m = omega only (taken, b) in rw is (small, sym (ap (λ x. x % m) (omega only) ∙ mod-eq_of_lt small))
+
+-- One step of Montgomery's method, with b = 2^64. Everything is a sum of `sum`, x a and q m, so it is below 2 m b.
+pub step_sum : (b w sum over xa qm one c low high two more top higher three : ℕ)
+    → one + c * w ≡ sum + xa
+    → low + high * b ≡ c + over
+    → two + more * w ≡ one + qm
+    → top + higher * b ≡ low + more
+    → three * b ≡ two + top * w
+    → (three + (high + higher) * w) * b ≡ (sum + over * w) + xa + qm
+step_sum b w sum over xa qm one c low high two more top higher three e1 e2 e3 e4 e5 =
+    let a : (three + (high + higher) * w) * b ≡ three * b + high * b * w + higher * b * w = omega only in
+    let b' : two + top * w + high * b * w + higher * b * w ≡ two + (top + higher * b) * w + high * b * w = omega only in
+    let c' : two + (low + more) * w + high * b * w ≡ (two + more * w) + (low + high * b) * w = omega only in
+    let d : one + qm + (c + over) * w ≡ (one + c * w) + qm + over * w = omega only in
+    a ∙ ap (λ x. x + high * b * w + higher * b * w) e5 ∙ b' ∙ ap (λ x. two + x * w + high * b * w) e4 ∙ c'
+      ∙ ap (λ x. x + (low + high * b) * w) e3 ∙ ap (λ x. one + qm + x * w) e2 ∙ d ∙ ap (λ x. x + qm + over * w) e1 ∙ omega only
+
+pub step_bound : (b m w a x q all three bits : ℕ)
+    → (three + bits * w) * b ≡ all + x * a + q * m
+    → all < 2 * m → a < m → x < b → q < b → m < w
+    → (three + bits * w < 2 * m) × (bits ≤ 1)
+step_bound b m w a x q all three bits is small_all small_a small_x small_q small_m =
+    let one : x * a + m ≤ b * m = omega only (mul-le-mul_left x (le_of_lt small_a), mul-le-mul_right m small_x) in
+    let two : q * m + m ≤ b * m = omega only (mul-le-mul_right m small_q) in
+    let below : (three + bits * w) * b < 2 * m * b = omega only (is, small_all, one, two) in
+    let bound : three + bits * w < 2 * m = lt_of_mul-lt-mul_right b below in
+    (bound, omega only (lt_of_mul-lt-mul_right w {m = bits} {n = 2} (omega only (bound, small_m))))
+
+-- The factor makes the lowest word 0.
+pub lowest_gone : (b e neg q m one two more w : ℕ)
+    → one % b ≡ e % b → q ≡ e * neg % b → (m * neg + 1) % b ≡ 0
+    → two + more * (w * b) ≡ one + q * m
+    → two % b ≡ 0
+lowest_gone b e neg q m one two more w first factor inverts is =
+    let left : (two + more * (w * b)) % b ≡ two % b = ap (λ x. (two + x) % b) (omega only) ∙ add-mul-mod_self_right two (more * w) b in
+    let right : Same b (one + q * m) (e + e * neg * m) =
+      same_plus b (q * m) first ∙ sym (add-mod-mod e (q * m) b) ∙ ap (λ x. (e + x * m % b) % b) factor ∙ ap (λ x. (e + x) % b) (mod-mul-mod (e * neg) m b)
+        ∙ add-mod-mod e (e * neg * m) b in
+    let gone : (e + e * neg * m) % b ≡ 0 =
+      ap (λ x. x % b) (omega only) ∙ sym (mod-mul-mod (m * neg + 1) e b) ∙ ap (λ x. x * e % b) inverts ∙ none_left b in
+    sym left ∙ ap (λ x. x % b) is ∙ right ∙ gone where
+  none_left : (b : ℕ) → 0 * e % b ≡ 0
+  none_left b = ap (λ x. x % b) (omega only) ∙ zero-mod b
+
+pub carried : (x y : ℕ) (high : Bool) → x + cond high (2 ^ 64) 0 ≡ y → x + cond high 1 0 * 2 ^ 64 ≡ y
+carried x y true is = omega only is
+carried x y false is = omega only is
+
+pub either_bit : (x y chosen : Bool) → chosen ≡ x || y → cond x 1 0 + cond y 1 0 ≤ 1 → cond chosen 1 0 ≡ cond x 1 0 + cond y 1 0
+either_bit true true chosen is most = absurd (omega only most)
+either_bit true false chosen is most = rw is refl
+either_bit false true chosen is most = rw is refl
+either_bit false false chosen is most = rw is refl
+
+-- One word more of the other factor. t2 * b leaves the rest of t1 + x a.
+pub word_more : (m b w a below x t1 t2 : ℕ)
+    → Same m (t2 * b) (t1 + x * a) → Same m (t1 * w) (a * below) → Same m (t2 * (w * b)) (a * (below + x * w))
+word_more m b w a below x t1 t2 step so_far =
+    ap (λ n. n % m) (omega only) ∙ same_times m w step ∙ ap (λ n. n % m) (omega only) ∙ same_plus m (x * a * w) so_far ∙ ap (λ n. n % m) (omega only)

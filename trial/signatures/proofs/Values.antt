@@ -1,0 +1,134 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the elements stand for. In all of this w is 2^(64 n) and k is 1 / w, modulo m.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length
+from native.Nat use add-mod, add-mod-mod, add-mul-mod_self_right, div-add-mod', mod-add-mod, mod-eq_of_lt, mod-lt, mod-mul-mod, mul-le-mul_right, mul-mod-mod, pow-add, pow-suc, pow-zero, zero-mod
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Rests use Same, same_plus, same_times
+from Rattle.sig.crate.proofs.Sums use has_words, rest_of_words, same_test, same_zero
+from Rattle.sig.specs.Algorithm use minus, plus, power, times
+from Rattle.sig.specs.Field use IsElement, IsModulus, back, value
+from Rattle.sig.specs.Words use weight, word, words
+
+mod _ (m w k : ℕ) (inverse : Same m (w * k) 1) where
+  pub cancel : {r x : ℕ} → Same m (r * w) x → Same m r (x * k)
+  cancel {r} {x} same =
+      sym (ap (λ n. n % m) (omega only) ∙ same_times m r inverse ∙ ap (λ n. n % m) (omega only)) ∙ same_times m k same
+
+  -- A product r of a and b, over w.
+  pub product_is : (r a b : ℕ) → Same m (r * w) (a * b) → r * k % m ≡ (a * k % m) * (b * k % m) % m
+  product_is r a b same =
+      same_times m k (cancel same) ∙ ap (λ n. n % m) (omega only) ∙ sym (mul-mod-mod (a * k) (b * k) m) ∙ sym (mod-mul-mod (a * k) (b * k % m) m)
+
+  pub enters : (r x : ℕ) → Same m (r * w) (w * w * x) → r * k % m ≡ x % m
+  enters r x same =
+      same_times m k (cancel same) ∙ ap (λ n. n % m) (omega only) ∙ same_times m (w * k * x) inverse ∙ ap (λ n. n % m) (omega only)
+        ∙ same_times m x inverse ∙ ap (λ n. n % m) (omega only)
+
+  pub leaves : (r a : ℕ) → r < m → Same m (r * w) a → r ≡ a * k % m
+  leaves r a small same = sym (mod-eq_of_lt small) ∙ cancel same
+
+  pub is_one : (a : ℕ) → 1 < m → a ≡ w % m → a * k % m ≡ 1
+  is_one a some is = ap (λ x. x * k % m) is ∙ mod-mul-mod w k m ∙ inverse ∙ mod-eq_of_lt some
+
+  -- Different elements stand for different numbers.
+  pub apart : (a b : ℕ) → a < m → b < m → a * k % m ≡ b * k % m → a ≡ b
+  apart a b small_a small_b same =
+      let home : (x : ℕ) → x < m → x * k % m * w % m ≡ x = λ x small.
+        mod-mul-mod (x * k) w m ∙ ap (λ n. n % m) (omega only) ∙ same_times m x inverse ∙ ap (λ n. n % m) (omega only) ∙ mod-eq_of_lt small in
+      sym (home a small_a) ∙ ap (λ x. x * w % m) same ∙ home b small_b
+
+mod _ (m : ℕ) where
+  pub sum_is : (k r a b : ℕ) → r ≡ (a + b) % m → r * k % m ≡ (a * k % m + b * k % m) % m
+  sum_is k r a b is = ap (λ x. x * k % m) is ∙ mod-mul-mod (a + b) k m ∙ ap (λ n. n % m) (omega only) ∙ add-mod (a * k) (b * k) m
+
+  pub minus_is : (r a b : ℕ) → 0 < m → Same m (r + b) a → r % m ≡ (a % m + (m - b % m)) % m
+  minus_is r a b some same =
+      let small : b % m < m = mod-lt b some in
+      let whole : r + b + (m - b % m) ≡ r + (b / m + 1) * m = omega only (small, div-add-mod' b m) in
+      sym (mod-add-mod a m (m - b % m) ∙ sym (same_plus m (m - b % m) same) ∙ ap (λ n. n % m) whole ∙ add-mul-mod_self_right r (b / m + 1) m)
+
+  pub difference_is : (k r a b : ℕ) → 0 < m → Same m (r + b) a → r * k % m ≡ (a * k % m + (m - b * k % m)) % m
+  difference_is k r a b some same =
+      minus_is (r * k) (a * k) (b * k) some (ap (λ n. n % m) (omega only) ∙ same_times m k same)
+
+-- Adding the number again where a difference went below 0.
+pub added : (m w a b less more bit : ℕ) → a < m → b < m → m < w → less < w → more < w → less + b ≡ a + 1 * w → more + bit * w ≡ less + m → (more < m) × (more + b ≡ a + 1 * m)
+added m w a b less more zero sa sb sw sl sm e1 e2 = absurd (omega only (sb, sm, e1, e2))
+added m w a b less more (suc zero) sa sb sw sl sm e1 e2 = (omega only (sa, sl, sm, e1, e2), omega only (e1, e2))
+added m w a b less more (suc (suc bit)) sa sb sw sl sm e1 e2 = absurd (omega only (sw, sl, mul-le-mul_right {m = 2} {n = suc (suc bit)} w (omega only), e2))
+
+-- The inverse of 2^64 is one, and its power that of w.
+pub powers : (m b k n : ℕ) → Same m (b * k) 1 → Same m (b ^ n * k ^ n) 1
+powers m b k zero _ = ap (λ x. x % m) (rw (pow-zero b, pow-zero k) refl)
+powers m b k (suc n) one =
+    ap (λ x. x % m) (rw (pow-suc b n, pow-suc k n) (omega only)) ∙ same_times m (b * k) (powers m b k n one) ∙ ap (λ x. x % m) (omega only) ∙ one
+
+pub inverse_of : (n : ℕ) (number : List ℕ) (negated : ℕ) {one square : List ℕ} → length number ≡ n → IsModulus n number negated one square
+    → Same (words number) (weight n * back number negated ^ n) 1
+unfolding weight back
+inverse_of n number negated size good =
+    let m = words number in let b = 2 ^ 64 in
+    let none : (m * negated + 1) % b ≡ 0 =
+      same_plus b 1 (same_times b negated (rest_of_words number size (has_words number size good.some))) ∙ good.inverts in
+    let whole : b * ((m * negated + 1) / b) ≡ 1 + negated * m = omega only (div-add-mod' (m * negated + 1) b, none) in
+    powers m b _ n (ap (λ x. x % m) whole ∙ add-mul-mod_self_right 1 negated m)
+
+mod _ (m v : ℕ) where
+  pub power_zero : 1 < m → power m v 0 ≡ 1
+  unfolding power
+  power_zero some = ap (λ x. x % m) (pow-zero v) ∙ mod-eq_of_lt some
+
+  pub power_plus : (i j : ℕ) → times m (power m v i) (power m v j) ≡ power m v (i + j)
+  unfolding power times
+  power_plus i j = mod-mul-mod (v ^ i) (v ^ j % m) m ∙ mul-mod-mod (v ^ i) (v ^ j) m ∙ ap (λ x. x % m) (sym (pow-add v i j))
+
+  pub power_one : v < m → 1 < m → power m v 1 ≡ v
+  unfolding power
+  power_one small some = ap (λ x. x % m) (pow-suc v 0 ∙ ap (λ x. x * v) (pow-zero v) ∙ omega only) ∙ mod-eq_of_lt small
+
+  -- The program's step of a digit: x, squared four times, times a power from the table.
+  pub power_step : (e digit x x2 x4 x8 x16 t y : ℕ) → x ≡ power m v e → x2 ≡ times m x x → x4 ≡ times m x2 x2 → x8 ≡ times m x4 x4 → x16 ≡ times m x8 x8
+      → t ≡ power m v digit → y ≡ times m x16 t → y ≡ power m v (e * 16 + digit)
+  power_step e digit x x2 x4 x8 x16 t y is is2 is4 is8 is16 is_t is_y =
+      let twice : (e x y : ℕ) → x ≡ power m v e → y ≡ times m x x → y ≡ power m v (e + e) = λ e x y is next. next ∙ rw is (power_plus e e) in
+      let all = twice _ _ _ (twice _ _ _ (twice _ _ _ (twice e x x2 is is2) is4) is8) is16 in
+      is_y ∙ ap (λ a. times m a t) all ∙ ap (times m _) is_t ∙ power_plus _ digit ∙ ap (power m v) {x = e + e + (e + e) + (e + e + (e + e)) + (e + e + (e + e) + (e + e + (e + e))) + digit} {y = e * 16 + digit} (omega only)
+
+pub value_small : (n : ℕ) (number : List ℕ) (negated : ℕ) (x : List ℕ) → 1 < words number → value n number negated x < words number
+unfolding value
+value_small n number negated x some = mod-lt _ (omega only some)
+
+pub one_value : (n : ℕ) (number : List ℕ) (negated : ℕ) {one square : List ℕ} → length number ≡ n → IsModulus n number negated one square
+    → IsElement number one × (value n number negated one ≡ 1)
+unfolding value
+one_value n number negated {one} size good =
+    (rw good.is_one (mod-lt _ (omega only good.some)),
+      is_one (words number) (weight n) (back number negated ^ n) (inverse_of n number negated size good) (words one) good.some good.is_one)
+
+-- Comparing the elements compares what they stand for.
+pub same_values : (n : ℕ) (number : List ℕ) (negated : ℕ) {one square : List ℕ} → length number ≡ n → IsModulus n number negated one square
+    → (a b : List ℕ) → IsElement number a → IsElement number b → eqb (value n number negated a) (value n number negated b) ≡ eqb (words a) (words b)
+unfolding value
+same_values n number negated size good a b small_a small_b =
+    same_test _ _ _ _ (apart (words number) (weight n) (back number negated ^ n) (inverse_of n number negated size good) (words a) (words b) small_a small_b,
+      λ same. ap (λ x. x * back number negated ^ n % words number) same)
+
+pub zero_value : (n : ℕ) (number : List ℕ) (negated : ℕ) (a : List ℕ) → words a ≡ 0 → value n number negated a ≡ 0
+unfolding value
+zero_value n number negated a none = ap (λ x. x * back number negated ^ n % words number) none ∙ ap (λ x. x % words number) (omega only) ∙ zero-mod (words number)
+
+pub zero_shown : (n : ℕ) (number : List ℕ) (negated : ℕ) {one square : List ℕ} → length number ≡ n → IsModulus n number negated one square
+    → (a : List ℕ) → IsElement number a → eqb (value n number negated a) 0 ≡ eqb (words a) 0
+unfolding value
+zero_shown n number negated size good a small =
+    let k = back number negated ^ n in let m = words number in
+    let nothing : 0 * k % m ≡ 0 = ap (λ x. x % m) (omega only) ∙ zero-mod m in
+    same_zero _ _ ((λ none. apart m (weight n) k (inverse_of n number negated size good) (words a) 0 small (omega only good.some) (none ∙ sym nothing)),
+      zero_value n number negated a)

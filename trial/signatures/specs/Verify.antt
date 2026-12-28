@@ -1,0 +1,77 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `secp256k1_verify` answers, from the bytes a contract gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.sig.specs.Algorithm use Curve, accepts, on_curve, plus, root, times, with_parity
+from Rattle.sig.specs.Field use IsElement, value
+from Rattle.sig.specs.Point use IsPoint, shown
+from Rattle.sig.specs.Words use words
+from Rattle.sig.types use ecdsa-Curve as Stored, field-Modulus as Modulus, point-Point as StoredPoint
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The number in `count` bytes, the highest first.
+unfoldable pub number_at : List ℕ → (start count : ℕ) → ℕ
+number_at bytes start zero = 0
+number_at bytes start (suc i) = number_at bytes start i * 256 + get_or bytes (start + i) 0
+
+-- 33 bytes that start with 2 or 3, or 65 that start with 4.
+unfoldable pub key_known : List ℕ → Bool
+key_known key =
+    let first = get_or key 0 0 in
+    cond (eqb (length key) 33) (eqb first 2 || eqb first 3) (eqb (length key) 65 && eqb first 4)
+
+-- What r and s have to be.
+unfoldable pub inside : (order number : ℕ) → Bool
+inside order number = not (eqb number 0) && ltb number order
+
+mod _ (c : Curve) where
+  -- x³ + a x + b
+  unfoldable pub right_side : ℕ → ℕ
+  right_side x = let t = times c.field in plus c.field (t x (plus c.field (t x x) c.a)) c.b
+
+  -- The point that a key of either form tells, if it is on the curve.
+  unfoldable pub key_point : List ℕ → Option (ℕ × ℕ)
+  key_point key =
+      let first = get_or key 0 0 in let x = number_at key 1 32 in let far = number_at key 33 32 in
+      let y = cond (eqb first 4) far (with_parity c (root c x) (eqb first 3)) in
+      cond (ltb x c.field && (not (eqb first 4) || ltb far c.field) && on_curve c x y) (some (x, y)) none
+
+  -- 0: valid, 1: not valid, 3: the hash hasn't 32 bytes, 4: the signature hasn't 64, 5: no such form of a key, 10: a number out of its range or no point
+  unfoldable pub verdict : (hash signature key : List ℕ) → ℕ
+  verdict hash signature key =
+      let r = number_at signature 0 32 in let s = number_at signature 32 32 in
+      cond (not (eqb (length hash) 32)) 3
+        (cond (not (eqb (length signature) 64)) 4
+          (cond (not (key_known key)) 5
+            (cond (not (inside c.order r) || not (inside c.order s)) 10
+              (elim (key_point key) [
+                | none ↦ 10
+                | some at ↦ cond (accepts c (number_at hash 0 32) r s at.0 at.1) 0 1 ]))))
+
+-- The curve that the program's numbers stand for.
+unfoldable pub curve : Stored → Curve
+curve c =
+    let v = value 4 c.field.number c.field.negated in
+    record { field = words c.field.number; order = words c.order.number; a = v c.a; b = v c.b; gx = v c.g.x; gy = v c.g.y }
+
+pub record IsCurve (field order : Modulus) (a b : List ℕ) (g : StoredPoint) (to_invert to_root : List ℕ) : Type 0 where
+  pub a_is : IsElement field.number a
+  pub b_is : IsElement field.number b
+  pub g_is : IsPoint field.number g
+  pub g_flat : value 4 field.number field.negated g.z ≡ 1
+  pub inverts : words to_invert ≡ words order.number - 2
+  pub roots : words to_root ≡ (words field.number + 1) / 4
+
+abbrev pub KeyIs : Stored → List ℕ → Option StoredPoint → Type 0
+KeyIs c key result =
+    elim result [
+      | none ↦ key_point (curve c) key ≡ none
+      | some p ↦ IsPoint c.field.number p × (value 4 c.field.number c.field.negated p.z ≡ 1)
+          × (key_point (curve c) key ≡ some (value 4 c.field.number c.field.negated p.x, value 4 c.field.number c.field.negated p.y)) ]

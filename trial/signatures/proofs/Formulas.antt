@@ -1,0 +1,102 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program adds where the formulas multiply by 2, 3, 4 and 8, and tests before it computes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use add-mod, mod-add-mod, mod-mod, zero-mod
+from std.Bool use cond, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.specs.Point use plane
+from Rattle.sig.specs.Algorithm use Curve, Point, add, add_apart, combine, double, minus, multiple, nothing, plus, times
+
+mod _ (m : ℕ) where
+  pub two_of : (x : ℕ) → plus m x x ≡ times m 2 x
+  unfolding plus times
+  two_of x = ap (λ n. n % m) (omega only)
+
+  pub three_of : (x : ℕ) → plus m (plus m x x) x ≡ times m 3 x
+  unfolding plus times
+  three_of x = mod-add-mod (x + x) m x ∙ ap (λ n. n % m) (omega only)
+
+  pub four_of : (x : ℕ) → plus m (times m 2 x) (times m 2 x) ≡ times m 4 x
+  unfolding plus times
+  four_of x = sym (add-mod (2 * x) (2 * x) m) ∙ ap (λ n. n % m) (omega only)
+
+  pub eight_of : (x : ℕ) → plus m (times m 4 x) (times m 4 x) ≡ times m 8 x
+  unfolding plus times
+  eight_of x = sym (add-mod (4 * x) (4 * x) m) ∙ ap (λ n. n % m) (omega only)
+
+  -- If the curve's a is 0.
+  pub no_a : (x y : ℕ) → plus m (times m 3 x) (times m 0 y) ≡ times m 3 x
+  unfolding plus times
+  no_a x y =
+      ap (λ n. (3 * x % m + n) % m) {x = 0 * y % m} {y = 0} (ap (λ n. n % m) (omega only) ∙ zero-mod m) ∙ ap (λ n. n % m) (omega only) ∙ mod-mod (3 * x) m
+
+mod _ (c : Curve) (p q : Point) where
+  pub add_first : eqb p.z 0 ≡ true → add c p q ≡ q
+  unfolding add
+  add_first none = rw none refl
+
+  pub add_second : eqb p.z 0 ≡ false → eqb q.z 0 ≡ true → add c p q ≡ p
+  unfolding add
+  add_second some none = rw (some, none) refl
+
+  mod _ (u s h r : ℕ) (some : eqb p.z 0 ≡ false) (some_q : eqb q.z 0 ≡ false)
+      (is_u : u ≡ times c.field p.x (times c.field q.z q.z)) (is_s : s ≡ times c.field p.y (times c.field (times c.field q.z q.z) q.z))
+      (is_h : h ≡ minus c.field (times c.field q.x (times c.field p.z p.z)) u)
+      (is_r : r ≡ minus c.field (times c.field q.y (times c.field (times c.field p.z p.z) p.z)) s) where
+    -- What `add` does, with the names.
+    chosen : add c p q ≡ cond (eqb h 0) (cond (eqb r 0) (double c p) nothing) (add_apart c p q u s h r)
+    unfolding add
+    chosen = rw (some, some_q, is_h, is_r, is_u, is_s) refl
+
+    pub add_twice : eqb h 0 ≡ true → eqb r 0 ≡ true → add c p q ≡ double c p
+    add_twice a b = chosen ∙ rw (a, b) refl
+
+    pub add_opposite : eqb h 0 ≡ true → eqb r 0 ≡ false → add c p q ≡ nothing
+    add_opposite a b = chosen ∙ rw (a, b) refl
+
+    pub add_general : eqb h 0 ≡ false → add c p q ≡ add_apart c p q u s h r
+    add_general a = chosen ∙ rw a refl
+
+pub next_multiple : (c : Curve) (p : Point) (k : ℕ) → 1 ≤ k → add c (multiple c p (k - 1)) p ≡ multiple c p k
+unfolding multiple
+next_multiple c p zero some = absurd (omega only some)
+next_multiple c p (suc k) some = ap (λ j. add c (multiple c p j) p) (omega only)
+
+-- The digit at `place` is the next after the 63 - place above it.
+pub next_combined : (c : Curve) (p q : Point) (u v place before : ℕ) → place + 1 ≡ before → before ≤ 64
+    → add c (add c (double c (double c (double c (double c (combine c p q u v (64 - before)))))) (multiple c p (u / 16 ^ place % 16))) (multiple c q (v / 16 ^ place % 16))
+      ≡ combine c p q u v (64 - place)
+unfolding combine
+next_combined c p q u v place before is small = by_digit (64 - before) (omega only (is, small)) (omega only (is, small)) where
+  by_digit : (k : ℕ) → 63 - k ≡ place → 64 - place ≡ suc k
+      → add c (add c (double c (double c (double c (double c (combine c p q u v k))))) (multiple c p (u / 16 ^ place % 16))) (multiple c q (v / 16 ^ place % 16))
+        ≡ combine c p q u v (64 - place)
+  by_digit k at next = rw (next, ← at) refl
+
+-- Adding points uses nothing of the curve but its field and a.
+mod _ (c : Curve) where
+  same_add : (p q : Point) → add (plane c.field c.a) p q ≡ add c p q
+  unfolding add double add_apart
+  same_add p q = refl
+
+  same_double : (p : Point) → double (plane c.field c.a) p ≡ double c p
+  unfolding double
+  same_double p = refl
+
+  same_multiple : (p : Point) (k : ℕ) → multiple (plane c.field c.a) p k ≡ multiple c p k
+  unfolding multiple
+  same_multiple p zero = refl
+  same_multiple p (suc k) = same_add _ p ∙ ap (λ q. add c q p) (same_multiple p k)
+
+  pub same_combine : (p q : Point) (u v k : ℕ) → combine (plane c.field c.a) p q u v k ≡ combine c p q u v k
+  unfolding combine
+  same_combine p q u v zero = refl
+  same_combine p q u v (suc k) =
+      let four : double (plane c.field c.a) (double (plane c.field c.a) (double (plane c.field c.a) (double (plane c.field c.a) (combine (plane c.field c.a) p q u v k))))
+          ≡ double c (double c (double c (double c (combine c p q u v k)))) =
+        rw (same_double _, same_double _, same_double _, same_double _, same_combine p q u v k) refl in
+      same_add _ _ ∙ rw (same_add _ _, four, same_multiple p (u / 16 ^ (63 - k) % 16), same_multiple q (v / 16 ^ (63 - k) % 16)) refl

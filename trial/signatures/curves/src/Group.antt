@@ -1,0 +1,166 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Algorithm` computes in Mathlib's group of the curve's points.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from curves.Algorithm use Curve, add, add_apart, combine, double, minus, multiple, nothing, times
+use curves.Algorithm as A
+from curves.Formulas use Stands, opposite_stands, part_h, part_r, same_stands, short, sum_stands, twice_stands, zero_stands
+from curves.Residues use minus_fits, minus_minus, minus_times, no_residue, plus_is, times_fits, times_is
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑, #⟨◌⟩
+from mathlib.Algebra.Group.Monoid use add-nsmul, add-zero, succ-nsmul, zero-nsmul, zero-add
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Add, ap, ap₂, refl, subst, sym, 𝟘, ◌+◌, ◌*◌, ◌•◌, ◌<◌, ◌≡◌, ◌∙◌
+from mathlib.SolverAdapter.Calls use by_abel, by_default, nat_arith, vectors
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.Nat use pow-succ
+  pub from mathlib.Algebra.Arithmetic.NatDiv use div-div-eq-div-mul, div-eq_of_lt
+  pub from mathlib.Base.Nat.Laws.Nat use pow_native
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-zero
+
+-- The points of y² = x³ + a x + b, with zero.
+abbrev pub Points : (c : Curve) ⦃hp : Fact (Primeᵖ c.field)⦄ → Type 0
+Points c = Point (short (ℕ↑ {R = ZMod c.field} c.a) (ℕ↑ c.b))
+
+mod _ (c : Curve) ⦃hp : Fact (Primeᵖ c.field)⦄ where
+  -- Three numbers below the field's order stand for a point of the group.
+  pub record Is (p : A.Point) (P : Points c) : Type 0 where
+    pub x_fits : p.x < c.field
+    pub y_fits : p.y < c.field
+    pub z_fits : p.z < c.field
+    pub stands : Stands (ℕ↑ {R = ZMod c.field} p.x) (ℕ↑ p.y) (ℕ↑ p.z) P
+
+  mod _ (odd : 2 < c.field) where
+    positive : 0 < c.field
+    positive = omega (nat_arith, odd)
+
+    two : #⟨ ZMod c.field ⟩ 2 ≢ 𝟘
+    two e = absurd (omega (nat_arith, no_residue c.field odd e))
+
+    cast_none : {z : ℕ} → z ≡ 0 → ℕ↑ {R = ZMod c.field} z ≡ 𝟘
+    cast_none e = ap ℕ↑ e ∙ Nat.cast-zero
+
+    pub nothing_is : Is nothing Point.zero
+    unfolding Stands nothing
+    nothing_is = record { x_fits = omega (nat_arith, odd); y_fits = omega (nat_arith, odd); z_fits = positive; stands = Nat.cast-zero }
+
+    pub double_is : (p : A.Point) (P : Points c) → Is p P → Is (double c p) (P + P)
+    unfolding double
+    double_is p P is = record {
+      x_fits = minus_fits c.field positive _ _; y_fits = minus_fits c.field positive _ _; z_fits = times_fits c.field positive _ _;
+      stands = simp (times_is, plus_is, minus_times c.field positive, minus_minus c.field positive) (twice_stands two _ _ _ P is.stands) }
+
+    pub add_is : (p q : A.Point) (P Q : Points c) → Is p P → Is q Q → Is (add c p q) (P + Q)
+    unfolding add add_apart
+    add_is p q P Q s t = pick (eqb p.z 0) (eqb q.z 0) (eqb h 0) (eqb r 0) refl refl refl refl where
+      f : ℕ → ℕ → ℕ
+      f = times c.field
+      u : ℕ
+      u = f p.x (f q.z q.z)
+      v : ℕ
+      v = f p.y (f (f q.z q.z) q.z)
+      h : ℕ
+      h = minus c.field (f q.x (f p.z p.z)) u
+      r : ℕ
+      r = minus c.field (f q.y (f (f p.z p.z) p.z)) v
+
+      h_is : ℕ↑ {R = ZMod c.field} h ≡ part_h {a = ℕ↑ c.a} {b = ℕ↑ c.b} (ℕ↑ p.x) (ℕ↑ p.y) (ℕ↑ p.z) (ℕ↑ q.x) (ℕ↑ q.y) (ℕ↑ q.z)
+      h_is = simp (times_is, minus_times c.field positive) refl
+
+      r_is : ℕ↑ {R = ZMod c.field} r ≡ part_r {a = ℕ↑ c.a} {b = ℕ↑ c.b} (ℕ↑ p.x) (ℕ↑ p.y) (ℕ↑ p.z) (ℕ↑ q.x) (ℕ↑ q.y) (ℕ↑ q.z)
+      r_is = simp (times_is, minus_times c.field positive) refl
+
+      no : {n : ℕ} → eqb n 0 ≡ false → n < c.field → ℕ↑ {R = ZMod c.field} n ≢ 𝟘
+      no e fits z = (eqb-eq-false_iff _ _).0 e (no_residue c.field fits z)
+
+      h_fits : h < c.field
+      h_fits = minus_fits c.field positive _ _
+      r_fits : r < c.field
+      r_fits = minus_fits c.field positive _ _
+
+      pick : (a b d e : Bool) → eqb p.z 0 ≡ a → eqb q.z 0 ≡ b → eqb h 0 ≡ d → eqb r 0 ≡ e
+          → Is (cond a q (cond b p (cond d (cond e (double c p) nothing) (add_apart c p q u v h r)))) (P + Q)
+      pick true b d e pz _ _ _ =
+          let none = zero_stands P s.stands (cast_none ((eqb-eq-true_iff _ _).0 pz)) in
+          subst (Is q) (sym (ap (λ O. O + Q) none ∙ zero-add Q)) t
+      pick false true d e _ qz _ _ =
+          let none = zero_stands Q t.stands (cast_none ((eqb-eq-true_iff _ _).0 qz)) in
+          subst (Is p) (sym (ap (λ O. P + O) none ∙ add-zero P)) s
+      pick false false true true pz qz hz rz =
+          let same = same_stands _ _ _ _ _ _ (no pz s.z_fits) (no qz t.z_fits) P Q s.stands t.stands
+            (sym h_is ∙ cast_none ((eqb-eq-true_iff _ _).0 hz)) (sym r_is ∙ cast_none ((eqb-eq-true_iff _ _).0 rz)) in
+          subst (λ O. Is (double c p) (P + O)) same (double_is p P s)
+      pick false false true false pz qz hz rz =
+          let gone = opposite_stands _ _ _ _ _ _ (no pz s.z_fits) (no qz t.z_fits) P Q s.stands t.stands
+            (sym h_is ∙ cast_none ((eqb-eq-true_iff _ _).0 hz)) (λ z. no rz r_fits (r_is ∙ z)) in
+          subst (Is nothing) (sym gone) nothing_is
+      pick false false false e pz qz hz rz = record {
+          x_fits = minus_fits c.field positive _ _; y_fits = minus_fits c.field positive _ _; z_fits = times_fits c.field positive _ _;
+          stands = simp (times_is, minus_times c.field positive, minus_minus c.field positive, h_is, r_is)
+            (sum_stands _ _ _ _ _ _ (no pz s.z_fits) (no qz t.z_fits) P Q s.stands t.stands λ z. no hz h_fits (h_is ∙ z)) }
+
+    pub multiple_is : (p : A.Point) (P : Points c) → Is p P → (k : ℕ) → Is (multiple c p k) (k • P)
+    unfolding multiple
+    multiple_is p P is zero = subst (Is nothing) (sym (zero-nsmul P)) nothing_is
+    multiple_is p P is (suc k) = subst (Is (multiple c p (suc k))) (sym (succ-nsmul P k)) (add_is _ p (k • P) P (multiple_is p P is k) is)
+
+    -- 16 n, as four doublings.
+    sixteen : {G : Type 0} ⦃gG : Add G⦄ → G → G
+    sixteen x = let y = x + x in let z = y + y in let w = z + z in w + w
+
+    sixteen_times : (n : ℕ) (P : Points c) → sixteen (n • P) ≡ sixteen n • P
+    unfolding sixteen
+    sixteen_times n P = rw (add-nsmul, add-nsmul, add-nsmul, add-nsmul) refl
+
+    -- The first digits of n, and one more.
+    next_digits : (n j : ℕ) → n / 16 ^ j ≡ sixteen (n / 16 ^ suc j) + n / 16 ^ j % 16
+    unfolding sixteen
+    next_digits n j =
+        let place : 16 ^ suc j ≡ 16 ^ j * 16 =
+          sym (Nat.pow_native 16 (suc j)) ∙ Nat.pow-succ 16 j ∙ ap (λ t. t * 16) (Nat.pow_native 16 j) in
+        let shorter : n / 16 ^ suc j ≡ n / 16 ^ j / 16 = ap (λ t. n / t) place ∙ sym (Nat.div-div-eq-div-mul n (16 ^ j) 16) in
+        rw shorter (omega nat_arith)
+
+    -- Four doublings and the next digit times P.
+    one_more : (n j : ℕ) (P : Points c) → sixteen ((n / 16 ^ suc j) • P) + (n / 16 ^ j % 16) • P ≡ (n / 16 ^ j) • P
+    one_more n j P =
+        ap (λ x. x + (n / 16 ^ j % 16) • P) (sixteen_times (n / 16 ^ suc j) P)
+        ∙ sym (add-nsmul P (sixteen (n / 16 ^ suc j)) (n / 16 ^ j % 16)) ∙ ap (λ m. m • P) (sym (next_digits n j))
+
+    gather : (a b d e : Points c) → sixteen (a + b) + d + e ≡ (sixteen a + d) + (sixteen b + e)
+    unfolding sixteen
+    gather a b d e = by_abel (reify vectors) tt
+
+    mod _ (p q : A.Point) (P Q : Points c) (s : Is p P) (t : Is q Q) (u v : ℕ) (u_fits : u < 16 ^ 64) (v_fits : v < 16 ^ 64) where
+      digits_are : (k j : ℕ) → k + j ≡ 64 → Is (combine c p q u v k) ((u / 16 ^ j) • P + (v / 16 ^ j) • Q)
+      unfolding combine sixteen
+      digits_are zero j e =
+          let place : j ≡ 64 = omega (nat_arith, e) in
+          let none : (n : ℕ) (R : Points c) → n < 16 ^ 64 → (n / 16 ^ j) • R ≡ 𝟘 =
+            λ n R h. ap (λ i. (n / 16 ^ i) • R) place ∙ ap (λ m. m • R) (Nat.div-eq_of_lt h) ∙ zero-nsmul R in
+          subst (Is nothing) (sym (ap₂ ◌+◌ (none u P u_fits) (none v Q v_fits) ∙ zero-add 𝟘)) nothing_is
+      digits_are (suc k) j e =
+          let place : 63 - k ≡ j = omega (nat_arith, e) in
+          let before = digits_are k (suc j) (omega (nat_arith, e)) in
+          let more = add_is _ _ _ _ (add_is _ _ _ _ (twice (twice (twice (twice before)))) (multiple_is p P s (u / 16 ^ j % 16)))
+            (multiple_is q Q t (v / 16 ^ j % 16)) in
+          subst (λ i. Is (add c (add c (double c (double c (double c (double c (combine c p q u v k))))) (multiple c p (u / 16 ^ i % 16)))
+              (multiple c q (v / 16 ^ i % 16))) ((u / 16 ^ j) • P + (v / 16 ^ j) • Q)) (sym place)
+            (subst (Is _) (gather _ _ _ _ ∙ ap₂ ◌+◌ (one_more u j P) (one_more v j Q)) more) where
+        twice : {o : A.Point} {O : Points c} → Is o O → Is (double c o) (O + O)
+        twice = double_is _ _
+
+      -- The whole sum.
+      pub combine_is : Is (combine c p q u v 64) (u • P + v • Q)
+      combine_is = subst (Is (combine c p q u v 64)) (ap₂ (λ (a b : ℕ). a • P + b • Q) (whole u) (whole v)) (digits_are 64 0 refl) where
+        whole : (n : ℕ) → n / 16 ^ 0 ≡ n
+        whole n = omega nat_arith

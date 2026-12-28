@@ -1,0 +1,52 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers in bytes, and comparisons by a difference.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_or
+from native.Numerals use add-one
+from native.Nat use mul-le-mul_right, pow-suc, pow-zero
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Sums use found, same_test
+from Rattle.sig.specs.Verify use number_at
+from Rattle.sig.specs.Words use weight, words, words_below
+
+pub next_byte : (bytes : List ℕ) (start i : ℕ) → number_at bytes start (i + 1) ≡ number_at bytes start i * 256 + get_or bytes (start + i) 0
+unfolding number_at
+next_byte bytes start i = rw (add-one i) refl
+
+pub byte_room : (i word byte : ℕ) → word < 256 ^ i → byte < 256 → word * 256 + byte < 256 ^ (i + 1)
+byte_room i word byte small small_byte = rw (add-one i, pow-suc 256 i) (omega only (mul-le-mul_right 256 small, small_byte))
+
+pub joined : (bytes : List ℕ) (start i j : ℕ) → number_at bytes start (i + j) ≡ number_at bytes start i * 256 ^ j + number_at bytes (start + i) j
+unfolding number_at
+joined bytes start i zero = ap (number_at bytes start) {x = i + 0} {y = i} (omega only) ∙ rw (pow-zero 256) (omega only)
+joined bytes start i (suc j) =
+    ap (number_at bytes start) {x = i + suc j} {y = suc (i + j)} (omega only) ∙ ap (λ n. n * 256 + get_or bytes (start + (i + j)) 0) (joined bytes start i j)
+      ∙ ap (λ k. (number_at bytes start i * 256 ^ j + number_at bytes (start + i) j) * 256 + get_or bytes k 0) {x = start + (i + j)} {y = start + i + j} (omega only)
+      ∙ rw (pow-suc 256 j) (omega only)
+
+pub four_words : (bytes : List ℕ) (start a b c d : ℕ)
+    → a ≡ number_at bytes (start + 24) 8 → b ≡ number_at bytes (start + 16) 8 → c ≡ number_at bytes (start + 8) 8 → d ≡ number_at bytes start 8
+    → words (a ∷ b ∷ c ∷ d ∷ []) ≡ number_at bytes start 32
+unfolding weight words_below
+four_words bytes start a b c d is_a is_b is_c is_d =
+    let one = joined bytes start 24 8 in let two = joined bytes start 16 8 in let three = joined bytes start 8 8 in
+    omega only (is_a, is_b, is_c, is_d, one, two, three)
+
+-- left is a - b, with a 1 borrowed from above if that is below 0.
+pub is_below : (a b left w : ℕ) (borrow : Bool) → left < w → left + b ≡ a + cond borrow 1 0 * w → borrow ≡ ltb a b
+is_below a b left w true small is = sym ((ltb-eq-true_iff a b).1 (omega only (small, is)))
+is_below a b left w false small is = sym ((ltb-eq-false_iff a b).1 (omega only is))
+
+pub is_same : (a b left w : ℕ) (borrow : Bool) → b < w → left < w → left + b ≡ a + cond borrow 1 0 * w → eqb left 0 ≡ eqb a b
+is_same a b left w true small small_left is = same_test left 0 a b ((λ none. absurd (omega only (none, small, is))), λ same. absurd (omega only (same, is, small_left)))
+is_same a b left w false small _ is = same_test left 0 a b ((λ none. omega only (none, is)), λ same. omega only (same, is))
+
+pub found_byte : (bytes : List ℕ) (i : ℕ) {x : ℕ} → get_elem? bytes i ≡ some x → get_or bytes i 0 ≡ x
+found_byte bytes i there = found bytes i there

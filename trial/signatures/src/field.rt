@@ -1,0 +1,153 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Arithmetic modulo an odd number of N words, by Montgomery's method: x stands for x * 2^(64 N) modulo the number, so that a product needs no
+//! division. Nothing here names a curve.
+
+use crate::words::{add, add_scaled, is_zero, shift, take};
+
+ghost { from Rattle.sig.specs.Words use weight, word, words, words_below };
+ghost { from Rattle.sig.specs.Field use IsModulus, IsElement, value, with_bit };
+ghost { from Rattle.sig.specs.Algorithm use minus, plus, power, times as product };
+
+#[derive(Drop)]
+pub struct Modulus<const N: usize> {
+    pub number: [u64; N],
+    /// -1 / number modulo 2^64
+    pub negated: u64,
+    /// 2^(64 N) modulo the number: this stands for 1.
+    pub one: [u64; N],
+    /// The square of that, modulo the number.
+    pub square: [u64; N],
+    ghost good: { IsModulus N number negated one square },
+}
+
+/// The number modulo `m`, if it is below 2 m. `over` is a 1 above the words.
+#[inline]
+pub fn reduce_once<const N: usize>(number: [u64; N], over: bool, m: &[u64; N]) -> [u64; N]
+    requires { with_bit N number over < 2 * words m.now }
+    ensures { (words result < words m.now) × (words result ≡ with_bit N number over % words m.now) }
+{
+    let mut less = number;
+    let borrow = take(&mut less, m);
+    if over || !borrow { less } else { number }
+}
+
+/// Adds x * a, and divides by 2^64 modulo `m`.
+#[inline]
+pub fn step<const N: usize>(sum: &mut [u64; N], over: bool, a: &[u64; N], x: u64, m: &Modulus<N>) -> bool
+    requires { (with_bit N sum.old over < 2 * words m.now.number) × (words a.now < words m.now.number) }
+    ensures {
+        (with_bit N sum.new result < 2 * words m.now.number)
+        × (with_bit N sum.new result * 2 ^ 64 % words m.now.number ≡ (with_bit N sum.old over + x * words a.now) % words m.now.number)
+    }
+{
+    let above = add_scaled(sum, a, x);
+    let (low, high) = above.carrying_add(0, over);
+    let factor = sum[0].wrapping_mul(m.negated);
+    let more = add_scaled(sum, &m.number, factor);
+    let (top, higher) = low.carrying_add(more, false);
+    shift(sum, top);
+    high || higher
+}
+
+/// a * b / 2^(64 N) modulo `m`
+#[inline]
+pub fn montgomery<const N: usize>(a: &[u64; N], b: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    requires { words a.now < words m.now.number }
+    ensures {
+        (words result < words m.now.number) × (words result * weight N % words m.now.number ≡ words a.now * words b.now % words m.now.number)
+    }
+{
+    let mut sum = [0u64; N];
+    let mut over = false;
+    let mut i = 0;
+    while i < N {
+        over = step(&mut sum, over, a, b[i], m);
+        i += 1;
+    }
+    reduce_once(sum, over, &m.number)
+}
+
+/// The elements: a number below `m` stands for `value`, which is what the contracts below speak of.
+#[inline]
+pub fn times<const N: usize>(a: &[u64; N], b: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    requires { IsElement m.now.number a.now }
+    ensures { IsElement m.now.number result × (value N m.now.number m.now.negated result ≡ product (words m.now.number) (value N m.now.number m.now.negated a.now) (value N m.now.number m.now.negated b.now)) }
+{
+    montgomery(a, b, m)
+}
+
+#[inline]
+pub fn sum<const N: usize>(a: &[u64; N], b: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    requires { IsElement m.now.number a.now × IsElement m.now.number b.now }
+    ensures { IsElement m.now.number result × (value N m.now.number m.now.negated result ≡ plus (words m.now.number) (value N m.now.number m.now.negated a.now) (value N m.now.number m.now.negated b.now)) }
+{
+    let mut all = *a;
+    let over = add(&mut all, b);
+    reduce_once(all, over, &m.number)
+}
+
+#[inline]
+pub fn difference<const N: usize>(a: &[u64; N], b: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    requires { IsElement m.now.number a.now × IsElement m.now.number b.now }
+    ensures { IsElement m.now.number result × (value N m.now.number m.now.negated result ≡ minus (words m.now.number) (value N m.now.number m.now.negated a.now) (value N m.now.number m.now.negated b.now)) }
+{
+    let mut left = *a;
+    if take(&mut left, b) {
+        add(&mut left, &m.number);
+    }
+    left
+}
+
+/// What stands for any number of N words, modulo `m`.
+#[inline]
+pub fn enter<const N: usize>(number: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    ensures { IsElement m.now.number result × (value N m.now.number m.now.negated result ≡ words number.now % words m.now.number) }
+{
+    montgomery(&m.square, number, m)
+}
+
+/// The number that `a` stands for.
+#[inline]
+pub fn leave<const N: usize>(a: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    requires { IsElement m.now.number a.now }
+    ensures { words result ≡ value N m.now.number m.now.negated a.now }
+{
+    let mut one = [0u64; N];
+    one[0] = 1;
+    montgomery(a, &one, m)
+}
+
+/// The digit to the base 16 at `place`.
+#[inline]
+pub fn digit<const N: usize>(number: &[u64; N], place: usize) -> usize
+    requires { place < 16 * N }
+    ensures { (result ≡ words number.now / 16 ^ place % 16) × (result < 16) }
+{
+    (number[place / 16] >> (4 * (place % 16)) as u32 & 15) as usize
+}
+
+/// a to the power `exponent`
+pub fn raise<const N: usize>(a: &[u64; N], exponent: &[u64; N], m: &Modulus<N>) -> [u64; N]
+    requires { (IsElement m.now.number a.now) × (N < 2 ^ 32) }
+    ensures { IsElement m.now.number result × (value N m.now.number m.now.negated result ≡ power (words m.now.number) (value N m.now.number m.now.negated a.now) (words exponent.now)) }
+{
+    let mut table = [m.one; 16];
+    let mut k = 1;
+    while k < 16 {
+        table[k] = times(&table[k - 1], a, m);
+        k += 1;
+    }
+    let mut result = m.one;
+    let mut place = 16 * N;
+    while place > 0 {
+        place -= 1;
+        result = times(&result, &result, m);
+        result = times(&result, &result, m);
+        result = times(&result, &result, m);
+        result = times(&result, &result, m);
+        result = times(&result, &table[digit(exponent, place)], m);
+    }
+    result
+}

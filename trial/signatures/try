@@ -1,0 +1,22 @@
+#!/bin/bash
+# try TOOLCHAIN WORK [dev|goals|prove|curves]: copies the check of signatures to WORK, and builds it there without proofs, shows the open goals, proves it,
+# or proves that what it computes is ECDSA on the curve's group. That last part needs ANTT, the `antt` folder of Rattle's source, for its Mathlib.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd) work=$2; mkdir -p "$work"; work=$(realpath "$work")
+if [ "${3:-goals}" = curves ]; then
+  mkdir -p "$work/curves"; cp -r "$here/curves/src" "$work/curves/"; cp "$here/specs/Algorithm.antt" "$work/curves/src/"
+  python3 -I - "$(realpath "$ANTT")" "$work/curves/antt-project.json" <<'E'
+import json, sys
+a, out = sys.argv[1:]
+mounts = {'mathlib': 'mathlib', 'coded': 'mathlib/coded', 'std': 'lib', 'native': 'lib/native', 'reals': 'lib/reals', 'reals_classical': 'lib/reals-classical', 'solver': 'lib/solver'}
+json.dump({'name': 'curves', 'mounts': {k: f'{a}/{v}' for k, v in mounts.items()}, 'native-extensions': ['nat'], 'axioms': ['Prim.Axiom.lem', 'coded.Choice.eps']}, open(out, 'w'))
+E
+  cd "$work/curves"; exec "$1/bin/antt" check src/Ecdsa.antt
+fi
+mkdir -p "$work/sig" "$work/scripts"; cp -r "$here/src" "$here/specs" "$here/proofs" "$work/sig/"; cp "$here/../runtime/scripts/"* "$work/scripts/"
+case ${3:-goals} in
+  dev) run=(build-unproved.sh sig sig out/dev) ;;
+  goals) run=(theorem-only.sh sig sig out --trial "${@:4}") ;;
+  prove) run=(prove-program.sh sig sig out) ;;
+esac
+"$here/../tools/jail" "$1" "$work" bash "scripts/${run[0]}" "${run[@]:1}"

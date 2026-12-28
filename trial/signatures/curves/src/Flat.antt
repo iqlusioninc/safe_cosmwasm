@@ -1,0 +1,89 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No point of secp256k1 has y = 0: its x would be a cube root of -7, and -7 to the power (field - 1) / 3 isn't 1.
+
+from Prim.Native.Nat use ◌+◌ as add, ◌-◌ as sub, ◌/◌ as div
+from curves.Algorithm use on_curve, secp256k1
+from curves.Certificate use power_mod
+from curves.Primality use power_mod_is
+from curves.Primes use secp256k1_p, secp256k1_p_prime
+from curves.Residues use cast_add, no_residue, same_residue
+from curves.Signature use on_curve_field
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Monoid use mul-one, pow-add
+from mathlib.Algebra.Group.Basic use mul-pow
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, refl, sym, ℕ, 𝟘, 𝟙, -◌, ◌-◌, ◌+◌, ◌*◌, ◌<◌, ◌≡◌, ◌∙◌, ◌^◌, ◌^ₙ◌
+from mathlib.SolverAdapter.Calls use by_default, found, in_ring, nat_arith, ring_using, terms, ◌⨾◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use ◌≢◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast_self
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card-sub-one-eq-one
+
+-- n + k is the prime p and 3 * e is p - 1: if x³ + k = 0, then n to the power e is 1.
+mod _ (p : ℕ) ⦃hp : Fact (Primeᵖ p)⦄ (n k e : ℕ) (all : add n k ≡ p) (third : add (add e e) e ≡ sub p 1) where
+  cube_power : (X : ZMod p) → X ≢ 𝟘 → X * (X * X) + ℕ↑ k ≡ 𝟘 → ℕ↑ {R = ZMod p} n ^ e ≡ 𝟙
+  cube_power X some h =
+      let whole : ℕ↑ {R = ZMod p} n + ℕ↑ k ≡ 𝟘 = sym (cast_add p n k) ∙ ap ℕ↑ all ∙ ZMod.nat_cast_self p in
+      let thrice : (e + e) + e ≡ p - 1 = omega (nat_arith, third) in
+      let cube : ℕ↑ {R = ZMod p} n ≡ (X * X) * X = ring_using (in_ring (ZMod p) ⨾ h ⨾ whole) (reify terms) found tt in
+      ap (λ t. t ^ e) cube ∙ mul-pow (X * X) X e ∙ ap (λ t. t * X ^ e) (mul-pow X X e)
+      ∙ sym (pow-add X (e + e) e ∙ ap (λ t. t * X ^ e) (pow-add X e e)) ∙ ap (λ m. X ^ m) thrice ∙ ZMod.pow-card-sub-one-eq-one some
+
+  no_cube : 1 < p → 0 < k → k < p → e < 2 ^ₙ 256 → ltb (power_mod 256 n e p 1) p ≡ true → eqb (power_mod 256 n e p 1) 1 ≡ false
+      → (X : ZMod p) → X * (X * X) + ℕ↑ k ≢ 𝟘
+  no_cube big k_some k_fits short fits apart X h =
+      false≢true (sym apart ∙ (eqb-eq-true_iff _ _).1 (same_residue p small big one)) where
+    small : power_mod 256 n e p 1 < p
+    small = omega (nat_arith, (ltb-eq-true_iff (power_mod 256 n e p 1) p).0 fits)
+    some : X ≢ 𝟘
+    some z =
+        let k_none : ℕ↑ {R = ZMod p} k ≡ 𝟘 = ring_using (in_ring (ZMod p) ⨾ h ⨾ z) (reify terms) found tt in
+        absurd (omega (nat_arith, k_some, no_residue p k_fits k_none))
+    one : ℕ↑ {R = ZMod p} (power_mod 256 n e p 1) ≡ ℕ↑ 1
+    one = power_mod_is p 256 n e 1 short ∙ ap (λ t. ℕ↑ 1 * t) (cube_power X some h) ∙ mul-one _
+
+minus_seven : ℕ
+minus_seven = sub secp256k1_p 7
+
+third : ℕ
+third = div (sub secp256k1_p 1) 3
+
+instance field : Fact (Primeᵖ secp256k1.field)
+unfolding secp256k1
+field = Fact.mk secp256k1_p_prime
+
+odd : 2 < secp256k1.field
+unfolding secp256k1
+odd = omega nat_arith
+
+sizes : (1 < secp256k1.field) × (◌<◌ {α = ℕ} 0 7) × (7 < secp256k1.field) × (third < 2 ^ₙ 256)
+unfolding secp256k1 third
+sizes = (omega nat_arith, omega nat_arith, omega nat_arith, omega nat_arith)
+
+never : (X : ZMod secp256k1.field) → X * (X * X) + ℕ↑ 7 ≢ 𝟘
+unfolding secp256k1 minus_seven third power_mod
+never = no_cube secp256k1.field minus_seven 7 third refl refl sizes.0 sizes.1 sizes.2 sizes.3 refl refl
+
+tidy : (X O K : ZMod secp256k1.field) → O ≡ 𝟘 → O * O ≡ X * (X * X + O) + K → X * (X * X) + K ≡ 𝟘
+tidy X O K o h = ring_using (in_ring (ZMod secp256k1.field) ⨾ o ⨾ h) (reify terms) found tt
+
+pub no_flat : (x : ℕ) → on_curve secp256k1 x 0 ≡ false
+unfolding secp256k1
+no_flat x = pick (on_curve secp256k1 x 0) refl where
+  pick : (b : Bool) → on_curve secp256k1 x 0 ≡ b → on_curve secp256k1 x 0 ≡ false
+  pick false e = e
+  pick true e =
+      let on : ◌≡◌ {A = ZMod secp256k1.field} (ℕ↑ 0 * ℕ↑ 0) (ℕ↑ x * (ℕ↑ x * ℕ↑ x + ℕ↑ secp256k1.a) + ℕ↑ secp256k1.b) =
+        (on_curve_field secp256k1 odd x 0).0 e in
+      absurd (never (ℕ↑ x) (tidy (ℕ↑ x) (ℕ↑ 0) (ℕ↑ 7) Nat.cast-zero on))

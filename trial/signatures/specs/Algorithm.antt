@@ -1,0 +1,118 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program computes to check an ECDSA signature, on natural numbers. It names no curve or group and uses no axiom.
+-- Two proofs meet here: Rattle's, that the program computes this, and the one in `Ecdsa`, that this is ECDSA.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+-- y² = x³ + a x + b modulo `field`, with a point (gx, gy) that generates a group of `order` elements.
+pub record Curve : Type 0 where
+  pub field : ℕ
+  pub order : ℕ
+  pub a : ℕ
+  pub b : ℕ
+  pub gx : ℕ
+  pub gy : ℕ
+
+mod _ (m : ℕ) where
+  unfoldable pub plus : ℕ → ℕ → ℕ
+  plus x y = (x + y) % m
+
+  -- y is below m.
+  unfoldable pub minus : ℕ → ℕ → ℕ
+  minus x y = (x + (m - y)) % m
+
+  unfoldable pub times : ℕ → ℕ → ℕ
+  times x y = x * y % m
+
+  unfoldable pub power : ℕ → ℕ → ℕ
+  power x n = x ^ n % m
+
+  -- 1 / x, where m is prime.
+  unfoldable pub inverse : ℕ → ℕ
+  inverse x = power x (m - 2)
+
+-- The point (x / z², y / z³), or the group's zero if z is 0.
+pub record Point : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub z : ℕ
+
+unfoldable pub nothing : Point
+nothing = record { x = 1; y = 1; z = 0 }
+
+mod _ (c : Curve) where
+  unfoldable pub double : Point → Point
+  double p =
+      let t = times c.field in
+      let yy = t p.y p.y in
+      let s = t 4 (t p.x yy) in
+      let zz = t p.z p.z in
+      let m = plus c.field (t 3 (t p.x p.x)) (t c.a (t zz zz)) in
+      let x = minus c.field (t m m) (t 2 s) in
+      record { x = x; y = minus c.field (t m (minus c.field s x)) (t 8 (t yy yy)); z = t 2 (t p.y p.z) }
+
+  -- For points that have no zero, where h and r aren't both 0.
+  unfoldable pub add_apart : (p q : Point) (u s h r : ℕ) → Point
+  add_apart p q u s h r =
+      let t = times c.field in
+      let hh = t h h in let hhh = t h hh in let v = t u hh in
+      let x = minus c.field (minus c.field (t r r) hhh) (t 2 v) in
+      record { x = x; y = minus c.field (t r (minus c.field v x)) (t s hhh); z = t h (t p.z q.z) }
+
+  unfoldable pub add : Point → Point → Point
+  add p q =
+      let t = times c.field in
+      let pp = t p.z p.z in let qq = t q.z q.z in
+      let u = t p.x qq in let s = t p.y (t qq q.z) in
+      let h = minus c.field (t q.x pp) u in let r = minus c.field (t q.y (t pp p.z)) s in
+      cond (eqb p.z 0) q (cond (eqb q.z 0) p (cond (eqb h 0) (cond (eqb r 0) (double p) nothing) (add_apart p q u s h r)))
+
+  -- k times the point, one by one: the program's tables have those for k below 16.
+  unfoldable pub multiple : Point → ℕ → Point
+  multiple p zero = nothing
+  multiple p (suc k) = add (multiple p k) p
+
+  -- u p + v q for the highest `digits` of 64 digits to the base 16 of u and v.
+  unfoldable pub combine : (p q : Point) (u v digits : ℕ) → Point
+  combine p q u v zero = nothing
+  combine p q u v (suc k) =
+      let digit : ℕ → ℕ = λ n. n / 16 ^ (63 - k) % 16 in
+      add (add (double (double (double (double (combine p q u v k))))) (multiple p (digit u))) (multiple q (digit v))
+
+  unfoldable pub on_curve : ℕ → ℕ → Bool
+  on_curve x y =
+      let t = times c.field in
+      eqb (t y y) (plus c.field (t x (plus c.field (t x x) c.a)) c.b)
+
+  -- x / z² is r modulo the order. It is below the field's order, so below twice the group's.
+  unfoldable pub x_is : Point → ℕ → Bool
+  x_is p r =
+      let zz = times c.field p.z p.z in
+      not (eqb p.z 0) && (eqb (times c.field r zz) p.x || ltb (r + c.order) c.field && eqb (times c.field (r + c.order) zz) p.x)
+
+  -- Whether (r, s) is a signature by the key (x, y) of a message whose hash is the number `hash`. All of them have been checked to be in range.
+  unfoldable pub accepts : (hash r s x y : ℕ) → Bool
+  accepts hash r s x y =
+      let w = inverse c.order s in
+      let g : Point = record { x = c.gx; y = c.gy; z = 1 } in let key : Point = record { x = x; y = y; z = 1 } in
+      x_is (combine g key (times c.order (hash % c.order) w) (times c.order r w) 64) r
+
+  -- A y for this x, if there is any, for a field whose order is 3 modulo 4.
+  unfoldable pub root : ℕ → ℕ
+  root x = let t = times c.field in power c.field (plus c.field (t x (plus c.field (t x x) c.a)) c.b) ((c.field + 1) / 4)
+
+  unfoldable pub with_parity : ℕ → Bool → ℕ
+  with_parity y odd = cond (eqb (y % 2) (cond odd 1 0)) y (minus c.field 0 y)
+
+unfoldable pub secp256k1 : Curve
+secp256k1 = record {
+  field = 115792089237316195423570985008687907853269984665640564039457584007908834671663;
+  order = 115792089237316195423570985008687907852837564279074904382605163141518161494337;
+  a = 0;
+  b = 7;
+  gx = 55066263022277343669578718895168534326250603453777594175500187360389116729240;
+  gy = 32670510020758816978083085130507043184471273380659243275938904335757337482424 }

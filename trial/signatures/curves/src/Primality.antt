@@ -1,0 +1,137 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the check of `Certificate` shows: the last number is prime.
+
+from Prim.Native.Nat use ◌%◌, ◌-◌, ◌/◌
+from curves.Certificate use Entry, certifies, entry_holds, last_number, member, power_mod, product, reaches
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Basic use mul-pow
+from mathlib.Algebra.Arithmetic.NatDiv use div-le_self
+from mathlib.Algebra.Group.Monoid use mul-one, one-mul, pow-add, pow-one, pow-zero
+from mathlib.Data.Nat.Prime.Defs.Nat use Prime
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.NumberTheory.LucasPrimality use lucas_primality
+from mathlib.Prelude.Base use ap, or_elim, refl, suc, subst, sym, zero, ℕ, 𝟙, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌^ₙ◌, ◌∙◌, ◌∣◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, nat_arith, terms
+from mathlib.Prelude.Base use ◌%◌ as rem, ◌-◌ as minus
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use ◌↔◌, ◌≢◌
+from std.List use List, [], ◌∷◌
+mod Int where
+  pub from mathlib.Algebra.Arithmetic.Int.Nat use mod_core-eq-mod
+mod Nat where
+  pub from mathlib.Base.Nat.Laws.Nat use pow_native, sub_native
+  pub from mathlib.Data.Nat.ModEq.Nat.ModEq use «fold» as ModEq-fold, «unfold» as ModEq-unfold
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one
+  pub from mathlib.Data.Nat.Prime.Defs.Nat.Prime use dvd-Prime_iff_eq, dvd-mul, not-dvd-one, two
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-eq-nat_cast_iff, nat_cast-mod
+
+-- Mathlib's remainder and difference are functions of their own.
+pub same_rem : (a b : ℕ) → rem a b ≡ a % b
+same_rem a b = sym (Int.mod_core-eq-mod a b)
+
+pub same_minus : (a b : ℕ) → minus a b ≡ a - b
+same_minus = Nat.sub_native
+
+mod _ (m : ℕ) where
+  pub cast_rem : (a : ℕ) → ℕ↑ {R = ZMod m} (a % m) ≡ ℕ↑ a
+  cast_rem a = ap ℕ↑ (sym (same_rem a m)) ∙ ZMod.nat_cast-mod a m
+
+  square : (base : ℕ) → ℕ↑ {R = ZMod m} (base * base % m) ≡ ℕ↑ base * ℕ↑ base
+  square base = cast_rem (base * base) ∙ Nat.cast-mul base base
+
+  halves : (b : ZMod m) (e : ℕ) → (b * b) ^ (e / 2) * b ^ (e % 2) ≡ b ^ e
+  halves b e =
+      let sum : e / 2 + e / 2 + e % 2 ≡ e = omega nat_arith in
+      ap (λ x. x * b ^ (e % 2)) (mul-pow b b (e / 2) ∙ sym (pow-add b (e / 2) (e / 2))) ∙ sym (pow-add b (e / 2 + e / 2) (e % 2)) ∙ ap (λ n. b ^ n) sum
+
+  one_step : (base exponent result : ℕ)
+      → ℕ↑ {R = ZMod m} (cond (eqb (exponent % 2) 1) (result * base % m) result) * ℕ↑ (base * base % m) ^ (exponent / 2)
+        ≡ ℕ↑ result * ℕ↑ base ^ exponent
+  one_step base e result = rw (square base, ← halves (ℕ↑ base) e) (by_bit (eqb (e % 2) 1) refl) where
+    by_bit : (odd : Bool) → eqb (e % 2) 1 ≡ odd
+        → ℕ↑ {R = ZMod m} (cond odd (result * base % m) result) * (ℕ↑ base * ℕ↑ base) ^ (e / 2)
+          ≡ ℕ↑ result * ((ℕ↑ base * ℕ↑ base) ^ (e / 2) * ℕ↑ base ^ (e % 2))
+    by_bit true h =
+        rw ((eqb-eq-true_iff (e % 2) 1).0 h, pow-one, cast_rem, Nat.cast-mul) (by_ring (reify terms) tt)
+    by_bit false h =
+        let none : e % 2 ≡ 0 = omega (nat_arith, (eqb-eq-false_iff (e % 2) 1).0 h) in
+        rw (none, pow-zero) (by_ring (reify terms) tt)
+
+  pub power_mod_is : (k base exponent result : ℕ) → exponent < 2 ^ₙ k
+      → ℕ↑ {R = ZMod m} (power_mod k base exponent m result) ≡ ℕ↑ result * ℕ↑ base ^ exponent
+  unfolding power_mod
+  power_mod_is zero base exponent result h =
+      let none : exponent ≡ 0 = omega nat_arith in rw (none, pow-zero, mul-one) refl
+  power_mod_is (suc k) base exponent result h =
+      power_mod_is k (base * base % m) (exponent / 2) _ (omega nat_arith) ∙ one_step base exponent result
+
+pub AllPrime : List ℕ → Type 0
+AllPrime [] = Unit {0}
+AllPrime (p ∷ ps) = Prime p × AllPrime ps
+
+split : (a b : Bool) → cond a b false ≡ true → (a ≡ true) × (b ≡ true)
+split true b h = (refl, h)
+split false b h = absurd (false≢true h)
+
+split_not : (a b : Bool) → cond a false b ≡ true → (a ≡ false) × (b ≡ true)
+split_not false b h = (refl, h)
+split_not true b h = absurd (false≢true h)
+
+prime_member : (q : ℕ) (ps : List ℕ) → AllPrime ps → member q ps ≡ true → Prime q
+unfolding AllPrime member
+prime_member q [] all h = absurd (false≢true h)
+prime_member q (p ∷ ps) all h = by_head (eqb q p) refl h (prime_member q ps all.1) where
+  by_head : (b : Bool) → eqb q p ≡ b → cond b true (member q ps) ≡ true → (member q ps ≡ true → Prime q) → Prime q
+  by_head true e _ _ = subst Prime (sym ((eqb-eq-true_iff q p).0 e)) all.0
+  by_head false _ m later = later m
+
+mod _ (p bits base : ℕ) (known : List ℕ) (primes : AllPrime known) where
+  one : (e : ℕ) → e < 2 ^ₙ bits → (ℕ↑ {R = ZMod p} base ^ e ≡ 𝟙) ↔ (power_mod bits base e p 1 % p ≡ 1 % p)
+  one e h =
+      let is : ℕ↑ {R = ZMod p} (power_mod bits base e p 1) ≡ ℕ↑ base ^ e =
+        power_mod_is p bits base e 1 h ∙ ap (λ x. x * ℕ↑ base ^ e) Nat.cast-one ∙ one-mul _ in
+      let same = ZMod.nat_cast-eq-nat_cast_iff (power_mod bits base e p 1) 1 p in
+      ((λ x. sym (same_rem _ p) ∙ Nat.ModEq-unfold (same.0 (is ∙ x ∙ sym Nat.cast-one)) ∙ same_rem 1 p), λ x. sym is ∙ same.1 (Nat.ModEq-fold (same_rem _ p ∙ x ∙ sym (same_rem 1 p))) ∙ Nat.cast-one)
+
+  not_one : (small : p - 1 < 2 ^ₙ bits) (qs : List ℕ) → reaches p bits base known qs ≡ true
+      → (q : ℕ) → Prime q → q ∣ product qs → ℕ↑ {R = ZMod p} base ^ ((p - 1) / q) ≢ 𝟙
+  unfolding reaches product
+  not_one small [] _ q prime divides = absurd (Nat.not-dvd-one prime divides)
+  not_one small (r ∷ rs) h q prime divides =
+      let a = split _ _ h in let b = split_not _ _ a.1 in
+      or_elim ((Nat.dvd-mul prime).0 divides)
+        (λ first. let same : q ≡ r = (Nat.dvd-Prime_iff_eq prime (prime_member r known primes a.0)).0 first in
+          λ is. (eqb-eq-false_iff _ _).0 b.0 (subst (λ x. power_mod bits base ((p - 1) / x) p 1 % p ≡ 1 % p) same ((one _ (omega (nat_arith, small, div-le_self (p - 1) q))).0 is)))
+        λ later. not_one small rs b.1 q prime later
+
+lucas : (p : ℕ) (a : ZMod p) → a ^ (p - 1) ≡ 𝟙 → ((q : ℕ) → Prime q → q ∣ p - 1 → a ^ ((p - 1) / q) ≢ 𝟙) → Prime p
+lucas p a h others =
+    let e = same_minus p 1 in
+    lucas_primality p a (ap (λ n. a ^ n) e ∙ h)
+      λ q prime divides is. others q prime (subst (λ n. q ∣ n) e divides) (ap (λ n. a ^ (n / q)) (sym e) ∙ is)
+
+entry_prime : (known : List ℕ) (e : Entry) → AllPrime known → entry_holds known e ≡ true → Prime e.number
+unfolding entry_holds
+entry_prime known e primes h =
+    let a = split _ _ h in let b = split _ _ a.1 in let c = split _ _ b.1 in
+    let small : e.number - 1 < 2 ^ₙ e.bits = omega (nat_arith, (ltb-eq-true_iff _ _).0 a.0) in
+    lucas e.number (ℕ↑ e.base) ((one e.number e.bits e.base known primes _ small).1 ((eqb-eq-true_iff _ _).0 c.0))
+      λ q prime divides.
+        not_one e.number e.bits e.base known primes small e.primes c.1 q prime (subst (λ n. q ∣ n) (sym ((eqb-eq-true_iff _ _).0 b.0)) divides)
+
+last_prime : (known : List ℕ) (p : ℕ) (es : List Entry) → AllPrime known → Prime p → certifies known es ≡ true → Prime (last_number p es)
+unfolding last_number certifies AllPrime
+last_prime known p [] primes prime h = prime
+last_prime known p (e ∷ es) primes prime h =
+    let a = split _ _ h in let first = entry_prime known e primes a.0 in
+    last_prime (e.number ∷ known) e.number es (first, primes) first a.1
+
+pub certified : (es : List Entry) → certifies (2 ∷ []) es ≡ true → Prime (last_number 2 es)
+unfolding AllPrime
+certified es h = last_prime (2 ∷ []) 2 es (Nat.two, tt) Nat.two h

@@ -1,0 +1,251 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The formulas for doubling and adding give Mathlib's sum on the curve y² = x³ + a x + b over any field in which 2 isn't 0.
+
+from mathlib.Algebra.Arithmetic.NatCast use #◌, #⟨◌⟩
+from mathlib.Algebra.Group.Basic use neg-eq-zero, sub-eq-zero
+from mathlib.Algebra.Group.Monoid use zero-add
+from mathlib.Algebra.GroupWithZero.Defs use mul-eq-zero
+from mathlib.Algebra.GroupWithZero.Units.Basic use div-mul_cancel₀
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve use Affine
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Equation as Equationᵃ, Nonsingular
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Formula.WeierstrassCurve.Affine use Y-eq_of_X-eq, add_x, add_y, neg_add_y, neg_y, slope, slope_of_X-ne, slope_of_Y-ne
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group, add_of_X-ne, add_of_Y-eq, add_self_of_Y-eq, add_self_of_Y-ne
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Algebra use Field
+from mathlib.Core.Prelude use DecidableEq
+from mathlib.Prelude.Base use Coded, ap, ap₂, by_em, or_elim, refl, subst, sym, 𝟘, -◌, ◌*◌, ◌+◌, ◌^ₙ◌, ◌-◌, ◌∙◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, found, in_ring, ring_using, terms, ◌⨾◌
+from std.Logic use ◌↔◌, ◌≢◌
+from mathlib.AlgebraicGeometry.EllipticCurve.Weierstrass.WeierstrassCurve use b₂, b₄, b₆, b₈, Δ
+mod Equation where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Equation use «iff», iff_Nonsingular_of_Δ-ne-zero
+mod Nonsingular where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use «unfold»
+
+mod _ {F : Type 0} ⦃cF : Coded F⦄ ⦃fF : Field F⦄ where
+  -- y² = x³ + a x + b
+  abbrev pub short : (a b : F) → Affine F
+  short a b = record { a₁ = 𝟘; a₂ = 𝟘; a₃ = 𝟘; a₄ = a; a₆ = b }
+
+  -- The numbers X, Y and Z stand for a point: x = X / Z² and y = Y / Z³, or it is zero and Z is 0.
+  unfoldable pub Stands : {a b : F} → (X Y Z : F) → Point (short a b) → Type 0
+  Stands X Y Z Point.zero = Z ≡ 𝟘
+  Stands X Y Z (Point.some x y h) = (Z ≢ 𝟘) × (X ≡ x * (Z * Z)) × (Y ≡ y * (Z * Z * Z))
+
+  -- What `Algorithm` computes, in a field.
+  abbrev pub twice_m : (a X Z : F) → F
+  twice_m a X Z = # 3 * (X * X) + a * ((Z * Z) * (Z * Z))
+
+  abbrev pub twice_s : (X Y : F) → F
+  twice_s X Y = # 4 * (X * (Y * Y))
+
+  abbrev pub twice_x : (a X Y Z : F) → F
+  twice_x a X Y Z = twice_m a X Z * twice_m a X Z - # 2 * twice_s X Y
+
+  abbrev pub twice_y : (a X Y Z : F) → F
+  twice_y a X Y Z = twice_m a X Z * (twice_s X Y - twice_x a X Y Z) - # 8 * ((Y * Y) * (Y * Y))
+
+  abbrev pub twice_z : (Y Z : F) → F
+  twice_z Y Z = # 2 * (Y * Z)
+
+  -- u and s are of the first point, and h and r how far the second is from them.
+  abbrev pub sum_x : (u h r : F) → F
+  sum_x u h r = r * r - h * (h * h) - # 2 * (u * (h * h))
+
+  abbrev pub sum_y : (u s h r : F) → F
+  sum_y u s h r = r * (u * (h * h) - sum_x u h r) - s * (h * (h * h))
+
+  slope_a : (a x y L : F) → L * (# 2 * y) ≡ # 3 * (x * x) + a → a ≡ L * (# 2 * y) - # 3 * (x * x)
+  slope_a a x y L h = ring_using (in_ring F ⨾ h) (reify terms) found tt
+
+  slope_y : (x₁ x₂ y₁ y₂ L : F) → L * (x₁ - x₂) ≡ y₁ - y₂ → y₂ ≡ y₁ - L * (x₁ - x₂)
+  slope_y x₁ x₂ y₁ y₂ L h = ring_using (in_ring F ⨾ h) (reify terms) found tt
+
+  twice_x_is : (x y Z L : F)
+      → twice_x (L * (# 2 * y) - # 3 * (x * x)) (x * (Z * Z)) (y * (Z * Z * Z)) Z
+        ≡ (L * L - x - x) * (twice_z (y * (Z * Z * Z)) Z * twice_z (y * (Z * Z * Z)) Z)
+  twice_x_is x y Z L = by_ring (reify terms) tt
+
+  twice_y_is : (x y Z L : F)
+      → twice_y (L * (# 2 * y) - # 3 * (x * x)) (x * (Z * Z)) (y * (Z * Z * Z)) Z
+        ≡ (- (L * (L * L - x - x - x) + y))
+          * (twice_z (y * (Z * Z * Z)) Z * twice_z (y * (Z * Z * Z)) Z * twice_z (y * (Z * Z * Z)) Z)
+  twice_y_is x y Z L = by_ring (reify terms) tt
+
+  mod _ (x₁ x₂ y₁ Z₁ Z₂ L : F) where
+    abbrev up_u : F
+    up_u = x₁ * (Z₁ * Z₁) * (Z₂ * Z₂)
+    abbrev up_s : F
+    up_s = y₁ * (Z₁ * Z₁ * Z₁) * (Z₂ * Z₂ * Z₂)
+    abbrev up_h : F
+    up_h = x₂ * (Z₂ * Z₂) * (Z₁ * Z₁) - up_u
+    abbrev up_r : F
+    up_r = (y₁ - L * (x₁ - x₂)) * (Z₂ * Z₂ * Z₂) * (Z₁ * Z₁ * Z₁) - up_s
+    abbrev up_z : F
+    up_z = up_h * (Z₁ * Z₂)
+
+    sum_x_is : sum_x up_u up_h up_r ≡ (L * L - x₁ - x₂) * (up_z * up_z)
+    sum_x_is = by_ring (reify terms) tt
+
+    sum_y_is : sum_y up_u up_s up_h up_r ≡ (- (L * (L * L - x₁ - x₂ - x₁) + y₁)) * (up_z * up_z * up_z)
+    sum_y_is = by_ring (reify terms) tt
+
+  -- The same with Mathlib's names for the coordinates of a sum.
+  mod _ (a b x₁ x₂ y₁ L : F) where
+    add_x_is : add_x (short a b) x₁ x₂ L ≡ L * L - x₁ - x₂
+    unfolding add_x
+    add_x_is = by_ring (reify terms) tt
+
+    add_y_is : add_y (short a b) x₁ x₂ y₁ L ≡ - (L * (L * L - x₁ - x₂ - x₁) + y₁)
+    unfolding add_x add_y neg_add_y
+    add_y_is = by_ring (reify terms) tt
+
+  neg_y_is : (a b x y : F) → neg_y (short a b) x y ≡ - y
+  neg_y_is a b x y = by_ring (reify terms) tt
+
+  double_run : (a b x y : F) → y - neg_y (short a b) x y ≡ # 2 * y
+  double_run a b x y = by_ring (reify terms) tt
+
+  rise : (a b x y : F) → # 3 * x ^ₙ 2 + # 2 * 𝟘 * x + a - 𝟘 * y ≡ # 3 * (x * x) + a
+  rise a b x y = by_ring (reify terms) tt
+
+  product : {x y : F} → x ≢ 𝟘 → y ≢ 𝟘 → x * y ≢ 𝟘
+  product = mul-ne-zero
+
+  cancel : {d k : F} → d * k ≡ 𝟘 → k ≢ 𝟘 → d ≡ 𝟘
+  cancel e n = or_elim (mul-eq-zero.0 e) (λ x. x) λ z. absurd (n z)
+
+  cubes_x : (x₁ x₂ Z₁ Z₂ : F) → (x₂ - x₁) * (Z₁ * Z₂ * (Z₁ * Z₂)) ≡ x₂ * (Z₂ * Z₂) * (Z₁ * Z₁) - x₁ * (Z₁ * Z₁) * (Z₂ * Z₂)
+  cubes_x x₁ x₂ Z₁ Z₂ = by_ring (reify terms) tt
+
+  cubes_y : (y₁ y₂ Z₁ Z₂ : F)
+      → (y₂ - y₁) * (Z₁ * Z₂ * (Z₁ * Z₂) * (Z₁ * Z₂)) ≡ y₂ * (Z₂ * Z₂ * Z₂) * (Z₁ * Z₁ * Z₁) - y₁ * (Z₁ * Z₁ * Z₁) * (Z₂ * Z₂ * Z₂)
+  cubes_y y₁ y₂ Z₁ Z₂ = by_ring (reify terms) tt
+
+  ap₃ : {A : Type 0} (f : F → F → F → A) {a a' b b' c c' : F} → a ≡ a' → b ≡ b' → c ≡ c' → f a b c ≡ f a' b' c'
+  ap₃ f {a' = a'} {b' = b'} p q r = ap₂ (λ x y. f x y _) p q ∙ ap (f a' b') r
+
+  ap₄ : (f : F → F → F → F → F) {a a' b b' c c' d d' : F} → a ≡ a' → b ≡ b' → c ≡ c' → d ≡ d' → f a b c d ≡ f a' b' c' d'
+  ap₄ f {a' = a'} {b' = b'} p q r s = ap₂ (λ x y. f x y _ _) p q ∙ ap₂ (f a' b') r s
+
+  same_point : {a b x₁ y₁ x₂ y₂ : F} (h₁ : Nonsingular (short a b) x₁ y₁) (h₂ : Nonsingular (short a b) x₂ y₂)
+      → x₁ ≡ x₂ → y₁ ≡ y₂ → Point.some x₁ y₁ h₁ ≡ Point.some x₂ y₂ h₂
+  same_point {a} {b} {x₁} {y₁} h₁ h₂ p q =
+      subst (λ (z : F × F). (hz : Nonsingular (short a b) z.0 z.1) → Point.some x₁ y₁ h₁ ≡ Point.some z.0 z.1 hz)
+        (ap₂ (λ s t. (s, t)) p q) (λ _. refl) h₂
+
+  pub zero_stands : {a b X Y Z : F} (P : Point (short a b)) → Stands X Y Z P → Z ≡ 𝟘 → P ≡ Point.zero
+  unfolding Stands
+  zero_stands Point.zero s z = refl
+  zero_stands (Point.some x y h) s z = absurd (s.0 z)
+
+  mod _ ⦃dF : DecidableEq F⦄ {a b : F} where
+    -- Twice a point, also where it is zero or has y = 0.
+    pub twice_stands : #⟨ F ⟩ 2 ≢ 𝟘 → (X Y Z : F) (P : Point (short a b)) → Stands X Y Z P
+        → Stands (twice_x a X Y Z) (twice_y a X Y Z) (twice_z Y Z) (P + P)
+    unfolding Stands
+    twice_stands two X Y Z Point.zero s =
+        subst (Stands (twice_x a X Y Z) (twice_y a X Y Z) (twice_z Y Z)) (sym (zero-add {M = Point (short a b)} Point.zero))
+          (rw s (by_ring (reify terms) tt))
+    twice_stands two X Y Z (Point.some x y h) s = by_em (y ≡ 𝟘) flat steep where
+      flat : y ≡ 𝟘 → Stands (twice_x a X Y Z) (twice_y a X Y Z) (twice_z Y Z) (Point.some x y h + Point.some x y h)
+      flat e =
+          let still : y ≡ neg_y (short a b) x y = rw (neg_y_is a b x y, e) (by_ring (reify terms) tt) in
+          rw (add_self_of_Y-eq still, s.2, e) (by_ring (reify terms) tt)
+      steep : y ≢ 𝟘 → Stands (twice_x a X Y Z) (twice_y a X Y Z) (twice_z Y Z) (Point.some x y h + Point.some x y h)
+      steep n =
+          let moves : y ≢ neg_y (short a b) x y = λ e.
+            product two n (ring_using (in_ring F ⨾ (e ∙ neg_y_is a b x y)) (reify terms) found tt) in
+          let L = slope (short a b) x x y y in
+          let is : L * (# 2 * y) ≡ # 3 * (x * x) + a = 
+            rw (slope_of_Y-ne refl moves, ← double_run a b x y)
+              (div-mul_cancel₀ _ λ z. moves (sub-eq-zero.0 z)) ∙ rise a b x y in
+          let e : a ≡ L * (# 2 * y) - # 3 * (x * x) = slope_a a x y L is in
+          let xs = ap (λ t. twice_x t (x * (Z * Z)) (y * (Z * Z * Z)) Z) e ∙ twice_x_is x y Z L in
+          let ys = ap (λ t. twice_y t (x * (Z * Z)) (y * (Z * Z * Z)) Z) e ∙ twice_y_is x y Z L in
+          rw (add_self_of_Y-ne moves, s.1, s.2, add_x_is a b x x L, add_y_is a b x x y L)
+            (product two (product (product n (product (product s.0 s.0) s.0)) s.0), xs, ys)
+
+    -- The sum of two points that aren't zero, where the numbers are those of `Algorithm.add`.
+    mod _ (X₁ Y₁ Z₁ X₂ Y₂ Z₂ : F) where
+      abbrev pub part_u : F
+      part_u = X₁ * (Z₂ * Z₂)
+      abbrev pub part_s : F
+      part_s = Y₁ * (Z₂ * Z₂ * Z₂)
+      abbrev pub part_h : F
+      part_h = X₂ * (Z₁ * Z₁) - part_u
+      abbrev pub part_r : F
+      part_r = Y₂ * (Z₁ * Z₁ * Z₁) - part_s
+
+      mod _ (n₁ : Z₁ ≢ 𝟘) (n₂ : Z₂ ≢ 𝟘) where
+        x_of : {x₁ x₂ : F} → X₁ ≡ x₁ * (Z₁ * Z₁) → X₂ ≡ x₂ * (Z₂ * Z₂) → part_h ≡ 𝟘 → x₁ ≡ x₂
+        x_of {x₁} {x₂} p q h =
+            let zero : (x₂ - x₁) * (Z₁ * Z₂ * (Z₁ * Z₂)) ≡ 𝟘 =
+              cubes_x x₁ x₂ Z₁ Z₂ ∙ ap₂ (λ v w. w * (Z₁ * Z₁) - v * (Z₂ * Z₂)) (sym p) (sym q) ∙ h in
+            sym (sub-eq-zero.0 (cancel zero (product (product n₁ n₂) (product n₁ n₂))))
+
+        y_of : {y₁ y₂ : F} → Y₁ ≡ y₁ * (Z₁ * Z₁ * Z₁) → Y₂ ≡ y₂ * (Z₂ * Z₂ * Z₂) → part_r ≡ 𝟘 → y₁ ≡ y₂
+        y_of {y₁} {y₂} p q h =
+            let zero : (y₂ - y₁) * (Z₁ * Z₂ * (Z₁ * Z₂) * (Z₁ * Z₂)) ≡ 𝟘 =
+              cubes_y y₁ y₂ Z₁ Z₂ ∙ ap₂ (λ v w. w * (Z₁ * Z₁ * Z₁) - v * (Z₂ * Z₂ * Z₂)) (sym p) (sym q) ∙ h in
+            sym (sub-eq-zero.0 (cancel zero (product (product (product n₁ n₂) (product n₁ n₂)) (product n₁ n₂))))
+
+        -- Other x: the general case.
+        pub sum_stands : (P Q : Point (short a b)) → Stands X₁ Y₁ Z₁ P → Stands X₂ Y₂ Z₂ Q → part_h ≢ 𝟘
+            → Stands (sum_x part_u part_h part_r) (sum_y part_u part_s part_h part_r) (part_h * (Z₁ * Z₂)) (P + Q)
+        unfolding Stands
+        sum_stands Point.zero Q s t n = absurd (n₁ s)
+        sum_stands P Point.zero s t n = absurd (n₂ t)
+        sum_stands (Point.some x₁ y₁ h₁) (Point.some x₂ y₂ h₂) s t n =
+            let apart : x₁ ≢ x₂ = λ e. n (rw (s.1, t.1, e) (by_ring (reify terms) tt)) in
+            let L = slope (short a b) x₁ x₂ y₁ y₂ in
+            let is : L * (x₁ - x₂) ≡ y₁ - y₂ =
+              rw (slope_of_X-ne apart) (div-mul_cancel₀ _ λ z. apart (sub-eq-zero.0 z)) in
+            let y : y₂ ≡ y₁ - L * (x₁ - x₂) = slope_y x₁ x₂ y₁ y₂ L is in
+            let hh = ap₂ (λ p q. q * (Z₁ * Z₁) - p * (Z₂ * Z₂)) s.1 t.1 in
+            let rr = ap₂ (λ p q. q * (Z₁ * Z₁ * Z₁) - p * (Z₂ * Z₂ * Z₂)) s.2 (t.2 ∙ ap (λ v. v * (Z₂ * Z₂ * Z₂)) y) in
+            let uu = ap (λ p. p * (Z₂ * Z₂)) s.1 in let ss = ap (λ p. p * (Z₂ * Z₂ * Z₂)) s.2 in
+            rw (add_of_X-ne apart, add_x_is a b x₁ x₂ y₁ L, add_y_is a b x₁ x₂ y₁ L)
+              (product n (product n₁ n₂),
+                (ap₃ sum_x uu hh rr ∙ sum_x_is x₁ x₂ y₁ Z₁ Z₂ L ∙ 
+                  ap (λ h. (L * L - x₁ - x₂) * (h * (Z₁ * Z₂) * (h * (Z₁ * Z₂)))) (sym hh)),
+                (ap₄ sum_y uu ss hh rr ∙ sum_y_is x₁ x₂ y₁ Z₁ Z₂ L ∙
+                  ap (λ h. (- (L * (L * L - x₁ - x₂ - x₁) + y₁)) * (h * (Z₁ * Z₂) * (h * (Z₁ * Z₂)) * (h * (Z₁ * Z₂)))) (sym hh)))
+
+        -- The same x and y: the same point.
+        pub same_stands : (P Q : Point (short a b)) → Stands X₁ Y₁ Z₁ P → Stands X₂ Y₂ Z₂ Q → part_h ≡ 𝟘 → part_r ≡ 𝟘 → P ≡ Q
+        unfolding Stands
+        same_stands Point.zero Q s t h r = absurd (n₁ s)
+        same_stands P Point.zero s t h r = absurd (n₂ t)
+        same_stands (Point.some x₁ y₁ h₁) (Point.some x₂ y₂ h₂) s t h r = same_point h₁ h₂ (x_of s.1 t.1 h) (y_of s.2 t.2 r)
+
+        -- The same x and another y: the sum is zero.
+        pub opposite_stands : (P Q : Point (short a b)) → Stands X₁ Y₁ Z₁ P → Stands X₂ Y₂ Z₂ Q → part_h ≡ 𝟘 → part_r ≢ 𝟘 → P + Q ≡ Point.zero
+        unfolding Stands
+        opposite_stands Point.zero Q s t h r = absurd (n₁ s)
+        opposite_stands P Point.zero s t h r = absurd (n₂ t)
+        opposite_stands (Point.some x₁ y₁ h₁) (Point.some x₂ y₂ h₂) s t h r =
+            let x = x_of s.1 t.1 h in
+            let opposite : y₁ ≡ neg_y (short a b) x₂ y₂ =
+              or_elim (Y-eq_of_X-eq (Nonsingular.unfold h₁).0 (Nonsingular.unfold h₂).0 x)
+                (λ e. absurd (r (rw (s.2, t.2, e) (by_ring (reify terms) tt)))) λ e. e in
+            add_of_Y-eq x opposite
+
+  pub equation_is : (a b x y : F) → Equationᵃ (short a b) x y ↔ y * y ≡ x * (x * x + a) + b
+  equation_is a b x y =
+      let same = Equation.iff {W = short a b} x y in
+      ((λ h. let e = same.0 h in ring_using (in_ring F ⨾ e) (reify terms) found tt),
+        λ e. same.1 (ring_using (in_ring F ⨾ e) (reify terms) found tt))
+
+  discriminant : (a b : F) → Δ (short a b) ≡ - (# 2 * # 2 * (# 2 * # 2) * (# 4 * (a * (a * a)) + # 27 * (b * b)))
+  unfolding Δ b₂ b₄ b₆ b₈
+  discriminant a b = by_ring (reify terms) tt
+
+  pub nonsingular_is : (a b x y : F) → #⟨ F ⟩ 2 ≢ 𝟘 → # 4 * (a * (a * a)) + # 27 * (b * b) ≢ 𝟘 → Equationᵃ (short a b) x y → Nonsingular (short a b) x y
+  nonsingular_is a b x y two n h =
+      (Equation.iff_Nonsingular_of_Δ-ne-zero
+        λ z. product (product (product two two) (product two two)) n (neg-eq-zero.0 (sym (discriminant a b) ∙ z))).0 h

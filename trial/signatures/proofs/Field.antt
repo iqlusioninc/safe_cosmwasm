@@ -1,0 +1,202 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod Field {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.sig.crate.needs {𝓁} as needs
+from Rattle.sig.crate.proofs.Rests use Same, carried, either_bit, lowest_gone, reduce_once_is, step_bound, step_sum, same_plus, same_times, word_more
+from Rattle.sig.crate.proofs.Digits use digit_is, next_digit, no_digits
+from Rattle.sig.crate.proofs.Values use added, difference_is, enters, inverse_of, leaves, one_value, power_one, power_plus, power_step, power_zero, product_is, sum_is, value_small
+from Rattle.sig.crate.proofs.Sums use AllWords, below_next, below_none, fits, found, has_words, just_one, rest_of_words, no_words, weight_next, weight_split, whole, word_small
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌*◌, ◌^◌
+from native.Nat use add-mul-mod_self_right, mod-eq_of_lt, mod-lt, mod-mul-mod, pow-zero, div-one
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use length, replicate
+from Rattle.sig.crate.proofs.Tables use filled, replicated
+from std.Bool use Bool, cond
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.specs.Algorithm use minus, plus, power, times as product
+from Rattle.sig.specs.Field use IsElement, back, value, with_bit
+from Rattle.sig.specs.Words use weight, word, words, words_below
+
+pub field-reduce_once-returns : needs.field-reduce_once-returns-goal
+field-reduce_once-returns generics known =
+    let sizes = known.ranges in let less = known.borrow-take.new in let number = known.args.number in
+    let chosen : words known.after-if-over.value ≡ cond known.args.over (words less) (cond known.take-borrow.result (words number) (words less)) =
+      elim known.after-if-over.branch [
+        | inl way ↦ ap words way.value-is ∙ elim way.after-if-over-2.branch [
+          | inl first ↦ rw first.if-over.is refl
+          | inr second ↦ rw (second.if-over.is, second.if-not-borrow.is) refl ]
+        | inr way ↦ rw (way.if-over.is, way.if-not-borrow.is) (ap words way.value-is) ] in
+    reduce_once_is (words known.args.m.now) (words number) (weight generics.N) (words less) known.args.over known.take-borrow.result
+      known.requires (fits number sizes.number-length sizes.number-items) (fits less known.ranges-returned-less.less-length known.ranges-returned-less.less-items)
+      (fits known.args.m.now sizes.m-length sizes.m-items) known.take-borrow.ensures.value (words known.after-if-over.value) chosen
+
+pub field-step-returns : needs.field-step-returns-goal
+field-step-returns generics known =
+    let sizes = known.ranges in let n = generics.N in let b = 2 ^ 64 in let w = weight n in
+    let modulus = known.args.m.now in let m = words modulus.number in let good = sizes.m-invariant.good in
+    let one = known.borrow-add_scaled.new in let two = known.borrow-add_scaled-2.new in let three = known.args.sum.new in
+    let bit = λ (x : Bool). cond x 1 0 in
+    let high = known.carrying_add-low.result.1 in let higher = known.carrying_add-top.result.1 in
+    let q = known.wrapping_mul-factor.result in
+    let gone : word two 0 ≡ 0 =
+      let some : 0 < n = has_words modulus.number sizes.m-number-length good.some in
+      let mine : word one 0 ≡ known.element-sum.value = found one 0 known.element-sum.is in
+      let zero_rest : words two % b ≡ 0 =
+        lowest_gone b (word one 0) modulus.negated q m (words one) (words two) known.add_scaled-more.result (weight (n - 1))
+          (rest_of_words one known.ranges-returned-sum.sum-length some)
+          (known.wrapping_mul-factor.ensures.value ∙ ap (λ x. x * modulus.negated % b) (sym mine))
+          (same_plus b 1 (same_times b modulus.negated (rest_of_words modulus.number sizes.m-number-length some)) ∙ good.inverts) (subst (λ v. words two + known.add_scaled-more.result * v ≡ words one + q * m) (weight_split n some) known.add_scaled-more.ensures.value) in
+      sym (mod-eq_of_lt (word_small two known.ranges-returned-sum-2.sum-items 0)) ∙ sym (rest_of_words two known.ranges-returned-sum-2.sum-length some) ∙ zero_rest in
+    let sum : (words three + (bit high + bit higher) * w) * b ≡ (words known.args.sum.old + bit known.args.over * w) + known.args.x * words known.args.a.now + q * m =
+      step_sum b w _ (bit known.args.over) _ (q * m) (words one) known.add_scaled-above.result known.carrying_add-low.result.0 (bit high)
+        (words two) known.add_scaled-more.result known.carrying_add-top.result.0 (bit higher) (words three)
+        known.add_scaled-above.ensures.value (carried _ _ high (known.carrying_add-low.ensures.value ∙ omega only))
+        known.add_scaled-more.ensures.value (carried _ _ higher (known.carrying_add-top.ensures.value ∙ omega only)) (omega only (gone, known.shift.ensures.value)) in
+    let bound = step_bound b m w (words known.args.a.now) known.args.x q _ (words three) (bit high + bit higher) sum known.requires.0 known.requires.1
+      sizes.x known.wrapping_mul-factor.range (fits _ sizes.m-number-length sizes.m-number-items) in
+    let over : bit known.after-if-high.value ≡ bit high + bit higher =
+      either_bit high higher _ (elim known.after-if-high.branch [
+        | inl way ↦ way.value-is ∙ elim way.after-if-high-2.branch [
+          | inl first ↦ rw first.if-high.is refl
+          | inr second ↦ rw (second.if-high.is, second.if-higher.is) refl ]
+        | inr way ↦ rw (way.if-high.is, way.if-higher.is) way.value-is ]) bound.1 in
+    rw over (bound.0, ap (λ x. x % m) sum ∙ add-mul-mod_self_right _ q m)
+
+pub field-montgomery-loop-i-init : needs.field-montgomery-loop-i-init-goal
+field-montgomery-loop-i-init generics known =
+    let n = generics.N in let m = words known.args.m.now.number in let good = known.ranges.m-invariant.good in
+    let none : words (replicate n 0) + 0 * weight n ≡ 0 = omega only (no_words n (length {A = ℕ} (replicate n 0))) in
+    (omega only, omega only (none, good.some),
+      ap (λ x. x * weight 0 % m) none ∙ ap (λ x. x % m) (omega only (below_none known.args.b.now, ap (λ x. words known.args.a.now * x) (below_none known.args.b.now))))
+
+pub field-montgomery-loop-i-preserved : needs.field-montgomery-loop-i-preserved-goal
+field-montgomery-loop-i-preserved generics known =
+    let i = known.loop-i.i in let inv = known.loop-i.invariant in let done = known.step-over.ensures.value in
+    let m = words known.args.m.now.number in let ys = known.args.b.now in
+    rw known.i.is (omega only known.loop-i-test.is, done.0,
+      rw (below_next ys i, weight_next i, found ys i known.element-b.is)
+        (word_more m (2 ^ 64) (weight i) (words known.args.a.now) (words_below ys i) known.element-b.value _ _ done.1 inv.2))
+
+pub field-montgomery-returns : needs.field-montgomery-returns-goal
+field-montgomery-returns generics known =
+    let n = generics.N in let m = words known.args.m.now.number in let inv = known.loop-i.invariant in let got = known.reduce_once.ensures.value in
+    let end : known.loop-i.i ≡ n = omega only (inv.0, known.loop-i-test.is) in
+    let all : Same m (with_bit n known.loop-i.sum known.loop-i.over * weight n) (words known.args.a.now * words known.args.b.now) =
+      rw (whole known.args.b.now known.ranges.b-length refl) (subst (λ i. Same m (with_bit n known.loop-i.sum known.loop-i.over * weight i) (words known.args.a.now * words_below known.args.b.now i)) end inv.2) in
+    (got.0, ap (λ x. x * weight n % m) got.1 ∙ mod-mul-mod _ (weight n) m ∙ all)
+
+pub field-times-returns : needs.field-times-returns-goal
+unfolding value product
+field-times-returns generics known =
+    let m = known.args.m.now in let ranges = known.ranges in let got = known.montgomery.ensures.value in
+    (got.0, product_is (words m.number) (weight generics.N) (back m.number m.negated ^ generics.N)
+      (inverse_of generics.N m.number m.negated ranges.m-number-length ranges.m-invariant.good) _ _ _ got.1)
+
+pub field-sum-returns : needs.field-sum-returns-goal
+unfolding value plus
+field-sum-returns generics known =
+    let m = known.args.m.now in let got = known.reduce_once.ensures.value in
+    (got.0, sum_is (words m.number) (back m.number m.negated ^ generics.N) _ _ _ (got.1 ∙ ap (λ x. x % words m.number) known.add-over.ensures.value))
+
+pub field-difference-returns : needs.field-difference-returns-goal
+unfolding value minus
+field-difference-returns generics known =
+    let m = known.args.m.now in let n = generics.N in let ranges = known.ranges in
+    let below : (xs : List ℕ) → length xs ≡ n → AllWords xs → words xs < weight n = λ xs size all. fits xs size all in
+    let small = known.requires in let taken = known.take.ensures.value in let first = known.ranges-returned-left in
+    let whole : (words known.if-take.left < words m.number) × (words known.if-take.left + words known.args.b.now ≡ words known.args.a.now + cond known.take.result 1 0 * words m.number) =
+      elim known.if-take.branch [
+        | inl way ↦ rw (way.left-is, way.if-take.is)
+            (added (words m.number) (weight n) _ _ _ _ _ small.0 small.1 (below _ ranges.m-number-length ranges.m-number-items) (below _ first.left-length first.left-items)
+              (below _ way.ranges-returned-left-2.left-length way.ranges-returned-left-2.left-items)
+              (taken ∙ ap (λ x. words known.args.a.now + cond x 1 0 * weight n) way.if-take.is) way.add.ensures.value)
+        | inr way ↦ rw (way.left-is, way.if-take.is)
+            (let is : words known.borrow-take.new + words known.args.b.now ≡ words known.args.a.now + 0 * weight n = taken ∙ ap (λ x. words known.args.a.now + cond x 1 0 * weight n) way.if-take.is in
+             (omega only (is, small.0), omega only is)) ] in
+    (whole.0, difference_is (words m.number) (back m.number m.negated ^ n) _ _ _ (omega only small.0)
+      (ap (λ x. x % words m.number) whole.1 ∙ add-mul-mod_self_right _ (cond known.take.result 1 0) (words m.number)))
+
+pub field-enter-returns : needs.field-enter-returns-goal
+unfolding value
+field-enter-returns generics known =
+    let m = known.args.m.now in let ranges = known.ranges in let got = known.montgomery.ensures.value in
+    let w = weight generics.N in
+    (got.0, enters (words m.number) w (back m.number m.negated ^ generics.N)
+      (inverse_of generics.N m.number m.negated ranges.m-number-length ranges.m-invariant.good) _ _
+      (got.1 ∙ ap (λ x. x * words known.args.number.now % words m.number) ranges.m-invariant.good.is_square ∙ mod-mul-mod (w * w) _ (words m.number)))
+
+pub field-enter-montgomery-requires : needs.field-enter-montgomery-requires-goal
+field-enter-montgomery-requires generics known =
+    rw known.ranges.m-invariant.good.is_square (mod-lt _ (omega only known.ranges.m-invariant.good.some))
+
+pub field-leave-returns : needs.field-leave-returns-goal
+unfolding value
+field-leave-returns generics known =
+    let m = known.args.m.now in let ranges = known.ranges in let got = known.montgomery.ensures.value in
+    leaves (words m.number) (weight generics.N) (back m.number m.negated ^ generics.N)
+      (inverse_of generics.N m.number m.negated ranges.m-number-length ranges.m-invariant.good) _ _ got.0
+      (got.1 ∙ ap (λ x. words known.args.a.now * x % words m.number) (just_one generics.N (has_words m.number ranges.m-number-length ranges.m-invariant.good.some))
+        ∙ ap (λ x. x % words m.number) (omega only))
+
+pub field-digit-returns : needs.field-digit-returns-goal
+field-digit-returns generics known =
+    let place = known.args.place in let ranges = known.ranges in
+    let digit = digit_is known.args.number.now ranges.number-length ranges.number-items place known.requires in
+    let low = bit_and-two-pow-sub-one 4 (known.element-number.value / 2 ^ (4 * (place % 16))) in
+    (low ∙ sym (digit ∙ ap (λ x. x / 2 ^ (4 * (place % 16)) % 16) (found known.args.number.now (place / 16) known.element-number.is)),
+      rw low (mod-lt _ (omega only)))
+
+pub field-raise-loop-k-init : needs.field-raise-loop-k-init-goal
+field-raise-loop-k-init generics known =
+    let m = known.args.m.now in let one = one_value generics.N m.number m.negated known.ranges.m-number-length known.ranges.m-invariant.good in
+    (omega only, omega only, λ j element below at.
+      let first : j ≡ 0 = omega only below in let is : element ≡ m.one = replicated 16 m.one j element at in
+      rw (is, first) (one.0, one.1 ∙ sym (power_zero (words m.number) _ known.ranges.m-invariant.good.some)))
+
+pub field-raise-times-table-requires : needs.field-raise-times-table-requires-goal
+field-raise-times-table-requires generics known =
+    let inv = known.loop-k.invariant in (inv.2 (known.loop-k.k - 1) _ (omega only inv.0) known.element-table.is).0
+
+pub field-raise-loop-k-preserved : needs.field-raise-loop-k-preserved-goal
+field-raise-loop-k-preserved generics known =
+    let inv = known.loop-k.invariant in let k = known.loop-k.k in let m = known.args.m.now in let n = generics.N in
+    let v = value n m.number m.negated known.args.a.now in
+    let before = inv.2 (k - 1) _ (omega only inv.0) known.element-table.is in let got = known.times-table.ensures.value in
+    let some = known.ranges.m-invariant.good.some in
+    let new : value n m.number m.negated known.times-table.result ≡ power (words m.number) v k =
+      got.1 ∙ ap (λ x. product (words m.number) x v) before.1
+        ∙ ap (product (words m.number) (power (words m.number) v (k - 1))) (sym (power_one (words m.number) v (value_small n m.number m.negated _ some) some))
+        ∙ power_plus (words m.number) v (k - 1) 1 ∙ ap (power (words m.number) v) (omega only inv.0) in
+    rw known.k.is (omega only, omega only known.loop-k-test.is,
+      filled (λ j element. IsElement m.number element × (value n m.number m.negated element ≡ power (words m.number) v j))
+        known.loop-k.table k known.times-table.result inv.2 (got.0, new))
+
+pub field-raise-loop-place-init : needs.field-raise-loop-place-init-goal
+field-raise-loop-place-init generics known =
+    let m = known.args.m.now in let one = one_value generics.N m.number m.negated known.ranges.m-number-length known.ranges.m-invariant.good in
+    (omega only known.place.is, one.0, one.1 ∙ sym (power_zero (words m.number) _ known.ranges.m-invariant.good.some)
+      ∙ ap (power (words m.number) _) (sym (ap (λ p. words known.args.exponent.now / 16 ^ p) known.place.is
+        ∙ no_digits known.args.exponent.now known.ranges.exponent-length known.ranges.exponent-items)))
+
+pub field-raise-digit-requires : needs.field-raise-digit-requires-goal
+field-raise-digit-requires generics known = omega only (known.place-2.is, known.loop-place-test.is, known.loop-place.invariant.0)
+
+pub field-raise-loop-place-preserved : needs.field-raise-loop-place-preserved-goal
+field-raise-loop-place-preserved generics known =
+    let inv = known.loop-place.invariant in let m = known.args.m.now in let n = generics.N in let place = known.place-2.result in
+    let e = words known.args.exponent.now in let table = known.loop-k.invariant.2 in
+    let entry = table known.digit.result _ (omega only (known.digit.ensures.value.1, known.loop-k-test.is)) known.element-table.is in
+    (omega only (known.place-2.is, inv.0), known.times-result-5.ensures.value.0,
+      power_step (words m.number) (value n m.number m.negated known.args.a.now) (e / 16 ^ suc place) known.digit.result _ _ _ _ _ _ _
+        (inv.2 ∙ ap (λ p. power (words m.number) (value n m.number m.negated known.args.a.now) (e / 16 ^ p)) (omega only (known.place-2.is, known.loop-place-test.is)))
+        known.times-result.ensures.value.1 known.times-result-2.ensures.value.1 known.times-result-3.ensures.value.1 known.times-result-4.ensures.value.1
+        entry.1 known.times-result-5.ensures.value.1
+      ∙ ap (power (words m.number) _) (ap (λ d. e / 16 ^ suc place * 16 + d) known.digit.ensures.value.0 ∙ next_digit e place))
+
+pub field-raise-returns : needs.field-raise-returns-goal
+field-raise-returns generics known =
+    let inv = known.loop-place.invariant in
+    (inv.1, inv.2 ∙ ap (power (words known.args.m.now.number) _) (ap (λ p. words known.args.exponent.now / 16 ^ p) {x = known.loop-place.place} {y = 0} (omega only known.loop-place-test.is) ∙ ap (λ x. words known.args.exponent.now / x) (pow-zero 16) ∙ div-one _))

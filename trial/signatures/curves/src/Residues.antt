@@ -1,0 +1,77 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arithmetic of `Algorithm` is that of `ZMod`.
+
+from Prim.Native.Nat use ◌%◌, ◌+◌ as add, ◌*◌ as mul, ◌-◌ as sub, ◌^◌ as pow
+from curves.Algorithm use minus, plus, power, times
+from curves.Primality use cast_rem, same_rem
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.DivInvMonoid use eq-neg_of_add-eq-zero_left, sub-eq-add-neg
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ℕ, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∙◌, subst, sym
+from mathlib.SolverAdapter.Calls use by_default, nat_arith
+mod Nat where
+  pub from mathlib.Core.Prelude.Nat use mod-lt
+  pub from mathlib.Base.Nat.Laws.Nat use pow_native
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul, cast-pow
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-add, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast_self, val, val-nat_cast_of_lt
+
+mod _ (m : ℕ) where
+  pub cast_add : (x y : ℕ) → ℕ↑ {R = ZMod m} (add x y) ≡ ℕ↑ x + ℕ↑ y
+  cast_add x y = 
+      let sum : add x y ≡ x + y = omega nat_arith in ap ℕ↑ sum ∙ Nat.cast-add x y
+
+  pub plus_is : (x y : ℕ) → ℕ↑ {R = ZMod m} (plus m x y) ≡ ℕ↑ x + ℕ↑ y
+  unfolding plus
+  plus_is x y = cast_rem m (add x y) ∙ cast_add x y
+
+  pub minus_is : (x y : ℕ) → y ≤ m → ℕ↑ {R = ZMod m} (minus m x y) ≡ ℕ↑ x - ℕ↑ y
+  unfolding minus
+  minus_is x y h =
+      let whole : add (sub m y) y ≡ m = omega (nat_arith, h) in
+      let rest : ℕ↑ {R = ZMod m} (sub m y) + ℕ↑ y ≡ 𝟘 = sym (cast_add (sub m y) y) ∙ ap ℕ↑ whole ∙ ZMod.nat_cast_self m in
+      cast_rem m (add x (sub m y)) ∙ cast_add x (sub m y) ∙ ap (λ t. ℕ↑ x + t) (eq-neg_of_add-eq-zero_left rest) ∙ sym (sub-eq-add-neg _ _)
+
+  pub times_is : (x y : ℕ) → ℕ↑ {R = ZMod m} (times m x y) ≡ ℕ↑ x * ℕ↑ y
+  unfolding times
+  times_is x y = cast_rem m (mul x y) ∙ Nat.cast-mul x y
+
+  pub power_is : (x n : ℕ) → ℕ↑ {R = ZMod m} (power m x n) ≡ ℕ↑ x ^ n
+  unfolding power
+  power_is x n = cast_rem m (pow x n) ∙ ap ℕ↑ (sym (Nat.pow_native x n)) ∙ Nat.cast-pow x n
+
+  mod _ (positive : 0 < m) where
+    pub rem_fits : (a : ℕ) → a % m < m
+    rem_fits a = subst (λ t. t < m) (same_rem a m) (Nat.mod-lt a positive)
+
+    pub plus_fits : (x y : ℕ) → plus m x y < m
+    unfolding plus
+    plus_fits x y = rem_fits (add x y)
+
+    pub minus_fits : (x y : ℕ) → minus m x y < m
+    unfolding minus
+    minus_fits x y = rem_fits (add x (sub m y))
+
+    pub times_fits : (x y : ℕ) → times m x y < m
+    unfolding times
+    times_fits x y = rem_fits (mul x y)
+
+    pub power_fits : (x n : ℕ) → power m x n < m
+    unfolding power
+    power_fits x n = rem_fits (pow x n)
+    -- What is taken away is always such a number.
+    pub minus_times : (x a b : ℕ) → ℕ↑ {R = ZMod m} (minus m x (times m a b)) ≡ ℕ↑ x - ℕ↑ a * ℕ↑ b
+    minus_times x a b = minus_is x (times m a b) (omega (nat_arith, times_fits a b)) ∙ ap (λ t. ℕ↑ x - t) (times_is a b)
+
+    pub minus_minus : (x a b : ℕ) → ℕ↑ {R = ZMod m} (minus m x (minus m a b)) ≡ ℕ↑ x - ℕ↑ (minus m a b)
+    minus_minus x a b = minus_is x (minus m a b) (omega (nat_arith, minus_fits a b))
+
+  pub same_residue : {x y : ℕ} → x < m → y < m → ℕ↑ {R = ZMod m} x ≡ ℕ↑ y → x ≡ y
+  same_residue h k e = sym (ZMod.val-nat_cast_of_lt h) ∙ ap ZMod.val e ∙ ZMod.val-nat_cast_of_lt k
+
+  pub no_residue : {x : ℕ} → x < m → ℕ↑ {R = ZMod m} x ≡ 𝟘 → x ≡ 0
+  no_residue {x} h e = same_residue h (omega (nat_arith, h)) (e ∙ sym Nat.cast-zero)

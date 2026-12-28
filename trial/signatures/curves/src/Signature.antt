@@ -1,0 +1,300 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From points to signatures: the check of the x-coordinate, the curve's equation and the root.
+
+from Prim.Native.Nat use ◌%◌, ◌*◌ as mul, ◌+◌ as add, ◌-◌ as sub, ◌/◌, ◌^◌ as pow
+from curves.Algorithm use Curve, accepts, inverse, minus, on_curve, plus, root, times, with_parity, x_is
+use curves.Algorithm as A
+from curves.Formulas use Stands, equation_is, nonsingular_is, short
+from curves.Group use Is, Points, combine_is
+from curves.Primality use cast_rem, same_rem
+from curves.Residues use cast_add, minus_fits, minus_is, no_residue, plus_fits, plus_is, power_fits, power_is, rem_fits, same_residue, times_fits, times_is
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑, #◌, #⟨◌⟩
+from mathlib.Algebra.Group.Basic use mul-pow
+from mathlib.Algebra.Group.DivInvMonoid use eq-inv_of_mul-eq-one_left, neg-zero, zero-sub
+from mathlib.Algebra.Group.Monoid use pow-add, pow-succ
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero
+from mathlib.Algebra.GroupWithZero.Defs use mul_right_cancel₀
+from mathlib.Algebra.Ring.Defs use neg-mul-neg
+from mathlib.Algebra.Ring.Commute use mul_self_eq-mul_self_iff
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Equation, Nonsingular
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ap₂, by_em, refl, subst, sym, ℕ, 𝟘, or_elim, -◌, ◌-◌, ◌+◌, ◌*◌, ◌•◌, ◌<◌, ◌≡◌, ◌∙◌, ◌⁻¹, ◌^◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, nat_arith, terms
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.Logic use ◌↔◌, ◌≢◌
+mod Nat where
+  pub from mathlib.Data.Nat.Prime.Defs.Nat.Prime use one-lt
+  pub from mathlib.Algebra.Arithmetic.NatDiv use add-mod_right, mod-eq_of_lt
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card, pow-card-sub-one-eq-one
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-ZMod-val, val-lt
+  unfoldable pub from mathlib.Data.ZMod.Basic.ZMod use val
+
+-- What `accepts` needs of a curve, besides that both orders are prime. All of it can be computed.
+pub record Good (c : Curve) : Type 0 where
+  pub odd : 2 < c.field
+  -- Else the curve has a point where it crosses or stops.
+  pub smooth : add (mul 4 (mul c.a (mul c.a c.a))) (mul 27 (mul c.b c.b)) % c.field ≢ 0
+  -- An x-coordinate is below the field's order, and so is r or r + order.
+  pub below : c.order < c.field
+  pub near : c.field < 2 * c.order
+  -- 64 digits are enough.
+  pub digits : c.order < pow 16 64
+  pub gx_fits : c.gx < c.field
+  pub gy_fits : c.gy < c.field
+  pub generates : on_curve c c.gx c.gy ≡ true
+
+-- The point isn't zero, and its x-coordinate as a number below the field's order is r modulo the group's.
+unfoldable pub HasX : (c : Curve) ⦃hp : Fact (Primeᵖ c.field)⦄ → Points c → ℕ → Type 0
+HasX c Point.zero r = ⊥
+HasX c (Point.some x y h) r = ZMod.val x % c.order ≡ r
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (false≢true h)
+
+one_of : {C : Type 0} (a b : Bool) → a || b ≡ true → (a ≡ true → C) → (b ≡ true → C) → C
+one_of true b h f g = f refl
+one_of false b h f g = g h
+
+first_of : (a b : Bool) → a ≡ true → a || b ≡ true
+first_of true b h = refl
+first_of false b h = absurd (false≢true h)
+
+second : (a b : Bool) → b ≡ true → a || b ≡ true
+second true b h = refl
+second false b h = h
+
+all : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+all true b h k = k
+all false b h k = h
+
+rem_small : {a n : ℕ} → a < n → a % n ≡ a
+rem_small {a} {n} h = sym (same_rem a n) ∙ Nat.mod-eq_of_lt h
+
+rem_over : {a n : ℕ} → a < n → add a n % n ≡ a
+rem_over {a} {n} h =
+    let sum : add a n ≡ a + n = omega nat_arith in
+    ap (λ t. t % n) sum ∙ sym (same_rem (a + n) n) ∙ Nat.add-mod_right a n ∙ Nat.mod-eq_of_lt h
+
+mod _ (c : Curve) ⦃hp : Fact (Primeᵖ c.field)⦄ (odd : 2 < c.field) where
+  positive : 0 < c.field
+  positive = omega (nat_arith, odd)
+
+  two : #⟨ ZMod c.field ⟩ 2 ≢ 𝟘
+  two e = absurd (omega (nat_arith, no_residue c.field odd e))
+
+  right_is : (x : ℕ) → ℕ↑ {R = ZMod c.field} (plus c.field (times c.field x (plus c.field (times c.field x x) c.a)) c.b)
+      ≡ ℕ↑ x * (ℕ↑ x * ℕ↑ x + ℕ↑ c.a) + ℕ↑ c.b
+  right_is x = simp (plus_is, times_is) refl
+
+  -- The check of the equation on numbers is the equation in the field.
+  pub on_curve_field : (x y : ℕ) → on_curve c x y ≡ true ↔ ◌≡◌ {A = ZMod c.field} (ℕ↑ y * ℕ↑ y) (ℕ↑ x * (ℕ↑ x * ℕ↑ x + ℕ↑ c.a) + ℕ↑ c.b)
+  unfolding on_curve
+  on_curve_field x y =
+      ((λ h. sym (times_is c.field y y) ∙ ap ℕ↑ ((eqb-eq-true_iff _ _).0 h) ∙ right_is x),
+        λ e. (eqb-eq-true_iff _ _).1
+          (same_residue c.field (times_fits c.field positive _ _) (plus_fits c.field positive _ _) (times_is c.field y y ∙ e ∙ sym (right_is x))))
+
+  pub on_curve_is : (x y : ℕ) → on_curve c x y ≡ true ↔ Equation (short (ℕ↑ {R = ZMod c.field} c.a) (ℕ↑ c.b)) (ℕ↑ x) (ℕ↑ y)
+  on_curve_is x y =
+      let a = on_curve_field x y in let b = equation_is (ℕ↑ {R = ZMod c.field} c.a) (ℕ↑ c.b) (ℕ↑ x) (ℕ↑ y) in
+      ((λ h. b.1 (a.0 h)), λ h. a.1 (b.0 h))
+
+  pub on_curve_nonsingular : add (mul 4 (mul c.a (mul c.a c.a))) (mul 27 (mul c.b c.b)) % c.field ≢ 0 → (x y : ℕ) → on_curve c x y ≡ true
+      → Nonsingular (short (ℕ↑ {R = ZMod c.field} c.a) (ℕ↑ c.b)) (ℕ↑ x) (ℕ↑ y)
+  on_curve_nonsingular smooth x y h = nonsingular_is _ _ _ _ two apart ((on_curve_is x y).0 h) where
+    apart : # 4 * (ℕ↑ {R = ZMod c.field} c.a * (ℕ↑ c.a * ℕ↑ c.a)) + # 27 * (ℕ↑ c.b * ℕ↑ c.b) ≢ 𝟘
+    apart z =
+        smooth (no_residue c.field (rem_fits c.field positive _)
+          (cast_rem c.field _ ∙ cast_add c.field _ _ ∙ simp Nat.cast-mul z))
+
+  -- The check of the x-coordinate, for a point that stands for P.
+  mod _ (below : c.order < c.field) (near : c.field < 2 * c.order) where
+    x_is_right : (p : A.Point) (P : Points c) → Is c p P → (r : ℕ) → r < c.order → x_is c p r ≡ true ↔ HasX c P r
+    unfolding HasX Stands x_is
+    x_is_right p Point.zero is r fits =
+        let none : p.z ≡ 0 = no_residue c.field is.z_fits is.stands in
+        ((λ h. false≢true (sym (ap not ((eqb-eq-true_iff _ _).1 none)) ∙ (both _ _ h).0)), λ h. absurd h)
+    x_is_right p (Point.some x y n) is r fits = (to, from') where
+      w : ℕ
+      w = ZMod.val x
+      zz : ℕ
+      zz = times c.field p.z p.z
+      z_field : ℕ↑ {R = ZMod c.field} p.z ≢ 𝟘
+      z_field = is.stands.0
+      zz_is : ℕ↑ {R = ZMod c.field} zz ≡ ℕ↑ p.z * ℕ↑ p.z
+      zz_is = times_is c.field p.z p.z
+      z_there : not (eqb p.z 0) ≡ true
+      z_there = ap not ((eqb-eq-false_iff _ _).1 λ e. z_field (ap ℕ↑ e ∙ Nat.cast-zero))
+      w_fits : w < c.field
+      w_fits = ZMod.val-lt x
+      whole : ℕ↑ w ≡ x
+      whole = ZMod.nat_cast-ZMod-val x
+      -- a times z² is the point's X just if a is the x-coordinate.
+      meets : (a : ℕ) → a < c.field → eqb (times c.field a zz) p.x ≡ true ↔ a ≡ w
+      meets a a_fits =
+          ((λ h.
+              let e : ℕ↑ a * (ℕ↑ p.z * ℕ↑ p.z) ≡ x * (ℕ↑ p.z * ℕ↑ p.z) =
+                ap (λ t. ℕ↑ a * t) (sym zz_is) ∙ sym (times_is c.field a zz) ∙ ap ℕ↑ ((eqb-eq-true_iff _ _).0 h) ∙ is.stands.1 in
+              same_residue c.field a_fits w_fits (mul_right_cancel₀ (mul-ne-zero z_field z_field) e ∙ sym whole)),
+            λ e. (eqb-eq-true_iff _ _).1 (same_residue c.field (times_fits c.field positive _ _) is.x_fits
+              (times_is c.field a zz ∙ ap₂ ◌*◌ (ap ℕ↑ e ∙ whole) zz_is ∙ sym is.stands.1)))
+      to : x_is c p r ≡ true → w % c.order ≡ r
+      to h = one_of _ _ (both _ _ h).1
+          (λ first. ap (λ t. t % c.order) (sym ((meets r (omega (nat_arith, fits, below))).0 first)) ∙ rem_small fits)
+          λ second.
+            let s = both _ _ second in let small = (ltb-eq-true_iff _ _).0 s.0 in
+            ap (λ t. t % c.order) (sym ((meets (add r c.order) (omega (nat_arith, small))).0 s.1)) ∙ rem_over fits
+      from' : w % c.order ≡ r → x_is c p r ≡ true
+      from' h = all _ _ z_there (by_em (w < c.order)
+          (λ less. first_of _ _ ((meets r (omega (nat_arith, fits, below))).1 (sym h ∙ rem_small less)))
+          λ more.
+            let rest : w ≡ add (sub w c.order) c.order = omega (nat_arith, more) in
+            let is_r : sub w c.order ≡ r = sym (rem_over (omega (nat_arith, w_fits, near))) ∙ ap (λ t. t % c.order) (sym rest) ∙ h in
+            let same : add r c.order ≡ w = ap (λ t. add t c.order) (sym is_r) ∙ sym rest in
+            let small : add r c.order < c.field = subst (λ t. t < c.field) (sym same) w_fits in
+            second _ _ (all _ _ ((ltb-eq-true_iff _ _).1 (omega (nat_arith, small))) ((meets (add r c.order) small).1 same)))
+
+  -- The root, for a field whose order is 3 modulo 4.
+  mod _ (three : c.field % 4 ≡ 3) where
+    root_times : (Y : ZMod c.field) → (Y * Y) ^ ((c.field + 1) / 4) * (Y * Y) ^ ((c.field + 1) / 4) ≡ Y * Y
+    root_times Y =
+        let e = (c.field + 1) / 4 in
+        let four : (e + e) + (e + e) ≡ c.field + 1 = omega (nat_arith, three) in
+        let half : (Y * Y) ^ e ≡ Y ^ (e + e) = mul-pow Y Y e ∙ sym (pow-add Y e e) in
+        ap₂ ◌*◌ half half ∙ sym (pow-add Y (e + e) (e + e)) ∙ ap (λ n. Y ^ n) four ∙ pow-succ Y c.field ∙ ap (λ t. t * Y) (ZMod.pow-card Y)
+
+    pub root_is : (x y : ℕ) → on_curve c x y ≡ true → on_curve c x (root c x) ≡ true
+    unfolding root
+    root_is x y h =
+        let e : ◌≡◌ {A = ZMod c.field} (ℕ↑ y * ℕ↑ y) (ℕ↑ x * (ℕ↑ x * ℕ↑ x + ℕ↑ c.a) + ℕ↑ c.b) = (on_curve_field x y).0 h in
+        let same : add c.field 1 / 4 ≡ (c.field + 1) / 4 = omega nat_arith in
+        let is : ℕ↑ {R = ZMod c.field} (root c x) ≡ (ℕ↑ y * ℕ↑ y) ^ ((c.field + 1) / 4) =
+          power_is c.field _ _ ∙ ap₂ (λ (t : ZMod c.field) (n : ℕ). t ^ n) (right_is x ∙ sym e) same in
+        (on_curve_field x (root c x)).1 (ap₂ ◌*◌ is is ∙ root_times (ℕ↑ y) ∙ e)
+
+  pub root_fits : (x : ℕ) → root c x < c.field
+  unfolding root
+  root_fits x = power_fits c.field positive _ _
+
+  pub parity_fits : (y : ℕ) (odd' : Bool) → y < c.field → with_parity c y odd' < c.field
+  unfolding with_parity
+  parity_fits y odd' h = pick (eqb (y % 2) (cond odd' 1 0)) where
+    pick : (b : Bool) → cond b y (minus c.field 0 y) < c.field
+    pick true = h
+    pick false = minus_fits c.field positive 0 y
+
+  minus_field : (y : ℕ) → y < c.field → ℕ↑ {R = ZMod c.field} (minus c.field 0 y) ≡ - ℕ↑ y
+  minus_field y h = minus_is c.field 0 y (omega (nat_arith, h)) ∙ ap (λ t. t - ℕ↑ y) Nat.cast-zero ∙ zero-sub _
+
+  minus_number : (y : ℕ) → 0 < y → y < c.field → minus c.field 0 y ≡ sub c.field y
+  unfolding minus
+  minus_number y h k =
+      let e : add 0 (sub c.field y) ≡ sub c.field y = omega nat_arith in
+      ap (λ t. t % c.field) e ∙ rem_small (omega (nat_arith, h, k))
+
+  pub parity_on_curve : (x y : ℕ) (odd' : Bool) → y < c.field → on_curve c x y ≡ true → on_curve c x (with_parity c y odd') ≡ true
+  unfolding with_parity
+  parity_on_curve x y odd' k h = pick (eqb (y % 2) (cond odd' 1 0)) where
+    pick : (b : Bool) → on_curve c x (cond b y (minus c.field 0 y)) ≡ true
+    pick true = h
+    pick false =
+        let m = minus_field y k in
+        (on_curve_field x (minus c.field 0 y)).1 (ap₂ ◌*◌ m m ∙ neg-mul-neg _ _ ∙ (on_curve_field x y).0 h)
+
+  bit : (odd' : Bool) → ◌<◌ {α = ℕ} (cond odd' 1 0) 2
+  bit true = omega nat_arith
+  bit false = omega nat_arith
+
+  pub parity_is : c.field % 2 ≡ 1 → (y : ℕ) (odd' : Bool) → 0 < y → y < c.field → with_parity c y odd' % 2 ≡ cond odd' 1 0
+  unfolding with_parity
+  parity_is uneven y odd' h k = pick (eqb (y % 2) (cond odd' 1 0)) refl where
+    pick : (b : Bool) → eqb (y % 2) (cond odd' 1 0) ≡ b → cond b y (minus c.field 0 y) % 2 ≡ cond odd' 1 0
+    pick true e = (eqb-eq-true_iff _ _).0 e
+    pick false e =
+        ap (λ t. t % 2) (minus_number y h k) ∙ flips (cond odd' 1 0) (bit odd') ((eqb-eq-false_iff _ _).0 e) where
+      flips : (b : ℕ) → b < 2 → y % 2 ≢ b → sub c.field y % 2 ≡ b
+      flips b small n = omega (nat_arith, uneven, h, k, small, n)
+
+  bit_of : (n : ℕ) → cond (eqb (n % 2) 1) 1 0 ≡ n % 2
+  bit_of n = pick (eqb (n % 2) 1) refl where
+    pick : (b : Bool) → eqb (n % 2) 1 ≡ b → cond b 1 0 ≡ n % 2
+    pick true e = sym ((eqb-eq-true_iff _ _).0 e)
+    pick false e = omega (nat_arith, (eqb-eq-false_iff _ _).0 e)
+
+  -- Of the numbers whose square is that of z, with_parity finds each by its parity.
+  pub parity_finds : c.field % 2 ≡ 1 → (x y z : ℕ) → y < c.field → z < c.field → on_curve c x y ≡ true → on_curve c x z ≡ true
+      → with_parity c z (eqb (y % 2) 1) ≡ y
+  unfolding with_parity
+  parity_finds uneven x y z y_fits z_fits hy hz =
+      or_elim (mul_self_eq-mul_self_iff.0 ((on_curve_field x z).0 hz ∙ sym ((on_curve_field x y).0 hy)))
+        (λ e. same (same_residue c.field z_fits y_fits e))
+        λ e. by_em (y ≡ 0)
+          (λ none. same (no_residue c.field z_fits (e ∙ ap (λ t. - ℕ↑ t) none ∙ ap (λ t. - t) Nat.cast-zero ∙ neg-zero) ∙ sym none))
+          λ some. other (omega (nat_arith, some))
+            (same_residue c.field z_fits (minus_fits c.field positive 0 y) (e ∙ sym (minus_field y y_fits)) ∙ minus_number y (omega (nat_arith, some)) y_fits) where
+    same : z ≡ y → with_parity c z (eqb (y % 2) 1) ≡ y
+    same e = ap (λ b. cond b z (minus c.field 0 z)) ((eqb-eq-true_iff _ _).1 (ap (λ t. t % 2) e ∙ sym (bit_of y))) ∙ e
+    other : 0 < y → z ≡ sub c.field y → with_parity c z (eqb (y % 2) 1) ≡ y
+    other h e =
+        let differs : z % 2 ≢ y % 2 = λ k. absurd (omega (nat_arith, uneven, y_fits, h, e, k)) in
+        ap (λ b. cond b z (minus c.field 0 z)) ((eqb-eq-false_iff _ _).1 λ k. differs (k ∙ bit_of y))
+        ∙ minus_number z (omega (nat_arith, y_fits, e)) z_fits ∙ omega (nat_arith, y_fits, e)
+
+  mod _ ⦃ho : Fact (Primeᵖ c.order)⦄ where
+    inverse_is : (s : ℕ) → 0 < s → s < c.order → ℕ↑ {R = ZMod c.order} (inverse c.order s) ≡ (ℕ↑ s) ⁻¹
+    unfolding inverse
+    inverse_is s h k =
+        let n : ℕ↑ {R = ZMod c.order} s ≢ 𝟘 = λ e. absurd (omega (nat_arith, h, no_residue c.order k e)) in
+        let big : 1 < c.order = Nat.one-lt ho.out' in
+        let e : sub c.order 2 + 1 ≡ c.order - 1 = omega (nat_arith, big) in
+        eq-inv_of_mul-eq-one_left
+          (ap (λ t. t * ℕ↑ s) (power_is c.order s (sub c.order 2)) ∙ sym (pow-succ _ _) ∙ ap (λ m. ℕ↑ s ^ m) e ∙ ZMod.pow-card-sub-one-eq-one n)
+
+    -- The factor of the generator and of the key are the numbers for hash / s and r / s modulo the group's order.
+    factor_is : (a s : ℕ) → 0 < s → s < c.order → times c.order a (inverse c.order s) ≡ ZMod.val (ℕ↑ {R = ZMod c.order} a * (ℕ↑ s) ⁻¹)
+    factor_is a s h k =
+        let some : 0 < c.order = omega (nat_arith, h, k) in
+        same_residue c.order (times_fits c.order some _ _) (ZMod.val-lt _)
+          (times_is c.order a _ ∙ ap (λ t. ℕ↑ a * t) (inverse_is s h k) ∙ sym (ZMod.nat_cast-ZMod-val _))
+
+  mod _ (good : Good c) where
+    -- The point (x, y) of the group.
+    unfoldable pub point : (x y : ℕ) → on_curve c x y ≡ true → Points c
+    point x y h = Point.some (ℕ↑ x) (ℕ↑ y) (on_curve_nonsingular good.smooth x y h)
+
+    pub point_is : (x y : ℕ) (h : on_curve c x y ≡ true) → x < c.field → y < c.field → Is c (record { x = x; y = y; z = 1 }) (point x y h)
+    unfolding Stands point
+    point_is x y h x_fits y_fits = record {
+      x_fits = x_fits; y_fits = y_fits; z_fits = omega (nat_arith, odd);
+      stands = (λ e. absurd (omega (nat_arith, no_residue c.field (omega (nat_arith, odd)) e)), simp Nat.cast-one (by_ring (reify terms) tt), simp Nat.cast-one (by_ring (reify terms) tt)) }
+
+    mod _ ⦃ho : Fact (Primeᵖ c.order)⦄ where
+      pub accepts_is : (hash r s x y : ℕ) (h : on_curve c x y ≡ true) → r < c.order → 0 < s → s < c.order → x < c.field → y < c.field
+          → accepts c hash r s x y ≡ true
+            ↔ HasX c (ZMod.val (ℕ↑ {R = ZMod c.order} hash * (ℕ↑ s) ⁻¹) • point c.gx c.gy good.generates
+                + ZMod.val (ℕ↑ {R = ZMod c.order} r * (ℕ↑ s) ⁻¹) • point x y h) r
+      unfolding accepts
+      accepts_is hash r s x y h r_fits some s_fits x_fits y_fits =
+          let first : times c.order (hash % c.order) (inverse c.order s) ≡ ZMod.val (ℕ↑ {R = ZMod c.order} hash * (ℕ↑ s) ⁻¹) =
+            factor_is (hash % c.order) s some s_fits ∙ ap (λ t. ZMod.val (t * (ℕ↑ s) ⁻¹)) (cast_rem c.order hash) in
+          let sum = combine_is c odd _ _ _ _ (point_is c.gx c.gy good.generates good.gx_fits good.gy_fits) (point_is x y h x_fits y_fits)
+            (times c.order (hash % c.order) (inverse c.order s)) (times c.order r (inverse c.order s)) (digits _ _) (digits _ _) in
+          subst (λ R. accepts c hash r s x y ≡ true ↔ HasX c R r)
+            (ap₂ (λ (m n : ℕ). m • point c.gx c.gy good.generates + n • point x y h) first (factor_is r s some s_fits))
+            (x_is_right good.below good.near _ _ sum r r_fits) where
+        digits : (a b : ℕ) → times c.order a b < pow 16 64
+        digits a b =
+            let positive' : 0 < c.order = omega (nat_arith, some, s_fits) in
+            omega (nat_arith, times_fits c.order positive' a b, good.digits)

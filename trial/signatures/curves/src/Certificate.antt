@@ -1,0 +1,55 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A certificate that numbers are prime (Pratt's), and its check, which only computes with natural numbers. `Primality` proves what the check shows.
+-- For each prime p the certificate has a base whose powers reach all that p doesn't divide, and the primes that p - 1 is a product of. These come
+-- earlier in the list.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+-- result * base ^ exponent mod m, by squaring. `steps` is at least the number of bits of the exponent.
+unfoldable pub power_mod : (steps base exponent m result : ℕ) → ℕ
+power_mod zero base exponent m result = result
+power_mod (suc k) base exponent m result =
+    power_mod k (base * base % m) (exponent / 2) m (cond (eqb (exponent % 2) 1) (result * base % m) result)
+
+-- p, how many bits p - 1 has at most, the base, and the primes that p - 1 is the product of.
+pub record Entry : Type 0 where
+  pub number : ℕ
+  pub bits : ℕ
+  pub base : ℕ
+  pub primes : List ℕ
+
+unfoldable pub product : List ℕ → ℕ
+product [] = 1
+product (q ∷ qs) = q * product qs
+
+unfoldable pub member : ℕ → List ℕ → Bool
+member q [] = false
+member q (p ∷ ps) = cond (eqb q p) true (member q ps)
+
+-- The base to (p - 1) / q isn't 1, for each q, and each q is known to be prime.
+unfoldable pub reaches : (p bits base : ℕ) → List ℕ → List ℕ → Bool
+reaches p bits base known [] = true
+reaches p bits base known (q ∷ qs) =
+    cond (member q known) (cond (eqb (power_mod bits base ((p - 1) / q) p 1 % p) (1 % p)) false (reaches p bits base known qs)) false
+
+unfoldable pub entry_holds : List ℕ → Entry → Bool
+entry_holds known e =
+    cond (ltb (e.number - 1) (2 ^ e.bits)) (
+      cond (eqb (product e.primes) (e.number - 1)) (
+        cond (eqb (power_mod e.bits e.base (e.number - 1) e.number 1 % e.number) (1 % e.number)) (reaches e.number e.bits e.base known e.primes) false)
+        false)
+      false
+
+unfoldable pub certifies : List ℕ → List Entry → Bool
+certifies known [] = true
+certifies known (e ∷ es) = cond (entry_holds known e) (certifies (e.number ∷ known) es) false
+
+-- The number of the last entry.
+unfoldable pub last_number : ℕ → List Entry → ℕ
+last_number p [] = p
+last_number p (e ∷ es) = last_number e.number es

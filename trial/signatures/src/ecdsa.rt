@@ -1,0 +1,180 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checking ECDSA signatures as `cosmwasm-crypto` does. The contract is `verdict`, in `specs/Verify.antt`.
+
+use crate::field::{difference, enter, leave, raise, sum, times, Modulus};
+use crate::point::{combine, Point};
+use crate::words::{add, is_zero, take};
+
+ghost { from Rattle.sig.specs.Words use words };
+ghost { from Rattle.sig.specs.Field use IsElement, value };
+ghost { from Rattle.sig.specs.Point use IsPoint, shown };
+ghost { from Rattle.sig.specs.Algorithm use on_curve, plus, secp256k1 as the_curve, times as product, x_is as has_x };
+ghost { from Rattle.sig.specs.Verify use IsCurve, KeyIs, curve, inside, key_known, key_point as told, number_at, right_side as cubic, verdict };
+
+#[derive(Drop)]
+pub struct Curve {
+    pub field: Modulus<4>,
+    pub order: Modulus<4>,
+    pub a: [u64; 4],
+    pub b: [u64; 4],
+    pub g: Point<4>,
+    /// The order less 2, and a quarter of the field's order plus 1: powers that give the inverse and the root.
+    pub to_invert: [u64; 4],
+    pub to_root: [u64; 4],
+    ghost good: { IsCurve field order a b g to_invert to_root },
+}
+
+pub const VALID: u32 = 0;
+pub const INVALID: u32 = 1;
+pub const HASH_FORMAT: u32 = 3;
+pub const SIGNATURE_FORMAT: u32 = 4;
+pub const KEY_FORMAT: u32 = 5;
+pub const OTHER: u32 = 10;
+
+/// The number in 8 bytes, the highest first.
+fn word_at(bytes: &[u8], start: usize) -> u64
+    requires { start + 8 ≤ length bytes.now }
+    ensures { result ≡ number_at bytes.now start 8 }
+{
+    let mut word = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        word = word * 256 + bytes[start + i] as u64;
+        i += 1;
+    }
+    word
+}
+
+/// The number in 32 bytes, the highest first.
+fn number(bytes: &[u8], start: usize) -> [u64; 4]
+    requires { start + 32 ≤ length bytes.now }
+    ensures { words result ≡ number_at bytes.now start 32 }
+{
+    [word_at(bytes, start + 24), word_at(bytes, start + 16), word_at(bytes, start + 8), word_at(bytes, start)]
+}
+
+fn below(a: &[u64; 4], b: &[u64; 4]) -> bool
+    ensures { result ≡ ltb (words a.now) (words b.now) }
+{
+    let mut left = *a;
+    take(&mut left, b)
+}
+
+fn same(a: &[u64; 4], b: &[u64; 4]) -> bool
+    ensures { result ≡ eqb (words a.now) (words b.now) }
+{
+    let mut left = *a;
+    take(&mut left, b);
+    is_zero(&left)
+}
+
+fn in_range(a: &[u64; 4], order: &[u64; 4]) -> bool
+    ensures { result ≡ inside (words order.now) (words a.now) }
+{
+    !is_zero(a) && below(a, order)
+}
+
+/// Whether the key is of one of the two forms, compressed or not.
+fn has_form(key: &[u8]) -> bool
+    ensures { result ≡ key_known key.now }
+{
+    if key.len() == 33 {
+        key[0] == 2 || key[0] == 3
+    } else {
+        key.len() == 65 && key[0] == 4
+    }
+}
+
+/// x^3 + a x + b
+fn right_side(c: &Curve, x: &[u64; 4]) -> [u64; 4]
+    requires { IsElement c.now.field.number x.now }
+    ensures {
+        IsElement c.now.field.number result
+        × (value 4 c.now.field.number c.now.field.negated result ≡ cubic (curve c.now) (value 4 c.now.field.number c.now.field.negated x.now))
+    }
+{
+    sum(&times(x, &sum(&times(x, x, &c.field), &c.a, &c.field), &c.field), &c.b, &c.field)
+}
+
+/// The point that a key of 33 or 65 bytes tells.
+fn key_point(c: &Curve, key: &[u8]) -> Option<Point<4>>
+    requires { key_known key.now ≡ true }
+    ensures { KeyIs c.now key.now result }
+{
+    let plain = number(key, 1);
+    if !below(&plain, &c.field.number) {
+        return None;
+    }
+    let x = enter(&plain, &c.field);
+    let right = right_side(c, &x);
+    let y = if key[0] == 4 {
+        let y = number(key, 33);
+        if !below(&y, &c.field.number) {
+            return None;
+        }
+        enter(&y, &c.field)
+    } else {
+        let y = raise(&right, &c.to_root, &c.field);
+        if leave(&y, &c.field)[0] % 2 == (key[0] % 2) as u64 { y } else { difference(&[0; 4], &y, &c.field) }
+    };
+    if same(&times(&y, &y, &c.field), &right) { Some(Point { x, y, z: c.field.one }) } else { None }
+}
+
+/// Whether the point's x is r modulo the order.
+fn x_is(c: &Curve, p: &Point<4>, r: &[u64; 4]) -> bool
+    requires { IsPoint c.now.field.number p.now }
+    ensures { result ≡ has_x (curve c.now) (shown 4 c.now.field.number c.now.field.negated p.now) (words r.now) }
+{
+    if is_zero(&p.z) {
+        return false;
+    }
+    let zz = times(&p.z, &p.z, &c.field);
+    if same(&times(&enter(r, &c.field), &zz, &c.field), &p.x) {
+        return true;
+    }
+    let mut more = *r;
+    let over = add(&mut more, &c.order.number);
+    !over && below(&more, &c.field.number) && same(&times(&enter(&more, &c.field), &zz, &c.field), &p.x)
+}
+
+pub fn verify(c: &Curve, hash: &[u8], signature: &[u8], key: &[u8]) -> u32
+    ensures { result ≡ verdict (curve c.now) hash.now signature.now key.now }
+{
+    if hash.len() != 32 {
+        return HASH_FORMAT;
+    }
+    if signature.len() != 64 {
+        return SIGNATURE_FORMAT;
+    }
+    if !has_form(key) {
+        return KEY_FORMAT;
+    }
+    let r = number(signature, 0);
+    let s = number(signature, 32);
+    if !in_range(&r, &c.order.number) || !in_range(&s, &c.order.number) {
+        return OTHER;
+    }
+    let Some(q) = key_point(c, key) else {
+        return OTHER;
+    };
+    let w = raise(&enter(&s, &c.order), &c.to_invert, &c.order);
+    let u = leave(&times(&enter(&number(hash, 0), &c.order), &w, &c.order), &c.order);
+    let v = leave(&times(&enter(&r, &c.order), &w, &c.order), &c.order);
+    if x_is(c, &combine(&c.g, &q, &u, &v, &c.a, &c.field), &r) { VALID } else { INVALID }
+}
+
+pub fn secp256k1() -> Curve
+    ensures { curve result ≡ the_curve }
+{
+    Curve {
+        field: Modulus { number: [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff], negated: 0xd838091dd2253531, one: [0x1000003d1, 0x0, 0x0, 0x0], square: [0x7a2000e90a1, 0x1, 0x0, 0x0] },
+        order: Modulus { number: [0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff], negated: 0x4b0dff665588b13f, one: [0x402da1732fc9bebf, 0x4551231950b75fc4, 0x1, 0x0], square: [0x896cf21467d7d140, 0x741496c20e7cf878, 0xe697f5e45bcd07c6, 0x9d671cd581c69bc5] },
+        a: [0; 4],
+        b: [0x700001ab7, 0x0, 0x0, 0x0],
+        g: Point { x: [0xd7362e5a487e2097, 0x231e295329bc66db, 0x979f48c033fd129c, 0x9981e643e9089f48], y: [0xb15ea6d2d3dbabe2, 0x8dfc5d5d1f1dc64d, 0x70b6b59aac19c136, 0xcf3f851fd4a582d6], z: [0x1000003d1, 0x0, 0x0, 0x0] },
+        to_invert: [0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff],
+        to_root: [0xffffffffbfffff0c, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff],
+    }
+}

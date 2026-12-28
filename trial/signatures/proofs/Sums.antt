@@ -1,0 +1,204 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas on numbers in words. Some follow `proofs/Numbers/Floats/Limbs.antt` of Rattle's `core`, copyright 2026 Anthropic PBC.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.sig.specs.Words use HoldsSame, weight, word, words, words_below
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from native.Nat use add-mul-mod_self_right, add_right_cancel, mul-le-mul_right, ne_of_gt, one-le-pow, pow-add, pow-suc
+from native.Numerals use add-one
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Logic use ◌↔◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub found : (xs : List ℕ) (i : ℕ) {x : ℕ} → get_elem? xs i ≡ some x → word xs i ≡ x
+found xs i there = grind only (there, get_elem?-eq-get_or, get_elem?-eq-none)
+
+pub weight_next : (i : ℕ) → weight (i + 1) ≡ weight i * 2 ^ 64
+unfolding weight
+weight_next i = pow-add (2 ^ 64) i 1
+
+pub below_next : (xs : List ℕ) (i : ℕ) → words_below xs (i + 1) ≡ words_below xs i + word xs i * weight i
+unfolding words_below
+below_next _ i = rw (add-one i)
+
+-- Only the words below n count.
+pub below_same : (xs ys : List ℕ) (n : ℕ) → ((i : ℕ) → i < n → word xs i ≡ word ys i) → words_below xs n ≡ words_below ys n
+unfolding words_below
+below_same _ _ zero _ = refl
+below_same xs ys (suc n) agree = rw (agree n (omega only), below_same xs ys n λ i inside. agree i (omega only inside))
+
+pub below_set : (xs : List ℕ) (i v : ℕ) → i < length xs → words_below (set xs i v) (i + 1) ≡ words_below xs i + v * weight i
+below_set xs i v inside =
+    let untouched = below_same (set xs i v) xs i λ k lower. get_or-set-ne xs i k v 0 (ne_of_gt lower) in
+    rw (below_next (set xs i v) i, untouched, get_or-set_same xs i v 0 inside)
+
+pub still_same : (old new : List ℕ) (i v : ℕ) → HoldsSame old new i → HoldsSame old (set new i v) (i + 1)
+still_same old new i v (size, same) =
+    (length-set new i v ∙ size, λ k above. get_or-set-ne new i k v 0 (omega only above) ∙ same k (omega only above))
+
+-- The sums of the loops, one word further. `w` is the weight of the word.
+pub scaled_step : (a b c w over f x y low high : ℕ)
+    → a + over * w ≡ b + f * c
+    → low + high * 2 ^ 64 ≡ f * x + over + y
+    → a + low * w + high * (w * 2 ^ 64) ≡ b + y * w + f * (c + x * w)
+scaled_step a b c w over f x y low high so_far product =
+    let one : a + low * w + high * (w * 2 ^ 64) ≡ a + (low + high * 2 ^ 64) * w = omega only in
+    let two : a + (f * x + over + y) * w ≡ (a + over * w) + f * x * w + y * w = omega only in
+    let three : (b + f * c) + f * x * w + y * w ≡ b + y * w + f * (c + x * w) = omega only in
+    one ∙ ap (λ n. a + n * w) product ∙ two ∙ ap (λ n. n + f * x * w + y * w) so_far ∙ three
+
+pub add_step : (a b c w x y low : ℕ) (over high : Bool)
+    → a + cond over 1 0 * w ≡ b + c
+    → low + cond high (2 ^ 64) 0 ≡ y + x + cond over 1 0
+    → a + low * w + cond high 1 0 * (w * 2 ^ 64) ≡ b + y * w + (c + x * w)
+add_step a b c w x y low over high so_far sum =
+    let top : cond high 1 0 * (w * 2 ^ 64) ≡ cond high (2 ^ 64) 0 * w = by_bit high in
+    let one : a + low * w + cond high (2 ^ 64) 0 * w ≡ a + (low + cond high (2 ^ 64) 0) * w = omega only in
+    let two : a + (y + x + cond over 1 0) * w ≡ (a + cond over 1 0 * w) + y * w + x * w = omega only in
+    let three : (b + c) + y * w + x * w ≡ b + y * w + (c + x * w) = omega only in
+    ap (λ n. a + low * w + n) top ∙ one ∙ ap (λ n. a + n * w) sum ∙ two ∙ ap (λ n. n + y * w + x * w) so_far ∙ three where
+  by_bit : (b : Bool) → cond b 1 0 * (w * 2 ^ 64) ≡ cond b (2 ^ 64) 0 * w
+  by_bit true = omega only
+  by_bit false = omega only
+
+take_by : (a b c w x y low over high : ℕ)
+    → a + c ≡ b + over * w
+    → low + x + over ≡ y + high * 2 ^ 64
+    → a + low * w + (c + x * w) ≡ b + y * w + high * (w * 2 ^ 64)
+take_by a b c w x y low over high so_far difference =
+    let one : (a + low * w + (c + x * w)) + over * w ≡ (a + c) + (low + x + over) * w = omega only in
+    let two : (b + over * w) + (y + high * 2 ^ 64) * w ≡ (b + y * w + high * (w * 2 ^ 64)) + over * w = omega only in
+    add_right_cancel (over * w) (one ∙ ap (λ n. n + (low + x + over) * w) so_far ∙ ap (λ n. b + over * w + n * w) difference ∙ two)
+
+pub take_step : (a b c w x y low : ℕ) (over high : Bool)
+    → a + c ≡ b + cond over 1 0 * w
+    → low + x + cond over 1 0 ≡ y + cond high (2 ^ 64) 0
+    → a + low * w + (c + x * w) ≡ b + y * w + cond high 1 0 * (w * 2 ^ 64)
+take_step a b c w x y low true true so_far difference = take_by a b c w x y low 1 1 so_far difference
+take_step a b c w x y low true false so_far difference = take_by a b c w x y low 1 0 so_far difference
+take_step a b c w x y low false true so_far difference = take_by a b c w x y low 0 1 so_far difference
+take_step a b c w x y low false false so_far difference = take_by a b c w x y low 0 0 so_far difference
+
+pub shift_step : (a b x w v : ℕ) → a * 2 ^ 64 + v ≡ b → (a + x * w) * 2 ^ 64 + v ≡ b + x * (w * 2 ^ 64)
+shift_step a b x w v so_far = omega only so_far
+
+pub whole : (xs : List ℕ) {n i : ℕ} → length xs ≡ n → i ≡ n → words xs ≡ words_below xs i
+whole xs size end = ap (words_below xs) (size ∙ sym end)
+
+-- One more word changes nothing about whether all are 0.
+pub zero_step : (a x w : ℕ) → 0 < w → (a + x * w ≡ 0) ↔ ((a ≡ 0) × (x ≡ 0))
+zero_step a x w heavy = ((λ all. (omega only all, by_factor x (omega only all))), λ both. rw both.0 (rw both.1 (omega only))) where
+  by_factor : (x : ℕ) → x * w ≡ 0 → x ≡ 0
+  by_factor zero _ = refl
+  by_factor (suc x) nothing = absurd (omega only (nothing, heavy))
+
+pub shift_word : (old new : List ℕ) (j v total : ℕ) → j < length new
+    → words_below new j * 2 ^ 64 + word old 0 ≡ total
+    → words_below (set new j v) (j + 1) * 2 ^ 64 + word old 0 ≡ total + v * weight (j + 1)
+shift_word old new j v total inside so_far = rw (below_set new j v inside, weight_next j) (shift_step _ _ v (weight j) _ so_far)
+
+pub weight_some : (i : ℕ) → 0 < weight i
+unfolding weight
+weight_some i = one-le-pow i (2 ^ 64) (omega only)
+
+pub same_test : (a b c d : ℕ) → (a ≡ b) ↔ (c ≡ d) → eqb a b ≡ eqb c d
+same_test a b c d both = by_bit (eqb c d) refl where
+  by_bit : (z : Bool) → eqb c d ≡ z → eqb a b ≡ z
+  by_bit true is = (eqb-eq-true_iff a b).1 (both.1 ((eqb-eq-true_iff c d).0 is))
+  by_bit false is = (eqb-eq-false_iff a b).1 λ none. (eqb-eq-false_iff c d).0 is (both.0 none)
+
+pub same_zero : (a b : ℕ) → (a ≡ 0) ↔ (b ≡ 0) → eqb a 0 ≡ eqb b 0
+same_zero a b both = same_test a 0 b 0 both
+
+pub zero_of : (a b : ℕ) → eqb a 0 ≡ eqb b 0 → (a ≡ 0) ↔ (b ≡ 0)
+zero_of a b same =
+    ((λ none. (eqb-eq-true_iff b 0).0 (sym same ∙ (eqb-eq-true_iff a 0).1 none)), λ none. (eqb-eq-true_iff a 0).0 (same ∙ (eqb-eq-true_iff b 0).1 none))
+
+weight_zero : weight 0 ≡ 1
+unfolding weight
+weight_zero = refl
+
+pub below_none : (xs : List ℕ) → words_below xs 0 ≡ 0
+unfolding words_below
+below_none _ = refl
+
+-- What Rattle knows of an array of words.
+abbrev pub AllWords : List ℕ → Type 0
+AllWords xs = (i x : ℕ) → get_elem? xs i ≡ some x → x < 2 ^ 64
+
+pub word_small : (xs : List ℕ) → AllWords xs → (i : ℕ) → word xs i < 2 ^ 64
+word_small xs all i = by_place (get_elem? xs i) refl where
+  by_place : (at : Option ℕ) → get_elem? xs i ≡ at → word xs i < 2 ^ 64
+  by_place none is =
+    let nothing : word xs i ≡ 0 = grind only (is, get_elem?-eq-get_or, get_or-eq_default) in
+    subst (λ x. x < 2 ^ 64) (sym nothing) (omega only)
+  by_place (some x) is = subst (λ x. x < 2 ^ 64) (sym (found xs i is)) (all i x is)
+
+pub fits_below : (xs : List ℕ) → AllWords xs → (n : ℕ) → words_below xs n < weight n
+fits_below xs all zero = subst (λ k. k < weight 0) (sym (below_none xs)) (weight_some 0)
+fits_below xs all (suc i) = rw (← add-one i) (rw (below_next xs i, weight_next i) (omega only (fits_below xs all i, mul-le-mul_right (weight i) (word_small xs all i))))
+
+pub fits : (xs : List ℕ) {n : ℕ} → length xs ≡ n → AllWords xs → words xs < weight n
+fits xs {n} size all = subst (λ k. words xs < weight k) size (fits_below xs all (length xs))
+
+-- All but the lowest word are multiples of 2^64.
+pub lowest : (xs : List ℕ) (n : ℕ) → words_below xs (suc n) % 2 ^ 64 ≡ word xs 0 % 2 ^ 64
+lowest xs zero = ap (λ x. x % 2 ^ 64) (rw (below_next xs 0, below_none xs, weight_zero) (omega only))
+lowest xs (suc n) =
+    let more : words_below xs (suc (suc n)) ≡ words_below xs (suc n) + word xs (suc n) * weight n * 2 ^ 64 =
+      rw (← add-one (suc n), below_next xs (suc n)) (rw (← add-one n, weight_next n) (omega only)) in
+    ap (λ x. x % 2 ^ 64) more ∙ add-mul-mod_self_right _ (word xs (suc n) * weight n) (2 ^ 64) ∙ lowest xs n
+
+pub rest_of_words : (xs : List ℕ) {n : ℕ} → length xs ≡ n → 0 < n → words xs % 2 ^ 64 ≡ word xs 0 % 2 ^ 64
+rest_of_words xs {n = zero} size any = absurd (omega only any)
+rest_of_words xs {n = suc n} size any = ap (λ k. words_below xs k % 2 ^ 64) size ∙ lowest xs n
+
+pub weight_split : (n : ℕ) → 0 < n → weight n ≡ weight (n - 1) * 2 ^ 64
+weight_split n any = ap weight (omega only any) ∙ weight_next (n - 1)
+
+pub has_words : (xs : List ℕ) {n : ℕ} → length xs ≡ n → 1 < words xs → 0 < n
+has_words xs {n = zero} size any = absurd (omega only (any, ap (words_below xs) size, below_none xs))
+has_words xs {n = suc n} size any = omega only
+
+pub no_words : (n i : ℕ) → words_below (replicate n 0) i ≡ 0
+unfolding words_below
+no_words n zero = refl
+no_words n (suc i) =
+    let nothing : word (replicate n 0) i ≡ 0 = grind only (get_or-replicate, get_or-eq_default, length-replicate) in
+    rw (nothing, no_words n i) (omega only)
+
+pub just_one : (n : ℕ) → 0 < n → words (set (replicate n 0) 0 1) ≡ 1
+unfolding words_below
+just_one zero any = absurd (omega only any)
+just_one (suc n) any = above (length {A = ℕ} (set (replicate (suc n) 0) 0 1)) (rw (length-set (replicate {A = ℕ} (suc n) 0) 0 1, length-replicate {A = ℕ} (suc n) 0) (omega only)) where
+  row : List ℕ
+  row = set (replicate (suc n) 0) 0 1
+  above : (i : ℕ) → 0 < i → words_below row i ≡ 1
+  above zero any = absurd (omega only any)
+  above (suc zero) _ =
+      let one : word row 0 ≡ 1 = get_or-set_same (replicate (suc n) 0) 0 1 0 (rw (length-replicate {A = ℕ} (suc n) 0) (omega only)) in
+      rw (one, weight_zero) (omega only)
+  above (suc (suc i)) _ =
+      let nothing : word row (suc i) ≡ 0 = grind only (get_or-set-ne, get_or-replicate, get_or-eq_default, length-replicate) in
+      rw (nothing, above (suc i) (omega only)) (omega only)
+
+weight_plus : (i r : ℕ) → weight (i + suc r) ≡ weight i * weight r * 2 ^ 64
+unfolding weight
+weight_plus i r = rw (pow-add (2 ^ 64) i (suc r), pow-suc (2 ^ 64) r) (omega only)
+
+-- Division takes the lower words away, and the rest modulo 2^64 is the next one.
+pub split_at : (xs : List ℕ) (i r : ℕ) → (t : ℕ) × (words_below xs (i + suc r) ≡ words_below xs i + (word xs i + t * 2 ^ 64) * weight i)
+split_at xs i zero = (0, rw (below_next xs i) (omega only))
+split_at xs i (suc r) =
+    let so_far = split_at xs i r in let j = i + suc r in
+    (so_far.0 + word xs j * weight r, ap (words_below xs) (omega only) ∙ below_next xs j ∙ ap (λ x. x + word xs j * weight j) so_far.1
+      ∙ rw (weight_plus i r) (omega only))
+
+pub lowest_bits : (xs : List ℕ) {n : ℕ} → length xs ≡ n → 0 < n → words xs % 2 ≡ word xs 0 % 2
+lowest_bits xs size any = omega only (rest_of_words xs size any)

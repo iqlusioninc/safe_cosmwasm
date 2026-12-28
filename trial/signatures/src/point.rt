@@ -1,0 +1,113 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Points of a curve y^2 = x^3 + a x + b, as in `specs/Algorithm.antt`.
+
+use crate::field::{difference, digit, sum, times, Modulus};
+use crate::words::is_zero;
+
+ghost { from Rattle.sig.specs.Words use words };
+ghost { from Rattle.sig.specs.Field use IsElement, value };
+ghost { from Rattle.sig.specs.Point use IsPoint, HasMultiples, plane, shown };
+ghost { from Rattle.sig.specs.Algorithm use add as added, combine as combined, double as doubled, nothing as none };
+
+#[derive(Clone, Copy)]
+pub struct Point<const N: usize> {
+    pub x: [u64; N],
+    pub y: [u64; N],
+    pub z: [u64; N],
+}
+
+pub fn nothing<const N: usize>(m: &Modulus<N>) -> Point<N>
+    ensures { IsPoint m.now.number result × (shown N m.now.number m.now.negated result ≡ none) }
+{
+    Point { x: m.one, y: m.one, z: [0; N] }
+}
+
+/// `a` is the curve's.
+pub fn double<const N: usize>(p: &Point<N>, a: &[u64; N], m: &Modulus<N>) -> Point<N>
+    requires { IsPoint m.now.number p.now × IsElement m.now.number a.now }
+    ensures { IsPoint m.now.number result × (shown N m.now.number m.now.negated result ≡ doubled (plane (words m.now.number) (value N m.now.number m.now.negated a.now)) (shown N m.now.number m.now.negated p.now)) }
+{
+    let yy = times(&p.y, &p.y, m);
+    let half = times(&p.x, &yy, m);
+    let half = sum(&half, &half, m);
+    let s = sum(&half, &half, m);
+    let xx = times(&p.x, &p.x, m);
+    let three = sum(&sum(&xx, &xx, m), &xx, m);
+    let slope = if is_zero(a) {
+        three
+    } else {
+        let zz = times(&p.z, &p.z, m);
+        sum(&three, &times(a, &times(&zz, &zz, m), m), m)
+    };
+    let x = difference(&times(&slope, &slope, m), &sum(&s, &s, m), m);
+    let fourth = times(&yy, &yy, m);
+    let two = sum(&fourth, &fourth, m);
+    let four = sum(&two, &two, m);
+    let y = difference(&times(&slope, &difference(&s, &x, m), m), &sum(&four, &four, m), m);
+    let yz = times(&p.y, &p.z, m);
+    Point { x, y, z: sum(&yz, &yz, m) }
+}
+
+pub fn add<const N: usize>(p: &Point<N>, q: &Point<N>, a: &[u64; N], m: &Modulus<N>) -> Point<N>
+    requires { IsPoint m.now.number p.now × IsPoint m.now.number q.now × IsElement m.now.number a.now }
+    ensures { IsPoint m.now.number result × (shown N m.now.number m.now.negated result ≡ added (plane (words m.now.number) (value N m.now.number m.now.negated a.now)) (shown N m.now.number m.now.negated p.now) (shown N m.now.number m.now.negated q.now)) }
+{
+    if is_zero(&p.z) {
+        return *q;
+    }
+    if is_zero(&q.z) {
+        return *p;
+    }
+    let pp = times(&p.z, &p.z, m);
+    let qq = times(&q.z, &q.z, m);
+    let u = times(&p.x, &qq, m);
+    let s = times(&p.y, &times(&qq, &q.z, m), m);
+    let h = difference(&times(&q.x, &pp, m), &u, m);
+    let r = difference(&times(&q.y, &times(&pp, &p.z, m), m), &s, m);
+    if is_zero(&h) {
+        return if is_zero(&r) { double(p, a, m) } else { nothing(m) };
+    }
+    let hh = times(&h, &h, m);
+    let hhh = times(&h, &hh, m);
+    let v = times(&u, &hh, m);
+    let x = difference(&difference(&times(&r, &r, m), &hhh, m), &sum(&v, &v, m), m);
+    let y = difference(&times(&r, &difference(&v, &x, m), m), &times(&s, &hhh, m), m);
+    Point { x, y, z: times(&h, &times(&p.z, &q.z, m), m) }
+}
+
+/// The multiples of the point by 0 to 15.
+pub fn multiples<const N: usize>(p: &Point<N>, a: &[u64; N], m: &Modulus<N>) -> [Point<N>; 16]
+    requires { IsPoint m.now.number p.now × IsElement m.now.number a.now }
+    ensures { HasMultiples N m.now.number m.now.negated (plane (words m.now.number) (value N m.now.number m.now.negated a.now)) (shown N m.now.number m.now.negated p.now) result 16 }
+{
+    let mut table = [nothing(m); 16];
+    let mut k = 1;
+    while k < 16 {
+        table[k] = add(&table[k - 1], p, a, m);
+        k += 1;
+    }
+    table
+}
+
+/// u p + v q
+pub fn combine(p: &Point<4>, q: &Point<4>, u: &[u64; 4], v: &[u64; 4], a: &[u64; 4], m: &Modulus<4>) -> Point<4>
+    requires { IsPoint m.now.number p.now × IsPoint m.now.number q.now × IsElement m.now.number a.now }
+    ensures { IsPoint m.now.number result × (shown 4 m.now.number m.now.negated result ≡ combined (plane (words m.now.number) (value 4 m.now.number m.now.negated a.now)) (shown 4 m.now.number m.now.negated p.now) (shown 4 m.now.number m.now.negated q.now) (words u.now) (words v.now) 64) }
+{
+    let ps = multiples(p, a, m);
+    let qs = multiples(q, a, m);
+    let mut result = nothing(m);
+    let mut place = 64;
+    while place > 0 {
+        place -= 1;
+        result = double(&result, a, m);
+        result = double(&result, a, m);
+        result = double(&result, a, m);
+        result = double(&result, a, m);
+        result = add(&result, &ps[digit(u, place)], a, m);
+        result = add(&result, &qs[digit(v, place)], a, m);
+    }
+    result
+}

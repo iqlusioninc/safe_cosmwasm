@@ -1,0 +1,45 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The digits to the base 16 of a number in words.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.List use length
+from native.Nat use add-mul-div_right, add-mul-mod_self_right, div-add-mod', div-div-eq-div-mul, div-eq_of_lt, mod-lt, one-le-pow, pow-add, pow-suc, pow-zero
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Sums use AllWords, fits, fits_below, split_at, weight_some
+from Rattle.sig.specs.Words use weight, word, words, words_below
+
+pub pow_times : (a m n : ℕ) → a ^ (m * n) ≡ (a ^ m) ^ n
+pow_times a m zero = ap (λ x. a ^ x) (omega only) ∙ pow-zero a ∙ sym (pow-zero (a ^ m))
+pow_times a m (suc n) = ap (λ x. a ^ x) (omega only) ∙ pow-add a (m * n) m ∙ ap (λ v. v * a ^ m) (pow_times a m n) ∙ sym (pow-suc (a ^ m) n)
+
+pub weight_is : (n : ℕ) → weight n ≡ 16 ^ (16 * n)
+unfolding weight
+weight_is n = sym (pow_times 16 16 n)
+
+pub digit_is : (xs : List ℕ) {n : ℕ} → length xs ≡ n → AllWords xs → (place : ℕ) → place < 16 * n
+    → words xs / 16 ^ place % 16 ≡ word xs (place / 16) / 2 ^ (4 * (place % 16)) % 16
+digit_is xs {n} size every place small =
+    let i = place / 16 in let j = place % 16 in
+    let place_is : i * 16 + j ≡ place = div-add-mod' place 16 in let small_j : j < 16 = mod-lt place (omega only) in
+    let rest = split_at xs i (length xs - suc i) in let t = rest.0 in let x = word xs i in
+    let power : 16 ^ place ≡ weight i * 16 ^ j = ap (λ x. 16 ^ x) (omega only place_is) ∙ pow-add 16 (16 * i) j ∙ ap (λ v. v * 16 ^ j) (sym (weight_is i)) in
+    let all : words xs ≡ words_below xs i + (x + t * 2 ^ 64) * weight i = ap (words_below xs) (omega only (size, small, place_is)) ∙ rest.1 in
+    let upper : words xs / weight i ≡ x + t * 2 ^ 64 =
+      ap (λ v. v / weight i) all ∙ add-mul-div_right _ _ (weight_some i) ∙ ap (λ y. y + (x + t * 2 ^ 64)) (div-eq_of_lt (fits_below xs every i)) ∙ omega only in
+    let cut : 2 ^ 64 ≡ 16 ^ (15 - j) * 16 * 16 ^ j =
+      ap (λ y. 16 ^ y) {x = 16} {y = suc (15 - j) + j} (omega only small_j) ∙ pow-add 16 (suc (15 - j)) j ∙ ap (λ v. v * 16 ^ j) (pow-suc 16 (15 - j)) in
+    ap (λ y. words xs / y % 16) power ∙ ap (λ v. v % 16) (sym (div-div-eq-div-mul (words xs) (weight i) (16 ^ j)) ∙ ap (λ v. v / 16 ^ j) (upper ∙ ap (λ y. x + t * y) cut ∙ omega only))
+      ∙ ap (λ v. v % 16) (add-mul-div_right x (t * (16 ^ (15 - j) * 16)) (one-le-pow j 16 (omega only)))
+      ∙ ap (λ v. v % 16) (omega only) ∙ add-mul-mod_self_right (x / 16 ^ j) (t * 16 ^ (15 - j)) 16
+      ∙ ap (λ y. x / y % 16) (sym (pow_times 2 4 j))
+
+-- The digits above `place` give the one before, and `place` itself the next.
+pub next_digit : (e place : ℕ) → e / 16 ^ suc place * 16 + e / 16 ^ place % 16 ≡ e / 16 ^ place
+next_digit e place =
+    ap (λ x. x * 16 + e / 16 ^ place % 16) (ap (λ x. e / x) (pow-suc 16 place) ∙ sym (div-div-eq-div-mul e (16 ^ place) 16)) ∙ div-add-mod' (e / 16 ^ place) 16
+
+pub no_digits : (xs : List ℕ) {n : ℕ} → length xs ≡ n → AllWords xs → words xs / 16 ^ (16 * n) ≡ 0
+no_digits xs {n} size every = div-eq_of_lt (subst (λ x. words xs < x) (weight_is n) (fits xs size every))

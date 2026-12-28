@@ -1,0 +1,122 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the verdict is in each of the program's cases.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length
+from native.Nat use mod-mul-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.specs.Algorithm use Curve, Point, accepts, on_curve, root, times, with_parity, x_is
+from Rattle.sig.specs.Verify use inside, key_known, key_point, number_at, verdict
+
+pub is_not : {a b : ℕ} → a ≢ b → eqb a b ≡ false
+is_not {a} {b} other = (eqb-eq-false_iff a b).1 other
+
+pub is : {a b : ℕ} → a ≡ b → eqb a b ≡ true
+is {a} {b} same = (eqb-eq-true_iff a b).1 same
+
+omega_no : {A : Type 0} → false ≡ true → A
+omega_no off = absurd cc
+
+pub parts : (key : List ℕ) → key_known key ≡ true
+    → (33 ≤ length key) × (get_or key 0 0 ≡ 4 → length key ≡ 65) × (get_or key 0 0 ≢ 4 → (get_or key 0 0 ≡ 2) ⊎ (get_or key 0 0 ≡ 3))
+unfolding key_known
+parts key known = by_bits (eqb (length key) 33) (eqb (get_or key 0 0) 2) (eqb (get_or key 0 0) 3) (eqb (length key) 65) (eqb (get_or key 0 0) 4) refl refl refl refl refl known where
+  one : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+  one a b e = (eqb-eq-true_iff a b).0 e
+  by_bits : (a b c d e : Bool) → eqb (length key) 33 ≡ a → eqb (get_or key 0 0) 2 ≡ b → eqb (get_or key 0 0) 3 ≡ c → eqb (length key) 65 ≡ d → eqb (get_or key 0 0) 4 ≡ e
+      → cond a (b || c) (d && e) ≡ true
+      → (33 ≤ length key) × (get_or key 0 0 ≡ 4 → length key ≡ 65) × (get_or key 0 0 ≢ 4 → (get_or key 0 0 ≡ 2) ⊎ (get_or key 0 0 ≡ 3))
+  by_bits true true c d e is_a is_b is_c is_d is_e _ =
+      (omega only (one _ _ is_a), (λ four. absurd (omega only (four, one _ _ is_b))), λ _. inl (one _ _ is_b))
+  by_bits true false true d e is_a is_b is_c is_d is_e _ =
+      (omega only (one _ _ is_a), (λ four. absurd (omega only (four, one _ _ is_c))), λ _. inr (one _ _ is_c))
+  by_bits true false false d e is_a is_b is_c is_d is_e off = omega_no off
+  by_bits false b c true true is_a is_b is_c is_d is_e _ =
+      (omega only (one _ _ is_d), (λ _. one _ _ is_d), λ other. absurd (other (one _ _ is_e)))
+  by_bits false b c true false is_a is_b is_c is_d is_e off = omega_no off
+  by_bits false b c false e is_a is_b is_c is_d is_e off = omega_no off
+
+mod _ (c : Curve) (key : List ℕ) where
+  pub x_too_large : ltb (number_at key 1 32) c.field ≡ false → key_point c key ≡ none
+  unfolding key_point
+  x_too_large large = rw large refl
+
+  pub y_too_large : ltb (number_at key 1 32) c.field ≡ true → eqb (get_or key 0 0) 4 ≡ true → ltb (number_at key 33 32) c.field ≡ false → key_point c key ≡ none
+  unfolding key_point
+  y_too_large small four large = rw (small, four, large) refl
+
+  pub key_as : (y : ℕ) (on : Bool) → ltb (number_at key 1 32) c.field ≡ true → (not (eqb (get_or key 0 0) 4) || ltb (number_at key 33 32) c.field) ≡ true
+      → cond (eqb (get_or key 0 0) 4) (number_at key 33 32) (with_parity c (root c (number_at key 1 32)) (eqb (get_or key 0 0) 3)) ≡ y
+      → on_curve c (number_at key 1 32) y ≡ on → key_point c key ≡ cond on (some (number_at key 1 32, y)) none
+  unfolding key_point
+  key_as y on small far is_y is_on = rw (small, far, is_y, is_on) refl
+
+mod _ (c : Curve) (hash signature key : List ℕ) where
+  pub bad_hash : length hash ≢ 32 → 3 ≡ verdict c hash signature key
+  unfolding verdict
+  bad_hash other = rw (is_not other) refl
+
+  mod _ (hash_is : length hash ≡ 32) where
+    pub bad_signature : length signature ≢ 64 → 4 ≡ verdict c hash signature key
+    unfolding verdict
+    bad_signature other = rw (is hash_is, is_not other) refl
+
+    mod _ (signature_is : length signature ≡ 64) where
+      pub bad_key : key_known key ≡ false → 5 ≡ verdict c hash signature key
+      unfolding verdict
+      bad_key other = rw (is hash_is, is signature_is, other) refl
+
+      mod _ (known : key_known key ≡ true) where
+        pub bad_number : (not (inside c.order (number_at signature 0 32)) || not (inside c.order (number_at signature 32 32))) ≡ true → 10 ≡ verdict c hash signature key
+        unfolding verdict
+        bad_number bad = rw (is hash_is, is signature_is, known, bad) refl
+
+        mod _ (good_r : inside c.order (number_at signature 0 32) ≡ true) (good_s : inside c.order (number_at signature 32 32) ≡ true) where
+          pub no_point : key_point c key ≡ none → 10 ≡ verdict c hash signature key
+          unfolding verdict
+          no_point nowhere = rw (is hash_is, is signature_is, known, good_r, good_s, nowhere) refl
+
+          pub answered : (x y answer : ℕ) → key_point c key ≡ some (x, y)
+              → answer ≡ cond (accepts c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) x y) 0 1 → answer ≡ verdict c hash signature key
+          unfolding verdict
+          answered x y answer at is_answer = is_answer ∙ rw (is hash_is, is signature_is, known, good_r, good_s, at) refl
+
+pub times_rest : (m r z : ℕ) → times m (r % m) z ≡ times m r z
+unfolding times
+times_rest m r z = mod-mul-mod r z m
+
+mod _ (c : Curve) (p : Point) (r : ℕ) where
+  abbrev zz : ℕ
+  zz = times c.field p.z p.z
+
+  pub x_none : eqb p.z 0 ≡ true → false ≡ x_is c p r
+  unfolding x_is
+  x_none nothing = rw nothing refl
+
+  pub x_first : eqb p.z 0 ≡ false → eqb (times c.field r zz) p.x ≡ true → true ≡ x_is c p r
+  unfolding x_is
+  x_first more same = rw (more, same) refl
+
+  pub x_large : eqb p.z 0 ≡ false → eqb (times c.field r zz) p.x ≡ false → ltb (r + c.order) c.field ≡ false → false ≡ x_is c p r
+  unfolding x_is
+  x_large more other large = rw (more, other, large) refl
+
+  pub x_second : (same : Bool) → eqb p.z 0 ≡ false → eqb (times c.field r zz) p.x ≡ false → ltb (r + c.order) c.field ≡ true
+      → eqb (times c.field (r + c.order) zz) p.x ≡ same → same ≡ x_is c p r
+  unfolding x_is
+  x_second same more other small is_same = rw (more, other, small, is_same) refl
+
+pub inside_below : (order number : ℕ) → inside order number ≡ true → number < order
+unfolding inside
+inside_below order number fits = by_bits (eqb number 0) (ltb number order) refl fits where
+  by_bits : (zero small : Bool) → ltb number order ≡ small → (not zero && small) ≡ true → number < order
+  by_bits other true is_small _ = (ltb-eq-true_iff number order).0 is_small
+  by_bits true false is_small off = omega_no off
+  by_bits false false is_small off = omega_no off

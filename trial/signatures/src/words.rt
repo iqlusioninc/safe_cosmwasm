@@ -1,0 +1,81 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Numbers of N words of 64 bits, the lowest first.
+
+ghost { from Rattle.sig.specs.Words use weight, word, words };
+
+/// Adds `factor` times `other`, and gives what is above the N words.
+#[inline]
+pub fn add_scaled<const N: usize>(number: &mut [u64; N], other: &[u64; N], factor: u64) -> u64
+    ensures { words number.new + result * weight N ≡ words number.old + factor * words other.now }
+{
+    let mut over = 0u64;
+    let mut i = 0;
+    while i < N {
+        let (low, high) = factor.carrying_mul_add(other[i], over, number[i]);
+        number[i] = low;
+        over = high;
+        i += 1;
+    }
+    over
+}
+
+/// Adds `other`, and tells whether there is a 1 above the N words.
+#[inline]
+pub fn add<const N: usize>(number: &mut [u64; N], other: &[u64; N]) -> bool
+    ensures { words number.new + cond result 1 0 * weight N ≡ words number.old + words other.now }
+{
+    let mut over = false;
+    let mut i = 0;
+    while i < N {
+        let (low, high) = number[i].carrying_add(other[i], over);
+        number[i] = low;
+        over = high;
+        i += 1;
+    }
+    over
+}
+
+/// Takes `other` away, and tells whether it was too much, so that there is a 1 above the N words that was borrowed.
+#[inline]
+pub fn take<const N: usize>(number: &mut [u64; N], other: &[u64; N]) -> bool
+    ensures { words number.new + words other.now ≡ words number.old + cond result 1 0 * weight N }
+{
+    let mut borrow = false;
+    let mut i = 0;
+    while i < N {
+        let (low, high) = number[i].borrowing_sub(other[i], borrow);
+        number[i] = low;
+        borrow = high;
+        i += 1;
+    }
+    borrow
+}
+
+/// Moves each word to the place below. The lowest one is lost, and `top` comes in above.
+#[inline]
+pub fn shift<const N: usize>(number: &mut [u64; N], top: u64)
+    requires { 0 < N }
+    ensures { words number.new * 2 ^ 64 + word number.old 0 ≡ words number.old + top * weight N }
+{
+    let mut i = 1;
+    while i < N {
+        number[i - 1] = number[i];
+        i += 1;
+    }
+    number[N - 1] = top;
+}
+
+#[inline]
+pub fn is_zero<const N: usize>(number: &[u64; N]) -> bool
+    ensures { result ≡ eqb (words number.now) 0 }
+{
+    let mut any = 0u64;
+    let mut i = 0;
+    while i < N {
+        any |= number[i];
+        i += 1;
+    }
+    any == 0
+}

@@ -639,6 +639,7 @@ const SIGNATURES: &str = r#"(module
   (import "env" "secp256r1_verify" (func $f2 (param i32 i32 i32) (result i32)))
   (import "env" "secp256r1_recover_pubkey" (func $f3 (param i32 i32 i32) (result i64)))
   (import "env" "ed25519_verify" (func $f4 (param i32 i32 i32) (result i32)))
+  (import "env" "ed25519_batch_verify" (func $f6 (param i32 i32 i32) (result i32)))
   (memory (export "memory") 8)
   (global $next (mut i32) (i32.const 1024))
   (func (export "interface_version_8"))
@@ -665,18 +666,51 @@ const SIGNATURES: &str = r#"(module
     (if (i32.and (local.get $op) (i32.const 1)) (then) (else
       (drop (call $region (i32.const 88) (local.get $at) (local.get $c)))
       (local.set $c (i32.const 88))))
-    (block $done (block $4 (block $3 (block $2 (block $1 (block $0 (br_table $0 $1 $2 $3 $4 (local.get $op)))
+    (block $done (block $6 (block $4 (block $3 (block $2 (block $1 (block $0 (br_table $0 $1 $2 $3 $4 $6 (local.get $op)))
       (local.set $r (i64.extend_i32_u (call $f0 (i32.const 64) (i32.const 76) (local.get $c)))) (br $done))
       (local.set $r (call $f1 (i32.const 64) (i32.const 76) (local.get $c))) (br $done))
       (local.set $r (i64.extend_i32_u (call $f2 (i32.const 64) (i32.const 76) (local.get $c)))) (br $done))
       (local.set $r (call $f3 (i32.const 64) (i32.const 76) (local.get $c))) (br $done))
-      (local.set $r (i64.extend_i32_u (call $f4 (i32.const 64) (i32.const 76) (local.get $c)))))
+      (local.set $r (i64.extend_i32_u (call $f4 (i32.const 64) (i32.const 76) (local.get $c)))) (br $done))
+      (local.set $r (i64.extend_i32_u (call $f6 (i32.const 64) (i32.const 76) (local.get $c)))))
     (if (i32.and (local.get $op) (i64.gt_u (local.get $r) (i64.const 4096)))
       (then (if (i64.eqz (i64.shr_u (local.get $r) (i64.const 32))) (then (return (i32.wrap_i64 (local.get $r)))))))
     (local.set $at (call $allocate (i32.const 8)))
     (i64.store offset=12 (local.get $at) (local.get $r))
     (i32.store offset=8 (local.get $at) (i32.const 8))
     (local.get $at)))"#;
+
+/// The parts of a batch as sections, for the contract above.
+fn sections(items: &[Vec<u8>]) -> Vec<u8> {
+    let one = |x: &Vec<u8>| [&x[..], &(x.len() as u32).to_be_bytes()].concat();
+    items.iter().flat_map(one).collect()
+}
+
+/// A query, what to ask `cosmwasm-vm` for it, and the gas to add. The latter two are for a rule on batches that cosmwasm-vm 2.3.7 doesn't have yet, of
+/// github.com/CosmWasm/cosmwasm/pull/2728: a message has at most 128 KiB, and one that signatures share costs 2,000 for each byte that is hashed again.
+/// For a longer message `cosmwasm-vm` is asked about keys of the same length that aren't sections, which it refuses at the same place.
+type Case = (Vec<u8>, Option<Vec<u8>>, u64);
+
+fn batch(lists: [&[Vec<u8>]; 3]) -> Case {
+    let [m, s, k] = lists.map(sections);
+    let head = [
+        &[6][..],
+        &(m.len() as u32).to_le_bytes(),
+        &(s.len() as u32).to_le_bytes(),
+        &(k.len() as u32).to_le_bytes(),
+    ]
+    .concat();
+    let message = [&head[..], &m, &s, &k].concat();
+    let asked = lists[0]
+        .iter()
+        .any(|x| x.len() > 131072)
+        .then(|| [&head[..], &m, &s, &vec![255; k.len()]].concat());
+    let again = match (lists[0], &asked) {
+        ([shared], None) => 2000 * shared.len() * lists[1].len().saturating_sub(1),
+        _ => 0,
+    };
+    (message, asked, again as u64)
+}
 
 /// Asks the contract about each signature in the FILES, which are input for the program in signatures/, and about parts that are too long and parameters
 /// that aren't a byte. Writes DIR/contracts/signatures.wasm, and prints the calls as `seq` does.
@@ -692,6 +726,7 @@ fn signatures(dir: &str, files: &[String]) {
         [&m[..], a, b, c].concat()
     };
     let mut cases: Vec<Vec<u8>> = vec![];
+    let mut batches: Vec<Case> = vec![];
     for file in files {
         let data = fs::read(file).unwrap();
         let mut rest = &data[..];
@@ -710,7 +745,21 @@ fn signatures(dir: &str, files: &[String]) {
                 cases.push(message(4, m, s, k, k.len() as u32));
                 continue;
             }
-            assert!(kind < 2, "no batches here");
+            if kind == 3 {
+                let mut items = |n: u8| -> Vec<Vec<u8>> {
+                    (0..n)
+                        .map(|_| {
+                            let size = take(2).unwrap();
+                            take(size[0] as usize + 256 * size[1] as usize)
+                                .unwrap()
+                                .to_vec()
+                        })
+                        .collect()
+                };
+                let (m, s, k) = (items(a), items(b), items(c));
+                batches.push(batch([&m, &s, &k]));
+                continue;
+            }
             let (h, s, k) = (
                 take(a as usize).unwrap(),
                 take(b as usize).unwrap(),
@@ -760,15 +809,63 @@ fn signatures(dir: &str, files: &[String]) {
     ] {
         cases.push(message(4, &x[..a], &x[..b], &x[..c], c as u32));
     }
+    // Batches of long messages and of many signatures, none valid
+    let of = |n: usize, size: usize| vec![x[..size].to_vec(); n];
+    for (m, s, k) in [
+        (of(1, 131072), of(2, 64), of(2, 32)),
+        (of(1, 131073), of(2, 64), of(2, 32)),
+        (of(1, 131073), of(1, 64), of(1, 32)),
+        (of(2, 131073), of(2, 64), of(2, 32)),
+        (of(1, 131073), of(3, 64), of(2, 32)),
+        (of(1, 131072), of(3, 64), of(2, 32)),
+        (of(1, 131072), of(0, 0), of(0, 0)),
+        (of(1, 100), of(256, 64), of(256, 32)),
+        (of(1, 100), of(257, 64), of(1, 32)),
+        (of(256, 100), of(256, 64), of(1, 32)),
+        (of(256, 0), of(256, 64), of(256, 32)),
+        (of(1, 9), of(4000, 0), of(1, 32)),
+        (of(1, 9), of(1, 17404), of(1, 9212)),
+        (of(1, 9), of(4352, 0), of(1, 32)),
+        (of(1, 9), of(4353, 0), of(1, 32)),
+        (of(1, 9), of(1, 64), of(2304, 0)),
+        (of(1, 9), of(1, 64), of(2305, 0)),
+    ] {
+        batches.push(batch([&m, &s, &k]));
+    }
+    let mut cases: Vec<Case> = cases.into_iter().map(|m| (m, None, 0)).collect();
+    cases.extend(batches);
+    // Regions that aren't sections
+    let good = sections(&[b"abc".to_vec(), b"de".to_vec()]);
+    let sizes = [good.len() as u32; 3];
+    for part in 0..3 {
+        for bad in [
+            &good[1..],
+            &good[..good.len() - 1],
+            &[0],
+            &[0, 0, 0],
+            &[0, 0, 0, 1],
+            &[1, 0, 0, 0],
+            &[255; 9],
+        ] {
+            let mut parts = [&good[..]; 3];
+            parts[part] = bad;
+            let mut lengths = sizes;
+            lengths[part] = bad.len() as u32;
+            let mut m = vec![6];
+            m.extend(lengths.iter().flat_map(|n| n.to_le_bytes()));
+            m.extend(parts.concat());
+            cases.push((m, None, 0));
+        }
+    }
     queries("signatures", &wasm, &cases);
 }
 
 /// Queries the contract, each time in a new instance without storage, and prints the calls as `seq` does.
-fn queries(name: &str, wasm: &[u8], messages: &[Vec<u8>]) {
+fn queries(name: &str, wasm: &[u8], cases: &[Case]) {
     use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
     use cosmwasm_vm::{Backend, Instance, call_query_raw};
     let env = serde_json::to_vec(&mock_env()).unwrap();
-    for (n, m) in messages.iter().enumerate() {
+    for (n, (m, asked, more)) in cases.iter().enumerate() {
         let backend = Backend {
             api: MockApi::default(),
             storage: MockStorage::default(),
@@ -777,17 +874,22 @@ fn queries(name: &str, wasm: &[u8], messages: &[Vec<u8>]) {
         let (mut options, memory) = mock_instance_options();
         options.gas_limit = u64::MAX / 4;
         let mut inst = Instance::from_code(wasm, backend, options, memory).unwrap();
-        let out = call_query_raw(&mut inst, &env, m)
+        let out = call_query_raw(&mut inst, &env, asked.as_ref().unwrap_or(m))
             .map(hex::encode)
             .unwrap_or_else(|x| {
                 eprintln!("{n}: {x}");
                 "error".into()
             });
+        let report = inst.create_gas_report();
         println!(
             "{name} {n} query {},{} - - {out} - {}",
             hex::encode(&env),
             hex::encode(m),
-            gas(&mut inst)
+            format_args!(
+                "{} {}",
+                report.used_internally + if out == "error" { 0 } else { *more },
+                report.used_externally
+            )
         );
     }
 }
@@ -1021,12 +1123,24 @@ fn main() {
         probe(&a[2])
     } else if a[1] == "queries" {
         // queries NAME CONTRACT FILE, with a message in each line
-        let messages: Vec<Vec<u8>> = fs::read_to_string(&a[4])
-            .unwrap()
-            .lines()
-            .map(|l| l.into())
-            .collect();
-        queries(&a[2], &fs::read(&a[3]).unwrap(), &messages)
+        let text = fs::read_to_string(&a[4]).unwrap();
+        // The rule of `Case` for a message that signatures share
+        let more = |line: &str| -> u64 {
+            let q: serde_json::Value = serde_json::from_str(line).unwrap();
+            let b = &q["verify_tendermint_batch"];
+            let list = |k: &str| b[k].as_array().cloned().unwrap_or_default();
+            let (m, s) = (list("messages"), list("signatures"));
+            match &m[..] {
+                [one] => {
+                    let text = one.as_str().unwrap();
+                    let size = text.len() / 4 * 3 - text.matches('=').count();
+                    (2000 * size * s.len().saturating_sub(1)) as u64
+                }
+                _ => 0,
+            }
+        };
+        let cases: Vec<Case> = text.lines().map(|l| (l.into(), None, more(l))).collect();
+        queries(&a[2], &fs::read(&a[3]).unwrap(), &cases)
     } else if a[1] == "signatures" {
         signatures(&a[2], &a[3..])
     } else if a[1] == "seq" {

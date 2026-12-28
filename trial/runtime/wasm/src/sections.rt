@@ -1,0 +1,44 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! CosmWasm's sections: a list of byte strings in one region, as cosmwasm-vm's sections.rs reads them.
+
+ghost { from native.List use length };
+ghost { from Rattle.wasm.specs.Sections use Sections, big };
+
+#[total]
+fn big_at(b: &[u8], i: usize) -> usize
+    requires { i + 4 ≤ length b.now }
+    ensures { result ≡ big b.now i }
+{
+    16777216 * (b[i] as usize) + 65536 * (b[i + 1] as usize) + 256 * (b[i + 2] as usize) + b[i + 3] as usize
+}
+
+/// The sections in the bytes, or none if they aren't sections or one of them is longer than `most`. The length comes after each, so they are
+/// found from the last to the first.
+#[total]
+pub fn sections(data: &[u8], most: usize) -> Option<Vec<&[u8]>>
+    ensures { elim result [ | None ↦ ⊤ | Some list ↦ Sections most list data.now × (4 * length list ≤ length data.now) ] }
+{
+    let mut last_first: Vec<&[u8]> = Vec::new();
+    let mut at = data.len();
+    while at >= 4 {
+        let end = at - 4;
+        let size = big_at(data, end);
+        if size > end || size > most {
+            return None;
+        }
+        last_first.push(&data[end - size..end]);
+        at = end - size;
+    }
+    if at != 0 {
+        return None;
+    }
+    let mut list: Vec<&[u8]> = Vec::new();
+    let mut left = last_first.len();
+    while left > 0 {
+        left -= 1;
+        list.push(last_first[left]);
+    }
+    Some(list)
+}

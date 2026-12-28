@@ -53,7 +53,7 @@ for i in range(count//4):
         batches.append((*lists,None))
 with_size=lambda b:len(b).to_bytes(2,'little')+b
 data=b''.join(bytes([2,0,0,0])+with_size(m)+with_size(s)+with_size(k) for m,s,k,_ in ones); data2=b''.join(bytes([3,len(m),len(s),len(k)])+b''.join(map(with_size,m+s+k)) for m,s,k,_ in batches)
-if sys.argv[1]=='save': open(sys.argv[3],'wb').write(data); sys.exit()  # for `harness signatures`: save TESTDATA FILE SIGNATURES SEED
+if sys.argv[1]=='save': open(sys.argv[3],'wb').write(data+data2); sys.exit()  # for `harness signatures`: save TESTDATA FILE SIGNATURES SEED
 def asked(program,data): t=time.time(); out=subprocess.run([program],input=data,capture_output=True).stdout.decode().split(); return [int(x) for x in out],time.time()-t
 def one(c): return M.verify(*c[:3])
 def many(c): return M.batch(*c[:3])

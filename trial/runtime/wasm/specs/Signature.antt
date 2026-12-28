@@ -4,13 +4,16 @@
 -- What CosmWasm's functions on signatures answer, and their gas: the `GasConfig` of cosmwasm-vm 2.3.7. The words on signatures are those of the
 -- crate `sig`.
 
-from Prim.Native.Nat use ℕ, ◌≤◌
-from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, ltb, ◌≡◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from RattleGenerated.Prelude use Err, List, Ok, Result, cond, eqb, ltb, ◌≡◌
+from RattleOwnership.References use RefValue
+from native.List use length
 from std.Logic use inl
 from Rattle.sig.specs.Algorithm use Curve, secp256k1, secp256r1
 from Rattle.sig.specs.Verify use Recovered, recovery, verdict
-from Rattle.sig.specs.Eddsa use verdict as ed25519_verdict
+from Rattle.sig.specs.Eddsa use at, batch, verdict as ed25519_verdict
 from Rattle.wasm.specs.Region use Bytes
+from Rattle.wasm.specs.Sections use Sections
 
 -- 20 is `secp256k1_verify`, 22 is `secp256r1_verify`, and 24 is `ed25519_verify`.
 unfoldable pub verify_code : (id : ℕ) → (signed signature key : Bytes) → ℕ
@@ -36,3 +39,16 @@ Recovers id hash signature parameter found =
     elim found [
       | Ok key ↦ (parameter ≤ 255) × Recovered (recover_curve id) (recover_most id) hash signature parameter key
       | Err code ↦ cond (ltb 255 parameter) (inl 6) (recovery (recover_curve id) (recover_most id) hash signature parameter) ≡ inl code ]
+
+-- `ed25519_batch_verify`: the price in cosmwasm-vm 2.3.7, and for a message that several signatures share 2,000 for each byte that is hashed again.
+-- cosmwasm-vm doesn't have that yet: github.com/CosmWasm/cosmwasm/pull/2728.
+abbrev pub batch_price : (messages signatures keys : List (RefValue Bytes)) → ℕ
+batch_price messages signatures keys =
+    cond (eqb (length keys) 1) (36000000 + 10000000 * length signatures) (24000000 + 21000000 * length signatures)
+    + cond (eqb (length messages) 1) (2000 * (length (at messages 0) * (length signatures - 1))) 0
+
+-- The three regions are sections, with messages of at most 128 KiB, and this is the code of the batch and its price.
+abbrev pub Batched : (messages signatures keys : Bytes) (code price : ℕ) → Type 0
+Batched messages signatures keys code price =
+    (ms : List (RefValue Bytes)) × (ss : List (RefValue Bytes)) × (ks : List (RefValue Bytes)) × Sections 131072 ms messages
+    × Sections (length signatures) ss signatures × Sections (length keys) ks keys × (code ≡ batch ms ss ks) × (price ≡ batch_price ms ss ks)

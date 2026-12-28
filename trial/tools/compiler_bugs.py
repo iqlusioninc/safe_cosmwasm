@@ -377,8 +377,8 @@ BUGS = [('control', P, '', ''),
  ('a number above the arguments is known after a call', T, 'Where::Is { .. } => k < first,', 'Where::Is { .. } => k <= first,'),
  ('arithmetic with a known number uses the next one', T, 'return if put(now, to, at) { Some(Op::Imm { op, to: at, a, value }) }', 'return if put(now, to, at) { Some(Op::Imm { op, to: at, a, value: if value > 0 { value - 1 } else { 1 } }) }'),
  ('the slots of a known operation are not moved on', 'emit.rt', 'Op::Imm { op, to: to.checked_add(1)?, a: a.checked_add(1)?, value }', 'Op::Imm { op, to: to.checked_add(1)?, a, value }'),
- ('an import may have the number 0', B, 'if id < 1 || id > 24 {', 'if id > 24 {'),
- ('an import may have the number of another message', B, 'if id < 1 || id > 24 {', 'if id < 1 {'),
+ ('an import may have the number 0', B, 'if id < 1 || id > 25 {', 'if id > 25 {'),
+ ('an import may have the number of another message', B, 'if id < 1 || id > 25 {', 'if id < 1 {'),
  ('the last import has any number', B, '    while k < m.imports.len() {', '    while k + 1 < m.imports.len() {'),
  ('nobody asks what the imports are', B, 'if !named(m) || !has_room', 'if !has_room')]
 # Some have the same error in the description of the code too, which nobody has to trust. Then the proof about the processor has to refuse it.

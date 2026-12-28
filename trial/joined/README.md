@@ -27,7 +27,7 @@ the arguments, the entry point, the host functions, and the reply. There are no 
 - That the program was compiled from the module and for the entry point in the host's job. The launcher has to see to that.
 - That a run has to go on. The host's theorem lets it end a run at any time, as a trap or as out of gas, so a host that ended every run would do. That it ends only the runs that the interpreter ends is tested.
 - That the interpreter in `../runtime` comes to the same over a whole run. The two are proved against the same rules instruction by instruction, and compared over whole runs by tests.
-- What isn't supported: `ed25519_batch_verify`, `bls12_381_*` and `abort`, imports with more than 4 arguments, and start functions.
+- What isn't supported: `bls12_381_*` and `abort`, imports with more than 4 arguments, and start functions.
 
 ## Check it
 

@@ -29,7 +29,7 @@ ghost { from Rattle.wasm.specs.Database use Deletes, Reads, Writes };
 ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
 ghost { from Rattle.wasm.specs.Region use Holds };
 ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
-ghost { from Rattle.wasm.specs.Signature use Recovers, recover_price, verify_code, verify_price };
+ghost { from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
 
 pub const PRINT: u8 = 1;
@@ -60,6 +60,7 @@ pub const SECP256K1_RECOVER: u8 = 21;
 pub const SECP256R1_VERIFY: u8 = 22;
 pub const SECP256R1_RECOVER: u8 = 23;
 pub const ED25519_VERIFY: u8 = 24;
+pub const ED25519_BATCH: u8 = 25;
 
 /// The limits of cosmwasm-vm 2.3.7's imports.rs.
 pub const MAX_KEY: u32 = 65536;
@@ -114,7 +115,6 @@ pub fn charge_search(h: &Host<'_>, n: usize, fuel: &mut u64) -> Result<(), u8>
 #[total]
 fn is_cosmwasm(field: &[u8]) -> bool {
     same(field, b"abort")
-        || same(field, b"ed25519_batch_verify")
         || same(field, b"bls12_381_aggregate_g1") || same(field, b"bls12_381_aggregate_g2")
         || same(field, b"bls12_381_pairing_equality")
         || same(field, b"bls12_381_hash_to_g1") || same(field, b"bls12_381_hash_to_g2")
@@ -146,6 +146,7 @@ pub fn find(module: &[u8], field: &[u8]) -> u8 {
         else if same(field, b"secp256r1_verify") { SECP256R1_VERIFY }
         else if same(field, b"secp256r1_recover_pubkey") { SECP256R1_RECOVER }
         else if same(field, b"ed25519_verify") { ED25519_VERIFY }
+        else if same(field, b"ed25519_batch_verify") { ED25519_BATCH }
         else if is_cosmwasm(field) { NOT_YET }
         else { 0 }
     } else if same(module, b"spectest") {
@@ -182,7 +183,7 @@ pub fn fits(id: u8, t: &FuncType) -> bool {
     else if id == DB_READ || id == ADDR_VALIDATE || id == QUERY_CHAIN || id == DB_NEXT || id == DB_NEXT_KEY || id == DB_NEXT_VALUE { types_are(p, I32, 0, 0, 1) && types_are(r, I32, 0, 0, 1) }
     else if id == ADDR_CANONICALIZE || id == ADDR_HUMANIZE { types_are(p, I32, I32, 0, 2) && types_are(r, I32, 0, 0, 1) }
     else if id == SECP256K1_RECOVER || id == SECP256R1_RECOVER { types_are(p, I32, I32, I32, 3) && types_are(r, I64, 0, 0, 1) }
-    else if id == DB_SCAN || id == SECP256K1_VERIFY || id == SECP256R1_VERIFY || id == ED25519_VERIFY { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
+    else if id == DB_SCAN || id == SECP256K1_VERIFY || id == SECP256R1_VERIFY || id == ED25519_VERIFY || id == ED25519_BATCH { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
     else if id == DB_WRITE { types_are(p, I32, I32, 0, 2) && r.is_empty() }
     else if id == DB_REMOVE || id == DEBUG { types_are(p, I32, 0, 0, 1) && r.is_empty() }
     else if id == NOT_YET { true }
@@ -561,6 +562,23 @@ fn verify(memory: &Memory, id: u8, signed_ptr: u32, signature_ptr: u32, key_ptr:
     signature::verify(id, signed, signature, key, fuel, gas)
 }
 
+/// Checks a batch of Ed25519 signatures, from the regions with the messages, the signatures and the keys.
+#[total]
+fn batch(memory: &Memory, messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    ensures {
+        (code : _) → result ≡ Ok code → (x : _) × (s : _) × (k : _) × (price : _) × Holds memory.now messages_ptr x × Holds memory.now signatures_ptr s
+        × Holds memory.now keys_ptr k × Batched x s k code price
+        × (gas.new.left + region_price (length x) + region_price (length s) + region_price (length k) + price ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let messages = region::read(memory, messages_ptr, signature::MOST_MESSAGES, gas)?;
+    let signatures = region::read(memory, signatures_ptr, signature::MOST_SIGNATURES, gas)?;
+    let keys = region::read(memory, keys_ptr, signature::MOST_KEYS, gas)?;
+    signature::batch(messages, signatures, keys, fuel, gas)
+}
+
 /// The key that made the signature in the region at signature_ptr.
 #[total]
 pub fn recover(memory: &Memory, id: u8, hash_ptr: u32, signature_ptr: u32, parameter: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Result<[u8; 65], u32>, u8>
@@ -681,6 +699,11 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
         → (x : _) × (s : _) × (k : _) × Holds mem.old (p % 4294967296) x × Holds mem.old (q % 4294967296) s × Holds mem.old (r % 4294967296) k
         × (stack.new ≡ rest ++ [ verify_code id x s k ])
     }
+    ensures batch {
+        (rest : _) (p q r : ℕ) → id ≡ 25 → result ≡ Ok tt → stack.old ≡ rest ++ [ p ] ++ [ q ] ++ [ r ]
+        → (x : _) × (s : _) × (k : _) × (code : _) × (price : _) × Holds mem.old (p % 4294967296) x × Holds mem.old (q % 4294967296) s
+        × Holds mem.old (r % 4294967296) k × Batched x s k code price × (stack.new ≡ rest ++ [ code ])
+    }
     ensures others { id ≢ 8 → id ≢ 9 → h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
     ensures prices { h.new.prices ≡ h.old.prices }
@@ -708,6 +731,14 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
         let signature_ptr = lo(stack.pop())?;
         let signed_ptr = lo(stack.pop())?;
         let code = verify(mem, id, signed_ptr, signature_ptr, key_ptr, fuel, gas)?;
+        stack.push(code as u64);
+        return Ok(());
+    }
+    if id == ED25519_BATCH {
+        let keys_ptr = lo(stack.pop())?;
+        let signatures_ptr = lo(stack.pop())?;
+        let messages_ptr = lo(stack.pop())?;
+        let code = batch(mem, messages_ptr, signatures_ptr, keys_ptr, fuel, gas)?;
         stack.push(code as u64);
         return Ok(());
     }

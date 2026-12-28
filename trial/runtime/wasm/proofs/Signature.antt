@@ -5,12 +5,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Signature {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.wasm.crate.needs {𝓁} as needs
-from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, inl, inr, refl, ℕ, ◌≡◌, ◌≢◌, ◌≤◌
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, cond, eqb, inl, inr, refl, ℕ, ◌≡◌, ⊤, ◌≢◌, ◌≤◌
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.sig.specs.Algorithm use Curve, secp256k1, secp256r1
-from Rattle.sig.specs.Eddsa use verdict as ed25519_verdict
+from Rattle.sig.specs.Eddsa use at, batch as batched, verdict as ed25519_verdict
 from Rattle.sig.specs.Verify use Recovered, curve as curve_of, recovery, verdict
 from Rattle.wasm.specs.Region use Bytes
+from Rattle.wasm.specs.Sections use Sections
+from Rattle.wasm.crate.proofs.Sections use section_small
+from RattleOwnership.References use RefValue
+from Prim.Native.Nat use ◌*◌, ◌-◌
+from native.List use get_elem?, length
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from native.Nat use le_trans, mul-le-mul, mul-zero
 from Rattle.wasm.specs.Signature use Recovers, recover_curve, verify_code
 
 is_ed25519 : (id : ℕ) (x s k : Bytes) → id ≡ 24 → verify_code id x s k ≡ ed25519_verdict x s k
@@ -84,3 +91,46 @@ signature-recover-returns known found is =
     subst (λ f. Recovers known.args.id known.args.hash.now known.args.signature.now known.args.parameter f) same
         (found_on known.args.id known.secp256r1.result.most (curve_of known.secp256r1.result) _ _ _ known.recover-2.result low
             (curve.0 ∙ sym (other_curve known.args.id id_is)) (curve.1 ∙ grind_qf (id_is)) known.recover-2.ensures.value)
+
+mod _ (most : ℕ) (d : Bytes) (found : Option (List (RefValue Bytes))) (l : List (RefValue Bytes)) where
+  -- What `sections` promises of the list that it found.
+  read : found ≡ Some l → elim found [ | None ↦ ⊤ | Some list ↦ Sections most list d × (4 * length list ≤ length d) ] → Sections most l d × (4 * length l ≤ length d)
+  read is known = subst (λ (o : Option (List (RefValue Bytes))). elim o [ | None ↦ ⊤ | Some list ↦ Sections most list d × (4 * length list ≤ length d) ]) is known
+
+-- What hashing one message again for each of the other signatures comes to.
+again_most : (n count : ℕ) → n ≤ 131072 → count ≤ 4352 → n * (count - 1) ≤ 570425344
+again_most n count a b =
+    let less : count - 1 ≤ 4352 = omega only b in
+    le_trans (mul-le-mul a less) (omega only)
+
+at_first : (l : List (RefValue Bytes)) (x : RefValue Bytes) → get_elem? l 0 ≡ Some x → at l 0 ≡ x.now
+unfolding at
+at_first l x is = rw is refl
+
+pub signature-hashed_again-overflow_mul-result : needs.signature-hashed_again-overflow_mul-result-goal
+signature-hashed_again-overflow_mul-result known =
+    let one = known.requires.short 0 known.element-messages.value known.element-messages.is in
+    omega only (again_most known.len-2.result known.args.count (rw known.len-2.ensures.value one) known.requires.few)
+
+pub signature-hashed_again-returns : needs.signature-hashed_again-returns-goal
+signature-hashed_again-returns known =
+    let first = at_first known.args.messages.now _ known.element-messages.is in
+    rw (first, ← known.len-2.ensures.value) grind_qf
+
+pub signature-batch-hashed_again-again-requires-clause-short : needs.signature-batch-hashed_again-again-requires-clause-short-goal
+signature-batch-hashed_again-again-requires-clause-short known i item at =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref.ensures.value at)
+
+pub signature-batch-batch-requires : needs.signature-batch-batch-requires-goal
+signature-batch-batch-requires known i item at =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    let small = section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref-2.ensures.value at) in
+    omega only small
+
+pub signature-batch-returns : needs.signature-batch-returns-goal
+signature-batch-returns known code is =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    let ss = read _ _ _ _ known.in-Some-sections.is known.sections-ss.ensures.value in
+    let ks = read _ _ _ _ known.in-Some-sections-2.is known.sections-ks.ensures.value in
+    grind

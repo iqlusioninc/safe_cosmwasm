@@ -4,17 +4,22 @@
 //! Checking signatures and recovering keys, for the contract's calls. The interpreter and the host of a compiled contract both run these, on the
 //! bytes of the contract's regions. The crate `sig` does the work, and `specs/Signature.antt` says what comes of it.
 
-use crate::exec::charge;
+use crate::exec::{HOST, charge};
 use crate::gas;
 use crate::gas::Meter;
 use crate::host::{ED25519_VERIFY, SECP256K1_RECOVER, SECP256K1_VERIFY};
+use crate::sections::sections;
 use sig::ecdsa;
 use sig::edwards;
 
-ghost { from Rattle.wasm.specs.Signature use Recovers, recover_price, verify_code, verify_price };
+ghost { from native.List use get_elem?, length };
+ghost { from Rattle.sig.specs.Eddsa use at };
+ghost { from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price };
 
 /// The gas of a microsecond, as cosmwasm-vm counts it.
 const MICROSECOND: u64 = 1000000;
+/// The gas for a byte that is hashed again
+const HASHED_BYTE: u64 = 2000;
 /// The fuel for a signature, and for each byte of its message.
 const SIGNATURE_FUEL: u64 = 100000;
 const MESSAGE_FUEL: u64 = 2;
@@ -52,6 +57,56 @@ pub fn verify(id: u8, signed: &[u8], signature: &[u8], key: &[u8], fuel: &mut u6
         return Ok(ecdsa::verify(&ecdsa::secp256k1(), signed, signature, key));
     }
     Ok(ecdsa::verify(&ecdsa::secp256r1(), signed, signature, key))
+}
+
+/// The most bytes of a message in a batch, and the regions for a batch: 256 of the largest, each with its length.
+const MOST_MESSAGE: usize = 131072;
+pub const MOST_MESSAGES: u32 = 33555456;
+pub const MOST_SIGNATURES: u32 = 17408;
+pub const MOST_KEYS: u32 = 9216;
+
+/// The microseconds for checking a batch with so many keys and signatures.
+#[total]
+fn checks(keys: usize, count: u64) -> u64
+    requires { count ≤ 4352 }
+    ensures { result ≡ cond (eqb keys 1) (36 + 10 * count) (24 + 21 * count) }
+{
+    if keys == 1 { 36 + 10 * count } else { 24 + 21 * count }
+}
+
+/// The bytes that are hashed again: a message that all signatures share is hashed once for each.
+#[total]
+fn hashed_again(messages: &[&[u8]], count: u64) -> u64
+    requires few { count ≤ 4352 }
+    requires short { (i : _) (message : _) → get_elem? messages.now i ≡ Some message → length message.now ≤ 131072 }
+    ensures { result ≡ cond (eqb (length messages.now) 1) (length (at messages.now 0) * (count - 1)) 0 }
+    ensures small { result ≤ 570425344 }
+{
+    if messages.len() != 1 || count == 0 {
+        return 0;
+    }
+    messages[0].len() as u64 * (count - 1)
+}
+
+/// Checks a batch of Ed25519 signatures, each by itself. The three regions hold sections.
+#[total]
+pub fn batch(messages: &[u8], signatures: &[u8], keys: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    requires { (length messages.now ≤ 33555456) × (length signatures.now ≤ 17408) × (length keys.now ≤ 9216) }
+    ensures {
+        (code : _) → result ≡ Ok code → (price : _) × Batched messages.now signatures.now keys.now code price × (gas.new.left + price ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    charge(fuel, MESSAGE_FUEL * (messages.len() + signatures.len() + keys.len()) as u64)?;
+    let Some(ms) = sections(messages, MOST_MESSAGE) else { return Err(HOST) };
+    let Some(ss) = sections(signatures, signatures.len()) else { return Err(HOST) };
+    let Some(ks) = sections(keys, keys.len()) else { return Err(HOST) };
+    let count = ss.len() as u64;
+    let again = hashed_again(&ms, count);
+    gas::take(gas, checks(ks.len(), count) * MICROSECOND + again * HASHED_BYTE)?;
+    charge(fuel, SIGNATURE_FUEL * count + MESSAGE_FUEL * again)?;
+    Ok(edwards::batch(&edwards::ed25519(), &ms, &ss, &ks))
 }
 
 /// The key that made a signature, or CosmWasm's code for why there is none. A parameter that hasn't one byte costs nothing.

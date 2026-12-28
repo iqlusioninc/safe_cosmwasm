@@ -2,7 +2,7 @@
 
 `secp256k1_verify`, `secp256k1_recover_pubkey`, `secp256r1_verify`, `secp256r1_recover_pubkey`, `ed25519_verify` and `ed25519_batch_verify` as `cosmwasm-crypto` 2.3.7 has them,
 proved from the bytes of a contract's call to the group of the curve. The interpreter, the host of compiled contracts and the engine
-call all but the last, which still ends the run there. `scripts/library.py` makes the library that they are proved with.
+call all of them. `scripts/library.py` makes the library that they are proved with.
 
 ## What is proved
 

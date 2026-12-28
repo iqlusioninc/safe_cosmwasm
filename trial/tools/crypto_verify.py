@@ -1,5 +1,5 @@
 """crypto_verify.py COSMWASM: queries for CosmWasm's own contract crypto-verify, one in each line, for `harness queries`. They use the values of its tests in
-contracts/crypto-verify/tests/integration.rs, as they are and damaged. Those for BLS12-381 and for batches are left out, as the engines don't have these."""
+contracts/crypto-verify/tests/integration.rs, as they are and damaged. Those for BLS12-381 are left out, as the engines don't have it."""
 import base64, json, re, sys
 text = open(sys.argv[1] + '/contracts/crypto-verify/tests/integration.rs').read(); b = lambda x: base64.b64encode(bytes(x)).decode()
 const = dict(re.findall(r'const (\w+): &str\s*=\s*r?#?"((?:[^"]|"(?!#?;))*)"#?;', text)); raw = {k: bytes.fromhex(v) for k, v in re.findall(r'const (\w+): &\[u8\]\s*=\s*&hex!\("(\w+)"\)', text)}
@@ -19,6 +19,12 @@ body = text[text.index('fn verify_ethereum_transaction_works'):]; hexed = {k: by
 for r in (hexed['r'], flipped(hexed['r'])):
     for v in (0x2b, 0x2c, 27): said('verify_ethereum_transaction', **{'from': re.search(r'let from = "(\w+)"', body)[1]}, to=re.search(r'let to = "(\w+)"', body)[1], nonce=0xe1, gas_limit=str(0x226c8), gas_price=str(0x3b9aca00),
         value=str(0x53177c), data=b(hexed['data']), chain_id=4, r=b(r), s=b(hexed['s']), v=v)
+lists = [[bytes.fromhex(const[f'ED25519_{x}{n}_HEX']) for n in ('', '2')] for x in ('MESSAGE', 'SIGNATURE', 'PUBLIC_KEY')]; (m, m2), (s, s2), (k, k2) = lists
+for ms in ([m, m2], [m], [m2], [m2, m], [m, flipped(m2)], [m, m2, m], []):
+    for ss in ([s, s2], [s], [s, s], [s2, s2], [s, flipped(s2)], [s, s2[:-1]], [s, s2, s], []):
+        for ks in ([k, k2], [k], [k2], [k, k], [k, k2[:-1]], [k, k2, k], []): said('verify_tendermint_batch', messages=[*map(b, ms)], signatures=[*map(b, ss)], public_keys=[*map(b, ks)])
+long = b'long' * 300
+for n in range(5): said('verify_tendermint_batch', messages=[b(long)], signatures=[b(s)] * n, public_keys=[b(k)] * n)
 w = {k[9:]: v for k, v in raw.items() if k.startswith('WEBAUTHN_')}
 for json_ in (const['WEBAUTHN_CLIENT_DATA_JSON'], const['WEBAUTHN_CLIENT_DATA_JSON'] + 'tampering'):
     for r in (w['SIGNATURE_R'], flipped(w['SIGNATURE_R'], 0)):

@@ -1,0 +1,105 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `sections.rt`.
+from RattleGenerated.Prelude use ThisTarget
+mod Sections {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ◌*◌, ◌-◌, ◌<◌
+from RattleGenerated.Prelude use List, Option, Some, [], length, refl, take, ℕ, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleOwnership.References use RefValue
+from native.List use drop, drop_of_length-le, elements, ext_get_or, get_elem?, get_or, lengths, take_of_length-le
+from native.Nat use le_refl
+from std.List use append_assoc, append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wasm.specs.Region use Bytes
+from Rattle.wasm.specs.Sections use Sections, big, turned
+from Rattle.wasm.crate.proofs.Storage use take_next
+
+at_or : (l : Bytes) (i x : ℕ) → get_elem? l i ≡ Some x → get_or l i 0 ≡ x
+at_or [] i x at = absurd (grind at)
+at_or (y ∷ l) zero x at = grind at
+at_or (y ∷ l) (suc i) x at = at_or l i x at
+
+pub sections-big_at-returns : needs.sections-big_at-returns-goal
+sections-big_at-returns known =
+    let b = known.args.b.now in let i = known.args.i in
+    let p = at_or b i _ known.element-b.is in
+    let q = at_or b (i + 1) _ known.element-b-2.is in
+    let r = at_or b (i + 2) _ known.element-b-3.is in
+    let s = at_or b (i + 3) _ known.element-b-4.is in
+    rw (p, q, r, s) refl
+
+turned_more : (l : List (RefValue Bytes)) (x : RefValue Bytes) → turned (l ++ (x ∷ [])) ≡ x ∷ turned l
+unfolding turned
+turned_more [] x = refl
+turned_more (y ∷ l) x = ap (λ r. r ++ (y ∷ [])) (turned_more l x)
+
+pub turned_length : (l : List (RefValue Bytes)) → length (turned l) ≡ length l
+unfolding turned
+turned_length [] = refl
+turned_length (x ∷ l) = omega (lengths, turned_length l)
+
+-- One more section before those from `at` on.
+adds : (most : ℕ) (l : List (RefValue Bytes)) (d : Bytes) (at n : ℕ) (x : RefValue Bytes) → 4 ≤ at → at ≤ length d → big d (at - 4) ≡ n → n ≤ at - 4 → n ≤ most
+    → x.now ≡ drop (at - 4 - n) (take (at - 4) d) → Sections most l (drop at d) → Sections most (x ∷ l) (drop (at - 4 - n) d)
+unfolding Sections
+adds most l d at n x four inside size fits small is rest =
+    let long : length x.now ≡ n = ap length is ∙ omega (lengths, inside, fits, four) in
+    let part = take 4 (drop (at - 4) d) in
+    let whole : drop (at - 4 - n) d ≡ x.now ++ part ++ drop at d =
+        ext_get_or 0 _ _ (omega (lengths, long, inside, fits, four)) (λ i p. rw is (grind (lengths, elements, inside, fits, four))) in
+    let same : big part 0 ≡ big d (at - 4) = grind (elements, lengths, inside, four) in
+    (part, drop at d, whole, omega (lengths, inside, four), same ∙ size ∙ sym long, omega only (long, small), rest)
+
+pub section_small : (most : ℕ) (l : List (RefValue Bytes)) (d : Bytes) → Sections most l d → (i : ℕ) (x : RefValue Bytes) → get_elem? l i ≡ Some x → length x.now ≤ most
+unfolding Sections
+section_small most [] d all i x at = absurd (grind at)
+section_small most (y ∷ l) d (size, rest, _, _, _, small, more) zero x at = subst (λ (r : RefValue Bytes). length r.now ≤ most) (grind at) small
+section_small most (y ∷ l) d (size, rest, _, _, _, small, more) (suc i) x at = section_small most l rest more i x at
+
+pub sections-sections-loop-at-init : needs.sections-sections-loop-at-init-goal
+unfolding Sections turned
+sections-sections-loop-at-init known =
+    let none = known.new-last_first.ensures.value in let all = known.len-at.ensures.value in
+    let left : drop known.len-at.result known.args.data.now ≡ [] = rw all (drop_of_length-le known.args.data.now (le_refl _)) in
+    (omega only all, rw none left, rw none (omega only all))
+
+pub sections-sections-loop-at-preserved : needs.sections-sections-loop-at-preserved-goal
+sections-sections-loop-at-preserved known =
+    let l = known.loop-at.last_first in let d = known.args.data.now in let at = known.loop-at.at in let n = known.big_at-size.result in
+    let (inside, rest, few) = known.loop-at.invariant in
+    let end : known.end.result ≡ at - 4 = known.end.is in
+    let next : known.at.result ≡ at - 4 - n = known.at.is ∙ ap (λ e. e - n) end in
+    let four = known.loop-at-test.is in
+    let fits : n ≤ at - 4 = rw (← end) known.if-size-end.is in
+    let slice : known.index.result.now ≡ drop (at - 4 - n) (take (at - 4) d) = known.index.ensures.value ∙ ap (λ e. drop (e - n) (take e d)) end in
+    let more = adds known.args.most (turned l) d at n known.index.result four inside (ap (big d) (sym end) ∙ sym known.big_at-size.ensures.value) fits known.if-size-most.is slice rest in
+    let grown : known.borrow-push.new ≡ l ++ (known.index.result ∷ []) = known.push.ensures.value in
+    let count : length known.borrow-push.new ≡ length l + 1 = ap length grown ∙ omega lengths in
+    (omega only (next, inside), rw (next, grown, turned_more l known.index.result) more, omega only (next, count, few, four))
+
+pub sections-sections-loop-left-init : needs.sections-sections-loop-left-init-goal
+sections-sections-loop-left-init known =
+    let (inside, rest, few) = known.loop-at.invariant in let l = known.loop-at.last_first in let d = known.args.data.now in
+    let all = known.len-left.ensures.value in
+    let whole : take known.len-left.result l ≡ l = rw all (take_of_length-le l (le_refl _)) in
+    (omega only all, rw (known.new-list.ensures.value, whole) refl, subst (λ a. Sections known.args.most (turned l) (drop a d)) known.if-at-ne0.is rest, omega only few)
+
+pub sections-sections-loop-left-preserved : needs.sections-sections-loop-left-preserved-goal
+sections-sections-loop-left-preserved known =
+    let (inside, so_far, rest, few) = known.loop-left.invariant in let l = known.loop-at.last_first in let list = known.loop-left.list in
+    let k = known.left.result in let x = known.element-value.value in
+    let is : known.loop-left.left ≡ suc k = omega only (known.left.is, known.loop-left-test.is) in
+    let one : take known.loop-left.left l ≡ take k l ++ (x ∷ []) =
+        ap (λ i. take i l) is ∙ take_next l k x (ap (λ (l : List (RefValue Bytes)). get_elem? l k) (sym known.deref.ensures.value) ∙ known.element-value.is) in
+    let grown : known.borrow-push-2.new ≡ list ++ (x ∷ []) = known.push-2.ensures.value in
+    (omega only (is, inside), rw grown (append_assoc list (x ∷ []) (turned (take k l)) ∙ ap (λ r. list ++ r) (sym (turned_more (take k l) x) ∙ ap turned (sym one)) ∙ so_far), rest, few)
+
+pub sections-sections-returns : needs.sections-sections-returns-goal
+unfolding turned
+sections-sections-returns known =
+    let (inside, so_far, rest, few) = known.loop-left.invariant in let l = known.loop-at.last_first in let list = known.loop-left.list in
+    let none : known.loop-left.left ≡ 0 = omega only known.loop-left-test.is in
+    let all : list ≡ turned l = sym (append-nil list) ∙ ap (λ i. list ++ turned (take i l)) (sym none) ∙ so_far in
+    (rw all rest, rw (all, turned_length l) few)

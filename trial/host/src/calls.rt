@@ -18,7 +18,7 @@ ghost { from native.List use get_elem?, length, set };
 ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
 ghost { from Rattle.wasm.specs.Region use Holds, Valid, capacity, offset, word_bytes };
-ghost { from Rattle.wasm.specs.Signature use Recovers, recover_price, verify_code, verify_price };
+ghost { from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price };
 ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
 ghost { from Rattle.host.specs.Calls use Does, Keeps, key_or_code, region_or_0 };
 ghost { from Rattle.host.specs.Memory use Known };
@@ -205,6 +205,22 @@ fn verify(known: &[Piece], id: u8, signed_ptr: u32, signature_ptr: u32, key_ptr:
     or_ends(signature::verify(id, signed, sign, key, &mut u64::MAX, gas))
 }
 
+/// Checks a batch of Ed25519 signatures, from the regions with the messages, the signatures and the keys.
+#[total]
+fn batch(known: &[Piece], messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32, gas: &mut Meter) -> Result<u32, Stop>
+    ensures {
+        (code : _) (m : List ℕ) → result ≡ Ok code → Known m known.now → (x : _) × (s : _) × (k : _) × (price : _) × Holds m messages_ptr x
+        × Holds m signatures_ptr s × Holds m keys_ptr k × Batched x s k code price
+        × (gas.new.left + price + region_price (length k) + region_price (length s) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let messages = read(known, messages_ptr, signature::MOST_MESSAGES, gas)?;
+    let signatures = read(known, signatures_ptr, signature::MOST_SIGNATURES, gas)?;
+    let keys = read(known, keys_ptr, signature::MOST_KEYS, gas)?;
+    or_ends(signature::batch(messages, signatures, keys, &mut u64::MAX, gas))
+}
+
 #[total]
 fn recover(known: &[Piece], id: u8, hash_ptr: u32, signature_ptr: u32, parameter: u32, gas: &mut Meter) -> Result<Given, Stop>
     ensures {
@@ -322,6 +338,10 @@ pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64,
     }
     if id == host::SECP256K1_VERIFY || id == host::SECP256R1_VERIFY || id == host::ED25519_VERIFY {
         let code = verify(known, id, lo(a), lo(b), lo(c), gas)?;
+        return Ok(Given::Number { r: code as u64 });
+    }
+    if id == host::ED25519_BATCH {
+        let code = batch(known, lo(a), lo(b), lo(c), gas)?;
         return Ok(Given::Number { r: code as u64 });
     }
     if id == host::SECP256K1_RECOVER || id == host::SECP256R1_RECOVER {

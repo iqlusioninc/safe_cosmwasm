@@ -13,7 +13,7 @@ WORK has what `harness` makes, and an input that isn't there is an error:
 N calls (by default all of seq and 200 of the others) again with exactly the gas that they took, with 1 less, and with --cuts random amounts below that (0). The verdicts:
   equal      all of that is the same
   expected   the runners can't agree, for a reason that is known beforehand, and that is checked as far as it can be:
-             - both came to a host function that neither has (`bls12_381_*`, `ed25519_batch_verify`, `abort`), and all is the same up to there;
+             - both came to a host function that neither has (`bls12_381_*`, `abort`), and all is the same up to there;
              - the compiled code called a function that wasmc left out, or wasmc refused the whole module. survey.py has to find such a function where the
                call can reach it, or a reason for refusing. Otherwise it is a mismatch;
              - the first runner, the interpreter, came to the end of its fuel. The limit of open calls is the same for both, so that isn't an excuse.

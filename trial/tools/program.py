@@ -5,7 +5,7 @@ import os, shutil, socket, struct, subprocess, tempfile
 
 HOSTS = dict(print=1, print_i32=2, print_i64=3, input_len=4, input_read=5, db_read=7, db_write=8, db_remove=9, addr_validate=10, debug=11,
              db_scan=16, db_next=17, db_next_key=18, db_next_value=19, query_chain=13, addr_canonicalize=14, addr_humanize=15,
-             secp256k1_verify=20, secp256k1_recover_pubkey=21, secp256r1_verify=22, secp256r1_recover_pubkey=23, ed25519_verify=24)
+             secp256k1_verify=20, secp256k1_recover_pubkey=21, secp256r1_verify=22, secp256r1_recover_pubkey=23, ed25519_verify=24, ed25519_batch_verify=25)
 M32, M64 = 2**32 - 1, 2**64 - 1
 CONTROL = {3, 4, 5, 11, 12, 13, 14, 15, 16, 17}
 

@@ -1,0 +1,136 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs compiled code in memory of this process.
+
+use host::talk;
+use host::talk::Session;
+use host::turn::turn;
+use wasmc::elf::{ROOM, SPACE, STACK};
+
+ghost { from RattleGenerated.Prelude use List, drop, take, ℕ };
+ghost { from native.List use replicate };
+ghost { from Rattle.engine.specs.Foreign use First, Is_place, LENGTH as PLACE, Next, Safe_first, Safe_next, word_in };
+ghost { from Rattle.engine.specs.Playing use Compiled, Has_run, Is_of };
+ghost { from Rattle.wasm.specs.Access use with_mem };
+ghost { from Rattle.wasmc.specs.Messages use words };
+ghost { from Rattle.wasmc.specs.Switch use SWITCH as GO };
+ghost { from Rattle.wasmc.specs.Place use Setting };
+
+unsafe extern "C" {
+    /// Says what may be done with these pages. It changes none of their bytes, and refuses if the first isn't the beginning of a page.
+    safe fn mprotect(bytes: &[u8], prot: i32) -> i32
+        requires { ((prot ≡ pos 3) ⊎ (prot ≡ pos 5)) × (length bytes.now % 4096 ≡ 0) };
+
+    /// Runs the code from its beginning, in a place that is all zeros.
+    safe fn guest_begin(code: &[u8], place: &mut [u8]) -> u64
+        requires { (place.old ≡ replicate PLACE 0) × Safe_first code.now }
+        ensures { First code.now result place.new };
+
+    /// Lets it go on.
+    safe fn guest_resume(code: &[u8], place: &mut [u8]) -> u64
+        requires { (x : Setting) × (sw : ℕ) × Is_place x sw code.now place.old × Safe_next x sw place.old }
+        ensures { (x : Setting) (sw : ℕ) → Is_place x sw code.now place.old → Next x sw place.old result place.new };
+}
+
+const READ_WRITE: i32 = 3;
+const READ_RUN: i32 = 5;
+const PAGE: usize = 4096;
+
+/// The words after the place's memory, from its table on
+const QUESTION: usize = 48;
+const STATUS: usize = 56;
+const WORDS: usize = 72;
+
+/// Where the contract's memory begins in the place, and the size of all
+const TOP: usize = STACK as usize;
+const LENGTH: usize = TOP + SPACE as usize + WORDS;
+
+/// How a host gets into the code and back. The first byte is the function's.
+const SWITCH: [u8; 124] = [83, 85, 65, 84, 65, 85, 65, 86, 65, 87, 76, 139, 255, 73, 137, 167, 16, 0, 1, 2, 73, 139, 167, 24, 0, 1, 2, 73, 139, 159, 32, 0, 1, 2, 73, 139, 135, 40, 0, 1, 2, 255, 224, 73, 137, 167, 24, 0, 1, 2, 73, 137, 159, 32, 0, 1, 2, 77, 137, 175, 40, 0, 1, 2, 73, 137, 183, 48, 0, 1, 2, 184, 1, 0, 0, 0, 73, 139, 167, 16, 0, 1, 2, 65, 95, 65, 94, 65, 93, 65, 92, 93, 91, 195, 73, 137, 191, 56, 0, 1, 2, 184, 0, 0, 0, 0, 73, 139, 167, 16, 0, 1, 2, 65, 95, 65, 94, 65, 93, 65, 92, 93, 91, 195];
+
+/// Code that can be run. It has pages of its own, and nobody can write them.
+pub struct Code {
+    buffer: Vec<u8>,
+    from: usize,
+    size: usize,
+    ghost inside: { from + (size / 4096 + 1) * 4096 ≤ length buffer },
+    ghost known: { (it : Compiled) × Is_of it (take size (drop from buffer)) },
+}
+
+impl Code {
+    /// Gives nothing if Linux refuses.
+    pub fn new(file: &[u8]) -> Option<Code>
+        requires { (it : Compiled) × Is_of it (GO ++ file.now) }
+    {
+        let size = SWITCH.len() + file.len();
+        let mut buffer: Vec<u8> = Vec::zeroed(size + 2 * PAGE);
+        let from = PAGE - buffer.as_ptr() as usize % PAGE;
+        buffer[from..from + SWITCH.len()].copy_from_slice(&SWITCH);
+        buffer[from + SWITCH.len()..from + size].copy_from_slice(file);
+        let code = Code { buffer, from, size };
+        if mprotect(code.pages(), READ_RUN) != 0 {
+            return None;
+        }
+        Some(code)
+    }
+
+    /// All pages that have some of the code. They are in the buffer, so nothing else is in them.
+    fn pages(&self) -> &[u8]
+        ensures { length result.now % 4096 ≡ 0 }
+    {
+        &self.buffer[self.from..self.from + (self.size / PAGE + 1) * PAGE]
+    }
+
+    pub fn bytes(&self) -> &[u8]
+        ensures code { result.now ≡ take self.now.size (drop self.now.from self.now.buffer) }
+        ensures known { (it : Compiled) × Is_of it result.now }
+    {
+        &self.buffer[self.from..self.from + self.size]
+    }
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        let _ = mprotect(self.pages(), READ_WRITE);
+    }
+}
+
+fn word(place: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length place.now }
+    ensures { result ≡ word_in place.now at }
+{
+    u64::from_le_bytes([place[at], place[at + 1], place[at + 2], place[at + 3], place[at + 4], place[at + 5], place[at + 6], place[at + 7]])
+}
+
+/// Puts an answer where the question was.
+fn answer_at(place: &mut [u8], at: usize, answer: [u64; 6])
+    requires { at + 48 ≤ length place.old }
+    ensures { place.new ≡ with_mem place.old at (words answer) }
+{
+    let mut k = 0;
+    while k < 6 {
+        place[at + 8 * k..at + 8 * k + 8].copy_from_slice(&answer[k].to_le_bytes());
+        k += 1;
+    }
+}
+
+/// Runs the code until it ends, with the session's answers. Gives the status.
+pub fn play(s: &mut Session<'_>, code: &[u8]) -> u64
+    requires { (it : Compiled) × Is_of it code.now }
+    ensures { Has_run code.now s.old s.new result }
+{
+    let mut place: Vec<u8> = Vec::zeroed(LENGTH);
+    let table = TOP + SPACE as usize;
+    let mut how = guest_begin(code, &mut place);
+    while how != 0 {
+        let low = word(&place, table + 64) - STACK;
+        let at = (word(&place, table + QUESTION) - low) as usize;
+        let size = word(&place, TOP + ROOM as usize) as usize;
+        let message = place[at..at + 48].to_vec();
+        let answer = turn(s, message, &mut place[TOP..TOP + size]);
+        answer_at(&mut place, at, answer);
+        how = guest_resume(code, &mut place);
+    }
+    word(&place, table + STATUS)
+}

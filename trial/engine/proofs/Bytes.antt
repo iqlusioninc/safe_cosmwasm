@@ -1,0 +1,195 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of a place, as a list and as a process has them
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.engine.specs.Foreign use Shows_place, word_in
+from Rattle.wasm.specs.Access use with_mem
+from Rattle.wasmc.specs.Called use low_of
+from Rattle.wasmc.specs.Messages use Bytes, words
+from Rattle.wasmc.specs.Place use Setting
+from Rattle.wasmc.specs.Speech use bytes_from
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from Prim.Native.Nat use min
+from native.List use drop, elements, get_elem?, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-take, length, lengths, take, take-take
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Writing into a list
+
+pub written_in : (p b : List ℕ) (at k : ℕ) → at + length b ≤ length p → at ≤ k → k < at + length b → get_or (with_mem p at b) k 0 ≡ get_or b (k - at) 0
+written_in p b at k fits low high = grind (elements, lengths, fits, low, high)
+
+pub written_out : (p b : List ℕ) (at k : ℕ) → at + length b ≤ length p → (k < at) ⊎ (at + length b ≤ k) → get_or (with_mem p at b) k 0 ≡ get_or p k 0
+written_out p b at k fits (inl low) = grind (elements, lengths, fits, low)
+written_out p b at k fits (inr high) = grind (elements, lengths, fits, high)
+
+pub written_long : (p b : List ℕ) (at : ℕ) → at + length b ≤ length p → length (with_mem p at b) ≡ length p
+written_long p b at fits = omega (fits, lengths)
+
+pub same_word : (p q : List ℕ) (at : ℕ) → ((k : ℕ) → at ≤ k → k < at + 8 → get_or p k 0 ≡ get_or q k 0) → word_in p at ≡ word_in q at
+same_word p q at same = load_bytes_alike _ _ 8 at at λ k below. same (at + k) omega omega
+
+-- ---- A place
+
+pub word_is : (x : Setting) (p : List ℕ) (memory : ℕ → ℕ) (at : ℕ) → at + 8 ≤ length p → Shows_place x p memory → word_in p at ≡ load_bytes memory 8 (low_of x + at)
+word_is x p memory at fits shows = load_bytes_alike _ _ 8 at (low_of x + at) λ k below.
+    let one : low_of x + at + k ≡ low_of x + (at + k) = omega in rw one (sym (shows (at + k) omega))
+
+-- These bytes of the list
+pub taken : (p : List ℕ) (memory : ℕ → ℕ) (from at n : ℕ) → at + n ≤ length p → ((k : ℕ) → k < length p → memory (from + k) ≡ get_or p k 0)
+    → bytes_from memory (from + at) n ≡ drop at (take (at + n) p)
+unfolding bytes_from
+taken p memory from at zero fits shows =
+    let none : length (drop at (take (at + 0) p)) ≡ 0 = omega (fits, lengths) in sym (empty _ none)
+  where
+    empty : (l : List ℕ) → length l ≡ 0 → l ≡ []
+    empty [] _ = refl
+    empty (_ ∷ _) is = absurd (omega is)
+taken p memory from at (suc n) fits shows =
+    let here : memory (from + at) ≡ get_or p at 0 = shows at omega in
+    let rest = taken p memory from (at + 1) n (omega fits) shows in
+    let next : from + at + 1 ≡ from + (at + 1) = omega in
+    let so_long : at + 1 + n ≡ at + suc n = omega in
+    let split : drop at (take (at + suc n) p) ≡ get_or p at 0 ∷ drop (at + 1) (take (at + suc n) p) = first_of p at (at + suc n) omega fits in
+    ap (λ b. b ∷ bytes_from memory (from + at + 1) n) here
+    ∙ ap (λ l. get_or p at 0 ∷ l) (rw next rest ∙ ap (λ m. drop (at + 1) (take m p)) so_long) ∙ sym split
+  where
+    after : (p : List ℕ) (at to : ℕ) → at < to → to ≤ length p → drop at (take to p) ≡ get_or p at 0 ∷ drop (suc at) (take to p)
+    after [] at to low high = absurd (omega (low, high))
+    after (b ∷ p) at zero low high = absurd (omega low)
+    after (b ∷ p) zero (suc to) low high = refl
+    after (b ∷ p) (suc at) (suc to) low high = after p at to (omega low) (omega high)
+    first_of : (p : List ℕ) (at to : ℕ) → at < to → to ≤ length p → drop at (take to p) ≡ get_or p at 0 ∷ drop (at + 1) (take to p)
+    first_of p at to low high = let one : suc at ≡ at + 1 = omega in after p at to low high ∙ ap (λ k. get_or p at 0 ∷ drop k (take to p)) one
+
+-- ---- What a borrow of a part gives back
+
+pub whole : (l m : List ℕ) → length l ≡ length m → ((k : ℕ) → k < length l → get_or l k 0 ≡ get_or m k 0) → l ≡ m
+whole [] [] _ _ = refl
+whole [] (_ ∷ _) long _ = absurd (omega long)
+whole (_ ∷ _) [] long _ = absurd (omega long)
+whole (a ∷ l) (b ∷ m) long same = let one : a ≡ b = same 0 omega in let rest = whole l m (omega long) (λ k below. same (suc k) (omega below)) in
+    ap (λ a. a ∷ l) one ∙ ap (λ l. b ∷ l) rest
+
+pub placed : (m new bytes : List ℕ) (p n : ℕ) → length bytes ≡ n → new ≡ (take p (take (p + n) m) ++ bytes) ++ drop (p + n) m → new ≡ with_mem m p bytes
+placed m new bytes p n long is = is ∙ append_assoc (take p (take (p + n) m)) bytes (drop (p + n) m)
+    ∙ ap (λ l. l ++ (bytes ++ drop (p + n) m)) (take-take p (p + n) m ∙ ap (λ k. take k m) small)
+    ∙ ap (λ k. take p m ++ (bytes ++ drop (p + k) m)) (sym long) ∙ sym (append_assoc (take p m) bytes (drop (p + length bytes) m))
+  where
+    small : min p (p + n) ≡ p
+    small = omega
+
+-- Two parts, one after the other
+pub two_parts : (p a b : List ℕ) (at : ℕ) → at + length a + length b ≤ length p → with_mem (with_mem p at a) (at + length a) b ≡ with_mem p at (a ++ b)
+two_parts p a b at fits = whole _ _ (long_second ∙ long_first ∙ sym long_both) λ k _. by k (where_is k)
+  where
+    fits_first : at + length a ≤ length p
+    fits_first = omega fits
+    long_first : length (with_mem p at a) ≡ length p
+    long_first = written_long p a at fits_first
+    fits_second : at + length a + length b ≤ length (with_mem p at a)
+    fits_second = omega (fits, long_first)
+    long_second : length (with_mem (with_mem p at a) (at + length a) b) ≡ length (with_mem p at a)
+    long_second = written_long (with_mem p at a) b (at + length a) fits_second
+    fits_both : at + length (a ++ b) ≤ length p
+    fits_both = omega (fits, lengths)
+    long_both : length (with_mem p at (a ++ b)) ≡ length p
+    long_both = written_long p (a ++ b) at fits_both
+    where_is : (k : ℕ) → (k < at) ⊎ ((at ≤ k) × (k < at + length a)) ⊎ ((at + length a ≤ k) × (k < at + length a + length b)) ⊎ (at + length a + length b ≤ k)
+    where_is k = omega
+    by : (k : ℕ) → (k < at) ⊎ ((at ≤ k) × (k < at + length a)) ⊎ ((at + length a ≤ k) × (k < at + length a + length b)) ⊎ (at + length a + length b ≤ k)
+        → get_or (with_mem (with_mem p at a) (at + length a) b) k 0 ≡ get_or (with_mem p at (a ++ b)) k 0
+    by k (inl low) = written_out _ b (at + length a) k fits_second (inl (omega low)) ∙ written_out p a at k fits_first (inl low)
+        ∙ sym (written_out p (a ++ b) at k fits_both (inl low))
+    by k (inr (inl (low, high))) = written_out _ b (at + length a) k fits_second (inl high) ∙ written_in p a at k fits_first low high
+        ∙ sym (written_in p (a ++ b) at k fits_both low (omega (high, lengths)) ∙ get_or-append a b 0 (k - at) (omega (low, high)))
+    by k (inr (inr (inl (low, high)))) =
+        let place : k - at - length a ≡ k - (at + length a) = omega in
+        written_in _ b (at + length a) k fits_second low high
+        ∙ sym (written_in p (a ++ b) at k fits_both (omega low) (omega (high, lengths)) ∙ get_or-append_right a b 0 (k - at) (omega low) ∙ ap (λ n. get_or b n 0) place)
+    by k (inr (inr (inr high))) = written_out _ b (at + length a) k fits_second (inr high) ∙ written_out p a at k fits_first (inr (omega high))
+        ∙ sym (written_out p (a ++ b) at k fits_both (inr (omega (high, lengths))))
+
+-- ---- Bytes
+
+pub all_small : (l : List ℕ) → ((k v : ℕ) → get_elem? l k ≡ some v → v < 256) → Bytes l
+all_small [] small = tt
+all_small (b ∷ l) small = (small 0 b refl, all_small l λ k v is. small (suc k) v is)
+
+joined : (a b : List ℕ) → Bytes a → Bytes b → Bytes (a ++ b)
+joined [] b _ second = second
+joined (_ ∷ a) b (small, first) second = (small, joined a b first second)
+
+word_small : (n v : ℕ) → Bytes (little_endian n v)
+word_small zero v = tt
+word_small (suc n) v = (omega, word_small n _)
+
+pub words_small : (ws : List ℕ) → Bytes (words ws)
+words_small [] = tt
+words_small (w ∷ ws) = joined (little_endian 8 w) (words ws) (word_small 8 w) (words_small ws)
+
+pub words_long : (ws : List ℕ) → length ws ≡ 6 → length (words ws) ≡ 48
+words_long (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ = refl
+words_long [] is = absurd (omega is)
+words_long (_ ∷ []) is = absurd (omega is)
+words_long (_ ∷ _ ∷ []) is = absurd (omega is)
+words_long (_ ∷ _ ∷ _ ∷ []) is = absurd (omega is)
+words_long (_ ∷ _ ∷ _ ∷ _ ∷ []) is = absurd (omega is)
+words_long (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) is = absurd (omega is)
+words_long (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) is = absurd (omega is)
+
+word_long : (n v : ℕ) → length (little_endian n v) ≡ n
+word_long zero v = refl
+word_long (suc n) v = ap suc (word_long n _)
+
+pub words_length : (ws : List ℕ) → length (words ws) ≡ 8 * length ws
+words_length [] = refl
+words_length (w ∷ ws) = omega (words_length ws, word_long 8 w, lengths)
+
+pub words_more : (ws : List ℕ) (k v : ℕ) → get_elem? ws k ≡ some v → words (take (k + 1) ws) ≡ words (take k ws) ++ little_endian 8 v
+words_more ws k v is = let one : k + 1 ≡ suc k = omega in rw one (go ws k v is)
+  where
+    go : (ws : List ℕ) (k v : ℕ) → get_elem? ws k ≡ some v → words (take (suc k) ws) ≡ words (take k ws) ++ little_endian 8 v
+    go [] k v is = absurd (grind_qf (is))
+    go (w ∷ ws) zero v is = let same : w ≡ v = grind_qf (is) in rw same (append-nil (little_endian 8 v))
+    go (w ∷ ws) (suc k) v is = ap (λ l. little_endian 8 w ++ l) (go ws k v is) ∙ sym (append_assoc (little_endian 8 w) (words (take k ws)) (little_endian 8 v))
+
+-- ---- Reading
+
+pub part_as : (l : List ℕ) (from n : ℕ) → from + n ≤ length l → drop from (take (from + n) l) ≡ take n (drop from l)
+part_as l from n fits = whole _ _ (omega (fits, lengths)) λ k below. grind (elements, lengths, fits, below)
+
+value_at : (l : List ℕ) (k v : ℕ) → get_elem? l k ≡ some v → get_or l k 0 ≡ v
+value_at [] k v is = absurd (grind_qf (is))
+value_at (b ∷ l) zero v is = grind_qf (is)
+value_at (b ∷ l) (suc k) v is = value_at l k v is
+
+value_from : (l : List ℕ) (k j v : ℕ) → k ≡ j → get_elem? l k ≡ some v → get_or l j 0 ≡ v
+value_from l k j v same is = ap (λ j. get_or l j 0) (sym same) ∙ value_at l k v is
+
+pub word_read : (p : List ℕ) (at a b c d e f g h : ℕ) → get_elem? p at ≡ some a → get_elem? p (at + 1) ≡ some b → get_elem? p (at + 2) ≡ some c → get_elem? p (at + 3) ≡ some d
+    → get_elem? p (at + 4) ≡ some e → get_elem? p (at + 5) ≡ some f → get_elem? p (at + 6) ≡ some g → get_elem? p (at + 7) ≡ some h
+    → of_little_endian [ a, b, c, d, e, f, g, h ] ≡ word_in p at
+unfolding load_bytes
+word_read p at a b c d e f g h ha hb hc hd he hf hg hh =
+    let va = value_at p at a ha in let vb = value_from p (at + 1) (suc at) b omega hb in let vc = value_from p (at + 2) (suc (suc at)) c omega hc in
+    let vd = value_from p (at + 3) (suc (suc (suc at))) d omega hd in let ve = value_from p (at + 4) (suc (suc (suc (suc at)))) e omega he in
+    let vf = value_from p (at + 5) (suc (suc (suc (suc (suc at))))) f omega hf in let vg = value_from p (at + 6) (suc (suc (suc (suc (suc (suc at)))))) g omega hg in
+    let vh = value_from p (at + 7) (suc (suc (suc (suc (suc (suc (suc at))))))) h omega hh in
+    rw (va, vb, vc, vd, ve, vf, vg, vh) refl
+
+pub read_back : (p b : List ℕ) (at : ℕ) → at + length b ≤ length p → take (length b) (drop at (with_mem p at b)) ≡ b
+read_back p b at fits = whole _ _ (omega (long, fits, lengths)) λ k below.
+    let low : k < length b = omega (below, lengths) in
+    let back : at + k - at ≡ k = omega in
+    get_or-take (length b) (drop at (with_mem p at b)) k 0 low ∙ get_or-drop at (with_mem p at b) k 0
+      ∙ written_in p b at (at + k) fits omega (omega low) ∙ ap (λ n. get_or b n 0) back
+  where
+    long : length (with_mem p at b) ≡ length p
+    long = written_long p b at fits

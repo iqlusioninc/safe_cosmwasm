@@ -27,6 +27,9 @@ pub struct Plan<'a> {
     /// How many calls are left, and whether they have a gas limit.
     pub count: u32,
     pub priced: bool,
+    /// The module, and the name of the entry point
+    pub wasm: &'a [u8],
+    pub entry: &'a [u8],
 }
 
 #[total]
@@ -78,7 +81,7 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
         allocates: has(&m, b"allocate", &[I32], &[I32]), frees: has(&m, b"deallocate", &[I32], &[]), fits: false,
         waiting: Vec::new(), held: 0, now: Now::Over { end: End::Idle }, gas: unlimited().left, spare: 0, left: 0, room: WRITE_ROOM,
     };
-    let mut plan = Plan { session, pos, count, priced };
+    let mut plan = Plan { session, pos, count, priced, wasm, entry: b"" };
     while plan.count > 0 {
         plan.count -= 1;
         let Some(kind) = byte(bytes, &mut plan.pos) else {
@@ -100,10 +103,11 @@ pub fn begin(bytes: &[u8]) -> Result<Plan<'_>, Vec<u8>>
 
 /// Reads the call of an entry point. Gives false if the job is malformed.
 #[total]
-fn entry(bytes: &[u8], plan: &mut Plan<'_>, m: &Module) -> bool
+fn entry<'a>(bytes: &'a [u8], plan: &mut Plan<'a>, m: &Module) -> bool
     ensures { Fresh plan.old.session → Fresh plan.new.session }
 {
     let Some(name) = sized(bytes, &mut plan.pos) else { return false };
+    plan.entry = name;
     let Some(argc) = u32_le(bytes, &mut plan.pos) else { return false };
     if argc > 3 {
         // A message has room for three.
@@ -135,7 +139,7 @@ fn entry(bytes: &[u8], plan: &mut Plan<'_>, m: &Module) -> bool
 /// The output, once the run is over.
 #[total]
 pub fn finish(bytes: &[u8], plan: Plan<'_>) -> Vec<u8> {
-    let Plan { session, pos, count, priced } = plan;
+    let Plan { session, pos, count, priced, wasm: _, entry: _ } = plan;
     let Session { host, args: _, ptrs: _, allocates: _, frees: _, fits: _, waiting: _, held: _, now, gas, spare, left: _, room: _ } = session;
     let Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, iterators: _, room: _, prices: _, costs: _ } = host;
     let mut out = out;

@@ -1,0 +1,239 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From one call of the foreign code to the next
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.engine.crate.proofs.Bytes use same_word, taken, word_is, words_long, words_small, written_in, written_long, written_out
+from Rattle.engine.specs.Foreign use Comes_back, First, Is_place, LENGTH, Next, Ran, Safe_first, Safe_next, Shows_place, TABLE_IN, TOP_IN, word_in
+from Rattle.engine.specs.Playing use Compiled, Good, Has_run, Is_of, Plays, Went, asked, begun, ended, parts_of, turned
+from Rattle.host.specs.Turn use Turn
+from Rattle.host.types use talk-Session as Session
+from Rattle.wasm.specs.Access use with_mem
+from Rattle.wasm.types use module-Module
+from Rattle.wasmc.specs.Called use Answered, Asked, Call, Called, Prepared, Returned, Serves_inside, bytes_now, low_of, question
+from Rattle.wasmc.specs.Inside use Ruled_end
+from Rattle.wasmc.specs.Messages use Bytes, Log, exchanged, words
+from Rattle.wasmc.specs.Module use Named, Parts
+from Rattle.wasmc.specs.Place use Setting
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Speech use bytes_from
+from Rattle.wasmc.specs.Switch use ENTER, QUESTION_AT, STATUS_AT, SWITCH
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from WasmThread.Proofs.Reaches use here, then
+from WasmThread.Setup use Process, linux
+from WasmThread.Thread use Reaches
+from X86.Isa use x86Isa
+from X86User.Machine.Properties use Run, Run-Fair
+from native.List use drop, get_or, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (all : Parts) (w : World) (gas : ℕ) (x : Setting) (sw : ℕ) where
+  pub returned_of : (log : Log) (c : Call) (process : Process) → Good all w gas x sw log c process → (how : ℕ) × (r : _) × Returned x c how r process
+  returned_of log c process (ended _ _ r _ is _) = (0, r, is)
+  returned_of log c process (asked _ _ r _ is _ _ _ _) = (1, r, is)
+
+  comes_back : (log : Log) (c d : Call) (process : Process) → c ≡ d → Reaches c.setup.config no_calls process (Good all w gas x sw log c) → Comes_back x c process
+  comes_back log c d process _ reaches =
+      then c.setup.config no_calls process (Good all w gas x sw log c) (λ q. (how : ℕ) × (r : _) × Returned x c how r q) reaches
+        λ q good. here c.setup.config no_calls q (λ q. (how : ℕ) × (r : _) × Returned x c how r q) (returned_of log c q good)
+
+  -- Where the engine is after a call: the code has said and heard `log`, gave `how`, and left p in the place.
+  pub record Stage (log : Log) (how : ℕ) (p : List ℕ) : Type 0 where
+    pub c : Call
+    pub process : Process
+    pub good : Good all w gas x sw log c process
+    pub back : (h : ℕ) (r : _) → Returned x c h r process → (h ≡ how) × Shows_place x p r.mem
+
+  pub over : (log : Log) (p : List ℕ) → length p ≡ LENGTH → Stage log 0 p → Ruled_end all w gas log (word_in p (TABLE_IN + 56))
+  over log p long stage = go stage.good stage.back
+    where
+      go : Good all w gas x sw log stage.c stage.process → ((h : ℕ) (r : _) → Returned x stage.c h r stage.process → (h ≡ 0) × Shows_place x p r.mem)
+          → Ruled_end all w gas log (word_in p (TABLE_IN + 56))
+      go (ended _ _ r _ is ruled) back =
+          let place : low_of x + (TABLE_IN + 56) ≡ x.place.top + STATUS_AT = omega (x.fits) in
+          rw (word_is x p r.mem (TABLE_IN + 56) (omega long) (back 0 r is).1, place) ruled
+      go (asked _ _ r _ is _ _ _ _) back = absurd (omega ((back 1 r is).0))
+
+  -- What the engine knows at a question
+  pub record Question (log : Log) (p : List ℕ) : Type 0 where
+    pub r : _
+    pub is : Asked x r
+    pub shows : Shows_place x p r.mem
+    pub safe : (bytes text : List ℕ) (d : Call) (next : Process) → Answered x r bytes text d.core → Called x sw d next → Comes_back x d next
+    pub goes : (bytes text : List ℕ) (d : Call) (next : Process) → Answered x r bytes text d.core → Called x sw d next
+        → (run : Run x86Isa d.setup.config linux no_calls next) → Run-Fair run
+        → (t : ℕ) × Good all w gas x sw (log ++ exchanged (bytes_from r.mem (question x r) 48) (bytes_from r.mem x.place.top (bytes_now x r)) bytes text) d (run.state t)
+
+  pub question_of : (log : Log) (how : ℕ) (p : List ℕ) → how ≢ 0 → Stage log how p → Question log p
+  question_of log how p some_ stage = go stage.good stage.back
+    where
+      go : Good all w gas x sw log stage.c stage.process → ((h : ℕ) (r : _) → Returned x stage.c h r stage.process → (h ≡ how) × Shows_place x p r.mem)
+          → Question log p
+      go (ended _ _ r _ is ruled) back = absurd (some_ (sym (back 0 r is).0))
+      go (asked _ _ r _ is question safe time goes) back = record {
+        r = r; is = question; shows = (back 1 r is).1; safe = safe;
+        goes = λ bytes text d next answered called run fair. (time bytes text d next answered called run fair, goes bytes text d next answered called run fair);
+      }
+
+  -- The code can't write what the engine finds its place by.
+  still_place : (code p p' : List ℕ) (how : ℕ) (log : Log) (c : Call) (process : Process) → Is_place x sw code p → Called x sw c process → (ran : Ran x c process how p')
+      → (t : ℕ) → Good all w gas x sw log c (ran.run.state t) → length p' ≡ LENGTH → Is_place x sw code p'
+  still_place code p p' how log c process is called ran t good long =
+      let (h, r, returned) = returned_of log c (ran.run.state t) good in
+      let shows = (ran.back t h r returned).1 in
+      let place : low_of x + TABLE_IN ≡ x.place.top + elf-SPACE = omega (x.fits) in
+      let same : load_bytes r.mem 8 (x.place.top + elf-SPACE) ≡ load_bytes c.core.mem 8 (x.place.top + elf-SPACE) =
+        load_bytes_alike r.mem c.core.mem 8 (x.place.top + elf-SPACE) (x.place.top + elf-SPACE) λ k below.
+          returned.others (x.place.top + elf-SPACE + k) (inr omega) (inl omega) (elim called.stack_place [
+            | inl under ↦ inr (omega (under, below, x.fits))
+            | inr over ↦ inl (omega (over, below, x.fits, called.stack)) ]) in
+      record {
+        code_is = is.code_is; code_at = is.code_at; hears = is.hears; leaves = is.leaves; long = long; top = ran.top;
+        table = word_is x p' r.mem TABLE_IN (omega long) shows ∙ ap (load_bytes r.mem 8) place ∙ same ∙ called.has_table.0 ∙ is.hears;
+      }
+
+  stage_at : (log : Log) (how : ℕ) (p : List ℕ) (c : Call) (process : Process) (ran : Ran x c process how p) (t : ℕ) → Good all w gas x sw log c (ran.run.state t) → Stage log how p
+  stage_at log how p c process ran t good = record { c = c; process = ran.run.state t; good = good; back = ran.back t }
+
+  -- ---- One turn
+
+  mod _ (log : Log) (code p : List ℕ) (is : Is_place x sw code p) (q : Question log p) (memory' : List ℕ) (answer : List ℕ)
+        (long : length memory' ≡ bytes_now x q.r) (small : Bytes memory') (six : length answer ≡ 6) where
+    abbrev pub at : ℕ
+    at = question x q.r - low_of x
+
+    abbrev pub p₁ : List ℕ
+    p₁ = with_mem p elf-STACK memory'
+
+    abbrev pub p₂ : List ℕ
+    p₂ = with_mem p₁ at (words answer)
+
+    text_long : length (words answer) ≡ 48
+    text_long = words_long answer six
+
+    fits₁ : elf-STACK + length memory' ≤ length p
+    fits₁ = omega (is.long, long, q.is.sized)
+
+    long₁ : length p₁ ≡ length p
+    long₁ = written_long p memory' elf-STACK fits₁
+
+    fits₂ : at + length (words answer) ≤ length p₁
+    fits₂ = omega (long₁, is.long, text_long, q.is.above, q.is.below, x.fits)
+
+    pub long₂ : length p₂ ≡ LENGTH
+    long₂ = written_long p₁ (words answer) at fits₂ ∙ long₁ ∙ is.long
+
+    -- What isn't in one of the two is as before.
+    kept : (k : ℕ) → (k < at) ⊎ (at + 48 ≤ k) → (k < elf-STACK) ⊎ (elf-STACK + length memory' ≤ k) → get_or p₂ k 0 ≡ get_or p k 0
+    kept k out₂ out₁ = written_out p₁ (words answer) at k fits₂ (rw text_long out₂) ∙ written_out p memory' elf-STACK k fits₁ out₁
+
+    pub answered : (d : Call) → Shows_place x p₂ d.core.mem → Answered x q.r memory' (words answer) d.core
+    answered d shows = record {
+      text_size = text_long;
+      text_bytes = words_small answer;
+      text_there = λ k below.
+        let place : low_of x + (at + k) ≡ question x q.r + k = omega (q.is.above) in
+        let back : at + k - at ≡ k = omega in
+        rw (← place) (shows (at + k) (omega (long₂, q.is.below, q.is.above, below)))
+          ∙ written_in p₁ (words answer) at (at + k) fits₂ omega (omega (below, text_long)) ∙ ap (λ n. get_or (words answer) n 0) back;
+      bytes_size = long;
+      bytes_bytes = small;
+      bytes_there = λ k below.
+        let place : low_of x + (elf-STACK + k) ≡ x.place.top + k = omega (x.fits) in
+        let back : elf-STACK + k - elf-STACK ≡ k = omega in
+        rw (← place) (shows (elf-STACK + k) (omega (long₂, below, long, q.is.sized)))
+          ∙ written_out p₁ (words answer) at (elf-STACK + k) fits₂ (inr (omega (text_long, q.is.below, q.is.above, x.fits)))
+          ∙ written_in p memory' elf-STACK (elf-STACK + k) fits₁ omega omega ∙ ap (λ n. get_or memory' n 0) back;
+      others = λ a low high out_text out_bytes.
+        same_at d shows a low (omega (high, x.fits))
+          (elim out_text [ inl under ↦ inl (omega (under, low)) | inr over ↦ inr (omega (over, q.is.above)) ])
+          (elim out_bytes [ inl under ↦ inl (omega (under, low, x.fits)) | inr over ↦ inr (omega (over, x.fits)) ]);
+      own = λ a low high. same_at d shows a (omega (low, x.fits)) (omega (high, x.fits)) (inr (omega (low, q.is.below, q.is.above))) (inr (omega (low, x.fits, long, q.is.sized)));
+    }
+      where
+        same_at : (d : Call) → Shows_place x p₂ d.core.mem → (a : ℕ) → low_of x ≤ a → a < x.place.top + elf-SPACE + 72 → (a - low_of x < at) ⊎ (at + 48 ≤ a - low_of x)
+            → (a - low_of x < elf-STACK) ⊎ (elf-STACK + length memory' ≤ a - low_of x) → d.core.mem a ≡ q.r.mem a
+        same_at d shows a low high out₂ out₁ =
+            let k = a - low_of x in
+            let place : low_of x + k ≡ a = omega low in
+            let there : k < LENGTH = omega (high, low, x.fits) in
+            let now : d.core.mem (low_of x + k) ≡ get_or p₂ k 0 = shows k (omega (there, long₂)) in
+            let before : q.r.mem (low_of x + k) ≡ get_or p k 0 = q.shows k (omega (there, is.long)) in
+            subst (λ a. d.core.mem a ≡ q.r.mem a) place (now ∙ kept k out₂ out₁ ∙ sym before)
+
+    pub place₂ : Is_place x sw code p₂
+    place₂ = record {
+      code_is = is.code_is; code_at = is.code_at; hears = is.hears; leaves = is.leaves; long = long₂;
+      table = same_word p₂ p TABLE_IN (λ k low high. kept k (inr (omega (low, q.is.below, q.is.above, x.fits))) (inr (omega (low, long, q.is.sized)))) ∙ is.table;
+      top = same_word p₂ p TOP_IN (λ k low high. kept k (inr (omega (low, q.is.below, q.is.above, x.fits))) (inr (omega (low, long, q.is.sized)))) ∙ is.top;
+    }
+
+    pub safe₂ : Safe_next x sw p₂
+    safe₂ c process called shows = q.safe memory' (words answer) c process (answered c shows) called
+
+    pub next_stage : (how : ℕ) (p₃ : List ℕ) → length p₃ ≡ LENGTH → Next x sw p₂ how p₃
+        → Is_place x sw code p₃ × Stage (log ++ exchanged (bytes_from q.r.mem (question x q.r) 48) (bytes_from q.r.mem x.place.top (bytes_now x q.r)) memory' (words answer)) how p₃
+    next_stage how p₃ long₃ (c, process, called, shows, ran) =
+        let (t, good) = q.goes memory' (words answer) c process (answered c shows) called ran.run ran.fair in
+        (still_place code p₂ p₃ how _ c process place₂ called ran t good long₃, stage_at _ how p₃ c process ran t good)
+
+    -- What the engine reads
+    pub said : bytes_from q.r.mem (question x q.r) 48 ≡ drop at (take (at + 48) p)
+    said =
+        let place : low_of x + at ≡ question x q.r = omega (q.is.above) in
+        ap (λ a. bytes_from q.r.mem a 48) (sym place) ∙ taken p q.r.mem (low_of x) at 48 (omega (is.long, q.is.below, q.is.above, x.fits)) q.shows
+
+  -- What the engine finds in the switch's words, and after the memory
+  pub reads_question : (log : Log) (p : List ℕ) → length p ≡ LENGTH → (q : Question log p) → word_in p (TABLE_IN + 48) ≡ question x q.r
+  reads_question log p long q =
+      let place : low_of x + (TABLE_IN + 48) ≡ x.place.top + QUESTION_AT = omega (x.fits) in
+      word_is x p q.r.mem (TABLE_IN + 48) (omega long) q.shows ∙ ap (load_bytes q.r.mem 8) place
+
+  pub reads_size : (log : Log) (p : List ℕ) → length p ≡ LENGTH → (q : Question log p) → word_in p (elf-STACK + elf-ROOM) ≡ bytes_now x q.r
+  reads_size log p long q =
+      let place : low_of x + (elf-STACK + elf-ROOM) ≡ x.place.top + elf-ROOM = omega (x.fits) in
+      word_is x p q.r.mem (elf-STACK + elf-ROOM) (omega long) q.shows ∙ ap (load_bytes q.r.mem 8) place
+
+-- The contract's memory in the place
+pub memory_in : (x : Setting) (p : List ℕ) (m : ℕ → ℕ) (n : ℕ) → length p ≡ LENGTH → n ≤ elf-ROOM → Shows_place x p m → bytes_from m x.place.top n ≡ drop elf-STACK (take (elf-STACK + n) p)
+memory_in x p m n long small shows =
+    let place : low_of x + elf-STACK ≡ x.place.top = omega (x.fits) in
+    ap (λ a. bytes_from m a n) (sym place) ∙ taken p m (low_of x) elf-STACK n (omega (long, small)) shows
+
+-- ---- The code
+
+pub first_safe : (it : Compiled) (code : List ℕ) → Is_of it code → Safe_first code
+first_safe it code (_, form, plays) = (form, λ x sw c process code_is called prepared.
+    comes_back (parts_of it) it.w it.gas x sw [] c c process refl (plays x sw c process code_is called prepared))
+
+pub first_stage : (it : Compiled) (code : List ℕ) → Is_of it code → (how : ℕ) (p : List ℕ) → First code how p
+    → (x : Setting) × (sw : ℕ) × Is_place x sw code p × Stage (parts_of it) it.w it.gas x sw [] how p
+first_stage it code (_, _, plays) how p (x, sw, c, process, is, called, prepared, ran) =
+    let (t, good) = (plays x sw c process is.code_is called prepared ran.run).0 ran.fair in
+    (x, sw, is, stage_at (parts_of it) it.w it.gas x sw [] how p c process ran t good)
+
+same_rest : (a b c : List ℕ) → a ++ b ≡ a ++ c → b ≡ c
+same_rest [] b c is = is
+same_rest (h ∷ a) b c is = same_rest a b c (ap (drop 1) is)
+
+pub is_compiled : (file : List ℕ) (m : module-Module) (table offers : List ℕ) (w : World) (gas : ℕ) → Named m → Serves_inside m table offers w gas file
+    → (it : Compiled) × Is_of it (SWITCH ++ file)
+is_compiled file m table offers w gas named (sizes, hand_sizes, (_, calls)) = (it, (named, (file, refl), plays))
+  where
+    it : Compiled
+    it = record { m = m; table = table; offers = offers; w = w; gas = gas; sizes = sizes; hand_sizes = hand_sizes }
+    plays : Plays (parts_of it) w gas (SWITCH ++ file)
+    plays x sw c process code_is called prepared =
+        calls x (sym (same_rest SWITCH file x.file code_is)) sw (Good (parts_of it) w gas x sw)
+          (λ log c r q is ruled. ended log c r q is ruled)
+          (λ log c r q is question after. asked log c r q is question
+            (λ bytes text d next answered called. comes_back (parts_of it) w gas x sw _ d d next refl (after bytes text d next answered called))
+            (λ bytes text d next answered called run fair. ((after bytes text d next answered called run).0 fair).0)
+            (λ bytes text d next answered called run fair. ((after bytes text d next answered called run).0 fair).1))
+          c process called prepared

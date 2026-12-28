@@ -1,0 +1,88 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the engine assumes of `guest.c`. No proof checks this file against that one, so read them together.
+--
+-- In words: a call of `guest_begin` or `guest_resume` is a run of the processor, by the model that the compiler is proved on, from a state as
+-- `Called` in the compiler's specs has it. When that run is back at the caller, the engine sees the number that the run gives, and the bytes that
+-- it leaves in the place. The engine has to prove first that each such run comes back.
+--
+-- Nothing here says what the code does. That is for the compiler's theorem. The process in the claims isn't all of the engine's: it is one
+-- that has the place, the code, the switch and the stack at the same addresses, no other thread, and nothing else that could run.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.wasmc.specs.Called use Call, Called, Prepared, Returned, low_of
+from Rattle.wasmc.specs.Place use Setting
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Switch use ENTER, HEAR, SWITCH
+from Rattle.wasmc.types use elf-SPACE, elf-STACK
+from RattleLemmas.Memory use load_bytes
+from WasmThread.Setup use Process, linux
+from WasmThread.Thread use Reaches
+from X86.Isa use x86Isa
+from X86User.Machine.Properties use Run, Run-Fair
+from native.List use get_or, length
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- ---- The place as the engine has it: the stack, the memory with all that follows it, the table and the switch's words, and one word more
+
+abbrev pub TABLE_IN : ℕ
+TABLE_IN = elf-STACK + elf-SPACE
+
+-- `guest_begin` puts the address of the contract's memory here, after the switch's words. No code uses it.
+abbrev pub TOP_IN : ℕ
+TOP_IN = TABLE_IN + 64
+
+abbrev pub LENGTH : ℕ
+LENGTH = TABLE_IN + 72
+
+-- The 64-bit word at `at`
+abbrev pub word_in : List ℕ → (at : ℕ) → ℕ
+word_in p at = load_bytes (λ a. get_or p a 0) 8 at
+
+-- The process has these bytes in the place.
+abbrev pub Shows_place : Setting → List ℕ → (memory : ℕ → ℕ) → Type 0
+Shows_place x p memory = (k : ℕ) → k < length p → memory (low_of x + k) ≡ get_or p k 0
+
+-- `x` describes the place with bytes p, and code that has the switch at its beginning, which is at `sw`. The last two are what `guest_resume` checks.
+pub record Is_place (x : Setting) (sw : ℕ) (code p : List ℕ) : Type 0 where
+  pub code_is : code ≡ SWITCH ++ x.file
+  pub code_at : x.place.code ≡ sw + length SWITCH
+  pub hears : x.hears ≡ sw + length ENTER
+  pub leaves : x.leaves ≡ sw + length ENTER + length HEAR
+  pub long : length p ≡ LENGTH
+  pub table : word_in p TABLE_IN ≡ sw + length ENTER
+  pub top : word_in p TOP_IN ≡ x.place.top
+
+-- ---- What the engine owes: each run comes back to its caller
+
+abbrev pub Comes_back : Setting → Call → Process → Type 0
+Comes_back x c process = Reaches c.setup.config no_calls process λ q. (how : ℕ) × (r : _) × Returned x c how r q
+
+-- The code has the switch at its beginning, and however the caller has it and a blank place in memory, a call comes back.
+abbrev pub Safe_first : (code : List ℕ) → Type 0
+Safe_first code = ((file : List ℕ) × (code ≡ SWITCH ++ file))
+    × ((x : Setting) (sw : ℕ) (c : Call) (process : Process) → code ≡ SWITCH ++ x.file → Called x sw c process → Prepared x c.core → Comes_back x c process)
+
+abbrev pub Safe_next : Setting → (sw : ℕ) → (p : List ℕ) → Type 0
+Safe_next x sw p = (c : Call) (process : Process) → Called x sw c process → Shows_place x p c.core.mem → Comes_back x c process
+
+-- ---- What it gets
+
+-- There is such a run, and whenever it is back at the caller, it gives `how`, and has these bytes in the place. The place's last word is the
+-- address of the contract's memory: neither the code nor the switch can write there.
+pub record Ran (x : Setting) (c : Call) (process : Process) (how : ℕ) (p : List ℕ) : Type 0 where
+  pub run : Run x86Isa c.setup.config linux no_calls process
+  pub fair : Run-Fair run
+  pub back : (t h : ℕ) (r : _) → Returned x c h r (run.state t) → (h ≡ how) × Shows_place x p r.mem
+  pub top : word_in p TOP_IN ≡ x.place.top
+
+-- The first call was with this code and a place that was all zeros, and has left p there.
+abbrev pub First : (code : List ℕ) (how : ℕ) (p : List ℕ) → Type 0
+First code how p = (x : Setting) × (sw : ℕ) × (c : Call) × (process : Process)
+    × Is_place x sw code p × Called x sw c process × Prepared x c.core × Ran x c process how p
+
+-- A later one was with the same code and place, which had the bytes p, and has left p' there.
+abbrev pub Next : Setting → (sw : ℕ) → (p : List ℕ) (how : ℕ) (p' : List ℕ) → Type 0
+Next x sw p how p' = (c : Call) × (process : Process) × Called x sw c process × Shows_place x p c.core.mem × Ran x c process how p'

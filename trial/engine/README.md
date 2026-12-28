@@ -1,0 +1,67 @@
+# The engine: compiled contracts in one process
+
+`wasm-engine` runs contracts at machine speed in its own process. It has [the compiler](../inside/README.md), [the host](../host/README.md) and
+[the interpreter's](../runtime) decoder as libraries, so there is no file of code to trust: it runs only what its own proved compiler gave.
+
+For each job it compiles the contract, unless it did so before, makes a new place for the run, and goes back and forth between the contract's code and the host until the code ends. The jobs are the
+interpreter's. Each comes on standard input after its length, a u32. For each, standard output gets a u32 length, one byte for the code's status (255 if no code ran), and what the interpreter would write.
+
+## What is proved
+
+The contract of `play` in `src/machine.rt`, which `specs/Playing.antt` spells out as `Has_run`. If a run ends, then there is a list of all that was said in it, such that
+
+- each answer in it, and each change of the contract's memory, is what the host does by its own rules, `Turn`, from the state it was in, and the host's state at the end is the one that this leads to,
+- the WebAssembly rules, with these answers and changes, ask the same questions with the same memory, and come to an end with the status that the run gave.
+
+The engine also has no undefined behavior in its own code, never reads or writes past an array, and never runs code before its proof says that this comes back.
+
+**This rests on three assumptions, which no proof checks.** They are the contracts of the three foreign functions in `src/machine.rt`, and the verdict prints them:
+
+1. `mprotect`, Linux's own, changes no byte. It is called only for whole pages of the engine's own buffer, to make them readable and runnable, and writable again before they are freed.
+2. `guest_begin` in `src/guest.c` is a run of the processor, by Rattle's model, from a state as the compiler's theorem asks for it. When that is back at its caller, the engine sees the number it gives and the bytes it left.
+3. `guest_resume` is the same for each later call.
+
+`specs/Foreign.antt` has the words of 2 and 3. Nothing in them says what compiled code does: that comes from the compiler's theorem, and the engine has to prove that each call comes back before it may make it.
+`guest.c` is 44 lines. It writes five words into a new place, and calls the proved switch. It ends the process if the thread's float settings aren't the default, if the processor has no SSE4.1, or if the place or the code has moved.
+
+## What isn't
+
+- **The executable.** With foreign functions, Rattle's verdict is about the program as Rattle's compiler has it before it makes machine code (its MIR), and holds if the assumptions do. So the engine's own machine code, the link, libc and the C compiler
+  are trusted here. For the separate programs in `../compiler` and `../host` the verdict covers the executable. The machine code of the *contracts* is proved in both.
+- **That a run ends.** A run whose host answers and whose gas is finite does end by the compiler's theorem, but the engine's own contract speaks only of runs that did.
+- **What comes in and goes out.** That the job is read right, that the code is of the module and the entry point in the job, and that the output says how the run ended are only tested. `main` has no contract, so the verdict on it says only that it is safe.
+- **A theorem without the back and forth.** For the two separate programs, `../joined` shows that a reply is the one that the contract gives by rules that know no messages. There isn't one for the engine yet.
+- **Several threads.** It runs one job at a time. The model has one thread.
+- All that [the compiler](../inside/README.md) and [the host](../host/README.md) leave out, such as signatures, timing and speculation.
+
+## What is tested
+
+The verified engine against the interpreter, with the tools of `../tools`. How a call ends, its reply, all of its storage and its gas were equal each time:
+
+| what | calls | runs with exactly the gas, 1 less, or a random limit |
+|---|---|---|
+| recorded messages of 27 real contracts | 113 | 1,582 |
+| random messages with scans, writes and removals | 3,000 | 6,000 |
+| addresses and requests, good and bad | 12,023 | 3,000 |
+| calls that compute much, of 4 contracts | 8 | 40 |
+
+`tests/guest.c` tests `src/guest.c`, which no proof covers: a question and its answer, and 13 states that it has to refuse, such as another rounding mode, or a place or code that has moved.
+
+`../tools/engine_bugs.py` puts 42 errors into the engine, its statement and its assumptions, one at a time, and the proof refuses each. A refusal that only says that a name is gone doesn't count.
+
+## Speed
+
+On a shared machine that was busy with other work, so these are rough:
+
+- A whole job of a recorded message, with the contract compiled before, takes 1.8 ms (median of 29; 0.9 to 3.5 ms). **About 94% of that is the host decoding the module again for each job**, to look up its exports and limits.
+  In a trial without proofs that didn't do this, the same kind of message took about 0.03 ms. The engine should keep what it decoded, as it keeps the code, and doesn't yet.
+- The first job of a contract in a new process, with compiling, takes 86 ms (median of 15; 63 to 128 ms).
+- A call of the host takes about 0.3 us (100,001 of them in 30 ms). The switch there and back is a small part of it. The rest is the proved host.
+
+## Check it
+
+    ../compiler/scripts/setup.sh TOOLCHAIN RATTLE NEW
+    ../inside/try NEW WORK logic && ../inside/try NEW WORK library
+    ./try NEW WORK prove                      # WORK/out/engine. It needs a C compiler, which runs outside of the jail
+    python3 ../tools/engine_bugs.py NEW WORK
+    cd tests && python3 switch.py > switch.h && cc -O2 -Wall -Werror -I. -o guest guest.c && ./guest

@@ -1,0 +1,85 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the engine does with a contract's code: the host answers each of its questions, until it ends.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.engine.specs.Foreign use Comes_back
+from Rattle.host.specs.Turn use Turn
+from Rattle.host.types use talk-Session as Session
+from Rattle.wasm.types use module-Module
+from Rattle.wasmc.specs.Called use Answered, Asked, Call, Called, Prepared, Returned, Serves_inside, bytes_now, question
+from Rattle.wasmc.specs.Inside use Ruled_end
+from Rattle.wasmc.specs.Messages use Log, exchanged, words
+from Rattle.wasmc.specs.Module use Named, Parts, funcs_of, hands_of
+from Rattle.wasmc.specs.Place use Setting
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Speech use bytes_from
+from Rattle.wasmc.specs.Switch use STATUS_AT, SWITCH
+from Rattle.wasmc.specs.World use World
+from RattleLemmas.Memory use load_bytes
+from WasmThread.Setup use Process, linux
+from WasmThread.Thread use Reaches
+from X86.Isa use x86Isa
+from X86User.Machine.Properties use Run, Run-Fair
+from std.List use List, [], ◌++◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- ---- What is said of a run
+
+-- The session went from s to s' by the host's turns, and `log` has what the contract said, its memory then, and what came back.
+pub data Went (s : Session) : Log → (s' : Session) → Type 0 where
+  begun : Went s [] s
+  turned : (log : Log) (t u : Session) (message memory memory' answer : List ℕ) → Went s log t → Turn t message memory u memory' answer
+      → Went s (log ++ exchanged message memory memory' (words answer)) u
+
+-- The contract ran with the host in state s, and ended with this status when the host was in state s'. Both the host's turns and the WebAssembly
+-- rules allow all that was said, and each time the contract's memory is the one of the rules.
+abbrev pub Played : Parts → World → (gas : ℕ) → (s s' : Session) (status : ℕ) → Type 0
+Played all w gas s s' status = (log : Log) × Went s log s' × Ruled_end all w gas log status
+
+-- ---- What is known of the code
+
+-- The code is back at its caller after the call c, with an end, or with a question. After any answer to it, each call comes back, and at some
+-- time of each run all goes on so.
+pub data Good (all : Parts) (w : World) (gas : ℕ) (x : Setting) (sw : ℕ) : Log → Call → Process → Type 0 where
+  ended : (log : Log) (c : Call) (r : _) (process : Process) → Returned x c 0 r process
+      → Ruled_end all w gas log (load_bytes r.mem 8 (x.place.top + STATUS_AT)) → Good all w gas x sw log c process
+  asked : (log : Log) (c : Call) (r : _) (process : Process) → Returned x c 1 r process → Asked x r
+      → (safe : (bytes text : List ℕ) (d : Call) (next : Process) → Answered x r bytes text d.core → Called x sw d next → Comes_back x d next)
+      → (time : (bytes text : List ℕ) (d : Call) (next : Process) → Answered x r bytes text d.core → Called x sw d next
+          → (run : Run x86Isa d.setup.config linux no_calls next) → Run-Fair run → ℕ)
+      → ((bytes text : List ℕ) (d : Call) (next : Process) (answered : Answered x r bytes text d.core) (called : Called x sw d next)
+          → (run : Run x86Isa d.setup.config linux no_calls next) (fair : Run-Fair run)
+          → Good all w gas x sw (log ++ exchanged (bytes_from r.mem (question x r) 48) (bytes_from r.mem x.place.top (bytes_now x r)) bytes text) d
+              (run.state (time bytes text d next answered called run fair)))
+      → Good all w gas x sw log c process
+
+-- This is what the compiler's `Runs_called` comes to for the claim above. `code` has the switch and then the compiled code.
+abbrev pub Plays : Parts → World → (gas : ℕ) → (code : List ℕ) → Type 0
+Plays all w gas code = (x : Setting) (sw : ℕ) (c : Call) (process : Process) → code ≡ SWITCH ++ x.file → Called x sw c process → Prepared x c.core
+    → Reaches c.setup.config no_calls process (Good all w gas x sw [] c)
+
+-- A contract's module, with what its code begins with
+pub record Compiled : Type 0 where
+  pub m : module-Module
+  pub table : List ℕ
+  -- The functions that the host may call, by their places in the module
+  pub offers : List ℕ
+  pub w : World
+  pub gas : ℕ
+  -- What the compiled functions take of the stack
+  pub sizes : List (Option ℕ)
+  pub hand_sizes : List (Option ℕ)
+
+abbrev pub parts_of : Compiled → Parts
+parts_of it = record { funcs = funcs_of it.m 0 it.sizes; hands = hands_of it.m it.table 0 it.hand_sizes; offers = it.offers }
+
+-- `code` is of this contract.
+abbrev pub Is_of : Compiled → (code : List ℕ) → Type 0
+Is_of it code = Named it.m × ((file : List ℕ) × (code ≡ SWITCH ++ file)) × Plays (parts_of it) it.w it.gas code
+
+-- This code, which is of some contract, ran as that contract does.
+abbrev pub Has_run : (code : List ℕ) (s s' : Session) (status : ℕ) → Type 0
+Has_run code s s' status = (it : Compiled) × Is_of it code × Played (parts_of it) it.w it.gas s s' status

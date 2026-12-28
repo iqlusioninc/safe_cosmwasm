@@ -1,0 +1,144 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! wasm-engine: runs contracts, compiled, in this process. Standard input has jobs like the interpreter's, each with its length as a u32
+//! before it. For each, standard output gets a length, the status of the
+//! code, and what the interpreter would write.
+
+#![targets("x86_64-linux")]
+
+mod machine;
+
+/// The status if no code ran. The others are the compiled code's.
+const NOTHING: u64 = 255;
+
+use host::start;
+use host::talk;
+use host::talk::Now;
+use machine::Code;
+use std::io;
+
+ghost { from RattleGenerated.Prelude use List, length, ℕ };
+ghost { from Rattle.engine.specs.Playing use Has_run };
+ghost { from Rattle.host.specs.Talk use Fresh };
+ghost { from Rattle.host.types use talk-Session as State };
+
+/// A contract that was compiled for one of its entry points
+#[derive(Drop)]
+struct Program {
+    wasm: Vec<u8>,
+    entry: Vec<u8>,
+    code: Code,
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if a[k] != b[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Finds the contract's code, or compiles it. Gives its place.
+fn program(known: &mut Vec<Program>, wasm: &[u8], entry: &[u8]) -> Option<usize>
+    ensures { (k : _) → result ≡ Some k → k < length known.new }
+{
+    let mut k = 0;
+    while k < known.len() {
+        if same(&known[k].entry, entry) && same(&known[k].wasm, wasm) {
+            return Some(k);
+        }
+        k += 1;
+    }
+    let mut input = entry.to_vec();
+    input.push(b'\n');
+    input.extend_from_slice(wasm);
+    let file = wasmc::job::build(&input)?;
+    let code = Code::new(&file)?;
+    known.push(Program { wasm: wasm.to_vec(), entry: entry.to_vec(), code });
+    Some(k)
+}
+
+/// Gives the status and the output.
+fn run(known: &mut Vec<Program>, job: &[u8]) -> (u64, Vec<u8>)
+    ensures { (result.0 ≡ 255) ⊎ ((code : List ℕ) × (s s' : State) × Fresh s × Has_run code s s' result.0) }
+{
+    let mut plan = match start::begin(job) {
+        Err(out) => return (NOTHING, out),
+        Ok(plan) => plan,
+    };
+    let begins = match &plan.session.now {
+        Now::Begin => true,
+        _ => false,
+    };
+    let mut status = NOTHING;
+    if begins {
+        let Some(k) = program(known, plan.wasm, plan.entry) else {
+            return (NOTHING, b"error: can't compile\n".to_vec());
+        };
+        status = machine::play(&mut plan.session, known[k].code.bytes());
+        let over = match &plan.session.now {
+            Now::Over { .. } => true,
+            _ => false,
+        };
+        if !over {
+            talk::gone(&mut plan.session);
+        }
+    }
+    (status, start::finish(job, plan))
+}
+
+#[partial]
+#[unconfined]
+fn read_all(n: usize) -> Option<Vec<u8>>
+    ensures { (bytes : _) → result ≡ Some bytes → length bytes ≡ n }
+{
+    let mut buffer: Vec<u8> = Vec::zeroed(n);
+    let mut filled = 0;
+    while filled < n {
+        let Ok(count) = io::read(0, &mut buffer[filled..]) else { return None };
+        if count == 0 {
+            return None;
+        }
+        filled += count;
+    }
+    Some(buffer)
+}
+
+#[partial]
+#[unconfined]
+fn write_all(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        let Ok(count) = io::write(1, rest) else { return false };
+        rest = &rest[count..];
+    }
+    true
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let mut known: Vec<Program> = Vec::new();
+    loop {
+        let Some(head) = read_all(4) else { return 0 };
+        let n = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let Some(job) = read_all(n) else { return 1 };
+        let (status, out) = run(&mut known, &job);
+        if out.len() > 0xffff_ffff {
+            return 1;
+        }
+        let mut all = (out.len() as u32).to_le_bytes().to_vec();
+        all.push(status as u8);
+        all.extend_from_slice(&out);
+        if !write_all(&all) {
+            return 1;
+        }
+    }
+}

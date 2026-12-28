@@ -1,0 +1,18 @@
+#!/bin/bash
+# Copyright 2026 iqlusion
+# SPDX-License-Identifier: Apache-2.0
+# try TOOLCHAIN WORK [dev|goals|prove]: builds the engine without proofs as WORK/out/dev, shows its open goals, or proves it and the two crates that
+# it uses, and writes WORK/out/engine. WORK is where ../inside/try did `logic` and `library`. CC is a C compiler (cc).
+set -euo pipefail
+here=$(dirname "$(realpath "$0")") tc=$(realpath "$1") work=$(realpath "$2") what=${3:-goals}; export THREADS=${THREADS:-4}
+rm -rf "${work:?}/engine"; cp -r "$here" "$work/engine"
+stage=$(mktemp -d); cp -r "$here/../host" "$stage/host"; cp "$here/../compiler/wasmc/specs/Messages.antt" "$stage/host/specs/"
+python3 "$here/scripts/libraries.py" "$stage/host" "$here/../inside/wasmc" "$work"; rm -r "$stage"
+run() { "$here/../tools/jail" "$tc" "$work" bash "engine/scripts/$1.sh" "${@:2}"; }
+image() { run objects; "${CC:-cc}" -O2 -Wall -Werror -o "$work/out/image" "$work/out/imports.o" "$here/src/guest.c"; }
+case $what in
+  dev) image; run dev ;;
+  goals) run contracts; run goals ;;
+  prove) image; run contracts; run libraries & libraries=$!; run goals; wait $libraries; run verdict ;;
+  *) echo "try: $what?" >&2; exit 1 ;;
+esac

@@ -1,0 +1,113 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a file to print a text, on the model of ARM64 and Linux.
+
+from ArmThread.Execution use Permissions
+from ArmThread.Linux use Ends, Process
+pub from ArmThread.Linux use Trace
+from ArmThread.Loading use Starts
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use
+    Bool, List, Nat, Option, [], eqBits, false, none, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌
+use X86.Std.List
+from X86User.Abi.Signal use Signo
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, Request, interface
+pub from X86User.Linux.Interface use ExitStatus
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event, U64
+from X86User.Machine.World use World
+
+-- A `write` of at least one byte.
+unfoldable pub writes : (fd : U64) → Request → Bool
+writes fd (Request.syscall Sysno.write (Arg.value file ∷ Arg.input (_ ∷ _) ∷ _) _) = file == fd
+writes _ _ = false
+
+unfoldable pub is_write : (fd : U64) → Event interface → Bool
+is_write fd (Event.request _ q) = writes fd q
+is_write fd (Event.reply _ q _) = writes fd q
+is_write _ _ = false
+
+-- A call returns zero or an error.
+unfoldable pub moved_nothing : Event interface → Bool
+moved_nothing (Event.reply _ (Request.syscall _ _ _) a) = a.result == 0 # 64 || isErrno a.result
+moved_nothing _ = false
+
+unfoldable pub raised_signal : Event interface → Option Signo
+raised_signal (Event.reply _ (Request.syscall _ _ _) a) = a.signal
+raised_signal _ = none
+
+-- The bytes that a reply says were taken from a buffer.
+unfoldable pub bytes_written : (fd : U64) → Event interface → List Byte
+bytes_written fd
+      (Event.reply _ (Request.syscall Sysno.write (Arg.value file ∷ Arg.input contents ∷ _) _) a) =
+    if file == fd && ! isErrno a.result then List.take (Bits.toNat a.result) contents else []
+bytes_written _ _ = []
+
+unfoldable pub output : (fd : U64) → Trace → List Byte
+output fd trace = List.flatMap (bytes_written fd) trace
+
+abbrev pub as_bytes : List Nat → List Byte
+as_bytes = List.map (Bits.ofNat 8)
+
+-- The program's host is behind this descriptor, a socket.
+abbrev pub HOST : U64
+HOST = 3 # 64
+
+-- A `recvfrom` from there
+unfoldable pub receives : Request → Bool
+receives (Request.syscall Sysno.recvfrom (Arg.value file ∷ _) _) = file == HOST
+receives _ = false
+
+-- Each write to standard output gets a reply, which takes at least one byte. The host may give any reply to a `write` or
+-- a `recvfrom`: any bytes, fewer than were asked for, or an error. No reply raises a signal.
+-- The world never acts by itself, and covers no other call.
+abbrev pub writes_succeed : World interface (Unit {0})
+writes_succeed = record {
+  Initial = λ _ w. w ≡ tt;
+  input = λ w _. w;
+  describes = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q);
+  Replies = λ _ i q a _.
+      (writes (1 # 64) q ≡ true → moved_nothing (Event.reply i q a) ≡ false)
+      × (raised_signal (Event.reply i q a) ≡ none);
+  willReply = λ _ _ q. writes (1 # 64) q || (writes HOST q || receives q);
+  Samples = λ w _ _ _ w'. w' ≡ w;
+  Moves = λ _ _ _ _. ⊥;
+  willMove = λ _ _. false;
+}
+
+-- The trace has only writes to standard output, of this text.
+abbrev pub Wrote : (text : List Nat) → Trace → Type 0
+Wrote text trace =
+    (List.all trace (is_write (1 # 64)) ≡ true) × (output (1 # 64) trace ≡ as_bytes text)
+
+abbrev pub exited : Nat → ExitStatus
+exited status = ExitStatus.exited (Bits.ofNat 8 status)
+
+-- Every run from Linux's start of the file ends with this holding for its system calls and exit status.
+abbrev pub Runs_to : (executable : List Nat) → (Post : Trace → ExitStatus → Type 0) → Type 0
+Runs_to executable Post =
+    (p : Permissions) (start : Process)
+    → Starts (as_bytes executable) p start
+    → Ends p writes_succeed Post start
+
+-- With a host, which may reply anything, every run ends, and this holds for its system calls and its status.
+abbrev pub Ends_so : (executable : List Nat) → (Post : Trace → ExitStatus → Type 0) → Type 0
+Ends_so = Runs_to
+
+-- If writes succeed, every run prints the text, does nothing else and exits with zero.
+abbrev pub Prints : (executable text : List Nat) → Type 0
+Prints executable text =
+    Runs_to executable λ trace status. Wrote text trace × (status ≡ exited 0)
+
+-- Every run ends with this status, and does nothing before.
+abbrev pub Fails_with : (executable : List Nat) (status : Nat) → Type 0
+Fails_with executable code =
+    Runs_to executable λ trace status. (trace ≡ []) × (status ≡ exited code)
+
+-- What a program does whose WebAssembly traps.
+abbrev pub Traps : (executable : List Nat) → Type 0
+Traps executable = Fails_with executable 2

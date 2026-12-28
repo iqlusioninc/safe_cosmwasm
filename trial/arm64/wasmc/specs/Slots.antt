@@ -1,0 +1,113 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What operations on slots do, and how a frame shows in the slots.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.wasm.specs.Access use loaded, size
+from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Straight use step
+from Rattle.wasmc.types use elf-ROOM, slots-Op as Op
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ltb, ◌&&◌, ◌∷◌, ◌≡◌
+from RattleLemmas.Memory use load_bytes, store_bytes
+from native.Bool use leb
+from native.List use get_or, length
+
+-- What each slot holds.
+abbrev pub Slots : Type 0
+Slots = ℕ → ℕ
+
+unfoldable pub with : Slots → (k v : ℕ) → Slots
+with e k v = λ other. cond (eqb other k) v (e other)
+
+abbrev pub given : Slots → ℕ → Option ℕ → Option Slots
+given e to it = elim it [ Some r ↦ Some (with e to r) | None ↦ None ]
+
+-- ---- The memory and the globals
+
+-- The slots from this one on are the bytes above the stack: the memory's first, up to `elf-ROOM`, then the memory's
+-- size in bytes, and then the globals. The size and the globals have eight bytes each.
+abbrev pub FAR : ℕ
+FAR = 1048576
+
+unfoldable pub far : Slots → ℕ → ℕ
+far e a = e (FAR + a)
+
+unfoldable pub with_far : Slots → (bytes : ℕ → ℕ) → Slots
+with_far e bytes k = cond (ltb k FAR) (e k) (bytes (k - FAR))
+
+abbrev pub word_at : Slots → (at : ℕ) → ℕ
+word_at e at = load_bytes (far e) 8 at
+
+abbrev pub with_word : Slots → (at v : ℕ) → Slots
+with_word e at v = with_far e (store_bytes (far e) 8 at v)
+
+abbrev pub global_at : ℕ → ℕ
+global_at k = elf-ROOM + 8 * (k + 1)
+
+-- Where a load or store with this offset begins. Nothing wraps around.
+abbrev pub reached : Slots → (from offset : ℕ) → ℕ
+reached e from offset = e from % 4294967296 + offset
+
+abbrev pub grown : Slots → (to pages most : ℕ) → Slots
+grown e to pages most =
+    let size = word_at e elf-ROOM in
+    cond (ltb most (size / 65536 + pages)) (with e to 4294967295)
+      (with (with_word e elf-ROOM (size + pages * 65536)) to (size / 65536))
+
+-- The bytes after `n` of them were copied from `p` on to `d` on, as if all had been read first, or were set to v.
+abbrev pub copied : (ℕ → ℕ) → (d p n : ℕ) → ℕ → ℕ
+copied bytes d p n a = cond (leb d a && ltb a (d + n)) (bytes (p + (a - d))) (bytes a)
+
+abbrev pub filled : (ℕ → ℕ) → (d v n : ℕ) → ℕ → ℕ
+filled bytes d v n a = cond (leb d a && ltb a (d + n)) (v % 256) (bytes a)
+
+abbrev pub does : Op → Slots → Option Slots
+does Op.Keep e = Some e
+does (Op.Const to v) e = Some (with e to v)
+does (Op.Move to from) e = Some (with e to (e from))
+does (Op.Un op to from) e = given e to (unop op (e from))
+does (Op.Bin op to a b) e = given e to (binop op (e a) (e b))
+does (Op.Imm op to a v) e = given e to (binop op (e a) v)
+does (Op.Select to a b c) e = Some (with e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)))
+does (Op.Load op to from offset) e =
+    let p = reached e from offset in
+    cond (ltb (word_at e elf-ROOM) (p + size op)) None (Some (with e to (loaded op (load_bytes (far e) (size op) p))))
+does (Op.Store op at from offset) e =
+    let p = reached e at offset in
+    cond (ltb (word_at e elf-ROOM) (p + size op)) None (Some (with_far e (store_bytes (far e) (size op) p (e from))))
+does (Op.Size to) e = Some (with e to (word_at e elf-ROOM / 65536))
+does (Op.Grow to from most) e = Some (grown e to (e from % 4294967296) most)
+does (Op.Get to global) e = Some (with e to (word_at e (global_at global)))
+does (Op.Put global from) e = Some (with_word e (global_at global) (e from))
+does (Op.Copy to from count) e =
+    let d = e to % 4294967296 in
+    let p = e from % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (d + n)) None (
+    cond (ltb (word_at e elf-ROOM) (p + n)) None (Some (with_far e (copied (far e) d p n))))
+does (Op.Fill to value count) e =
+    let d = e to % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (d + n)) None (Some (with_far e (filled (far e) d (e value) n)))
+does (Op.Word at v) e = Some (with_word e at v)
+
+abbrev pub Follows : List ℕ → Slots → Type 0
+Follows s e = (k : ℕ) → k < length s → get_or s k 0 ≡ e k
+
+-- The operation does to the slots what the instruction does to a frame of `depth` numbers.
+abbrev pub Alike : (next : ℕ) → Option (List ℕ) → Option Slots → Type 0
+Alike next one other = elim one [
+  | Some s ↦ elim other [ Some e ↦ (length s ≡ next) × Follows s e | None ↦ ⊥ ]
+  | None ↦ other ≡ None
+]
+
+abbrev pub Simulates : module-Ins → (depth : ℕ) → Op → (next : ℕ) → Type 0
+Simulates i depth op next =
+    (s : List ℕ) (e : Slots) → length s ≡ depth → Follows s e → Alike next (step i s) (does op e)
+
+-- The operations that fill the slots from `at` on.
+abbrev pub setting : (at : ℕ) → List ℕ → List Op
+setting at [] = []
+setting at (v ∷ rest) = Op.Const at v ∷ setting (suc at) rest

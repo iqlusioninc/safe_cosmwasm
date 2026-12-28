@@ -1,0 +1,994 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ARM64 printing sequence in `link.rt` prints `line v` to stdout and leaves the stack and permissions valid.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Machine, Permissions, size
+from ArmThread.Linux use Process, Runs, Trace, int_argument, is_error, request
+from ArmThread.Numbers use Flags, holds, logic_flags, negative
+from ArmThread.Proofs.Running use IsAt as RawIsAt
+from ArmThread.Proofs.Straight use Fits, Stands, State, does, put, put_other, put_same, read, stands_fits
+from Rattle.arm64.specs.Constants use exiting, loading
+from Rattle.arm64.specs.Forms use moving, testing
+from Rattle.arm64.specs.Lemmas.Blocks use Gets, all, all_append, block_runs
+from Rattle.arm64.specs.Lemmas.Calls use reads_bytes, svc_writes
+from Rattle.arm64.specs.Lemmas.Ending use Split, split
+from Rattle.arm64.specs.Lemmas.Forms use
+    all_step, alu_add_does, alu_imm_add_does, alu_imm_sub_does, alu_imm_subs_does, alu_sub_does,
+    alu_subs_does, csel_does, loading_does, moving_does, testing_does
+from Rattle.arm64.specs.Lemmas.Jumps use Place, bcond_passed, bcond_taken, cbnz_passed, cbnz_taken
+from Rattle.arm64.specs.Lemmas.Memory use Readable, store_reg_does
+from Rattle.arm64.specs.Lemmas.Values use difference_flags
+from Rattle.arm64.specs.Meaning use Codes, cond_bits, meaning, one
+from Rattle.arm64.types use AluOp, Cond, ImmOp, Inst, Store
+from Rattle.core.specs.Lemmas.Numbers.Decimal use last_digit
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.wasmc.crate.proofs.Machine.Rules use
+    codes_len, codes_len_mod4, is_error_eq_isErrno, readable_range, writable_range
+from Rattle.wasmc.specs.Machine use Code, IsAt, Setting, U64, is_negative, unsigned
+from Rattle.wasmc.specs.Numbers use decimal, line
+from Rattle.wasmc.specs.Pieces use SP, WRITE, ZR
+from Rattle.wasmc.specs.Print use OUTPUT, print_down, print_insts, print_loop_head, print_loop_tail, print_prefix
+from Rattle.wasmc.specs.Process use
+    Wrote, as_bytes, bytes_written, is_write, moved_nothing, output, raised_signal, writes, writes_succeed
+from Rattle.wasmc.types use elf-STACK, elf-STACK_TOP, elf-TOP
+from RattleIntegers.Integer use negsuc, pos
+from RattleLemmas.Memory use store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes-lt
+from RattleLemmas.Proofs.Tests use by_order
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, Request, SyscallReply
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, length, length-append, length-map, take
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bool_eq_cases : {P : Type 0} (b : Bool) → (b ≡ false → P) → (b ≡ true → P) → P
+bool_eq_cases false f _ = f refl
+bool_eq_cases true _ t = t refl
+
+-- ## Decimal and sign helpers
+
+abbrev power10 : ℕ → ℕ
+power10 zero = 1
+power10 (suc k) = 10 * power10 k
+
+k_ge1 : (j : ℕ) → 1 < power10 j → 1 ≤ j
+k_ge1 zero h = absurd omega
+k_ge1 (suc _) _ = omega
+
+one_digit : (n : ℕ) → n < 10 → of_natural n ≡ [ 48 + n % 10 ]
+one_digit n small = rw (last_digit n, (ltb-eq-true_iff n 10).1 small)
+
+more_digits : (n : ℕ) → 10 ≤ n → of_natural n ≡ of_natural (n / 10) ++ [ 48 + n % 10 ]
+more_digits n large = last_digit n ∙ rw ((ltb-eq-false_iff n 10).1 large)
+
+abbrev absolute : U64 → ℕ
+absolute v = cond (is_negative v) (2 ^ 64 - unsigned v) (unsigned v)
+
+negative_is_neg : (v : U64) → negative 64 (unsigned v) ≡ is_negative v
+unfolding negative ArmThread.Numbers.field ArmThread.Numbers.bit is_negative Bits.msb Bits.bit BitVec.toNat BitVec.getLsbD BitVec.◌>>>◌ BitVec.ofNat
+negative_is_neg v = grind_qf only (BitVec.toNat_lt v)
+
+sign_set : (v : U64) → is_negative v ≡ true → 2 ^ 63 ≤ unsigned v
+unfolding negative ArmThread.Numbers.field ArmThread.Numbers.bit
+sign_set v set =
+    let n : negative 64 (unsigned v) ≡ true = negative_is_neg v ∙ set in
+    grind_qf only (n, BitVec.toNat_lt v)
+
+sign_clear : (v : U64) → is_negative v ≡ false → unsigned v < 2 ^ 63
+unfolding negative ArmThread.Numbers.field ArmThread.Numbers.bit
+sign_clear v clear =
+    let n : negative 64 (unsigned v) ≡ false = negative_is_neg v ∙ clear in
+    grind_qf only (n, BitVec.toNat_lt v)
+
+sign_and_digits : (v : U64) → decimal v ≡ cond (is_negative v) [ 45 ] [] ++ of_natural (absolute v)
+unfolding decimal Rattle.core.specs.Numbers.Decimal.of_integer signed
+sign_and_digits v = by_bool (is_negative v) refl
+  where
+    by_bool : (b : Bool) → is_negative v ≡ b
+        → Rattle.core.specs.Numbers.Decimal.of_integer (signed 64 (unsigned v))
+          ≡ cond b [ 45 ] [] ++ of_natural (cond b (2 ^ 64 - unsigned v) (unsigned v))
+    by_bool true set =
+        let hi : 2 ^ 63 ≤ unsigned v = sign_set v set in
+        let lt : unsigned v < 2 ^ 64 = BitVec.toNat_lt v in
+        let size : suc (2 ^ 64 - suc (unsigned v)) ≡ 2 ^ 64 - unsigned v = omega in
+        rw ((ltb-eq-false_iff _ _).1 hi, (leb-eq-false_iff _ _).1 lt)
+          (ap (λ n. 45 ∷ of_natural n) size)
+    by_bool false clear =
+        let lo : unsigned v < 2 ^ 63 = sign_clear v clear in
+        rw ((ltb-eq-true_iff _ _).1 lo) refl
+
+abs_lt_pow19 : (v : U64) → absolute v < power10 19
+abs_lt_pow19 v = by_bool (is_negative v) refl
+  where
+    by_bool : (b : Bool) → is_negative v ≡ b → cond b (2 ^ 64 - unsigned v) (unsigned v) < power10 19
+    by_bool true set = omega (sign_set v set)
+    by_bool false clear = omega (sign_clear v clear)
+
+-- ## Memory byte slice predicate
+
+abbrev MemHas : (ℕ → ℕ) → (a : ℕ) → List ℕ → Type 0
+MemHas mem a [] = Unit {0}
+MemHas mem a (b ∷ bs) = (mem a ≡ b) × MemHas mem (a + 1) bs
+
+store_one_apart : (mem : ℕ → ℕ) (at p v : ℕ) → at < p → store_bytes mem 1 at v p ≡ mem p
+unfolding store_bytes
+store_one_apart mem at p v lt = grind_qf only lt
+
+store_one_here : (mem : ℕ → ℕ) (at v : ℕ) → v < 256 → store_bytes mem 1 at v at ≡ v
+unfolding store_bytes
+store_one_here mem at v small = grind_qf only small
+
+mem_has_store_before : (mem : ℕ → ℕ) (a : ℕ) (bs : List ℕ) (v : ℕ)
+    → 1 ≤ a → MemHas mem a bs → MemHas (store_bytes mem 1 (a - 1) v) a bs
+mem_has_store_before mem a [] v pos_ _ = tt
+mem_has_store_before mem a (b ∷ bs) v pos_ (hd, tl) =
+    (store_one_apart mem (a - 1) a v omega ∙ hd,
+      mem_has_store_before_at mem (a - 1) (a + 1) bs v omega tl)
+  where
+    mem_has_store_before_at : (m : ℕ → ℕ) (at p : ℕ) (xs : List ℕ) (w : ℕ)
+        → at < p → MemHas m p xs → MemHas (store_bytes m 1 at w) p xs
+    mem_has_store_before_at m at p [] w lt _ = tt
+    mem_has_store_before_at m at p (x ∷ xs) w lt (h, t) =
+        (store_one_apart m at p w lt ∙ h, mem_has_store_before_at m at (p + 1) xs w omega t)
+
+mem_has_store_here : (mem : ℕ → ℕ) (a : ℕ) (bs : List ℕ) (v : ℕ)
+    → 1 ≤ a → v < 256 → MemHas mem a bs
+    → MemHas (store_bytes mem 1 (a - 1) v) (a - 1) (v ∷ bs)
+mem_has_store_here mem a bs v pos_ small has =
+    let nxt : a - 1 + 1 ≡ a = omega in
+    (store_one_here mem (a - 1) v small, rw nxt (mem_has_store_before mem a bs v pos_ has))
+
+mem_has_reads : (p : Permissions) (mem : ℕ → ℕ) (a : ℕ) (bs : List ℕ)
+    → a + length bs < 2 ^ 64
+    → Readable p a (length bs)
+    → MemHas mem a bs
+    → reads_bytes p mem a (length bs) ≡ some (as_bytes bs)
+unfolding Option-elim
+mem_has_reads p mem a [] low ok _ = refl
+mem_has_reads p mem a (b ∷ bs) low ok (hd, tl) =
+    let r0 : ArmThread.Execution.can_read (p a) ≡ true = subst (λ x. ArmThread.Execution.can_read (p x) ≡ true) omega (ok 0 omega) in
+    let nxt : ArmThread.Execution.next_address a ≡ a + 1 = omega in
+    let tail = mem_has_reads p mem (a + 1) bs omega (λ k lt. subst (λ x. ArmThread.Execution.can_read (p x) ≡ true) omega (ok (suc k) omega)) tl in
+    rw (r0, nxt, hd, tail) refl
+
+mem_has_drop : (mem : ℕ → ℕ) (a n : ℕ) (bs : List ℕ)
+    → MemHas mem a bs → MemHas mem (a + n) (drop n bs)
+mem_has_drop mem a zero bs has = subst (λ x. MemHas mem x bs) omega has
+mem_has_drop mem a (suc n) [] _ = tt
+mem_has_drop mem a (suc n) (b ∷ bs) (_, tl) =
+    subst (λ x. MemHas mem x (drop n bs)) omega (mem_has_drop mem (a + 1) n bs tl)
+
+-- ## `Wrote` helpers
+
+all_append_ev : (xs ys : Trace) (f : Event X86User.Linux.Interface.interface → Bool)
+    → X86.Std.List.all xs f ≡ true → X86.Std.List.all ys f ≡ true
+    → X86.Std.List.all (xs ++ ys) f ≡ true
+all_append_ev [] ys f _ hy = hy
+all_append_ev (x ∷ xs) ys f hx hy = by_head (f x) refl hx (λ e. all_append_ev xs ys f e hy)
+  where
+    by_head : (b : Bool) → f x ≡ b → (b && X86.Std.List.all xs f) ≡ true
+        → (X86.Std.List.all xs f ≡ true → X86.Std.List.all (xs ++ ys) f ≡ true)
+        → (b && X86.Std.List.all (xs ++ ys) f) ≡ true
+    by_head false _ e _ = absurd (cc e)
+    by_head true _ e rest = rest e
+
+flatMap_append_ev : (xs ys : Trace) (f : Event X86User.Linux.Interface.interface → List Byte)
+    → X86.Std.List.flatMap f (xs ++ ys) ≡ X86.Std.List.flatMap f xs ++ X86.Std.List.flatMap f ys
+flatMap_append_ev [] ys f = refl
+flatMap_append_ev (x ∷ xs) ys f =
+    ap (f x ++◌) (flatMap_append_ev xs ys f) ∙ sym (append_assoc (f x) _ _)
+
+as_bytes_append : (a b : List ℕ) → as_bytes (a ++ b) ≡ as_bytes a ++ as_bytes b
+as_bytes_append [] b = refl
+as_bytes_append (x ∷ a) b = ap (Bits.ofNat 8 x ∷◌) (as_bytes_append a b)
+
+take_as_bytes : (n : ℕ) (bs : List ℕ) → take n (as_bytes bs) ≡ as_bytes (take n bs)
+take_as_bytes zero bs = refl
+take_as_bytes (suc n) [] = refl
+take_as_bytes (suc n) (b ∷ bs) = ap (Bits.ofNat 8 b ∷◌) (take_as_bytes n bs)
+
+take_then_drop_nat : (n : ℕ) (l : List ℕ) → take n l ++ drop n l ≡ l
+take_then_drop_nat zero l = refl
+take_then_drop_nat (suc n) [] = refl
+take_then_drop_nat (suc n) (x ∷ l) = ap (x ∷◌) (take_then_drop_nat n l)
+
+length_drop_nat : (n : ℕ) (l : List ℕ) → n ≤ length l → length (drop n l) ≡ length l - n
+length_drop_nat zero l _ = omega
+length_drop_nat (suc n) [] le = absurd omega
+length_drop_nat (suc n) (x ∷ l) le =
+    let e : length l - n ≡ length (x ∷ l) - suc n = omega in
+    length_drop_nat n l omega ∙ e
+
+one_eq_one : (1 # 64 == 1 # 64) ≡ true
+one_eq_one = grind_qf
+
+int_arg_1 : int_argument (Bits.ofNat 64 OUTPUT) ≡ 1 # 64
+unfolding int_argument OUTPUT
+int_arg_1 = BitVec.ext _ _ (BitVec.toNat_ofNat 64 _ ∙ rw (BitVec.toNat_ofNat 64 1) omega)
+
+wrote_nil : Wrote [] []
+unfolding Wrote output
+wrote_nil = (refl, refl)
+
+wrote_step : (done rem : List ℕ) (tr : Trace) (rep : SyscallReply) (n : ℕ)
+    → Wrote done tr
+    → 1 ≤ n → n ≤ length rem
+    → isErrno rep.result ≡ false
+    → Bits.toNat rep.result ≡ n
+    → let req = request Sysno.write [ Arg.value (int_argument (Bits.ofNat 64 OUTPUT)), Arg.input (as_bytes rem), Arg.value (Bits.ofNat 64 (length rem)) ] in
+      Wrote (done ++ take n rem) ((tr ++ [ Event.request 0 req ]) ++ [ Event.reply 0 req rep ])
+unfolding Wrote output is_write writes bytes_written
+wrote_step done rem tr rep n (all_tr, out_tr) ge1 le not_err val_is =
+    let req = request Sysno.write [ Arg.value (int_argument (Bits.ofNat 64 OUTPUT)), Arg.input (as_bytes rem), Arg.value (Bits.ofNat 64 (length rem)) ] in
+    let non_empty : (x : ℕ) × (xs : List ℕ) × (rem ≡ x ∷ xs) =
+      match_rem rem (omega (ge1, le)) in
+    let (x, xs, rem_is) = non_empty in
+    let wr : writes (1 # 64) req ≡ true = rw (rem_is, int_arg_1, one_eq_one) refl in
+    let all_new = all_append_ev (tr ++ [ Event.request 0 req ]) [ Event.reply 0 req rep ] (is_write (1 # 64))
+      (all_append_ev tr [ Event.request 0 req ] (is_write (1 # 64)) all_tr (rw wr refl))
+      (rw wr refl) in
+    let bw : bytes_written (1 # 64) (Event.reply 0 req rep) ≡ as_bytes (take n rem) =
+      rw (int_arg_1, one_eq_one, not_err, val_is) (take_as_bytes n rem) in
+    let bw_fn = bytes_written (1 # 64) in
+    let out_new : X86.Std.List.flatMap bw_fn ((tr ++ [ Event.request 0 req ]) ++ [ Event.reply 0 req rep ]) ≡ as_bytes (done ++ take n rem) =
+      flatMap_append_ev (tr ++ [ Event.request 0 req ]) [ Event.reply 0 req rep ] bw_fn
+      ∙ ap (◌++ X86.Std.List.flatMap bw_fn [ Event.reply 0 req rep ]) (flatMap_append_ev tr [ Event.request 0 req ] bw_fn)
+      ∙ rw (out_tr, append-nil (as_bytes done), append-nil (bw_fn (Event.reply 0 req rep)), bw) (sym (as_bytes_append done (take n rem))) in
+    (all_new, out_new)
+  where
+    match_rem : (l : List ℕ) → 1 ≤ length l → (x : ℕ) × (xs : List ℕ) × (l ≡ x ∷ xs)
+    match_rem [] h = absurd omega
+    match_rem (x ∷ xs) _ = (x, xs, refl)
+
+-- ## Syscall reply helpers
+
+abbrev rep0 : SyscallReply
+rep0 = record { result = Bits.ofNat 64 1; outputs = []; signal = none }
+
+rep0_admits : (n : ℕ) → 1 ≤ n
+    → (ArmThread.Linux.has_no_outputs rep0 && (is_error rep0.result || native.Bool.leb (Bits.toNat rep0.result) n)) ≡ true
+unfolding ArmThread.Linux.has_no_outputs is_error
+rep0_admits n ge1 =
+    let one_is : Bits.toNat (Bits.ofNat 64 1) ≡ 1 = BitVec.toNat_ofNat 64 1 ∙ omega in
+    rw one_is grind_qf
+
+rep0_moved : (call : Sysno) (args : List Arg) → moved_nothing (Event.reply 0 (request call args) rep0) ≡ false
+unfolding moved_nothing isErrno BitVec.toNat BitVec.ofNat
+rep0_moved call args =
+    let one_is : Bits.toNat (Bits.ofNat 64 1) ≡ 1 = BitVec.toNat_ofNat 64 1 ∙ omega in
+    grind_qf only one_is
+
+rep0_no_sig : (call : Sysno) (args : List Arg) → raised_signal (Event.reply 0 (request call args) rep0) ≡ none
+unfolding raised_signal
+rep0_no_sig call args = refl
+
+reply_bounds : (call : Sysno) (args : List Arg) (rep : SyscallReply) (n : ℕ)
+    → moved_nothing (Event.reply 0 (request call args) rep) ≡ false
+    → (ArmThread.Linux.has_no_outputs rep && (is_error rep.result || native.Bool.leb (Bits.toNat rep.result) n)) ≡ true
+    → (isErrno rep.result ≡ false) × (1 ≤ Bits.toNat rep.result) × (Bits.toNat rep.result ≤ n)
+unfolding moved_nothing ArmThread.Linux.has_no_outputs BitVec.toNat BitVec.ofNat isErrno
+reply_bounds call args rep n not_zero adm =
+    let err_f : isErrno rep.result ≡ false = grind_qf only not_zero in
+    let err_f' : is_error rep.result ≡ false = is_error_eq_isErrno rep.result ∙ err_f in
+    let le_n : Bits.toNat rep.result ≤ n = grind_qf only (adm, err_f') in
+    let nz : Bits.toNat rep.result ≢ 0 = λ z. absurd (grind_qf only (not_zero, z)) in
+    (err_f, omega nz, le_n)
+
+reply_no_sig : (call : Sysno) (args : List Arg) (rep : SyscallReply) → raised_signal (Event.reply 0 (request call args) rep) ≡ none → ArmThread.Linux.has_no_signal rep ≡ false → ⊥
+unfolding ArmThread.Linux.has_no_signal Option-elim raised_signal
+reply_no_sig call args rep is_none bad = let h : true ≡ false = rw is_none at bad in cc h
+
+-- ## Register helpers
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 lt = mod-eq_of_lt {m = 2 ^ 64} lt
+
+read_put_same : (s : State) (r v : ℕ) → r < 31 → v < 2 ^ 64 → read (put s r v) r 64 ≡ v
+read_put_same s r v lt small =
+    ap (λ x. x % 2 ^ 64) (put_same s r v lt ∙ mod64 small) ∙ mod64 small
+
+read_put_other : (s : State) (r k v : ℕ) → k ≢ r → read (put s r v) k 64 ≡ read s k 64
+read_put_other s r k v ne = ap (λ x. x % 2 ^ 64) (put_other s r k v ne)
+
+-- ## Straight-line sequences used in `printing()`
+
+abbrev setup_insts : List Inst
+setup_insts =
+    [ moving 3 SP, Inst.MovZ true 4 10 0, print_down, Inst.StoreReg Store.B 4 3 ZR,
+      moving 5 0, Inst.Alu AluOp.Sub true 6 ZR 0, testing true 0, Inst.Csel true 0 6 0 Cond.Mi ]
+
+abbrev digit_insts : List Inst
+digit_insts =
+    [ Inst.Udiv true 6 0 4, Inst.Msub true 7 6 4 0, Inst.AluImm ImmOp.Add true 7 7 48 false,
+      print_down, Inst.StoreReg Store.B 7 3 ZR, moving 0 6 ]
+
+abbrev sign_put_insts : List Inst
+sign_put_insts =
+    [ Inst.MovZ true 7 45 0, print_down, Inst.StoreReg Store.B 7 3 ZR ]
+
+abbrev prep_insts : List Inst
+prep_insts =
+    [ moving 1 3, Inst.Alu AluOp.Sub true 2 SP 3 ]
+
+abbrev tail_step_insts : List Inst
+tail_step_insts =
+    [ Inst.Alu AluOp.Add true 1 1 0, Inst.Alu AluOp.Sub true 2 2 0 ]
+
+codes_append : (a b : List ℕ) (is js : List Inst) → Codes a is → Codes b js → Codes (a ++ b) (is ++ js)
+codes_append a b [] js ha hb = rw ha hb
+codes_append a b (i ∷ is) js (w, rest, eq, ok, hrest) hb =
+    (w, rest ++ b, ap (◌++ b) eq ∙ append_assoc (ArmThread.Proofs.Running.word_bytes w) rest b, ok, codes_append rest b is js hrest hb)
+
+step_next : (x : ArmThread.Proofs.Running.Program) (i : Inst) (rest : List Inst) (s t : State)
+    → does x.permissions (meaning i) s ≡ some t → all x (i ∷ rest) s ≡ all x rest t
+unfolding Option-elim
+step_next x i rest s t d = ap (λ u. Option-elim u none (all x rest)) d
+
+reassoc_6 : {A : Type 0} (b a₁ a₂ a₃ a₄ a₅ t : List A)
+    → ((((b ++ a₁) ++ a₂) ++ a₃) ++ a₄) ++ (a₅ ++ t) ≡ (b ++ (a₁ ++ (a₂ ++ (a₃ ++ (a₄ ++ a₅))))) ++ t
+reassoc_6 b a₁ a₂ a₃ a₄ a₅ t = simp append_assoc
+
+reassoc_11 : {A : Type 0} (e a₁ a₂ a₃ a₄ a₅ a₆ a₇ a₈ a₉ a₁₀ a₁₁ : List A)
+    → (((((((((((e ++ a₁) ++ a₂) ++ a₃) ++ a₄) ++ a₅) ++ a₆) ++ a₇) ++ a₈) ++ a₉) ++ a₁₀) ++ a₁₁)
+      ≡ e ++ (a₁ ++ (a₂ ++ (a₃ ++ (a₄ ++ (a₅ ++ (a₆ ++ (a₇ ++ (a₈ ++ (a₉ ++ (a₁₀ ++ a₁₁))))))))))
+reassoc_11 e a₁ a₂ a₃ a₄ a₅ a₆ a₇ a₈ a₉ a₁₀ a₁₁ = simp append_assoc
+
+reassoc_11_tail : {A : Type 0} (a₁ a₂ a₃ a₄ a₅ a₆ a₇ a₈ a₉ a₁₀ a₁₁ r : List A)
+    → (a₁ ++ (a₂ ++ (a₃ ++ (a₄ ++ (a₅ ++ (a₆ ++ (a₇ ++ (a₈ ++ (a₉ ++ (a₁₀ ++ a₁₁)))))))))) ++ r
+      ≡ a₁ ++ (a₂ ++ (a₃ ++ (a₄ ++ (a₅ ++ (a₆ ++ (a₇ ++ (a₈ ++ (a₉ ++ (a₁₀ ++ (a₁₁ ++ r))))))))))
+reassoc_11_tail a₁ a₂ a₃ a₄ a₅ a₆ a₇ a₈ a₉ a₁₀ a₁₁ r = simp append_assoc
+
+-- ## Main theorem
+
+pub prints_number : (x : Setting) (earlier bs rest : Code) (before : State) (start : Process) (v : U64)
+    (Goal : Process → Type 0)
+    → Codes bs print_insts
+    → IsAt x start earlier (bs ++ rest) before []
+    → State.x before 0 ≡ unsigned v
+    → State.x before 21 ≡ elf-STACK_TOP
+    → ((end : Process) (after : State) (tr : Trace)
+        → IsAt x end (earlier ++ bs) rest after tr
+        → Wrote (line v) tr
+        → Goal end)
+    → Runs x.prog.permissions writes_succeed (λ _ _. ⊥) Goal start
+unfolding writes int_argument
+prints_number x earlier bs rest before start v Goal codes at_ x0_is sp_is cont =
+    -- Split `print_insts` into its exact sub-blocks.
+    let s1 = split bs print_prefix (print_loop_head ++ (exiting 1 ++ print_loop_tail)) codes in
+    let s2 = split s1.second print_loop_head (exiting 1 ++ print_loop_tail) s1.codes₂ in
+    let s3 = split s2.second (exiting 1) print_loop_tail s2.codes₂ in
+    let sp1 = split s1.first setup_insts (digit_insts ++ (Inst.Cbnz true 0 (negsuc 5) ∷ (testing true 5 ∷ (Inst.BCond Cond.Pl (pos 4) ∷ (sign_put_insts ++ prep_insts))))) s1.codes₁ in
+    let sp2 = split sp1.second digit_insts (Inst.Cbnz true 0 (negsuc 5) ∷ (testing true 5 ∷ (Inst.BCond Cond.Pl (pos 4) ∷ (sign_put_insts ++ prep_insts)))) sp1.codes₂ in
+    let (w_dig_br, sp2_after, sp2_is, ((dig_br_lt, dig_br_w), dig_br_r), sp3_codes) = sp2.codes₂ in
+    let (w_sgn_tst, sp3_after, sp3_is, ((sgn_tst_lt, sgn_tst_w), _), sp4_codes) = sp3_codes in
+    let (w_sgn_br, sp4_after, sp4_is, ((sgn_br_lt, sgn_br_w), sgn_br_r), sp5_codes) = sp4_codes in
+    let sp6 = split sp4_after sign_put_insts prep_insts sp5_codes in
+    let p_pre = sp1.first in
+    let p_dig = sp2.first in
+    let p_dig_br = ArmThread.Proofs.Running.word_bytes w_dig_br in
+    let p_sgn_tst = ArmThread.Proofs.Running.word_bytes w_sgn_tst in
+    let p_sgn_br = ArmThread.Proofs.Running.word_bytes w_sgn_br in
+    let p_sgn_put = sp6.first in
+    let p_prep = sp6.second in
+    let p_whead = s2.first in
+    let p_wfail = s3.first in
+    let p_wtail_all = s3.second in
+    let st_split = split p_wtail_all tail_step_insts [ Inst.Cbnz true 2 (negsuc (length print_loop_head + length (exiting 1) + 1)) ] s3.codes₂ in
+    let p_wstep = st_split.first in
+    let (w_w_br, p_w_empty, p_w_empty_is, ((w_br_lt, w_br_w), w_br_r), p_w_empty_nil) = st_split.codes₂ in
+    let p_w_br = ArmThread.Proofs.Running.word_bytes w_w_br in
+    -- Flatten `bs ++ rest`
+    let bs_is : bs ≡ p_pre ++ (p_dig ++ (p_dig_br ++ (p_sgn_tst ++ (p_sgn_br ++ (p_sgn_put ++ (p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ p_w_br))))))))) =
+      rw (s1.is, s2.is, s3.is, sp1.is, sp2.is, sp2_is, sp3_is, sp4_is, sp6.is, st_split.is, p_w_empty_is, p_w_empty_nil, append-nil p_w_br)
+        (simp append_assoc) in
+    let b_after_pre = earlier ++ p_pre in
+    let b_after_dig = b_after_pre ++ p_dig in
+    let b_after_dig_br = b_after_dig ++ p_dig_br in
+    let b_after_sgn_tst = b_after_dig_br ++ p_sgn_tst in
+    let b_after_sgn_br = b_after_sgn_tst ++ p_sgn_br in
+    let b_after_sgn_put = b_after_sgn_br ++ p_sgn_put in
+    let b_after_prep = b_after_sgn_put ++ p_prep in
+    let b_after_whead = b_after_prep ++ p_whead in
+    let b_after_wfail = b_after_whead ++ p_wfail in
+    let b_after_wstep = b_after_wfail ++ p_wstep in
+    let whole_end : b_after_wstep ++ p_w_br ≡ earlier ++ bs =
+      reassoc_11 earlier p_pre p_dig p_dig_br p_sgn_tst p_sgn_br p_sgn_put p_prep p_whead p_wfail p_wstep p_w_br
+      ∙ ap (earlier ++◌) (sym bs_is) in
+    let len_dig : length p_dig ≡ 24 = codes_len p_dig digit_insts sp2.codes₁ in
+    let len_sgn_put : length p_sgn_put ≡ 12 = codes_len p_sgn_put sign_put_insts sp6.codes₁ in
+    let len_whead : length p_whead ≡ 4 * length print_loop_head = codes_len p_whead print_loop_head s2.codes₁ in
+    let len_wfail : length p_wfail ≡ 4 * length (exiting 1) = codes_len p_wfail (exiting 1) s3.codes₁ in
+    let len_wstep : length p_wstep ≡ 8 = codes_len p_wstep tail_step_insts st_split.codes₁ in
+    let p_pre_mod : length p_pre % 4 ≡ 0 = codes_len_mod4 p_pre setup_insts sp1.codes₁ in
+    let fits0 : Fits before = stands_fits start.machine before at_.stands in
+    -- Helper: run the `setup_insts` block
+    let run_setup : (s_res : State) × (all x.prog setup_insts before ≡ some s_res)
+        × (State.x s_res 0 ≡ absolute v) × (State.x s_res 3 ≡ elf-STACK_TOP - 1)
+        × (State.x s_res 4 ≡ 10) × (State.x s_res 5 ≡ unsigned v)
+        × (State.x s_res 21 ≡ elf-STACK_TOP) × MemHas (State.memory s_res) (elf-STACK_TOP - 1) [ 10 ] =
+      do_setup before fits0 x0_is sp_is in
+    let (s_setup, setup_all, r0_s, r3_s, r4_s, r5_s, r21_s, mem_s) = run_setup in
+    let p₀ : Process = record { machine = start.machine; trace = [] } in
+    let proc_eq : p₀ ≡ start =
+      ap (λ tr. record { machine = start.machine; trace = tr }) (sym at_.traced) in
+    let raw0_eq : bs ++ rest ≡ p_pre ++ (p_dig ++ (p_dig_br ++ (p_sgn_tst ++ (p_sgn_br ++ (p_sgn_put ++ (p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest)))))))))) =
+      ap (◌++ rest) bs_is
+      ∙ reassoc_11_tail p_pre p_dig p_dig_br p_sgn_tst p_sgn_br p_sgn_put p_prep p_whead p_wfail p_wstep p_w_br rest in
+    let raw0 : RawIsAt x.prog start.machine earlier (p_pre ++ (p_dig ++ (p_dig_br ++ (p_sgn_tst ++ (p_sgn_br ++ (p_sgn_put ++ (p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest))))))))))) =
+      subst (λ c. RawIsAt x.prog start.machine earlier c) raw0_eq at_.at in
+    subst (λ p. ArmThread.Linux.Runs x.prog.permissions writes_succeed (λ _ _. ⊥) Goal p) proc_eq (
+      block_runs x.prog writes_succeed (λ _ _. ⊥) Goal [] setup_insts before s_setup start.machine earlier p_pre _
+        setup_all sp1.codes₁ raw0 at_.stands λ m1 raw1 stands1.
+        -- Digit loop place
+        let place_dig : Place x.prog b_after_pre (p_dig ++ (p_dig_br ++ (p_sgn_tst ++ (p_sgn_br ++ (p_sgn_put ++ (p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest)))))))))) =
+          record { whole = raw1.whole; in_step = raw1.in_step } in
+        -- Sign / prep / write-loop continuation after the digit loop
+        let after_digits : (m : Machine) (s : State) (ptr : ℕ) (digits : List ℕ)
+            → RawIsAt x.prog m b_after_dig_br (p_sgn_tst ++ (p_sgn_br ++ (p_sgn_put ++ (p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest))))))))
+            → Stands m s
+            → State.x s 3 ≡ ptr → State.x s 5 ≡ unsigned v → State.x s 21 ≡ elf-STACK_TOP
+            → MemHas (State.memory s) ptr digits
+            → digits ≡ of_natural (absolute v) ++ [ 10 ]
+            → ptr + length digits ≡ elf-STACK_TOP
+            → 1 ≤ length digits → length digits ≤ 20
+            → ArmThread.Linux.Runs x.prog.permissions writes_succeed (λ _ _. ⊥) Goal (record { machine = m; trace = [] }) =
+          λ m s ptr digits raw_st stands_st x3_ x5_ x21_ mem_ dig_eq ptr_sum len_ge1 len_le20.
+            let fits_st = stands_fits m s stands_st in
+            let s_tst = ArmThread.Proofs.Straight.flagged s (logic_flags 64 (unsigned v)) in
+            let d_tst : does x.prog.permissions (meaning (testing true 5)) s ≡ some s_tst =
+              let r5 : read s 5 64 ≡ unsigned v = ap (λ z. z % 2 ^ 64) x5_ ∙ mod64 (BitVec.toNat_lt v) in
+              testing_does x.prog.permissions true 5 s
+              ∙ ap (λ z. some (ArmThread.Proofs.Straight.flagged s (logic_flags 64 z))) r5 in
+            let tst_all : all x.prog [ testing true 5 ] s ≡ some s_tst =
+              all_step x.prog (testing true 5) [] s s_tst _ d_tst refl in
+            block_runs x.prog writes_succeed (λ _ _. ⊥) Goal [] [ testing true 5 ] s s_tst m b_after_dig_br p_sgn_tst _
+              tst_all (w_sgn_tst, [], refl, ((sgn_tst_lt, sgn_tst_w), tt), refl) raw_st stands_st
+              λ m_br raw_br stands_br.
+                -- Continuation at `prep_insts` after optional sign byte
+                let at_prep : (m_p : Machine) (s_p : State) (ptr_p : ℕ) (full : List ℕ)
+                    → RawIsAt x.prog m_p b_after_sgn_put (p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest)))))
+                    → Stands m_p s_p
+                    → State.x s_p 3 ≡ ptr_p → State.x s_p 21 ≡ elf-STACK_TOP
+                    → MemHas (State.memory s_p) ptr_p full
+                    → full ≡ line v
+                    → ptr_p + length full ≡ elf-STACK_TOP
+                    → 1 ≤ length full → length full ≤ 21
+                    → ArmThread.Linux.Runs x.prog.permissions writes_succeed (λ _ _. ⊥) Goal (record { machine = m_p; trace = [] }) =
+                  λ m_p s_p ptr_p full raw_p stands_p x3_p x21_p mem_p full_eq ptr_p_sum f_ge1 f_le21.
+                    let fits_p = stands_fits m_p s_p stands_p in
+                    let s_p1 = put s_p 1 ptr_p in
+                    let s_p2 = put s_p1 2 (length full) in
+                    let d_p1 : does x.prog.permissions (meaning (moving 1 3)) s_p ≡ some s_p1 =
+                      moving_does x.prog.permissions 1 3 s_p fits_p ∙ ap (λ z. some (put s_p 1 z)) x3_p in
+                    let d_p2 : does x.prog.permissions (meaning (Inst.Alu AluOp.Sub true 2 SP 3)) s_p1 ≡ some s_p2 =
+                      let r21 : read s_p1 21 64 ≡ elf-STACK_TOP =
+                        read_put_other s_p 1 21 ptr_p (λ e. cc) ∙ ap (λ z. z % 2 ^ 64) x21_p ∙ mod64 omega in
+                      let r3 : read s_p1 3 64 ≡ ptr_p =
+                        read_put_other s_p 1 3 ptr_p (λ e. cc) ∙ ap (λ z. z % 2 ^ 64) x3_p ∙ mod64 omega in
+                      let sub_eq : (2 ^ 64 + elf-STACK_TOP - ptr_p) % 2 ^ 64 ≡ length full = omega ptr_p_sum in
+                      alu_sub_does x.prog.permissions true 2 SP 3 s_p1
+                      ∙ ap (λ n. some (put s_p1 2 n)) (ap (λ a. (2 ^ 64 + a - read s_p1 3 64) % 2 ^ 64) r21
+                        ∙ ap (λ b. (2 ^ 64 + elf-STACK_TOP - b) % 2 ^ 64) r3 ∙ sub_eq) in
+                    let prep_all : all x.prog prep_insts s_p ≡ some s_p2 =
+                      step_next x.prog (moving 1 3) [ Inst.Alu AluOp.Sub true 2 SP 3 ] s_p s_p1 d_p1
+                      ∙ step_next x.prog (Inst.Alu AluOp.Sub true 2 SP 3) [] s_p1 s_p2 d_p2 in
+                    block_runs x.prog writes_succeed (λ _ _. ⊥) Goal [] prep_insts s_p s_p2 m_p b_after_sgn_put p_prep _
+                      prep_all sp6.codes₂ raw_p stands_p
+                      λ m_w raw_w stands_w.
+                        let x1_w : State.x s_p2 1 ≡ ptr_p =
+                          put_other s_p1 2 1 (length full) (λ e. cc) ∙ put_same s_p 1 ptr_p omega ∙ mod64 omega in
+                        let x2_w : State.x s_p2 2 ≡ length full =
+                          put_same s_p1 2 (length full) omega ∙ mod64 omega in
+                        let place_whead : Place x.prog b_after_prep (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest)))) =
+                          record { whole = raw_w.whole; in_step = raw_w.in_step } in
+                        write_loop x b_after_prep p_whead p_wfail p_wstep p_w_br rest
+                          s2.codes₁ st_split.codes₁ w_w_br w_br_lt w_br_w
+                          len_whead len_wfail len_wstep place_whead
+                          Goal (line v) cont whole_end
+                          (length full) m_w s_p2 [] [] full ptr_p []
+                          raw_w stands_w x1_w x2_w mem_p omega wrote_nil
+                          full_eq ptr_p_sum f_ge1 f_le21 in
+                -- Branch on sign (`Pl` skips `sign_put_insts`)
+                let pl_eq : holds (cond_bits Cond.Pl) (State.flags s_tst) ≡ not (is_negative v) =
+                  rw (sym (negative_is_neg v)) refl in
+                bool_eq_cases (is_negative v)
+                  (λ clear.
+                    let take_pl : holds (cond_bits Cond.Pl) (State.flags s_tst) ≡ true =
+                      pl_eq ∙ rw clear refl in
+                        let tail_w = p_prep ++ (p_whead ++ (p_wfail ++ (p_wstep ++ (p_w_br ++ rest)))) in
+                        let whole_p : b_after_sgn_tst ++ (p_sgn_br ++ (p_sgn_put ++ tail_w)) ≡ b_after_sgn_put ++ tail_w =
+                          sym (append_assoc b_after_sgn_tst p_sgn_br (p_sgn_put ++ tail_w))
+                          ∙ sym (append_assoc b_after_sgn_br p_sgn_put tail_w) in
+                        let place_prep : Place x.prog b_after_sgn_put tail_w =
+                          record {
+                            whole = raw_br.whole ∙ whole_p;
+                            in_step = omega (length-append b_after_sgn_br p_sgn_put, length-append b_after_sgn_tst p_sgn_br, raw_br.in_step, len_sgn_put);
+                          } in
+                    bcond_taken x.prog writes_succeed (λ _ _. ⊥) Goal [] s_tst m_br b_after_sgn_tst _ w_sgn_br
+                      sgn_br_lt raw_br stands_br Cond.Pl (pos 4) b_after_sgn_put _ sgn_br_w take_pl sgn_br_r place_prep
+                      (omega (length-append b_after_sgn_br p_sgn_put, length-append b_after_sgn_tst p_sgn_br, len_sgn_put))
+                      (λ m_p raw_p stands_p.
+                        at_prep m_p s_tst ptr digits raw_p stands_p x3_ x21_ mem_
+                          (dig_eq ∙ rw (sign_and_digits v, clear) refl) ptr_sum len_ge1 omega))
+                  (λ set.
+                    let skip_pl : holds (cond_bits Cond.Pl) (State.flags s_tst) ≡ false =
+                      pl_eq ∙ rw set refl in
+                    bcond_passed x.prog writes_succeed (λ _ _. ⊥) Goal [] s_tst m_br b_after_sgn_tst _ w_sgn_br
+                      sgn_br_lt raw_br stands_br Cond.Pl (pos 4) sgn_br_w skip_pl
+                      λ m_sp raw_sp stands_sp.
+                        let fits_sp = stands_fits m_sp s_tst stands_sp in
+                        let s_m1 = put s_tst 7 45 in
+                        let s_m2 = put s_m1 3 (ptr - 1) in
+                        let s_m3 = record s_m2 { memory = store_bytes (State.memory s_m2) 1 (ptr - 1) 45 } in
+                        let sp_all : all x.prog sign_put_insts s_tst ≡ some s_m3 =
+                          do_sign_put s_tst ptr fits_sp x3_ omega omega in
+                        block_runs x.prog writes_succeed (λ _ _. ⊥) Goal [] sign_put_insts s_tst s_m3 m_sp b_after_sgn_br p_sgn_put _
+                          sp_all sp6.codes₁ raw_sp stands_sp
+                          λ m_p raw_p stands_p.
+                            let x3_p : State.x s_m3 3 ≡ ptr - 1 = put_same s_m1 3 (ptr - 1) omega ∙ mod64 omega in
+                            let x21_p : State.x s_m3 21 ≡ elf-STACK_TOP =
+                              put_other s_m1 3 21 (ptr - 1) (λ e. cc) ∙ put_other s_tst 7 21 45 (λ e. cc) ∙ x21_ in
+                            let mem_p : MemHas (State.memory s_m3) (ptr - 1) (45 ∷ digits) =
+                              mem_has_store_here (State.memory s_tst) ptr digits 45 omega omega mem_ in
+                            at_prep m_p s_m3 (ptr - 1) (45 ∷ digits) raw_p stands_p x3_p x21_p mem_p
+                              (ap (45 ∷◌) dig_eq ∙ rw (sign_and_digits v, set) refl)
+                              omega omega omega) in
+        digit_loop x b_after_pre p_dig p_dig_br _ sp2.codes₁ w_dig_br dig_br_lt dig_br_w dig_br_r len_dig place_dig
+          Goal (of_natural (absolute v) ++ [ 10 ]) after_digits
+          19 m1 s_setup (elf-STACK_TOP - 1) [ 10 ] (absolute v)
+          raw1 stands1 r0_s r3_s r4_s r5_s r21_s mem_s
+          (abs_lt_pow19 v) omega omega omega refl omega omega)
+  where
+    do_setup : (s : State) → Fits s → State.x s 0 ≡ unsigned v → State.x s 21 ≡ elf-STACK_TOP
+        → (s_res : State) × (all x.prog setup_insts s ≡ some s_res)
+          × (State.x s_res 0 ≡ absolute v) × (State.x s_res 3 ≡ elf-STACK_TOP - 1)
+          × (State.x s_res 4 ≡ 10) × (State.x s_res 5 ≡ unsigned v)
+          × (State.x s_res 21 ≡ elf-STACK_TOP) × MemHas (State.memory s_res) (elf-STACK_TOP - 1) [ 10 ]
+    do_setup s fits x0 sp =
+        let s1 = put s 3 elf-STACK_TOP in
+        let s2 = put s1 4 10 in
+        let s3 = put s2 3 (elf-STACK_TOP - 1) in
+        let s4 = record s3 { memory = store_bytes (State.memory s3) 1 (elf-STACK_TOP - 1) 10 } in
+        let s5 = put s4 5 (unsigned v) in
+        let s6 = put s5 6 ((2 ^ 64 - unsigned v) % 2 ^ 64) in
+        let s7 = ArmThread.Proofs.Straight.flagged s6 (logic_flags 64 (unsigned v)) in
+        let s8 = put s7 0 (absolute v) in
+        let d1 : does x.prog.permissions (meaning (moving 3 SP)) s ≡ some s1 =
+          moving_does x.prog.permissions 3 SP s fits ∙ ap (λ v. some (put s 3 v)) sp in
+        let d2 : does x.prog.permissions (meaning (Inst.MovZ true 4 10 0)) s1 ≡ some s2 = refl in
+        let d3 : does x.prog.permissions (meaning print_down) s2 ≡ some s3 =
+          let r3 : read s2 3 64 ≡ elf-STACK_TOP =
+            read_put_other s1 4 3 10 (λ e. cc) ∙ read_put_same s 3 elf-STACK_TOP omega omega in
+          let sub : (2 ^ 64 + elf-STACK_TOP - 1) % 2 ^ 64 ≡ elf-STACK_TOP - 1 = omega in
+          alu_imm_sub_does x.prog.permissions true 3 3 1 s2 omega
+          ∙ ap (λ n. some (put s2 3 n)) (ap (λ a. (2 ^ 64 + a - 1) % 2 ^ 64) r3 ∙ sub) in
+        let f1 = ArmThread.Proofs.Straight.put_fits s fits 3 elf-STACK_TOP in
+        let f2 = ArmThread.Proofs.Straight.put_fits s1 f1 4 10 in
+        let f3 = ArmThread.Proofs.Straight.put_fits s2 f2 3 (elf-STACK_TOP - 1) in
+        let f4 = ArmThread.Proofs.Straight.memory_fits s3 (store_bytes (State.memory s3) 1 (elf-STACK_TOP - 1) 10) f3 (store_bytes-lt (State.memory s3) 1 (elf-STACK_TOP - 1) 10 f3.bytes) in
+        let f5 = ArmThread.Proofs.Straight.put_fits s4 f4 5 (unsigned v) in
+        let d4 : does x.prog.permissions (meaning (Inst.StoreReg Store.B 4 3 ZR)) s3 ≡ some s4 =
+          let x3 : State.x s3 3 ≡ elf-STACK_TOP - 1 = put_same s2 3 (elf-STACK_TOP - 1) omega ∙ mod64 omega in
+          let x4 : State.x s3 4 ≡ 10 = put_other s2 3 4 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_same s1 4 10 omega ∙ mod64 omega in
+          let addr : (State.x s3 3 + State.x s3 31) % 2 ^ 64 ≡ elf-STACK_TOP - 1 = rw (x3, f3.zero) omega in
+          let wr = writable_range x (elf-STACK_TOP - 1) 1 omega omega in
+          let st = store_reg_does x.prog.permissions Store.B 4 3 ZR s3 f3 (rw addr omega) (rw addr wr) in
+          rw (addr, x4) at st in
+        let d5 : does x.prog.permissions (meaning (moving 5 0)) s4 ≡ some s5 =
+          let x0_4 : State.x s4 0 ≡ unsigned v =
+            put_other s2 3 0 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_other s1 4 0 10 (λ e. cc) ∙ put_other s 3 0 elf-STACK_TOP (λ e. cc) ∙ x0 in
+          moving_does x.prog.permissions 5 0 s4 f4 ∙ ap (λ z. some (put s4 5 z)) x0_4 in
+        let d6 : does x.prog.permissions (meaning (Inst.Alu AluOp.Sub true 6 ZR 0)) s5 ≡ some s6 =
+          let r0 : read s5 0 64 ≡ unsigned v =
+            read_put_other s4 5 0 (unsigned v) (λ e. cc) ∙ rw (put_other s2 3 0 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_other s1 4 0 10 (λ e. cc) ∙ put_other s 3 0 elf-STACK_TOP (λ e. cc) ∙ x0) (mod64 (BitVec.toNat_lt v)) in
+          let sub : (2 ^ 64 + 0 - unsigned v) % 2 ^ 64 ≡ (2 ^ 64 - unsigned v) % 2 ^ 64 = omega in
+          alu_sub_does x.prog.permissions true 6 ZR 0 s5
+          ∙ ap (λ n. some (put s5 6 n)) (ap (λ a. (2 ^ 64 + a - read s5 0 64) % 2 ^ 64) (ArmThread.Proofs.Straight.read_31_fits s5 f5 64)
+            ∙ ap (λ b. (2 ^ 64 + 0 - b) % 2 ^ 64) r0 ∙ sub) in
+        let d7 : does x.prog.permissions (meaning (testing true 0)) s6 ≡ some s7 =
+          let r0 : read s6 0 64 ≡ unsigned v =
+            read_put_other s5 6 0 ((2 ^ 64 - unsigned v) % 2 ^ 64) (λ e. cc)
+            ∙ read_put_other s4 5 0 (unsigned v) (λ e. cc)
+            ∙ rw (put_other s2 3 0 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_other s1 4 0 10 (λ e. cc) ∙ put_other s 3 0 elf-STACK_TOP (λ e. cc) ∙ x0) (mod64 (BitVec.toNat_lt v)) in
+          testing_does x.prog.permissions true 0 s6
+          ∙ ap (λ z. some (ArmThread.Proofs.Straight.flagged s6 (logic_flags 64 z))) r0 in
+        let d8 : does x.prog.permissions (meaning (Inst.Csel true 0 6 0 Cond.Mi)) s7 ≡ some s8 =
+          let mi : holds (cond_bits Cond.Mi) (logic_flags 64 (unsigned v)) ≡ is_negative v = negative_is_neg v in
+          let r6 : read s7 6 64 ≡ (2 ^ 64 - unsigned v) % 2 ^ 64 =
+            ap (λ z. z % 2 ^ 64) (put_same s5 6 ((2 ^ 64 - unsigned v) % 2 ^ 64) omega) ∙ omega in
+          let r0 : read s7 0 64 ≡ unsigned v =
+            read_put_other s5 6 0 ((2 ^ 64 - unsigned v) % 2 ^ 64) (λ e. cc)
+            ∙ read_put_other s4 5 0 (unsigned v) (λ e. cc)
+            ∙ rw (put_other s2 3 0 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_other s1 4 0 10 (λ e. cc) ∙ put_other s 3 0 elf-STACK_TOP (λ e. cc) ∙ x0) (mod64 (BitVec.toNat_lt v)) in
+          let abs_eq : cond (is_negative v) ((2 ^ 64 - unsigned v) % 2 ^ 64) (unsigned v) ≡ absolute v =
+            bool_eq_cases (is_negative v)
+              (λ c. rw c refl)
+              (λ s_. rw s_ (mod-eq_of_lt (omega (sign_set v s_)))) in
+          csel_does x.prog.permissions true 0 6 0 Cond.Mi s7
+          ∙ ap (λ z. some (put s7 0 z)) (rw (mi, r6, r0) abs_eq) in
+        let all_s : all x.prog setup_insts s ≡ some s8 =
+          step_next x.prog (moving 3 SP) [ Inst.MovZ true 4 10 0, print_down, Inst.StoreReg Store.B 4 3 ZR, moving 5 0, Inst.Alu AluOp.Sub true 6 ZR 0, testing true 0, Inst.Csel true 0 6 0 Cond.Mi ] s s1 d1
+          ∙ step_next x.prog (Inst.MovZ true 4 10 0) [ print_down, Inst.StoreReg Store.B 4 3 ZR, moving 5 0, Inst.Alu AluOp.Sub true 6 ZR 0, testing true 0, Inst.Csel true 0 6 0 Cond.Mi ] s1 s2 d2
+          ∙ step_next x.prog print_down [ Inst.StoreReg Store.B 4 3 ZR, moving 5 0, Inst.Alu AluOp.Sub true 6 ZR 0, testing true 0, Inst.Csel true 0 6 0 Cond.Mi ] s2 s3 d3
+          ∙ step_next x.prog (Inst.StoreReg Store.B 4 3 ZR) [ moving 5 0, Inst.Alu AluOp.Sub true 6 ZR 0, testing true 0, Inst.Csel true 0 6 0 Cond.Mi ] s3 s4 d4
+          ∙ step_next x.prog (moving 5 0) [ Inst.Alu AluOp.Sub true 6 ZR 0, testing true 0, Inst.Csel true 0 6 0 Cond.Mi ] s4 s5 d5
+          ∙ step_next x.prog (Inst.Alu AluOp.Sub true 6 ZR 0) [ testing true 0, Inst.Csel true 0 6 0 Cond.Mi ] s5 s6 d6
+          ∙ step_next x.prog (testing true 0) [ Inst.Csel true 0 6 0 Cond.Mi ] s6 s7 d7
+          ∙ step_next x.prog (Inst.Csel true 0 6 0 Cond.Mi) [] s7 s8 d8 in
+        (s8,
+          all_s,
+          put_same s7 0 (absolute v) omega ∙ mod64 (omega (abs_lt_pow19 v)),
+          put_other s7 0 3 (absolute v) (λ e. cc) ∙ put_other s5 6 3 ((2 ^ 64 - unsigned v) % 2 ^ 64) (λ e. cc) ∙ put_other s4 5 3 (unsigned v) (λ e. cc) ∙ put_same s2 3 (elf-STACK_TOP - 1) omega ∙ mod64 omega,
+          put_other s7 0 4 (absolute v) (λ e. cc) ∙ put_other s5 6 4 ((2 ^ 64 - unsigned v) % 2 ^ 64) (λ e. cc) ∙ put_other s4 5 4 (unsigned v) (λ e. cc) ∙ put_other s2 3 4 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_same s1 4 10 omega ∙ mod64 omega,
+          put_other s7 0 5 (absolute v) (λ e. cc) ∙ put_other s5 6 5 ((2 ^ 64 - unsigned v) % 2 ^ 64) (λ e. cc) ∙ put_same s4 5 (unsigned v) omega ∙ mod64 (BitVec.toNat_lt v),
+          put_other s7 0 21 (absolute v) (λ e. cc) ∙ put_other s5 6 21 ((2 ^ 64 - unsigned v) % 2 ^ 64) (λ e. cc) ∙ put_other s4 5 21 (unsigned v) (λ e. cc) ∙ put_other s2 3 21 (elf-STACK_TOP - 1) (λ e. cc) ∙ put_other s1 4 21 10 (λ e. cc) ∙ put_other s 3 21 elf-STACK_TOP (λ e. cc) ∙ sp,
+          (store_one_here (State.memory s3) (elf-STACK_TOP - 1) 10 omega, tt))
+
+    do_sign_put : (s : State) (ptr : ℕ) → Fits s
+        → State.x s 3 ≡ ptr → elf-STACK_TOP - 21 ≤ ptr → ptr ≤ elf-STACK_TOP
+        → all x.prog sign_put_insts s ≡ some (record (put (put s 7 45) 3 (ptr - 1)) { memory = store_bytes (State.memory s) 1 (ptr - 1) 45 })
+    do_sign_put s ptr fits x3 lo hi =
+        let s1 = put s 7 45 in
+        let s2 = put s1 3 (ptr - 1) in
+        let s3 = record s2 { memory = store_bytes (State.memory s) 1 (ptr - 1) 45 } in
+        let d1 : does x.prog.permissions (meaning (Inst.MovZ true 7 45 0)) s ≡ some s1 = refl in
+        let d2 : does x.prog.permissions (meaning print_down) s1 ≡ some s2 =
+          let r3 : read s1 3 64 ≡ ptr = read_put_other s 7 3 45 (λ e. cc) ∙ rw x3 (mod64 omega) in
+          let sub : (2 ^ 64 + ptr - 1) % 2 ^ 64 ≡ ptr - 1 = omega in
+          alu_imm_sub_does x.prog.permissions true 3 3 1 s1 omega
+          ∙ ap (λ n. some (put s1 3 n)) (ap (λ a. (2 ^ 64 + a - 1) % 2 ^ 64) r3 ∙ sub) in
+        let d3 : does x.prog.permissions (meaning (Inst.StoreReg Store.B 7 3 ZR)) s2 ≡ some s3 =
+          let f2 = ArmThread.Proofs.Straight.put_fits s1 (ArmThread.Proofs.Straight.put_fits s fits 7 45) 3 (ptr - 1) in
+          let x3_2 : State.x s2 3 ≡ ptr - 1 = put_same s1 3 (ptr - 1) omega ∙ mod64 omega in
+          let x7_2 : State.x s2 7 ≡ 45 = put_other s1 3 7 (ptr - 1) (λ e. cc) ∙ put_same s 7 45 omega ∙ mod64 omega in
+          let addr : (State.x s2 3 + State.x s2 31) % 2 ^ 64 ≡ ptr - 1 = rw (x3_2, f2.zero) omega in
+          let wr = writable_range x (ptr - 1) 1 omega omega in
+          let st = store_reg_does x.prog.permissions Store.B 7 3 ZR s2 f2 (rw addr omega) (rw addr wr) in
+          rw (addr, x7_2) at st in
+        step_next x.prog (Inst.MovZ true 7 45 0) [ print_down, Inst.StoreReg Store.B 7 3 ZR ] s s1 d1
+        ∙ step_next x.prog print_down [ Inst.StoreReg Store.B 7 3 ZR ] s1 s2 d2
+        ∙ step_next x.prog (Inst.StoreReg Store.B 7 3 ZR) [] s2 s3 d3
+
+    digit_loop : (x' : Setting) (b_pre p_d p_db p_rest : Code)
+        (c_d : Codes p_d digit_insts)
+        (w_db : ℕ) (db_lt : w_db < 2 ^ 32)
+        (db_w : ArmThread.Decoding.decode w_db ≡ some (meaning (Inst.Cbnz true 0 (negsuc 5))))
+        (db_r : Rattle.arm64.specs.Meaning.Reaches 19 (negsuc 5))
+        (l_d : length p_d ≡ 24)
+        (pl_d : Place x'.prog b_pre (p_d ++ (ArmThread.Proofs.Running.word_bytes w_db ++ p_rest)))
+        (G : Process → Type 0) (target : List ℕ)
+        (after_fn : (m : Machine) (s : State) (ptr : ℕ) (digits : List ℕ)
+            → RawIsAt x'.prog m ((b_pre ++ p_d) ++ ArmThread.Proofs.Running.word_bytes w_db) p_rest
+            → Stands m s → State.x s 3 ≡ ptr → State.x s 5 ≡ unsigned v → State.x s 21 ≡ elf-STACK_TOP
+            → MemHas (State.memory s) ptr digits → digits ≡ target
+            → ptr + length digits ≡ elf-STACK_TOP → 1 ≤ length digits → length digits ≤ 20
+            → ArmThread.Linux.Runs x'.prog.permissions writes_succeed (λ _ _. ⊥) G (record { machine = m; trace = [] }))
+        (k : ℕ) (m : Machine) (s : State) (ptr : ℕ) (suffix : List ℕ) (n : ℕ)
+        → RawIsAt x'.prog m b_pre (p_d ++ (ArmThread.Proofs.Running.word_bytes w_db ++ p_rest))
+        → Stands m s
+        → State.x s 0 ≡ n → State.x s 3 ≡ ptr → State.x s 4 ≡ 10 → State.x s 5 ≡ unsigned v → State.x s 21 ≡ elf-STACK_TOP
+        → MemHas (State.memory s) ptr suffix
+        → n < power10 k → 1 ≤ k → length suffix + k ≤ 20 → elf-STACK_TOP - 21 ≤ ptr
+        → of_natural n ++ suffix ≡ target
+        → ptr + length suffix ≡ elf-STACK_TOP → 1 ≤ length suffix
+        → ArmThread.Linux.Runs x'.prog.permissions writes_succeed (λ _ _. ⊥) G (record { machine = m; trace = [] })
+    digit_loop x' b_pre p_d p_db p_rest c_d w_db db_lt db_w db_r l_d pl_d G target after_fn zero m s ptr suffix n
+        raw stands x0 x3 x4 x5 x21 mem n_lt k_pos room ptr_lo eq_t ptr_sum suf_ge1 =
+        absurd (omega k_pos)
+    digit_loop x' b_pre p_d p_db p_rest c_d w_db db_lt db_w db_r l_d pl_d G target after_fn (suc k') m s ptr suffix n
+        raw stands x0 x3 x4 x5 x21 mem n_lt k_pos room ptr_lo eq_t ptr_sum suf_ge1 =
+        let fits = stands_fits m s stands in
+        let q = n / 10 in
+        let d = 48 + n % 10 in
+        let s1 = put s 6 q in
+        let s2 = put s1 7 (n - 10 * q) in
+        let s3 = put s2 7 d in
+        let s4 = put s3 3 (ptr - 1) in
+        let s5 = record s4 { memory = store_bytes (State.memory s4) 1 (ptr - 1) d } in
+        let s6 = put s5 0 q in
+        let n_lt64 : n < 2 ^ 64 = omega (x0, fits.registers 0) in
+        let d1 : does x'.prog.permissions (meaning (Inst.Udiv true 6 0 4)) s ≡ some s1 =
+          let r0 : read s 0 64 ≡ n = ap (λ z. z % 2 ^ 64) x0 ∙ mod64 n_lt64 in
+          let r4 : read s 4 64 ≡ 10 = ap (λ z. z % 2 ^ 64) x4 ∙ mod64 omega in
+          Rattle.arm64.specs.Lemmas.Forms.udiv_does x'.prog.permissions true 6 0 4 s (omega r4)
+          ∙ ap (λ z. some (put s 6 z)) (ap (λ a. a / read s 4 64) r0 ∙ ap (λ b. n / b) r4) in
+        let d2 : does x'.prog.permissions (meaning (Inst.Msub true 7 6 4 0)) s1 ≡ some s2 =
+          let r6 : read s1 6 64 ≡ q = read_put_same s 6 q omega omega in
+          let r4 : read s1 4 64 ≡ 10 = read_put_other s 6 4 q (λ e. cc) ∙ ap (λ z. z % 2 ^ 64) x4 ∙ mod64 omega in
+          let r0 : read s1 0 64 ≡ n = read_put_other s 6 0 q (λ e. cc) ∙ ap (λ z. z % 2 ^ 64) x0 ∙ mod64 n_lt64 in
+          let eq2 : (n + 2 ^ 64 - (q * 10 % 2 ^ 64)) % 2 ^ 64 ≡ n - 10 * q = omega in
+          ap (λ z. some (put s1 7 z)) (ap (λ a. (a + 2 ^ 64 - (read s1 6 64 * read s1 4 64 % 2 ^ 64)) % 2 ^ 64) r0
+            ∙ ap (λ b. (n + 2 ^ 64 - (b * read s1 4 64 % 2 ^ 64)) % 2 ^ 64) r6
+            ∙ ap (λ c. (n + 2 ^ 64 - (q * c % 2 ^ 64)) % 2 ^ 64) r4 ∙ eq2) in
+        let d3 : does x'.prog.permissions (meaning (Inst.AluImm ImmOp.Add true 7 7 48 false)) s2 ≡ some s3 =
+          let r7 : read s2 7 64 ≡ n % 10 = read_put_same s1 7 (n - 10 * q) omega omega ∙ omega in
+          let add_eq : (n % 10 + 48) % 2 ^ 64 ≡ d = omega in
+          alu_imm_add_does x'.prog.permissions true 7 7 48 s2 omega
+          ∙ ap (λ z. some (put s2 7 z)) (ap (λ a. (a + 48) % 2 ^ 64) r7 ∙ add_eq) in
+        let d4 : does x'.prog.permissions (meaning print_down) s3 ≡ some s4 =
+          let r3 : read s3 3 64 ≡ ptr = read_put_other s2 7 3 d (λ e. cc) ∙ read_put_other s1 7 3 (n - 10 * q) (λ e. cc) ∙ read_put_other s 6 3 q (λ e. cc) ∙ rw x3 (mod64 omega) in
+          let sub_eq : (2 ^ 64 + ptr - 1) % 2 ^ 64 ≡ ptr - 1 = omega in
+          alu_imm_sub_does x'.prog.permissions true 3 3 1 s3 omega
+          ∙ ap (λ z. some (put s3 3 z)) (ap (λ a. (2 ^ 64 + a - 1) % 2 ^ 64) r3 ∙ sub_eq) in
+        let f1 = ArmThread.Proofs.Straight.put_fits s fits 6 q in
+        let f2 = ArmThread.Proofs.Straight.put_fits s1 f1 7 (n - 10 * q) in
+        let f3 = ArmThread.Proofs.Straight.put_fits s2 f2 7 d in
+        let f4 = ArmThread.Proofs.Straight.put_fits s3 f3 3 (ptr - 1) in
+        let f5 = ArmThread.Proofs.Straight.memory_fits s4 (store_bytes (State.memory s4) 1 (ptr - 1) d) f4 (store_bytes-lt (State.memory s4) 1 (ptr - 1) d f4.bytes) in
+        let d5 : does x'.prog.permissions (meaning (Inst.StoreReg Store.B 7 3 ZR)) s4 ≡ some s5 =
+          let x3_4 : State.x s4 3 ≡ ptr - 1 = put_same s3 3 (ptr - 1) omega ∙ mod64 omega in
+          let x7_4 : State.x s4 7 ≡ d = put_other s3 3 7 (ptr - 1) (λ e. cc) ∙ put_same s2 7 d omega ∙ mod64 omega in
+          let addr : (State.x s4 3 + State.x s4 31) % 2 ^ 64 ≡ ptr - 1 = rw (x3_4, f4.zero) omega in
+          let wr = writable_range x' (ptr - 1) 1 omega omega in
+          let st = store_reg_does x'.prog.permissions Store.B 7 3 ZR s4 f4 (rw addr omega) (rw addr wr) in
+          st ∙ ap (λ a. some (record s4 { memory = store_bytes (State.memory s4) 1 a (State.x s4 7) })) addr
+          ∙ ap (λ z. some (record s4 { memory = store_bytes (State.memory s4) 1 (ptr - 1) z })) x7_4 in
+        let d6 : does x'.prog.permissions (meaning (moving 0 6)) s5 ≡ some s6 =
+          let x6_5 : State.x s5 6 ≡ q =
+            put_other s3 3 6 (ptr - 1) (λ e. cc) ∙ put_other s2 7 6 d (λ e. cc) ∙ put_other s1 7 6 (n - 10 * q) (λ e. cc) ∙ put_same s 6 q omega ∙ mod64 omega in
+          moving_does x'.prog.permissions 0 6 s5 f5 ∙ ap (λ z. some (put s5 0 z)) x6_5 in
+        let dig_all : all x'.prog digit_insts s ≡ some s6 =
+          step_next x'.prog (Inst.Udiv true 6 0 4) [ Inst.Msub true 7 6 4 0, Inst.AluImm ImmOp.Add true 7 7 48 false, print_down, Inst.StoreReg Store.B 7 3 ZR, moving 0 6 ] s s1 d1
+          ∙ step_next x'.prog (Inst.Msub true 7 6 4 0) [ Inst.AluImm ImmOp.Add true 7 7 48 false, print_down, Inst.StoreReg Store.B 7 3 ZR, moving 0 6 ] s1 s2 d2
+          ∙ step_next x'.prog (Inst.AluImm ImmOp.Add true 7 7 48 false) [ print_down, Inst.StoreReg Store.B 7 3 ZR, moving 0 6 ] s2 s3 d3
+          ∙ step_next x'.prog print_down [ Inst.StoreReg Store.B 7 3 ZR, moving 0 6 ] s3 s4 d4
+          ∙ step_next x'.prog (Inst.StoreReg Store.B 7 3 ZR) [ moving 0 6 ] s4 s5 d5
+          ∙ step_next x'.prog (moving 0 6) [] s5 s6 d6 in
+        block_runs x'.prog writes_succeed (λ _ _. ⊥) G [] digit_insts s s6 m b_pre p_d _
+          dig_all c_d raw stands λ m_br raw_br stands_br.
+            let x0_6 : State.x s6 0 ≡ q = put_same s5 0 q omega ∙ mod64 omega in
+            let x3_6 : State.x s6 3 ≡ ptr - 1 = put_other s5 0 3 q (λ e. cc) ∙ put_same s3 3 (ptr - 1) omega ∙ mod64 omega in
+            let x4_6 : State.x s6 4 ≡ 10 = put_other s5 0 4 q (λ e. cc) ∙ put_other s3 3 4 (ptr - 1) (λ e. cc) ∙ put_other s2 7 4 d (λ e. cc) ∙ put_other s1 7 4 (n - 10 * q) (λ e. cc) ∙ put_other s 6 4 q (λ e. cc) ∙ x4 in
+            let x5_6 : State.x s6 5 ≡ unsigned v = put_other s5 0 5 q (λ e. cc) ∙ put_other s3 3 5 (ptr - 1) (λ e. cc) ∙ put_other s2 7 5 d (λ e. cc) ∙ put_other s1 7 5 (n - 10 * q) (λ e. cc) ∙ put_other s 6 5 q (λ e. cc) ∙ x5 in
+            let x21_6 : State.x s6 21 ≡ elf-STACK_TOP = put_other s5 0 21 q (λ e. cc) ∙ put_other s3 3 21 (ptr - 1) (λ e. cc) ∙ put_other s2 7 21 d (λ e. cc) ∙ put_other s1 7 21 (n - 10 * q) (λ e. cc) ∙ put_other s 6 21 q (λ e. cc) ∙ x21 in
+            let mem_6 : MemHas (State.memory s6) (ptr - 1) (d ∷ suffix) =
+              mem_has_store_here (State.memory s) ptr suffix d omega omega mem in
+            let r0_6 : eqb (read s6 0 64) 0 ≡ eqb q 0 = ap (λ z. eqb z 0) (rw x0_6 (mod64 omega)) in
+            by_order q 1
+              (λ q_lt1.
+                let q_z : q ≡ 0 = omega q_lt1 in
+                let eq_t_z : eqb (read s6 0 64) 0 ≡ true = r0_6 ∙ rw q_z refl in
+                cbnz_passed x'.prog writes_succeed (λ _ _. ⊥) G [] s6 m_br (b_pre ++ p_d) p_rest w_db db_lt raw_br stands_br true 0 (negsuc 5) db_w eq_t_z
+                  λ m_out raw_out stands_out.
+                    after_fn m_out s6 (ptr - 1) (d ∷ suffix) raw_out stands_out x3_6 x5_6 x21_6 mem_6
+                      (sym (ap (◌++ suffix) (one_digit n (omega q_z))) ∙ eq_t) omega omega omega)
+              (λ q_ge1.
+                let eq_f : eqb (read s6 0 64) 0 ≡ false = r0_6 ∙ (eqb-eq-false_iff q 0).1 omega in
+                cbnz_taken x'.prog writes_succeed (λ _ _. ⊥) G [] s6 m_br (b_pre ++ p_d) p_rest w_db db_lt raw_br stands_br true 0 (negsuc 5) b_pre _ db_w eq_f db_r pl_d
+                  (omega (length-append b_pre p_d, l_d))
+                  λ m_next raw_next stands_next.
+                    digit_loop x' b_pre p_d p_db p_rest c_d w_db db_lt db_w db_r l_d pl_d G target after_fn
+                      k' m_next s6 (ptr - 1) (d ∷ suffix) q raw_next stands_next x0_6 x3_6 x4_6 x5_6 x21_6 mem_6
+                      (omega n_lt) (k_ge1 k' (omega (n_lt, q_ge1))) omega omega
+                      (sym (append_assoc (of_natural q) [ d ] suffix) ∙ ap (◌++ suffix) (sym (more_digits n omega)) ∙ eq_t)
+                      omega omega)
+
+    write_loop : (x' : Setting) (b_wh p_wh p_wf p_ws p_wb p_rest : Code)
+        (c_wh : Codes p_wh print_loop_head)
+        (c_ws : Codes p_ws tail_step_insts)
+        (w_wb : ℕ) (wb_lt : w_wb < 2 ^ 32)
+        (wb_w : ArmThread.Decoding.decode w_wb ≡ some (meaning (Inst.Cbnz true 2 (negsuc (length print_loop_head + length (exiting 1) + 1)))))
+        (l_wh : length p_wh ≡ 4 * length print_loop_head)
+        (l_wf : length p_wf ≡ 4 * length (exiting 1))
+        (l_ws : length p_ws ≡ 8)
+        (pl_wh : Place x'.prog b_wh (p_wh ++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)))))
+        (G : Process → Type 0) (full : List ℕ)
+        (done_cont : (end : Process) (after : State) (tr : Trace)
+            → IsAt x' end (earlier ++ bs) p_rest after tr → Wrote full tr → G end)
+        (end_eq : ((b_wh ++ p_wh) ++ p_wf) ++ p_ws ++ ArmThread.Proofs.Running.word_bytes w_wb ≡ earlier ++ bs)
+        (k : ℕ) (m : Machine) (s : State) (tr : Trace) (done rem : List ℕ) (ptr : ℕ) (dummy : List ℕ)
+        → RawIsAt x'.prog m b_wh (p_wh ++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest))))
+        → Stands m s
+        → State.x s 1 ≡ ptr → State.x s 2 ≡ length rem
+        → MemHas (State.memory s) ptr rem
+        → length rem ≤ k
+        → Wrote done tr
+        → done ++ rem ≡ full
+        → ptr + length rem ≡ elf-STACK_TOP
+        → 1 ≤ length rem → length rem ≤ 21
+        → ArmThread.Linux.Runs x'.prog.permissions writes_succeed (λ _ _. ⊥) G (record { machine = m; trace = tr })
+    write_loop x' b_wh p_wh p_wf p_ws p_wb p_rest c_wh c_ws w_wb wb_lt wb_w l_wh l_wf l_ws pl_wh G full done_cont end_eq
+        zero m s tr done rem ptr _ raw stands x1 x2 mem rem_le wrote split_eq ptr_sum rem_ge1 rem_le21 =
+        absurd (omega (rem_le, rem_ge1))
+    write_loop x' b_wh p_wh p_wf p_ws p_wb p_rest c_wh c_ws w_wb wb_lt wb_w l_wh l_wf l_ws pl_wh G full done_cont end_eq
+        (suc k') m s tr done rem ptr _ raw stands x1 x2 mem rem_le wrote split_eq ptr_sum rem_ge1 rem_le21 =
+        let fits = stands_fits m s stands in
+        let l0 = split p_wh (loading 0 OUTPUT) (loading 8 WRITE ++ [ Inst.Svc, Inst.AluImm ImmOp.Sub true 6 0 1 false, Inst.Alu AluOp.Subs true 31 6 2, Inst.BCond Cond.Lo (pos (length (exiting 1) + 1)) ]) c_wh in
+        let l1 = split l0.second (loading 8 WRITE) [ Inst.Svc, Inst.AluImm ImmOp.Sub true 6 0 1 false, Inst.Alu AluOp.Subs true 31 6 2, Inst.BCond Cond.Lo (pos (length (exiting 1) + 1)) ] l0.codes₂ in
+        let (w_svc, l1_a, l1_is, ((svc_lt, svc_w), _), l2_codes) = l1.codes₂ in
+        let (w_sub6, l2_a, l2_is, ((sub6_lt, sub6_w), _), l3_codes) = l2_codes in
+        let (w_subs, l3_a, l3_is, ((subs_lt, subs_w), _), l4_codes) = l3_codes in
+        let (w_blo, l4_a, l4_is, ((blo_lt, blo_w), blo_r), l4_empty) = l4_codes in
+        let s1 = put s 0 OUTPUT in
+        let s2 = put s1 8 WRITE in
+        let load0_all = loading_does x'.prog 0 OUTPUT s fits omega omega in
+        let load8_all = loading_does x'.prog 8 WRITE s1 (ArmThread.Proofs.Straight.put_fits s fits 0 OUTPUT) omega omega in
+        let both_all : all x'.prog (loading 0 OUTPUT ++ loading 8 WRITE) s ≡ some s2 =
+          all_append x'.prog (loading 0 OUTPUT) (loading 8 WRITE) s s1 load0_all ∙ load8_all in
+        let p_ld = l0.first ++ l1.first in
+        let p_svc = ArmThread.Proofs.Running.word_bytes w_svc in
+        let p_sub6 = ArmThread.Proofs.Running.word_bytes w_sub6 in
+        let p_subs = ArmThread.Proofs.Running.word_bytes w_subs in
+        let p_blo = ArmThread.Proofs.Running.word_bytes w_blo in
+        let p_wh_is : p_wh ≡ p_ld ++ (p_svc ++ (p_sub6 ++ (p_subs ++ p_blo))) =
+          l0.is ∙ ap (l0.first ++◌) (l1.is ∙ ap (l1.first ++◌) (l1_is ∙ ap (p_svc ++◌) (l2_is ∙ ap (p_sub6 ++◌) (l3_is ∙ ap (p_subs ++◌) (l4_is ∙ ap (p_blo ++◌) l4_empty ∙ append-nil p_blo)))))
+          ∙ sym (append_assoc l0.first l1.first (p_svc ++ (p_sub6 ++ (p_subs ++ p_blo)))) in
+        let raw_ld : RawIsAt x'.prog m b_wh (p_ld ++ (p_svc ++ (p_sub6 ++ (p_subs ++ (p_blo ++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)))))))) =
+          let tail_eq : p_wh ++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)))
+              ≡ p_ld ++ (p_svc ++ (p_sub6 ++ (p_subs ++ (p_blo ++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest))))))) =
+            ap (◌++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)))) p_wh_is
+            ∙ simp append_assoc in
+          subst (λ code. RawIsAt x'.prog m b_wh code) tail_eq raw in
+        block_runs x'.prog writes_succeed (λ _ _. ⊥) G tr (loading 0 OUTPUT ++ loading 8 WRITE) s s2 m b_wh p_ld _
+          both_all (codes_append l0.first l1.first (loading 0 OUTPUT) (loading 8 WRITE) l0.codes₁ l1.codes₁) raw_ld stands
+          λ m_svc raw_svc stands_svc.
+            let x0_2 : State.x s2 0 ≡ OUTPUT = put_other s1 8 0 WRITE (λ e. cc) ∙ put_same s 0 OUTPUT omega ∙ mod64 omega in
+            let x1_2 : State.x s2 1 ≡ ptr = put_other s1 8 1 WRITE (λ e. cc) ∙ put_other s 0 1 OUTPUT (λ e. cc) ∙ x1 in
+            let x2_2 : State.x s2 2 ≡ length rem = put_other s1 8 2 WRITE (λ e. cc) ∙ put_other s 0 2 OUTPUT (λ e. cc) ∙ x2 in
+            let x8_2 : State.x s2 8 ≡ WRITE = put_same s1 8 WRITE omega ∙ mod64 omega in
+            let rb : reads_bytes x'.prog.permissions (State.memory s2) (State.x s2 1) (State.x s2 2) ≡ some (as_bytes rem) =
+              rw (x1_2, x2_2) (mem_has_reads x'.prog.permissions (State.memory s) ptr rem omega (readable_range x' ptr (length rem) omega omega) mem) in
+            let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s2 0))), Arg.input (as_bytes rem), Arg.value (Bits.ofNat 64 (State.x s2 2)) ] in
+            let req = request Sysno.write args in
+            let wr_true : writes (1 # 64) req ≡ true =
+              unfold_wr (State.x s2 0) (State.x s2 2) rem rem_ge1 x0_2 in
+            svc_writes x'.prog writes_succeed (λ _ _. ⊥) G tr s2 m_svc (b_wh ++ p_ld) _ w_svc (as_bytes rem)
+              svc_lt raw_svc stands_svc svc_w x8_2 rb
+              (rw wr_true refl)
+              (rw wr_true refl)
+              (rep0, rw x2_2 (rep0_admits (length rem) rem_ge1), (λ _. rep0_moved Sysno.write args, rep0_no_sig Sysno.write args))
+              (λ rep _ r_ok ns. reply_no_sig Sysno.write args rep r_ok.1 ns)
+              λ rep m_sub adm r_ok raw_sub stands_sub.
+                let (err_f, w_ge1, le_rem) = reply_bounds Sysno.write args rep (State.x s2 2) (r_ok.0 wr_true) adm in
+                let le_rem' : Bits.toNat rep.result ≤ length rem = rw x2_2 at le_rem in
+                let written = Bits.toNat rep.result in
+                let s3 = put s2 0 written in
+                let tr' = (tr ++ [ Event.request 0 req ]) ++ [ Event.reply 0 req rep ] in
+                let s4 = put s3 6 (written - 1) in
+                let d_sub6 : does x'.prog.permissions (meaning (Inst.AluImm ImmOp.Sub true 6 0 1 false)) s3 ≡ some s4 =
+                  let r0 : read s3 0 64 ≡ written = read_put_same s2 0 written omega (omega le_rem') in
+                  let sub_eq : (2 ^ 64 + written - 1) % 2 ^ 64 ≡ written - 1 = omega (w_ge1, le_rem') in
+                  alu_imm_sub_does x'.prog.permissions true 6 0 1 s3 omega
+                  ∙ ap (λ z. some (put s3 6 z)) (ap (λ a. (2 ^ 64 + a - 1) % 2 ^ 64) r0 ∙ sub_eq) in
+                block_runs x'.prog writes_succeed (λ _ _. ⊥) G tr' [ Inst.AluImm ImmOp.Sub true 6 0 1 false ] s3 s4 m_sub _ p_sub6 _
+                  (step_next x'.prog (Inst.AluImm ImmOp.Sub true 6 0 1 false) [] s3 s4 d_sub6) (w_sub6, [], refl, ((sub6_lt, sub6_w), tt), refl) raw_sub stands_sub
+                  λ m_subs raw_subs stands_subs.
+                    let s5 = ArmThread.Proofs.Straight.flagged s4 (difference_flags 64 (written - 1) (length rem)) in
+                    let d_subs : does x'.prog.permissions (meaning (Inst.Alu AluOp.Subs true 31 6 2)) s4 ≡ some s5 =
+                      let r6 : read s4 6 64 ≡ written - 1 = read_put_same s3 6 (written - 1) omega (omega le_rem') in
+                      let r2 : read s4 2 64 ≡ length rem =
+                        read_put_other s3 6 2 (written - 1) (λ e. cc)
+                        ∙ read_put_other s2 0 2 written (λ e. cc)
+                        ∙ ap (λ z. z % 2 ^ 64) x2_2 ∙ mod64 omega in
+                      alu_subs_does x'.prog.permissions true 31 6 2 s4
+                      ∙ ap (λ a. some (ArmThread.Proofs.Straight.flagged s4 (difference_flags 64 a (read s4 2 64)))) r6
+                      ∙ ap (λ b. some (ArmThread.Proofs.Straight.flagged s4 (difference_flags 64 (written - 1) b))) r2 in
+                    block_runs x'.prog writes_succeed (λ _ _. ⊥) G tr' [ Inst.Alu AluOp.Subs true 31 6 2 ] s4 s5 m_subs _ p_subs _
+                      (step_next x'.prog (Inst.Alu AluOp.Subs true 31 6 2) [] s4 s5 d_subs) (w_subs, [], refl, ((subs_lt, subs_w), tt), refl) raw_subs stands_subs
+                      λ m_blo raw_blo stands_blo.
+                        let lo_true : holds (cond_bits Cond.Lo) (State.flags s5) ≡ true =
+                          Rattle.arm64.specs.Lemmas.Values.compares true Cond.Lo (written - 1) (length rem) true
+                            (omega le_rem') omega (grind_qf only (w_ge1, le_rem')) in
+                        let ws_whole_eq : (((b_wh ++ p_ld) ++ p_svc) ++ p_sub6) ++ p_subs ++ (p_blo ++ (p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest))))
+                            ≡ ((b_wh ++ p_wh) ++ p_wf) ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)) =
+                          let tail = p_wf ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)) in
+                          let step1 = reassoc_6 b_wh p_ld p_svc p_sub6 p_subs p_blo tail in
+                          let step2 : (b_wh ++ p_wh) ++ tail
+                              ≡ ((b_wh ++ p_wh) ++ p_wf) ++ (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)) =
+                            simp append_assoc in
+                          step1 ∙ ap (λ w. (b_wh ++ w) ++ tail) (sym p_wh_is) ∙ step2 in
+                        let place_ws : Place x'.prog ((b_wh ++ p_wh) ++ p_wf) (p_ws ++ (ArmThread.Proofs.Running.word_bytes w_wb ++ p_rest)) =
+                          record {
+                            whole = raw_blo.whole ∙ ws_whole_eq;
+                            in_step = omega (length-append (b_wh ++ p_wh) p_wf, length-append b_wh p_wh, pl_wh.in_step, l_wh, l_wf);
+                          } in
+                        bcond_taken x'.prog writes_succeed (λ _ _. ⊥) G tr' s5 m_blo _ _ w_blo blo_lt raw_blo stands_blo
+                          Cond.Lo (pos (length (exiting 1) + 1)) ((b_wh ++ p_wh) ++ p_wf) _ blo_w lo_true blo_r place_ws
+                          (omega (length-append (b_wh ++ p_wh) p_wf, length-append b_wh p_wh,
+                            length-append (((b_wh ++ p_ld) ++ p_svc) ++ p_sub6) p_subs,
+                            length-append ((b_wh ++ p_ld) ++ p_svc) p_sub6,
+                            length-append (b_wh ++ p_ld) p_svc,
+                            length-append b_wh p_ld,
+                            ap length p_wh_is, l_wh, l_wf,
+                            length-append p_ld (p_svc ++ (p_sub6 ++ (p_subs ++ p_blo))),
+                            length-append p_svc (p_sub6 ++ (p_subs ++ p_blo)),
+                            length-append p_sub6 (p_subs ++ p_blo),
+                            length-append p_subs p_blo))
+                          λ m_ws raw_ws stands_ws.
+                            let s6 = put s5 1 (ptr + written) in
+                            let s7 = put s6 2 (length rem - written) in
+                            let d_a1 : does x'.prog.permissions (meaning (Inst.Alu AluOp.Add true 1 1 0)) s5 ≡ some s6 =
+                              let r1 : read s5 1 64 ≡ ptr =
+                                read_put_other s3 6 1 (written - 1) (λ e. cc)
+                                ∙ read_put_other s2 0 1 written (λ e. cc)
+                                ∙ ap (λ z. z % 2 ^ 64) x1_2 ∙ mod64 omega in
+                              let r0 : read s5 0 64 ≡ written =
+                                read_put_other s3 6 0 (written - 1) (λ e. cc)
+                                ∙ read_put_same s2 0 written omega (omega le_rem') in
+                              let add_eq : (ptr + written) % 2 ^ 64 ≡ ptr + written = mod64 omega in
+                              alu_add_does x'.prog.permissions true 1 1 0 s5
+                              ∙ ap (λ z. some (put s5 1 z)) (ap (λ a. (a + read s5 0 64) % 2 ^ 64) r1
+                                ∙ ap (λ b. (ptr + b) % 2 ^ 64) r0 ∙ add_eq) in
+                            let d_s2 : does x'.prog.permissions (meaning (Inst.Alu AluOp.Sub true 2 2 0)) s6 ≡ some s7 =
+                              let r2 : read s6 2 64 ≡ length rem =
+                                read_put_other s5 1 2 (ptr + written) (λ e. cc)
+                                ∙ read_put_other s3 6 2 (written - 1) (λ e. cc)
+                                ∙ read_put_other s2 0 2 written (λ e. cc)
+                                ∙ ap (λ z. z % 2 ^ 64) x2_2 ∙ mod64 omega in
+                              let r0 : read s6 0 64 ≡ written =
+                                read_put_other s5 1 0 (ptr + written) (λ e. cc)
+                                ∙ read_put_other s3 6 0 (written - 1) (λ e. cc)
+                                ∙ read_put_same s2 0 written omega (omega le_rem') in
+                              let sub_eq : (2 ^ 64 + length rem - written) % 2 ^ 64 ≡ length rem - written = omega le_rem' in
+                              alu_sub_does x'.prog.permissions true 2 2 0 s6
+                              ∙ ap (λ z. some (put s6 2 z)) (ap (λ a. (2 ^ 64 + a - read s6 0 64) % 2 ^ 64) r2
+                                ∙ ap (λ b. (2 ^ 64 + length rem - b) % 2 ^ 64) r0 ∙ sub_eq) in
+                            let ws_all : all x'.prog tail_step_insts s5 ≡ some s7 =
+                              step_next x'.prog (Inst.Alu AluOp.Add true 1 1 0) [ Inst.Alu AluOp.Sub true 2 2 0 ] s5 s6 d_a1
+                              ∙ step_next x'.prog (Inst.Alu AluOp.Sub true 2 2 0) [] s6 s7 d_s2 in
+                            block_runs x'.prog writes_succeed (λ _ _. ⊥) G tr' tail_step_insts s5 s7 m_ws _ p_ws _
+                              ws_all c_ws raw_ws stands_ws
+                              λ m_wb raw_wb stands_wb.
+                                let rem' = drop written rem in
+                                let done' = done ++ take written rem in
+                                let len_rem' : length rem' ≡ length rem - written = length_drop_nat written rem le_rem' in
+                                let wrote_raw = wrote_step done rem tr rep written wrote w_ge1 le_rem' err_f refl in
+                                let wrote' : Wrote done' tr' =
+                                  rw (sym x0_2, sym x2_2) at wrote_raw in
+                                let split' : done' ++ rem' ≡ full =
+                                  append_assoc done (take written rem) rem' ∙ ap (done ++◌) (take_then_drop_nat written rem) ∙ split_eq in
+                                let x1_7 : State.x s7 1 ≡ ptr + written =
+                                  put_other s6 2 1 (length rem - written) (λ e. cc)
+                                  ∙ put_same s5 1 (ptr + written) omega ∙ mod64 omega in
+                                let x2_7 : State.x s7 2 ≡ length rem' =
+                                  put_same s6 2 (length rem - written) omega ∙ mod64 omega ∙ sym len_rem' in
+                                let mem_7 : MemHas (State.memory s7) (ptr + written) rem' = mem_has_drop (State.memory s) ptr written rem mem in
+                                let r2_7 : eqb (read s7 2 64) 0 ≡ eqb (length rem - written) 0 =
+                                  ap (λ z. eqb z 0) (rw (x2_7, len_rem') (mod64 omega)) in
+                                by_order (length rem - written) 1
+                                  (λ z_lt1.
+                                    let eq_z : length rem - written ≡ 0 = omega z_lt1 in
+                                    let empty_rem' : rem' ≡ [] = by_empty rem' (len_rem' ∙ eq_z) in
+                                    let done'_is : done' ≡ full = sym (append-nil done') ∙ rw empty_rem' at split' in
+                                    cbnz_passed x'.prog writes_succeed (λ _ _. ⊥) G tr' s7 m_wb _ p_rest w_wb wb_lt raw_wb stands_wb true 2 (negsuc (length print_loop_head + length (exiting 1) + 1)) wb_w (r2_7 ∙ rw eq_z refl)
+                                      λ m_end raw_end stands_end.
+                                        ArmThread.Linux.Runs.done (done_cont (record { machine = m_end; trace = tr' }) s7 tr'
+                                          (record {
+                                            at = rw end_eq at raw_end;
+                                            stands = stands_end;
+                                            is_file = sym x'.is_code ∙ (rw end_eq at raw_end.whole);
+                                            traced = refl;
+                                          })
+                                          (rw done'_is at wrote')))
+                                  (λ pos_rem'.
+                                    let wb_r : Rattle.arm64.specs.Meaning.Reaches 19 (negsuc (length print_loop_head + length (exiting 1) + 1)) =
+                                      grind_qf in
+                                    cbnz_taken x'.prog writes_succeed (λ _ _. ⊥) G tr' s7 m_wb _ p_rest w_wb wb_lt raw_wb stands_wb true 2 (negsuc (length print_loop_head + length (exiting 1) + 1)) b_wh _ wb_w
+                                      (r2_7 ∙ (eqb-eq-false_iff _ 0).1 omega) wb_r pl_wh
+                                      (omega (length-append b_wh p_wh, length-append (b_wh ++ p_wh) p_wf, length-append ((b_wh ++ p_wh) ++ p_wf) p_ws, l_wh, l_wf, l_ws))
+                                      λ m_again raw_again stands_again.
+                                        write_loop x' b_wh p_wh p_wf p_ws p_wb p_rest c_wh c_ws w_wb wb_lt wb_w l_wh l_wf l_ws pl_wh G full done_cont end_eq
+                                          k' m_again s7 tr' done' rem' (ptr + written) []
+                                          raw_again stands_again x1_7 x2_7 mem_7 omega wrote' split' omega omega omega)
+      where
+        by_empty : (l : List ℕ) → length l ≡ 0 → l ≡ []
+        by_empty [] _ = refl
+        by_empty (_ ∷ _) h = absurd omega
+        unfold_wr : (x0 x2 : ℕ) (l : List ℕ) → 1 ≤ length l → x0 ≡ OUTPUT
+            → writes (1 # 64) (request Sysno.write [ Arg.value (int_argument (Bits.ofNat 64 x0)), Arg.input (as_bytes l), Arg.value (Bits.ofNat 64 x2) ]) ≡ true
+        unfold_wr _ _ [] h _ = absurd omega
+        unfold_wr _ _ (_ ∷ _) _ x0_is = rw (x0_is, int_arg_1, one_eq_one) refl

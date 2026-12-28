@@ -1,0 +1,197 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lines of a body do, and when a line fits its instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Blocks use open_at, outward
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Flow use End, Label, label
+from Rattle.wasmc.specs.Messages use words
+from Rattle.wasmc.specs.Slots use Slots, does, far, with, with_far, word_at
+from Rattle.wasmc.specs.Speech use bytes_from, heard, hushed, placed_at
+from Rattle.wasmc.specs.World use Simulates_in
+from Rattle.wasmc.types use elf-ROOM, flow-Carry as Carry, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, slots-Op as Op, slots-Shape as Shape, slots-Sig as Sig
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?, length
+from std.Logic use ◌⊎◌
+
+-- ---- What they do
+
+pub record Now : Type 0 where
+  pub pc : ℕ
+  pub e : Slots
+  pub gas : ℕ
+
+pub data Then : Type 0 where
+  Goes : Now → Then
+  Ends : End → Then
+  -- It calls this function with the arguments in the slots from `first` on. What that does is in `Ran`.
+  Calls : (f first gas : ℕ) → Then
+  -- It calls a function that isn't compiled.
+  Leaves : Then
+  -- It sends these bytes to the host.
+  Says : (bytes : List ℕ) → Now → Then
+  -- It gets so many bytes from the host, and what they are says how it goes on.
+  Hears : (size : ℕ) → (List ℕ → Now) → Then
+  -- The host asked for what it may not.
+  Breaks : Then
+
+abbrev pub carried : Carry → Slots → Slots
+carried Carry.Nothing e = e
+carried (Carry.One to from) e = with e to (e from)
+
+-- A branch of a table, by where it goes. If that is out of the function, the result is in the slot `from`.
+abbrev pub leaving : Exit → (from : ℕ) (e : Slots) (gas : ℕ) → Then
+leaving Exit.Home from e gas = Then.Ends (End.Gives (e from) gas)
+leaving (Exit.To to carry) from e gas = Then.Goes (record { pc = to; e = carried carry e; gas = gas })
+
+-- The branch of this number, or the default.
+abbrev pub chosen : List Exit → (other : Exit) (v : ℕ) → Exit
+chosen ways other v = elim (get_elem? ways v) [ Some way ↦ way | None ↦ other ]
+
+abbrev pub steps : Step → (pc : ℕ) (e : Slots) (gas : ℕ) → Then
+steps Step.Dead pc e gas = Then.Ends End.Trapped
+steps (Step.Plain op) pc e gas =
+    elim (does op e) [
+      | Some after ↦ Then.Goes (record { pc = pc + 1; e = after; gas = gas })
+      | None ↦ Then.Ends End.Trapped
+    ]
+steps (Step.Goto to carry) pc e gas = Then.Goes (record { pc = to; e = carried carry e; gas = gas })
+steps (Step.Unless c to) pc e gas =
+    Then.Goes (record { pc = cond (eqb (e c % 4294967296) 0) to (pc + 1); e = e; gas = gas })
+steps (Step.When c to carry) pc e gas =
+    cond (eqb (e c % 4294967296) 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Goes (record { pc = to; e = carried carry e; gas = gas }))
+steps (Step.Return from) pc e gas = Then.Ends (End.Gives (e from) gas)
+steps (Step.ReturnWhen c from) pc e gas =
+    cond (eqb (e c % 4294967296) 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Ends (End.Gives (e from) gas))
+steps (Step.Table c from ways other) pc e gas = leaving (chosen ways other (e c % 4294967296)) from e gas
+steps Step.Trap pc e gas = Then.Ends End.Trapped
+steps (Step.Call f first) pc e gas = Then.Calls f first gas
+steps Step.Outside pc e gas = Then.Leaves
+steps (Step.Say from) pc e gas =
+    let e = hushed (with e from gas) in
+    Then.Says (words [ e (from + 5), e (from + 4), e (from + 3), e (from + 2), e (from + 1), gas ]) (record { pc = pc + 1; e = e; gas = gas })
+steps (Step.Hear to) pc e gas = Then.Hears 48 λ text. record { pc = pc + 1; e = heard (hushed e) to text; gas = gas }
+steps (Step.Send at count) pc e gas =
+    let p = e at % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (p + n)) (Then.Ends End.Trapped) (
+    cond (eqb n 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Says (bytes_from (far e) p n) (record { pc = pc + 1; e = hushed e; gas = gas })))
+steps (Step.Fetch at count) pc e gas =
+    let p = e at % 4294967296 in
+    let n = e count % 4294967296 in
+    cond (ltb (word_at e elf-ROOM) (p + n)) (Then.Ends End.Trapped) (
+    cond (eqb n 0) (Then.Goes (record { pc = pc + 1; e = e; gas = gas }))
+      (Then.Hears n λ text. record { pc = pc + 1; e = with_far (hushed e) (placed_at (far e) p text); gas = gas }))
+steps (Step.Settle from) pc e gas =
+    cond (ltb gas (e from)) Then.Breaks (Then.Goes (record { pc = pc + 1; e = e; gas = e from }))
+steps Step.Spent pc e gas = Then.Ends End.Spent
+steps Step.Lost pc e gas = Then.Breaks
+
+-- A line that costs nothing
+abbrev pub free : Step → Line
+free it = record { cost = 0; step = it }
+
+abbrev pub follow : List Line → Now → Then
+follow lines m = elim (get_elem? lines m.pc) [
+  | None ↦ Then.Ends End.Trapped
+  | Some l ↦ cond (ltb m.gas l.cost) (Then.Ends End.Spent) (steps l.step m.pc m.e (m.gas - l.cost))
+]
+
+-- ---- When a line fits
+
+-- The frame has d numbers when the code gets to p.
+abbrev pub Deep : (depths : List ℕ) (p d : ℕ) → Type 0
+Deep depths p d = get_elem? depths p ≡ Some (d + 1)
+
+-- What a branch to the label takes along, from a frame of d numbers.
+abbrev pub Carries : Carry → (l : Label) (d : ℕ) → Type 0
+Carries Carry.Nothing l d = (l.arity ≡ 0) × (l.height ≤ d)
+Carries (Carry.One to from) l d = (l.arity ≡ 1) × (l.height + 1 ≤ d) × (to ≡ l.height) × (from ≡ d - 1)
+
+-- The label of the open block that begins at o.
+abbrev pub LabelAt : List module-Ins → (depths : List ℕ) (o : ℕ) (l : Label) → Type 0
+LabelAt code depths o l =
+    (j : module-Ins) × (n : ℕ) × (get_elem? code o ≡ Some j) × Deep depths o n
+    × (l ≡ label j (cond (eqb j.op 4) (n - 1) n))
+
+-- A branch of so many levels, out of a frame of d numbers where these blocks are open, goes to `to`.
+abbrev pub Out : List module-Ins → (depths blocks : List ℕ) (levels d : ℕ) → (to : ℕ) → Carry → Type 0
+Out code depths blocks levels d to carry =
+    (o : ℕ) × (l : Label) × (get_elem? blocks levels ≡ Some o) × LabelAt code depths o l
+    × Carries carry l d × (to ≡ l.cont) × Deep depths to (l.height + l.arity)
+
+abbrev pub Exits : List module-Ins → (depths blocks : List ℕ) (levels d : ℕ) → Exit → Type 0
+Exits code depths blocks levels d Exit.Home = length blocks ≤ levels
+Exits code depths blocks levels d (Exit.To to carry) = Out code depths blocks levels d to carry
+
+-- What the target at this place in `targets` says of a branch out of a frame of d numbers.
+abbrev pub Named : List module-Ins → (depths blocks targets : List ℕ) (at d : ℕ) (gives : Bool) → Exit → Type 0
+Named code depths blocks targets at d gives way =
+    (levels : ℕ) × (get_elem? targets at ≡ Some levels) × Exits code depths blocks levels d way × (way ≡ Exit.Home → gives ≡ true → 1 ≤ d)
+
+abbrev pub AllNamed : List module-Ins → (depths blocks targets : List ℕ) (first d : ℕ) (gives : Bool) → List Exit → Type 0
+AllNamed code depths blocks targets first d gives ways =
+    (k : ℕ) (way : Exit) → get_elem? ways k ≡ Some way → Named code depths blocks targets (first + k) d gives way
+
+-- It leaves the function.
+abbrev pub Home : List module-Ins → (p levels : ℕ) → Type 0
+Home code p levels = length (open_at code p) ≤ levels
+
+abbrev pub named : ℕ → Bool
+named op = cond (ltb op 6) (cond (eqb op 1) false true) (cond (eqb op 11) true (cond (eqb op 12) true (cond (eqb op 13) true (cond (eqb op 14) true (cond (eqb op 15) true (cond (eqb op 16) true (eqb op 17)))))))
+
+-- The line for the instruction i at p, where the frame has d numbers.
+pub record Live (shape : Shape) (targets : List ℕ) (code : List module-Ins) (depths : List ℕ) (p : ℕ) (i : module-Ins) (d : ℕ) (it : Step) : Type 0 where
+  -- So every number has a slot below the memory's.
+  pub low : d < 1000000
+  pub plain : named i.op ≡ false
+      → (op : Op) × (next : ℕ) × (it ≡ Step.Plain op) × Simulates_in shape i d op next × Deep depths (p + 1) next
+  pub traps : i.op ≡ 0 → it ≡ Step.Trap
+  pub opens : (i.op ≡ 2) ⊎ (i.op ≡ 3) → (it ≡ Step.Plain Op.Keep) × (i.a ≤ d) × Deep depths (p + 1) d
+  pub if : i.op ≡ 4
+      → (1 ≤ d) × (i.a ≤ d - 1) × (to : ℕ) × (to ≡ i.v) × (it ≡ Step.Unless (d - 1) to)
+        × Deep depths (p + 1) (d - 1) × Deep depths to (d - 1)
+  pub else : i.op ≡ 5 → (it ≡ Step.Goto (i.x + 1) Carry.Nothing) × Deep depths (i.x + 1) d
+  pub ends : i.op ≡ 11
+      → ((open_at code p ≡ []) × (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1)))
+        ⊎ ((open_at code p ≢ []) × (it ≡ Step.Plain Op.Keep) × Deep depths (p + 1) d)
+  pub br : i.op ≡ 12
+      → (Home code p i.a × (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1)))
+        ⊎ ((to : ℕ) × (carry : Carry) × (it ≡ Step.Goto to carry) × Out code depths (open_at code p) i.a d to carry)
+  pub br_if : i.op ≡ 13
+      → Deep depths (p + 1) (d - 1)
+        × ((Home code p i.a × (1 ≤ d) × (shape.gives ≡ true → 2 ≤ d) × (it ≡ Step.ReturnWhen (d - 1) (d - 2)))
+          ⊎ ((1 ≤ d) × (to : ℕ) × (carry : Carry) × (it ≡ Step.When (d - 1) to carry)
+             × Out code depths (open_at code p) i.a (d - 1) to carry))
+  pub table : i.op ≡ 14
+      → (1 ≤ d) × (ways : List Exit) × (other : Exit) × (it ≡ Step.Table (d - 1) (d - 2) ways other)
+        × (length ways ≡ i.a) × AllNamed code depths (open_at code p) targets i.x (d - 1) shape.gives ways
+        × Named code depths (open_at code p) targets (i.x + i.a) (d - 1) shape.gives other
+  pub returns : i.op ≡ 15 → (shape.gives ≡ true → 1 ≤ d) × (it ≡ Step.Return (d - 1))
+  -- The arguments are on top, and what it gives comes in their place.
+  pub call : i.op ≡ 16
+      → ((g : Sig) × (get_elem? shape.calls.now i.a ≡ Some (Some g)) × (g.params ≤ d) × (it ≡ Step.Call i.a (d - g.params))
+          × Deep depths (p + 1) (d - g.params + cond g.gives 1 0))
+        ⊎ (((g : Sig) → get_elem? shape.calls.now i.a ≢ Some (Some g)) × (it ≡ Step.Outside))
+  -- It calls the function that the compiler made for the type, and so the index is one more argument.
+  pub indirect : i.op ≡ 17
+      → ((h : Sig) × (get_elem? shape.hands.now i.a ≡ Some (Some h)) × (h.params + 1 ≤ d)
+          × (it ≡ Step.Call (length shape.calls.now + i.a) (d - 1 - h.params))
+          × Deep depths (p + 1) (d - 1 - h.params + cond h.gives 1 0))
+        ⊎ (((h : Sig) → get_elem? shape.hands.now i.a ≢ Some (Some h)) × (it ≡ Step.Outside))
+
+abbrev pub Fits : Shape → (targets : List ℕ) → List module-Ins → (depths : List ℕ) (p : ℕ) → module-Ins → Line → Type 0
+Fits shape targets code depths p i l =
+    (l.cost ≡ i.cost) × ((d : ℕ) → get_elem? depths p ≡ Some (d + 1) → Live shape targets code depths p i d l.step)
+
+-- Every instruction so far has its line.
+abbrev pub Lined : Shape → (targets : List ℕ) (n : ℕ) → List module-Ins → (depths : List ℕ) → List Line → Type 0
+Lined shape targets n code depths lines =
+    (length lines ≡ n)
+    × ((p : ℕ) (i : module-Ins) → p < n → get_elem? code p ≡ Some i
+      → (l : Line) × (get_elem? lines p ≡ Some l) × Fits shape targets code depths p i l)

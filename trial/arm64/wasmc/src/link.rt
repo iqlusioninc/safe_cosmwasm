@@ -1,0 +1,91 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes a Linux program for ARM64 of code that computes a number in `x0`. The program prints the number.
+
+use arm64::{AluOp, Cond, ImmOp, Inst, Store, ZR, add_all, constant, exit, mov, tst};
+use crate::elf::elf;
+use crate::pieces::SP;
+
+ghost { from Rattle.wasmc.specs.Machine use Computes, Concludes, Fails, U64 };
+ghost { from Rattle.wasmc.specs.Numbers use line };
+ghost { from Rattle.wasmc.specs.Print use print_insts };
+ghost { from Rattle.wasmc.specs.Process use Ends_so, Fails_with, Prints };
+ghost { from Rattle.wasmc.specs.Served use Served_by };
+
+const WRITE: u64 = 64;
+const OUTPUT: u64 = 1;
+
+pub fn link(body: &[u8]) -> Option<Vec<u8>>
+    ensures prints { (exe : _) → result ≡ Option.some exe → (value : U64) → Computes body.now value → Prints exe (line value) }
+    ensures fails { (exe : _) → result ≡ Option.some exe → (status : ℕ) → Fails body.now status → Fails_with exe status }
+{
+    let mut code = Vec::new();
+    code.extend_from_slice(body);
+    let mut print = Vec::new();
+    printing(&mut print);
+    if !add_all(&mut code, &print) || !add_all(&mut code, &exit(0)) {
+        return None;
+    }
+    Some(elf(&code))
+}
+
+/// The program for code that speaks to a host, and so prints nothing
+pub fn conclude(body: &[u8]) -> Vec<u8>
+    ensures ends {
+        (all : _) (w : _) (gas : ℕ) → Concludes body.now (Served_by all w gas) → Ends_so result (Served_by all w gas)
+    }
+{
+    elf(body)
+}
+
+/// The digits of the signed number in `x0` and a new line go below the stack pointer, the last first, and then out in
+/// one write. It exits with 1 if not all of them go.
+fn printing(out: &mut Vec<Inst>)
+    ensures { out.new ≡ out.old ++ print_insts }
+{
+    let down = Inst::AluImm { op: ImmOp::Sub, wide: true, rd: 3, rn: 3, imm: 1, high: false };
+    out.push(mov(3, SP));
+    out.push(Inst::MovZ { wide: true, rd: 4, imm: 10, hw: 0 });
+    out.push(down);
+    out.push(Inst::StoreReg { how: Store::B, rt: 4, rn: 3, rm: ZR });
+    // The magnitude, which is unsigned also for the least number
+    out.push(mov(5, 0));
+    out.push(Inst::Alu { op: AluOp::Sub, wide: true, rd: 6, rn: ZR, rm: 0 });
+    out.push(tst(true, 0));
+    out.push(Inst::Csel { wide: true, rd: 0, rn: 6, rm: 0, cond: Cond::Mi });
+    // A digit at a time: 6 instructions
+    out.push(Inst::Udiv { wide: true, rd: 6, rn: 0, rm: 4 });
+    out.push(Inst::Msub { wide: true, rd: 7, rn: 6, rm: 4, ra: 0 });
+    out.push(Inst::AluImm { op: ImmOp::Add, wide: true, rd: 7, rn: 7, imm: 48, high: false });
+    out.push(down);
+    out.push(Inst::StoreReg { how: Store::B, rt: 7, rn: 3, rm: ZR });
+    out.push(mov(0, 6));
+    out.push(Inst::Cbnz { wide: true, rt: 0, by: -6 });
+    // The sign
+    out.push(tst(true, 5));
+    out.push(Inst::BCond { cond: Cond::Pl, by: 4 });
+    out.push(Inst::MovZ { wide: true, rd: 7, imm: 45, hw: 0 });
+    out.push(down);
+    out.push(Inst::StoreReg { how: Store::B, rt: 7, rn: 3, rm: ZR });
+    // The write loop: retry on partial writes; exit 1 on 0 or error (when (x0 - 1) >= x2 unsigned)
+    out.push(mov(1, 3));
+    out.push(Inst::Alu { op: AluOp::Sub, wide: true, rd: 2, rn: SP, rm: 3 });
+    let loop_at = out.len();
+    constant(out, 0, OUTPUT);
+    constant(out, 8, WRITE);
+    out.push(Inst::Svc);
+    out.push(Inst::AluImm { op: ImmOp::Sub, wide: true, rd: 6, rn: 0, imm: 1, high: false });
+    out.push(Inst::Alu { op: AluOp::Subs, wide: true, rd: ZR, rn: 6, rm: 2 });
+    let one = exit(1);
+    out.push(Inst::BCond { cond: Cond::Lo, by: one.len() as i32 + 1 });
+    let mut k = 0;
+    while k < one.len() {
+        out.push(one[k]);
+        k += 1;
+    }
+    out.push(Inst::Alu { op: AluOp::Add, wide: true, rd: 1, rn: 1, rm: 0 });
+    out.push(Inst::Alu { op: AluOp::Sub, wide: true, rd: 2, rn: 2, rm: 0 });
+    let back = (out.len() - loop_at) as i32;
+    out.push(Inst::Cbnz { wide: true, rt: 2, by: -back });
+}

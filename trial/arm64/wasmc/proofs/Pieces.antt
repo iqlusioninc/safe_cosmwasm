@@ -1,0 +1,668 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Proofs for `pieces.rt`: ARM64 code generation for operations on slots.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Pieces {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.arm64.specs.Constants use loading as loading_const
+from Rattle.arm64.types use Inst
+from Rattle.wasmc.crate.proofs.Lists use drop_at, then
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Pieces use
+    X16, acts, binary_ps, binary_with_ps, calc_ps, change_ps, copying_ps, depth,
+    fetch_ps, fetch_reg, filling_ps, held_reg, just_insts, keep_from_ps, keep_ps,
+    load_from_slot_insts, load_ps, reach_ps, starting_ps
+from Rattle.wasmc.specs.Speech use hushing_ps
+from Rattle.wasmc.types use pieces-Piece as Piece, slots-Op as Op
+from native.Bool use eqb, ltb
+from native.List use drop, drop_of_length-le, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Helpers
+
+just_insts_acts : (is : List Inst) → just_insts (acts is) ≡ is
+just_insts_acts [] = refl
+just_insts_acts (i ∷ rest) = ap (i ∷◌) (just_insts_acts rest)
+
+just_insts_append : (a b : List Piece) → just_insts (a ++ b) ≡ just_insts a ++ just_insts b
+just_insts_append [] b = refl
+just_insts_append (Piece.Do i ∷ rest) b = ap (i ∷◌) (just_insts_append rest b)
+just_insts_append (Piece.Guard _ ∷ rest) b = just_insts_append rest b
+just_insts_append (Piece.NonZero _ _ ∷ rest) b = just_insts_append rest b
+just_insts_append (Piece.Loop _ ∷ rest) b = just_insts_append rest b
+
+just_insts_fetch : (rd slot : ℕ) → just_insts (fetch_ps slot rd) ≡ load_from_slot_insts rd slot
+just_insts_fetch rd slot = by_held (held_reg slot) refl
+  where
+    by_lt : (b : Bool) → just_insts (cond b [ Piece.Do (Inst.LoadDown rd Rattle.wasmc.specs.Pieces.SP (depth slot)) ]
+        (Rattle.wasmc.specs.Pieces.const_ps X16 (2 ^ 64 - depth slot % 2 ^ 64) ++ [ Piece.Do (Inst.LoadReg Rattle.arm64.types.Load.X rd Rattle.wasmc.specs.Pieces.SP X16) ]))
+        ≡ cond b [ Inst.LoadDown rd Rattle.wasmc.specs.Pieces.SP (depth slot) ]
+          (loading_const X16 (2 ^ 64 - depth slot % 2 ^ 64) ++ [ Inst.LoadReg Rattle.arm64.types.Load.X rd Rattle.wasmc.specs.Pieces.SP X16 ])
+    by_lt true = refl
+    by_lt false =
+      just_insts_append (Rattle.wasmc.specs.Pieces.const_ps X16 (2 ^ 64 - depth slot % 2 ^ 64))
+        [ Piece.Do (Inst.LoadReg Rattle.arm64.types.Load.X rd Rattle.wasmc.specs.Pieces.SP X16) ]
+      ∙ ap (◌++ [ Inst.LoadReg Rattle.arm64.types.Load.X rd Rattle.wasmc.specs.Pieces.SP X16 ])
+          (just_insts_acts (loading_const X16 (2 ^ 64 - depth slot % 2 ^ 64)))
+    by_held : (h : Option ℕ) → held_reg slot ≡ h → just_insts (fetch_ps slot rd) ≡ load_from_slot_insts rd slot
+    by_held (some _) eq = rw eq refl
+    by_held none eq = rw eq (by_lt (ltb (depth slot) 257))
+
+-- ---- Loop proofs
+
+pub pieces-number-loop-k-init : needs.pieces-number-loop-k-init-goal
+pieces-number-loop-k-init it = (omega, refl)
+
+pub pieces-number-loop-k-preserved : needs.pieces-number-loop-k-preserved-goal
+pieces-number-loop-k-preserved it =
+    let (inside, inv) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    let step = drop_at it.deref.result.now it.loop-k.k it.k.result it.element-value.value it.element-value.is it.k.is in
+    let step' : drop it.loop-k.k it.borrow-constant.new ≡ it.element-value.value ∷ drop it.k.result it.borrow-constant.new =
+      rw (sym it.deref.ensures.value) step in
+    (omega (next, it.loop-k-test.is, it.len.ensures.value, it.deref.ensures.value),
+      rw (it.act.ensures.value)
+        (append_assoc it.loop-k.out [ Piece.Do it.element-value.value ] (acts (drop it.k.result it.borrow-constant.new))
+        ∙ ap (it.loop-k.out ++◌) (sym (ap acts step'))
+        ∙ inv))
+
+pub pieces-number-loop-k-smaller : needs.pieces-number-loop-k-smaller-goal
+pieces-number-loop-k-smaller it = omega (it.k.is, it.loop-k-test.is, it.len.ensures.value)
+
+pub pieces-number-returns : needs.pieces-number-returns-goal
+pieces-number-returns it =
+    let (inside, inv) = it.loop-k.invariant in
+    let empty : drop it.loop-k.k it.borrow-constant.new ≡ [] =
+      drop_of_length-le it.borrow-constant.new (omega (it.loop-k-test.is, inside, it.len.ensures.value)) in
+    it.end-out ∙ sym (append-nil it.loop-k.out) ∙ rw empty at inv
+    ∙ ap (λ l. it.args.out.old ++ acts l) (it.constant.ensures.value ∙ ap (◌++ loading_const it.args.rd it.args.value) it.new-all.ensures.value)
+
+pub pieces-push_all-loop-k-init : needs.pieces-push_all-loop-k-init-goal
+pieces-push_all-loop-k-init it = (omega, refl)
+
+pub pieces-push_all-loop-k-preserved : needs.pieces-push_all-loop-k-preserved-goal
+pieces-push_all-loop-k-preserved it =
+    let (inside, inv) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    let step = drop_at it.args.all.now it.loop-k.k it.k.result it.element-all.value it.element-all.is it.k.is in
+    (omega (next, it.loop-k-test.is, it.len.ensures.value),
+      rw (it.act.ensures.value)
+        (append_assoc it.loop-k.out [ Piece.Do it.element-all.value ] (acts (drop it.k.result it.args.all.now))
+        ∙ ap (it.loop-k.out ++◌) (sym (ap acts step))
+        ∙ inv))
+
+pub pieces-push_all-loop-k-smaller : needs.pieces-push_all-loop-k-smaller-goal
+pieces-push_all-loop-k-smaller it = omega (it.k.is, it.loop-k-test.is, it.len.ensures.value)
+
+pub pieces-push_all-returns : needs.pieces-push_all-returns-goal
+pieces-push_all-returns it =
+    let (inside, inv) = it.loop-k.invariant in
+    let empty : drop it.loop-k.k it.args.all.now ≡ [] =
+      drop_of_length-le it.args.all.now (omega (it.loop-k-test.is, inside, it.len.ensures.value)) in
+    it.end-out ∙ sym (append-nil it.loop-k.out) ∙ rw empty at inv
+
+pub pieces-pieces_to-loop-k-init : needs.pieces-pieces_to-loop-k-init-goal
+pieces-pieces_to-loop-k-init it = (omega, refl)
+
+pub pieces-pieces_to-loop-k-preserved : needs.pieces-pieces_to-loop-k-preserved-goal
+pieces-pieces_to-loop-k-preserved it =
+    let (inside, inv) = it.loop-k.invariant in
+    let next : it.k.result ≡ suc it.loop-k.k = omega (it.k.is) in
+    let step = drop_at it.args.p.now it.loop-k.k it.k.result it.element-p.value it.element-p.is it.k.is in
+    (omega (next, it.loop-k-test.is, it.len.ensures.value),
+      elim it.after-match-p.branch [
+        | inl way ↦
+            let step_do : drop it.loop-k.k it.args.p.now ≡ Piece.Do way.in-Do.inst ∷ drop it.k.result it.args.p.now =
+              step ∙ ap (λ x. x ∷ drop it.k.result it.args.p.now) way.in-Do.is in
+            rw (way.out-is, way.push.ensures.value)
+              (append_assoc it.loop-k.out [ way.in-Do.inst ] (just_insts (drop it.k.result it.args.p.now))
+              ∙ ap (it.loop-k.out ++◌) (sym (ap just_insts step_do))
+              ∙ inv)
+        | inr way ↦
+            let skip : just_insts (drop it.loop-k.k it.args.p.now) ≡ just_insts (drop it.k.result it.args.p.now) =
+              ap just_insts step ∙ elim way.in_default.is [
+                | inl g ↦ rw g.is refl
+                | inr (inl nz) ↦ rw nz.is refl
+                | inr (inr lp) ↦ rw lp.is refl
+              ] in
+            rw way.out-is (ap (it.loop-k.out ++◌) (sym skip) ∙ inv)
+      ])
+
+pub pieces-pieces_to-loop-k-smaller : needs.pieces-pieces_to-loop-k-smaller-goal
+pieces-pieces_to-loop-k-smaller it = omega (it.k.is, it.loop-k-test.is, it.len.ensures.value)
+
+pub pieces-pieces_to-returns : needs.pieces-pieces_to-returns-goal
+pieces-pieces_to-returns it =
+    let (inside, inv) = it.loop-k.invariant in
+    let empty : drop it.loop-k.k it.args.p.now ≡ [] =
+      drop_of_length-le it.args.p.now (omega (it.loop-k-test.is, inside, it.len.ensures.value)) in
+    it.end-out ∙ sym (append-nil it.loop-k.out) ∙ rw empty at inv
+
+pub pieces-hush-loop-slot-init : needs.pieces-hush-loop-slot-init-goal
+pieces-hush-loop-slot-init it = (omega, omega, refl)
+
+pub pieces-hush-loop-slot-preserved : needs.pieces-hush-loop-slot-preserved-goal
+pieces-hush-loop-slot-preserved it =
+    let (lo, hi, inv) = it.loop-slot.invariant in
+    let next : it.slot.result ≡ suc it.loop-slot.slot = omega (it.slot.is) in
+    (omega (lo, next), omega (hi, it.loop-slot-test.is, next),
+      by_slot lo (omega (hi, it.loop-slot-test.is)) inv)
+  where
+    by_slot : 1 ≤ it.loop-slot.slot → it.loop-slot.slot < 11
+        → it.loop-slot.out ++ drop (it.loop-slot.slot - 1) hushing_ps ≡ it.args.out.old ++ hushing_ps
+        → it.borrow-act.new ++ drop (it.slot.result - 1) hushing_ps ≡ it.args.out.old ++ hushing_ps
+    by_slot lo hi inv =
+        let s1 : it.loop-slot.slot ≡ 1 ⊎ it.loop-slot.slot ≡ 2 ⊎ it.loop-slot.slot ≡ 3 ⊎ it.loop-slot.slot ≡ 4 ⊎ it.loop-slot.slot ≡ 5 ⊎ it.loop-slot.slot ≡ 6 ⊎ it.loop-slot.slot ≡ 7 ⊎ it.loop-slot.slot ≡ 8 ⊎ it.loop-slot.slot ≡ 9 ⊎ it.loop-slot.slot ≡ 10 = omega in
+        let off : it.if-slot-lt8.value ≡ cond (ltb it.loop-slot.slot 8) 8 14 = elim it.if-slot-lt8.branch [
+          | inl w ↦ let b : ltb it.loop-slot.slot 8 ≡ true = grind_qf only w.if-slot-lt8.is in w.value-is ∙ rw b refl
+          | inr w ↦ let b : ltb it.loop-slot.slot 8 ≡ false = grind_qf only w.if-slot-lt8.is in w.value-is ∙ rw b refl
+        ] in
+        rw (it.act.ensures.value, it.slot.is, off) (by_k it.loop-slot.slot s1 inv)
+      where
+        by_k : (k : ℕ) → k ≡ 1 ⊎ k ≡ 2 ⊎ k ≡ 3 ⊎ k ≡ 4 ⊎ k ≡ 5 ⊎ k ≡ 6 ⊎ k ≡ 7 ⊎ k ≡ 8 ⊎ k ≡ 9 ⊎ k ≡ 10
+            → it.loop-slot.out ++ drop (k - 1) hushing_ps ≡ it.args.out.old ++ hushing_ps
+            → (it.loop-slot.out ++ [ Piece.Do (Inst.MovZ true (k + cond (ltb k 8) 8 14) 0 0) ]) ++ drop (k + 1 - 1) hushing_ps ≡ it.args.out.old ++ hushing_ps
+        by_k k (inl e) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inl e)) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inl e))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inl e)))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inr (inl e))))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inr (inr (inl e)))))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inr (inr (inr (inl e))))))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inr (inr (inr (inr (inl e)))))))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inr (inr (inr (inr (inr (inl e))))))))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+        by_k k (inr (inr (inr (inr (inr (inr (inr (inr (inr e))))))))) h = rw e (append_assoc it.loop-slot.out _ _ ∙ rw e at h)
+
+pub pieces-hush-loop-slot-smaller : needs.pieces-hush-loop-slot-smaller-goal
+pieces-hush-loop-slot-smaller it = omega (it.slot.is, it.loop-slot-test.is)
+
+pub pieces-hush-returns : needs.pieces-hush-returns-goal
+pieces-hush-returns it =
+    let (lo, hi, inv) = it.loop-slot.invariant in
+    let done : it.loop-slot.slot ≡ 11 = omega (it.loop-slot-test.is, hi) in
+    it.end-out ∙ sym (append-nil it.loop-slot.out) ∙ rw done at inv
+
+-- ---- Opcode range proofs
+
+pub pieces-calc-returns : needs.pieces-calc-returns-goal
+pieces-calc-returns known = elim known.after-if-op-ge70.branch [
+  | inl way ↦ grind_qf
+  | inr (inl way) ↦ grind_qf
+  | inr (inr (inl way)) ↦ grind_qf
+  | inr (inr (inr way)) ↦ grind_qf
+]
+
+pub pieces-change-returns : needs.pieces-change-returns-goal
+pieces-change-returns known = grind_qf steps 12800000
+
+pub pieces-fetch_kind-returns : needs.pieces-fetch_kind-returns-goal
+pieces-fetch_kind-returns known = grind_qf
+
+pub pieces-store_kind-returns : needs.pieces-store_kind-returns-goal
+pieces-store_kind-returns known = grind_qf
+
+-- ---- Piece-generation proofs
+
+pub pieces-load-returns : needs.pieces-load-returns-goal
+pieces-load-returns it = elim it.match-held.branch [
+  | inl way ↦
+      rw (sym it.held.ensures.value ∙ way.in-Some.is)
+        (elim way.if-r-rd.branch [
+          | inl w ↦
+              let b : eqb way.in-Some.field-0 it.args.rd ≡ false = grind_qf only w.if-r-rd.is in
+              rw (w.act.ensures.value, w.mov.ensures.value, b) refl
+          | inr w ↦
+              let b : eqb it.args.rd it.args.rd ≡ true = grind_qf in
+              rw (w.end-out, w.if-r-rd.is, b) (sym (append-nil _))
+        ])
+  | inr way ↦
+      rw (sym it.held.ensures.value ∙ way.in-None.is)
+        (elim way.if-by-le256.branch [
+          | inl w ↦
+              let b : ltb (depth it.args.slot) 257 ≡ true = grind_qf only (w.if-by-le256.is, way.depth-by.ensures.value) in
+              rw (w.act-then-by-le256.ensures.value, way.depth-by.ensures.value, b) refl
+          | inr w ↦
+              let b : ltb (depth it.args.slot) 257 ≡ false = grind_qf only (w.if-by-le256.is, way.depth-by.ensures.value) in
+              let sub_eq : w.wrapping_sub.result ≡ 2 ^ 64 - depth it.args.slot % 2 ^ 64 = grind_qf only (it.requires, w.wrapping_sub.ensures.value, way.depth-by.ensures.value, w.if-by-le256.is) in
+              rw (w.act-else-by-le256.ensures.value, w.number.ensures.value, b, sub_eq) (simp append_assoc)
+        ])
+]
+
+pub pieces-keep_from-returns : needs.pieces-keep_from-returns-goal
+pieces-keep_from-returns it = elim it.match-held.branch [
+  | inl way ↦
+      rw (sym it.held.ensures.value ∙ way.in-Some.is)
+        (elim way.if-r-rs.branch [
+          | inl w ↦
+              let b : eqb way.in-Some.field-0 it.args.rs ≡ false = grind_qf only w.if-r-rs.is in
+              rw (w.act.ensures.value, w.mov.ensures.value, b) refl
+          | inr w ↦
+              let b : eqb it.args.rs it.args.rs ≡ true = grind_qf in
+              rw (w.end-out, w.if-r-rs.is, b) (sym (append-nil _))
+        ])
+  | inr way ↦
+      rw (sym it.held.ensures.value ∙ way.in-None.is)
+        (elim way.if-by-le256.branch [
+          | inl w ↦
+              let b : ltb (depth it.args.slot) 257 ≡ true = grind_qf only (w.if-by-le256.is, way.depth-by.ensures.value) in
+              rw (w.act-then-by-le256.ensures.value, way.depth-by.ensures.value, b) refl
+          | inr w ↦
+              let b : ltb (depth it.args.slot) 257 ≡ false = grind_qf only (w.if-by-le256.is, way.depth-by.ensures.value) in
+              let sub_eq : w.wrapping_sub.result ≡ 2 ^ 64 - depth it.args.slot % 2 ^ 64 = grind_qf only (it.requires, w.wrapping_sub.ensures.value, way.depth-by.ensures.value, w.if-by-le256.is) in
+              rw (w.act-else-by-le256.ensures.value, w.number.ensures.value, b, sub_eq) (simp append_assoc)
+        ])
+]
+
+pub pieces-fetch-returns : needs.pieces-fetch-returns-goal
+pieces-fetch-returns it = elim it.match-held.branch [
+  | inl way ↦
+      rw (sym it.held.ensures.value ∙ way.in-Some.is) (way.value-is, way.end-out ∙ sym (append-nil _))
+  | inr way ↦
+      rw (sym it.held.ensures.value ∙ way.in-None.is) (way.value-is, rw (sym it.held.ensures.value ∙ way.in-None.is) at way.load.ensures.value)
+]
+
+pub pieces-test_slot-returns : needs.pieces-test_slot-returns-goal
+pieces-test_slot-returns it =
+    rw (it.act.ensures.value, it.tst.ensures.value, it.fetch-r.ensures.value.1, it.fetch-r.ensures.value.0) (simp append_assoc)
+
+pub pieces-memory_size-returns : needs.pieces-memory_size-returns-goal
+pieces-memory_size-returns it =
+    rw (it.act.ensures.value, it.number.ensures.value) (simp append_assoc)
+
+pub pieces-guard-returns : needs.pieces-guard-returns-goal
+pieces-guard-returns it =
+    rw (it.push.ensures.value, it.act.ensures.value, it.memory_size.ensures.value, it.cmp.ensures.value) (simp append_assoc)
+
+pub pieces-reach-returns : needs.pieces-reach-returns-goal
+pieces-reach-returns it = elim it.if-offset-gt0.branch [
+  | inl w ↦
+      let b : ltb 0 it.args.offset ≡ true = grind_qf only w.if-offset-gt0.is in
+      rw (w.add_number-then-offset-gt0.ensures.value, it.guard.ensures.value, it.add_number.ensures.value, it.act.ensures.value, it.low.ensures.value, it.fetch-r.ensures.value.1, it.fetch-r.ensures.value.0, b) (simp append_assoc)
+  | inr w ↦
+      let b : ltb 0 it.args.offset ≡ false = grind_qf only w.if-offset-gt0.is in
+      rw (w.end-out, it.guard.ensures.value, it.add_number.ensures.value, it.act.ensures.value, it.low.ensures.value, it.fetch-r.ensures.value.1, it.fetch-r.ensures.value.0, b, append-nil) (simp append_assoc)
+]
+
+pub pieces-bounding-returns : needs.pieces-bounding-returns-goal
+pieces-bounding-returns it =
+    rw (it.guard.ensures.value, it.act-3.ensures.value, it.act-2.ensures.value, it.low-2.ensures.value, it.fetch-rc.ensures.value.1, it.fetch-rc.ensures.value.0, it.act.ensures.value, it.low.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0) (simp append_assoc)
+
+pub pieces-starting-returns : needs.pieces-starting-returns-goal
+pieces-starting-returns it =
+    rw (it.act-5.ensures.value, it.act-4.ensures.value, it.cmp.ensures.value, it.act-3.ensures.value, it.low-3.ensures.value, it.fetch-rf.ensures.value.1, it.fetch-rf.ensures.value.0, it.act-2.ensures.value, it.low-2.ensures.value, it.fetch-rt.ensures.value.1, it.fetch-rt.ensures.value.0, it.act.ensures.value, it.low.ensures.value, it.fetch-rc.ensures.value.1, it.fetch-rc.ensures.value.0) (simp append_assoc)
+
+pub pieces-byte_at-returns : needs.pieces-byte_at-returns-goal
+pieces-byte_at-returns it =
+    rw (it.push-2.ensures.value, it.push.ensures.value, it.low.ensures.value, it.pieces_to.ensures.value, it.deref.ensures.value, it.fetch-r.ensures.value.1, it.fetch-r.ensures.value.0, it.new-p.ensures.value, just_insts_fetch 0 it.args.slot) (simp append_assoc)
+
+pub pieces-say_words-returns : needs.pieces-say_words-returns-goal
+pieces-say_words-returns it =
+    rw (it.number-3.ensures.value, it.number-2.ensures.value, it.number.ensures.value, it.address_of.ensures.value) (simp append_assoc)
+
+pub pieces-hear_words-returns : needs.pieces-hear_words-returns-goal
+pieces-hear_words-returns it =
+    rw (it.number-5.ensures.value, it.number-4.ensures.value, it.number-3.ensures.value, it.number-2.ensures.value, it.number.ensures.value, it.address_of.ensures.value) (simp append_assoc)
+
+pub pieces-share_bytes-returns : needs.pieces-share_bytes-returns-goal
+pieces-share_bytes-returns it = elim it.if-ask.branch [
+  | inl w ↦
+      rw (w.number-then-ask-3.ensures.value, w.number-then-ask-2.ensures.value, w.number-then-ask.ensures.value, it.number.ensures.value, it.act-3.ensures.value, it.act-2.ensures.value, it.low-2.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, it.act.ensures.value, it.low.ensures.value, it.fetch-rc.ensures.value.1, it.fetch-rc.ensures.value.0, w.if-ask.is) (simp append_assoc)
+  | inr w ↦
+      rw (w.number-else-ask.ensures.value, it.number.ensures.value, it.act-3.ensures.value, it.act-2.ensures.value, it.low-2.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, it.act.ensures.value, it.low.ensures.value, it.fetch-rc.ensures.value.1, it.fetch-rc.ensures.value.0, w.if-ask.is) (simp append_assoc)
+]
+
+pub pieces-push_settled-returns : needs.pieces-push_settled-returns-goal
+pieces-push_settled-returns it =
+    rw (it.act-3.ensures.value, it.number.ensures.value, it.act-2.ensures.value, it.act.ensures.value, it.is_wide-wide.ensures.value, it.one_nan.ensures.value) (simp append_assoc)
+
+pub pieces-compare-returns : needs.pieces-compare-returns-goal
+pieces-compare-returns it = elim it.if-k-lt4096.branch [
+  | inl w ↦
+      let b : ltb it.args.k 4096 ≡ true = grind_qf only w.if-k-lt4096.is in
+      rw (w.act.ensures.value, b) refl
+  | inr w ↦
+      let b : ltb it.args.k 4096 ≡ false = grind_qf only w.if-k-lt4096.is in
+      rw (w.act-else-k-lt4096.ensures.value, w.number.ensures.value, w.cmp.ensures.value, b) (simp append_assoc)
+]
+
+pub pieces-add_number-returns : needs.pieces-add_number-returns-goal
+pieces-add_number-returns it = elim it.if-value-lt4096.branch [
+  | inl w ↦
+      let b : ltb it.args.value 4096 ≡ true = grind_qf only w.if-value-lt4096.is in
+      rw (w.act.ensures.value, b) (elim w.if.branch [
+        | inl m1 ↦ rw (m1.op-is, m1.if.is) (elim m1.if-then.branch [
+            | inl f1 ↦ rw (f1.op-is, f1.if-then.is) refl
+            | inr f2 ↦ rw (f2.op-is, f2.if-then.is) refl
+          ])
+        | inr m2 ↦ rw (m2.op-is, m2.if.is) (elim m2.if-else.branch [
+            | inl f1 ↦ rw (f1.op-is, f1.if-else.is) refl
+            | inr f2 ↦ rw (f2.op-is, f2.if-else.is) refl
+          ])
+      ])
+  | inr w ↦
+      let b : ltb it.args.value 4096 ≡ false = grind_qf only w.if-value-lt4096.is in
+      rw (w.act-else-value-lt4096.ensures.value, w.number.ensures.value, b) (elim w.if-else-value-lt4096.branch [
+        | inl m1 ↦ rw (m1.op-is, m1.if-else-value-lt4096.is) (elim m1.if-then-2.branch [
+            | inl f1 ↦ rw (f1.op-is, f1.if-then-2.is) (simp append_assoc)
+            | inr f2 ↦ rw (f2.op-is, f2.if-then-2.is) (simp append_assoc)
+          ])
+        | inr m2 ↦ rw (m2.op-is, m2.if-else-value-lt4096.is) (elim m2.if-else-2.branch [
+            | inl f1 ↦ rw (f1.op-is, f1.if-else-2.is) (simp append_assoc)
+            | inr f2 ↦ rw (f2.op-is, f2.if-else-2.is) (simp append_assoc)
+          ])
+      ])
+]
+
+pub pieces-check_room-returns : needs.pieces-check_room-returns-goal
+pieces-check_room-returns it =
+    rw (it.act.ensures.value, it.number.ensures.value, it.cmp.ensures.value) (simp append_assoc)
+
+pub pieces-growing-returns : needs.pieces-growing-returns-goal
+pieces-growing-returns it =
+    rw (it.keep_from.ensures.value, it.act-8.ensures.value, it.act-7.ensures.value, it.number-2.ensures.value, it.act-6.ensures.value, it.act-5.ensures.value, it.number.ensures.value, it.act-4.ensures.value, it.act-3.ensures.value, it.memory_size.ensures.value, it.act-2.ensures.value, it.shift_by-2.ensures.value, it.shift_by.ensures.value, it.cmp.ensures.value, it.act.ensures.value, it.low.ensures.value, it.fetch-r.ensures.value.1, it.fetch-r.ensures.value.0) (simp append_assoc)
+
+pub pieces-push_cast-returns : needs.pieces-push_cast-returns-goal
+pieces-push_cast-returns it = elim it.if-not-sat.branch [
+  | inl w ↦
+      rw (it.act-2.ensures.value, it.is_wide.ensures.value, w.out-is, w.push-then-not-sat.ensures.value, w.act-then-not-sat-4.ensures.value, w.act-then-not-sat-3.ensures.value, w.number-then-not-sat.ensures.value, w.push.ensures.value, w.act-then-not-sat-2.ensures.value, w.act-then-not-sat.ensures.value, w.number.ensures.value, w.bounds-low_bits.ensures.value, it.act.ensures.value, it.is_wide-double.ensures.value, w.if-not-sat.is)
+        (elim w.if-strict.branch [
+          | inl s1 ↦
+              let st : Rattle.wasmc.specs.Pieces.cast_strict_of it.args.from it.args.signed it.args.to ≡ true =
+                sym (ap (λ t. t.1) w.bounds-low_bits.ensures.value) ∙ s1.if-strict.is in
+              rw (s1.value-is, st) (simp append_assoc)
+          | inr s2 ↦
+              let st : Rattle.wasmc.specs.Pieces.cast_strict_of it.args.from it.args.signed it.args.to ≡ false =
+                sym (ap (λ t. t.1) w.bounds-low_bits.ensures.value) ∙ s2.if-strict.is in
+              rw (s2.value-is, st) (simp append_assoc)
+        ])
+  | inr w ↦
+      rw (it.act-2.ensures.value, it.is_wide.ensures.value, w.out-is, it.act.ensures.value, it.is_wide-double.ensures.value, w.if-not-sat.is) (simp append_assoc)
+]
+
+pub pieces-push_change-returns : needs.pieces-push_change-returns-goal
+pieces-push_change-returns it = elim it.match-how.branch [
+  | inl w ↦ rw (w.in-IsZero.is, w.act-in-IsZero.ensures.value, w.cset.ensures.value, w.act.ensures.value, w.tst.ensures.value, w.is_wide.ensures.value) (simp append_assoc)
+  | inr (inl w) ↦ rw (w.in-Low.is, w.act-in-Low.ensures.value, w.low.ensures.value) refl
+  | inr (inr (inl w)) ↦ rw (w.in-Sign.is, w.act-in-Sign.ensures.value, w.is_wide-in-Sign.ensures.value) refl
+  | inr (inr (inr (inl w))) ↦ rw (w.in-SignLow.is, w.act-in-SignLow.ensures.value) refl
+  | inr (inr (inr (inr (inl w)))) ↦
+      rw (w.in-Zeros.is, w.act-in-Zeros.ensures.value, w.is_wide-in-Zeros.ensures.value)
+        (elim w.after-match-side.branch [
+          | inl low_w ↦ rw (low_w.in-Low-side.is, low_w.out-is, low_w.act-in-Low-2.ensures.value, low_w.is_wide-in-Low.ensures.value) (simp append_assoc)
+          | inr hi_w ↦ rw (hi_w.in-High.is, hi_w.out-is) refl
+        ])
+  | inr (inr (inr (inr (inr (inl w))))) ↦
+      rw (w.in-Ones.is, w.act-in-Ones-4.ensures.value, w.act-in-Ones-3.ensures.value, w.act-in-Ones-2.ensures.value, w.act-in-Ones.ensures.value)
+        (elim w.if-not-is_wide.branch [
+          | inl n1 ↦ rw (n1.out-is, n1.act-then-not-is_wide.ensures.value, n1.low-then-not-is_wide.ensures.value, sym w.is_wide-in-Ones.ensures.value ∙ n1.if-not-is_wide.is) (simp append_assoc)
+          | inr n2 ↦ rw (n2.out-is, sym w.is_wide-in-Ones.ensures.value ∙ n2.if-not-is_wide.is) (simp append_assoc)
+        ])
+  | inr (inr (inr (inr (inr (inr (inl w)))))) ↦ rw (w.in-Same.is, w.end-out) (sym (append-nil _))
+  | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
+      rw (w.in-Abs.is, w.act-in-Abs.ensures.value, w.number.ensures.value, w.below_sign.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
+      rw (w.in-Neg.is, w.act-in-Neg.ensures.value, w.is_wide-in-Neg.ensures.value, w.number-in-Neg.ensures.value, w.least.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
+      rw (w.in-One.is, w.push_settled.ensures.value, w.act-in-One-2.ensures.value, w.act-in-One.ensures.value, w.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦
+      rw (w.in-OfInt.is, w.act-in-OfInt-2.ensures.value, w.act-in-OfInt.ensures.value, w.is_wide-double.ensures.value, w.is_wide-in-OfInt.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦
+      rw (w.in-Promote.is, w.act-in-Promote-3.ensures.value, w.act-in-Promote-2.ensures.value, w.act-in-Promote.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦
+      rw (w.in-Demote.is, w.act-in-Demote-3.ensures.value, w.act-in-Demote-2.ensures.value, w.act-in-Demote.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr w)))))))))))) ↦
+      rw (w.in-Cast.is, w.push_cast.ensures.value) refl
+]
+
+pub pieces-push_calc-returns : needs.pieces-push_calc-returns-goal
+pieces-push_calc-returns it = elim it.after-match-how.branch [
+  | inl w ↦ rw (w.in-Shift.is, w.in-Rotl.is, w.act-in-Rotl.ensures.value, w.act.ensures.value, it.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inl w) ↦ rw (w.in-Div.is, w.act-in-Div.ensures.value, w.push.ensures.value, it.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inr (inl w)) ↦ rw (w.in-Rem.is, w.act-in-Rem-2.ensures.value, w.act-in-Rem.ensures.value, w.push-in-Rem.ensures.value, it.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inl w))) ↦
+      rw (w.in-DivSigned.is, w.act-in-DivSigned-5.ensures.value, w.push-in-DivSigned-2.ensures.value, w.act-in-DivSigned-4.ensures.value, w.act-in-DivSigned-3.ensures.value, w.act-in-DivSigned-2.ensures.value, w.act-in-DivSigned.ensures.value, w.number.ensures.value, w.least.ensures.value, w.push-in-DivSigned.ensures.value, it.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inl w)))) ↦
+      rw (w.in-RemSigned.is, w.act-in-RemSigned-2.ensures.value, w.act-in-RemSigned.ensures.value, w.push-in-RemSigned.ensures.value, it.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inl w))))) ↦
+      rw (w.in-CopySign.is, w.act-in-CopySign-3.ensures.value, w.act-in-CopySign-2.ensures.value, w.number-in-CopySign-2.ensures.value, w.least-in-CopySign.ensures.value, w.act-in-CopySign.ensures.value, w.number-in-CopySign.ensures.value, w.below_sign.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
+      rw (w.in-Float.is, w.push_settled.ensures.value, w.act-in-Float-3.ensures.value, w.act-in-Float-2.ensures.value, w.act-in-Float.ensures.value, it.is_wide-wide.ensures.value) (simp append_assoc)
+  | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
+      rw (w.in-Pick.is, w.push_settled-in-Pick.ensures.value, w.act-in-Pick-3.ensures.value, w.act-in-Pick-2.ensures.value, w.act-in-Pick.ensures.value, it.is_wide-wide.ensures.value)
+        (elim w.if-least.branch [
+          | inl l1 ↦ rw (l1.op-is, l1.if-least.is) (simp append_assoc)
+          | inr l2 ↦ rw (l2.op-is, l2.if-least.is) (simp append_assoc)
+        ])
+  | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
+      rw (w.in-Compare.is, w.act-in-Compare-4.ensures.value, w.cset.ensures.value, w.act-in-Compare-3.ensures.value, w.act-in-Compare-2.ensures.value, w.act-in-Compare.ensures.value, it.is_wide-wide.ensures.value)
+        (elim w.match-how-in-Compare.branch [
+          | inl c1 ↦ rw (c1.in-Eq.is, c1.c-is) (simp append_assoc)
+          | inr (inl c2) ↦ rw (c2.in-Ne.is, c2.c-is) (simp append_assoc)
+          | inr (inr (inl c3)) ↦ rw (c3.in-Lt.is, c3.c-is) (simp append_assoc)
+          | inr (inr (inr (inl c4))) ↦ rw (c4.in-Gt.is, c4.c-is) (simp append_assoc)
+          | inr (inr (inr (inr (inl c5)))) ↦ rw (c5.in-Le.is, c5.c-is) (simp append_assoc)
+          | inr (inr (inr (inr (inr c6)))) ↦ rw (c6.in-Ge.is, c6.c-is) (simp append_assoc)
+        ])
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr w)))))))) ↦
+      let same : (a b : List Inst) → some a ≡ some b → a ≡ b = λ _ _ e. cc in
+      let dir_eq = sym w.direct-all.ensures.value ∙ w.in-Some.is in
+      elim w.match-how.branch [
+        | inl sh ↦ rw sh.in-Shift.is (elim sh.in_default.is [
+            | inl d ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw (sh.in-Shift.is, d.is) at dir_eq)) (simp append_assoc))
+            | inr (inl d) ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw (sh.in-Shift.is, d.is) at dir_eq)) (simp append_assoc))
+            | inr (inr (inl d)) ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw (sh.in-Shift.is, d.is) at dir_eq)) (simp append_assoc))
+            | inr (inr (inr d)) ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw (sh.in-Shift.is, d.is) at dir_eq)) (simp append_assoc))
+          ])
+        | inr df ↦ elim df.in_default-how.is [
+            | inl d ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw d.is at dir_eq)) (simp append_assoc))
+            | inr (inl d) ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw d.is at dir_eq)) (simp append_assoc))
+            | inr (inr d) ↦ rw d.is (rw (w.push_all.ensures.value, w.deref.ensures.value, ← same _ _ (rw d.is at dir_eq)) (simp append_assoc))
+          ]
+      ]
+]
+
+pub pieces-push_binary-returns : needs.pieces-push_binary-returns-goal
+pieces-push_binary-returns it = elim it.match-direct.branch [
+  | inl w ↦
+      let dir_eq = rw (it.target-rd.ensures.value, it.fetch-rb.ensures.value.0, it.fetch-ra.ensures.value.0) at (sym it.direct.ensures.value ∙ w.in-Some.is) in
+      rw (w.keep_from.ensures.value, w.push_all.ensures.value, w.deref.ensures.value, it.target-rd.ensures.value, it.fetch-rb.ensures.value.1, it.fetch-ra.ensures.value.1, dir_eq) (simp append_assoc)
+  | inr w ↦
+      let dir_eq = rw (it.target-rd.ensures.value, it.fetch-rb.ensures.value.0, it.fetch-ra.ensures.value.0) at (sym it.direct.ensures.value ∙ w.in-None.is) in
+      rw (w.keep.ensures.value, w.push_calc.ensures.value, dir_eq)
+        (elim w.if-rb-ne1.branch [
+          | inl b1 ↦
+              let eq1 : eqb (fetch_reg it.args.b 1) 1 ≡ false = grind_qf only (b1.if-rb-ne1.is, it.fetch-rb.ensures.value.0) in
+              rw (b1.out-is, b1.act-then-rb-ne1.ensures.value, b1.mov-then-rb-ne1.ensures.value, eq1)
+                (elim w.if-ra-ne0.branch [
+                  | inl a1 ↦
+                      let eq0 : eqb (fetch_reg it.args.a 0) 0 ≡ false = grind_qf only (a1.if-ra-ne0.is, it.fetch-ra.ensures.value.0) in
+                      rw (a1.out-is, a1.act.ensures.value, a1.mov.ensures.value, it.fetch-rb.ensures.value.1, it.fetch-ra.ensures.value.1, it.fetch-rb.ensures.value.0, it.fetch-ra.ensures.value.0, eq0) (simp append_assoc)
+                  | inr a2 ↦
+                      let eq0 : eqb (fetch_reg it.args.a 0) 0 ≡ true = grind_qf only (a2.if-ra-ne0.is, it.fetch-ra.ensures.value.0) in
+                      rw (a2.out-is, it.fetch-rb.ensures.value.1, it.fetch-ra.ensures.value.1, it.fetch-rb.ensures.value.0, eq0) (simp append_assoc)
+                ])
+          | inr b2 ↦
+              let eq1 : eqb (fetch_reg it.args.b 1) 1 ≡ true = grind_qf only (b2.if-rb-ne1.is, it.fetch-rb.ensures.value.0) in
+              rw (b2.out-is, eq1)
+                (elim w.if-ra-ne0.branch [
+                  | inl a1 ↦
+                      let eq0 : eqb (fetch_reg it.args.a 0) 0 ≡ false = grind_qf only (a1.if-ra-ne0.is, it.fetch-ra.ensures.value.0) in
+                      rw (a1.out-is, a1.act.ensures.value, a1.mov.ensures.value, it.fetch-rb.ensures.value.1, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, eq0) (simp append_assoc)
+                  | inr a2 ↦
+                      let eq0 : eqb (fetch_reg it.args.a 0) 0 ≡ true = grind_qf only (a2.if-ra-ne0.is, it.fetch-ra.ensures.value.0) in
+                      rw (a2.out-is, it.fetch-rb.ensures.value.1, it.fetch-ra.ensures.value.1, eq0) (simp append_assoc)
+                ])
+        ])
+]
+
+pub pieces-push_binary_with-returns-then-small : needs.pieces-push_binary_with-returns-then-small-goal
+pieces-push_binary_with-returns-then-small it =
+    rw (it.keep_from.ensures.value, it.act.ensures.value, it.is_wide-wide.ensures.value, it.target-rd.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, it.in-Alu.is, it.in-Add.is, sym it.small.is ∙ it.if-small.is) (simp append_assoc)
+
+pub pieces-push_binary_with-returns-then-small-2 : needs.pieces-push_binary_with-returns-then-small-2-goal
+pieces-push_binary_with-returns-then-small-2 it =
+    rw (it.keep_from-then-small.ensures.value, it.act-then-small.ensures.value, it.is_wide-wide.ensures.value, it.target-rd.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, it.in-Alu.is, it.in-Sub.is, sym it.small.is ∙ it.if-small-in-Sub.is) (simp append_assoc)
+
+pub pieces-push_binary_with-returns-in-Shift : needs.pieces-push_binary_with-returns-in-Shift-goal
+pieces-push_binary_with-returns-in-Shift it =
+    let turn_eq : it.match-op-in-Shift.turn ≡ Rattle.wasmc.specs.Pieces.turn_of it.in-Shift.op = elim it.match-op-in-Shift.branch [
+      | inl w ↦ w.turn-is ∙ rw w.in-Shl.is refl
+      | inr (inl w) ↦ w.turn-is ∙ rw w.in-ShrS.is refl
+      | inr (inr (inl w)) ↦ w.turn-is ∙ rw w.in-ShrU.is refl
+      | inr (inr (inr (inl w))) ↦ w.turn-is ∙ rw w.in-Rotl.is refl
+      | inr (inr (inr (inr w))) ↦ w.turn-is ∙ rw w.in-Rotr.is refl
+    ] in
+    let by_eq : it.match-op-in-Shift-2.by ≡ Rattle.wasmc.specs.Pieces.shift_count it.in-Shift.op (Rattle.wasmc.specs.Pieces.bits_of it.args.s) (it.args.value % Rattle.wasmc.specs.Pieces.bits_of it.args.s) = elim it.match-op-in-Shift-2.branch [
+      | inl w ↦ w.by-is ∙ w.by.is ∙ rw (w.in-Rotl-op.is, it.count.is, it.bits.is, it.bits_of.ensures.value) refl
+      | inr w ↦ w.by-is ∙ it.count.is ∙ rw (it.bits.is, it.bits_of.ensures.value) (elim w.in_default-op.is [
+          | inl d ↦ rw d.is refl
+          | inr (inl d) ↦ rw d.is refl
+          | inr (inr (inl d)) ↦ rw d.is refl
+          | inr (inr (inr d)) ↦ rw d.is refl
+        ])
+    ] in
+    rw (it.keep_from-in-Shift.ensures.value, it.target-rd.ensures.value, it.in-Shift.is)
+      (elim it.if-by-eq0.branch [
+        | inl b1 ↦
+            let z : eqb (Rattle.wasmc.specs.Pieces.shift_count it.in-Shift.op (Rattle.wasmc.specs.Pieces.bits_of it.args.s) (it.args.value % Rattle.wasmc.specs.Pieces.bits_of it.args.s)) 0 ≡ true = grind_qf only (b1.if-by-eq0.is, by_eq) in
+            rw (b1.out-is, b1.act-then-by-eq0.ensures.value, it.fetch-ra.ensures.value.1, z)
+              (elim b1.if-wide.branch [
+                | inl w1 ↦ rw (w1.value-is, w1.mov.ensures.value, it.target-rd.ensures.value, it.fetch-ra.ensures.value.0, sym it.is_wide-wide.ensures.value ∙ w1.if-wide.is) (simp append_assoc)
+                | inr w2 ↦ rw (w2.value-is, w2.low.ensures.value, it.target-rd.ensures.value, it.fetch-ra.ensures.value.0, sym it.is_wide-wide.ensures.value ∙ w2.if-wide.is) (simp append_assoc)
+              ])
+        | inr b2 ↦
+            let nz : eqb (Rattle.wasmc.specs.Pieces.shift_count it.in-Shift.op (Rattle.wasmc.specs.Pieces.bits_of it.args.s) (it.args.value % Rattle.wasmc.specs.Pieces.bits_of it.args.s)) 0 ≡ false = grind_qf only (b2.if-by-eq0.is, by_eq) in
+            rw (b2.out-is, b2.act-else-by-eq0.ensures.value, b2.shift_by.ensures.value, it.target-rd.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, it.is_wide-wide.ensures.value, turn_eq, by_eq, nz) (simp append_assoc)
+      ])
+
+pub pieces-push_binary_with-returns-then-small-3 : needs.pieces-push_binary_with-returns-then-small-3-goal
+pieces-push_binary_with-returns-then-small-3 it =
+    rw (it.keep_from-then-small-2.ensures.value, it.act-then-small-3.ensures.value, it.cset.ensures.value, it.cond.ensures.value, it.act-then-small-2.ensures.value, it.is_wide-wide.ensures.value, it.target-rd.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, it.in-Is.is, sym it.small.is ∙ it.if-small-in-Is.is) (simp append_assoc)
+
+pub pieces-push_binary_with-returns : needs.pieces-push_binary_with-returns-goal
+pieces-push_binary_with-returns it =
+    let imm_none : Rattle.wasmc.specs.Pieces.imm_direct it.args.s it.args.how (Rattle.wasmc.specs.Pieces.target_reg it.args.to) (fetch_reg it.args.a 0) it.args.value ≡ none =
+      elim it.after-match-how.branch [
+        | inl w ↦ rw (w.in-Alu.is, w.in-Add.is, sym it.small.is ∙ w.if-small.is) refl
+        | inr (inl w) ↦ rw (w.in-Alu.is, w.in-Sub.is, sym it.small.is ∙ w.if-small-in-Sub.is) refl
+        | inr (inr (inl w)) ↦ rw (w.in-Is.is, sym it.small.is ∙ w.if-small-in-Is.is) refl
+        | inr (inr (inr w)) ↦ elim w.match-how.branch [
+            | inl a ↦ rw a.in-Alu.is (elim a.in_default.is [
+                | inl d ↦ rw d.is refl
+                | inr (inl d) ↦ rw d.is refl
+                | inr (inr d) ↦ rw d.is refl
+              ])
+            | inr df ↦ elim df.in_default-how.is [
+                | inl d ↦ rw d.is refl
+                | inr (inl d) ↦ rw d.is refl
+                | inr (inr (inl d)) ↦ rw d.is refl
+                | inr (inr (inr (inl d))) ↦ rw d.is refl
+                | inr (inr (inr (inr (inl d)))) ↦ rw d.is refl
+                | inr (inr (inr (inr (inr (inl d))))) ↦ rw d.is refl
+                | inr (inr (inr (inr (inr (inr (inl d)))))) ↦ rw d.is refl
+                | inr (inr (inr (inr (inr (inr (inr (inl d))))))) ↦ rw d.is refl
+                | inr (inr (inr (inr (inr (inr (inr (inr d))))))) ↦ rw d.is refl
+              ]
+          ]
+      ] in
+    elim it.match-direct.branch [
+      | inl w ↦
+          let dir_eq = rw (it.target-rd.ensures.value, it.fetch-ra.ensures.value.0) at (sym it.direct.ensures.value ∙ w.in-Some.is) in
+          rw (w.keep_from-in-Some.ensures.value, w.push_all.ensures.value, w.deref.ensures.value, it.number.ensures.value, it.fetch-ra.ensures.value.1, it.target-rd.ensures.value, dir_eq, imm_none) (simp append_assoc)
+      | inr w ↦
+          let dir_eq = rw (it.target-rd.ensures.value, it.fetch-ra.ensures.value.0) at (sym it.direct.ensures.value ∙ w.in-None.is) in
+          rw (w.keep.ensures.value, w.push_calc.ensures.value, dir_eq, imm_none)
+            (elim w.if-ra-ne0.branch [
+              | inl a1 ↦
+                  let eq0 : eqb (fetch_reg it.args.a 0) 0 ≡ false = grind_qf only (a1.if-ra-ne0.is, it.fetch-ra.ensures.value.0) in
+                  rw (a1.out-is, a1.act-then-ra-ne0.ensures.value, a1.mov-then-ra-ne0.ensures.value, it.number.ensures.value, it.fetch-ra.ensures.value.1, it.fetch-ra.ensures.value.0, eq0) (simp append_assoc)
+              | inr a2 ↦
+                  let eq0 : eqb (fetch_reg it.args.a 0) 0 ≡ true = grind_qf only (a2.if-ra-ne0.is, it.fetch-ra.ensures.value.0) in
+                  rw (a2.out-is, it.number.ensures.value, it.fetch-ra.ensures.value.1, eq0) (simp append_assoc)
+            ])
+    ]
+
+pub pieces-generate-returns : needs.pieces-generate-returns-goal
+pieces-generate-returns it ok = elim it.match-op.branch [
+  | inl w ↦ ([], w.end-out ∙ sym (append-nil _), rw w.in-Keep.is refl)
+  | inr (inl w) ↦
+      (Rattle.wasmc.specs.Pieces.const_ps (Rattle.wasmc.specs.Pieces.target_reg w.in-Const.to) w.in-Const.value ++ Rattle.wasmc.specs.Pieces.keep_from_ps w.in-Const.to (Rattle.wasmc.specs.Pieces.target_reg w.in-Const.to),
+        rw (w.keep_from.ensures.value, w.number.ensures.value, w.target-rd.ensures.value) (simp append_assoc),
+        rw w.in-Const.is (w.if-to-limit.is, (it.ranges.op-variants.Const _ _ w.in-Const.is).1, refl))
+  | inr (inr (inl w)) ↦
+      elim w.match-held.branch [
+        | inl h1 ↦ (Rattle.wasmc.specs.Pieces.load_ps h1.in-Some.field-0 w.in-Move.from,
+            h1.load.ensures.value,
+            rw w.in-Move.is (w.if-to-limit-in-Move.is, w.if-from-limit.is, rw (sym w.held.ensures.value ∙ h1.in-Some.is) refl))
+        | inr h2 ↦ (fetch_ps w.in-Move.from 0 ++ keep_from_ps w.in-Move.to (fetch_reg w.in-Move.from 0),
+            rw (h2.keep_from-in-None.ensures.value, h2.fetch-r.ensures.value.1, h2.fetch-r.ensures.value.0) (simp append_assoc),
+            rw w.in-Move.is (w.if-to-limit-in-Move.is, w.if-from-limit.is, rw (sym w.held.ensures.value ∙ h2.in-None.is) refl))
+      ]
+  | inr (inr (inr (inl w))) ↦
+      (Rattle.wasmc.specs.Pieces.load_ps 0 w.in-Un.from ++ (Rattle.wasmc.specs.Pieces.change_ps w.in-Some-change.field-0 ++ keep_ps w.in-Un.to),
+        rw (w.keep.ensures.value, w.push_change.ensures.value, w.load-in-Un.ensures.value) (simp append_assoc),
+        rw w.in-Un.is (w.if-to-limit-in-Un.is, w.if-from-limit-else-to-limit.is, w.in-Some-change.field-0, (w.change-how.ensures.value _ w.in-Some-change.is).0, (w.change-how.ensures.value _ w.in-Some-change.is).2, refl))
+  | inr (inr (inr (inr (inl w)))) ↦
+      (binary_ps w.in-Some-calc.field-0.0 w.in-Some-calc.field-0.1 w.in-Bin.to w.in-Bin.a w.in-Bin.b,
+        w.push_binary.ensures.value,
+        rw w.in-Bin.is (w.if-to-limit-in-Bin.is, w.if-a-limit.is, w.if-b-limit.is, w.in-Some-calc.field-0.0, w.in-Some-calc.field-0.1, w.calc-s.ensures.value _ _ w.in-Some-calc.is, refl))
+  | inr (inr (inr (inr (inr (inl w))))) ↦
+      (binary_with_ps w.in-Some-calc-2.field-0.0 w.in-Some-calc-2.field-0.1 w.in-Imm.to w.in-Imm.a w.in-Imm.value,
+        w.push_binary_with.ensures.value,
+        rw w.in-Imm.is (w.if-to-limit-in-Imm.is, w.if-a-limit-else-to-limit.is, w.ranges-value.value, w.in-Some-calc-2.field-0.0, w.in-Some-calc-2.field-0.1, w.calc-s-in-Imm.ensures.value _ _ w.in-Some-calc-2.is, refl))
+  | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
+      (let ra = fetch_reg w.in-Select.a 0 in
+       let rb = fetch_reg w.in-Select.b 2 in
+       let rc = fetch_reg w.in-Select.c 1 in
+       let rd = Rattle.wasmc.specs.Pieces.target_reg w.in-Select.to in
+       fetch_ps w.in-Select.a 0 ++ (fetch_ps w.in-Select.b 2 ++ (fetch_ps w.in-Select.c 1 ++ ([ Piece.Do (Rattle.arm64.specs.Forms.testing false rc), Piece.Do (Inst.Csel true rd ra rb Rattle.arm64.types.Cond.Ne) ] ++ keep_from_ps w.in-Select.to rd))),
+        rw (w.keep_from-in-Select.ensures.value, w.act-in-Select.ensures.value, w.act.ensures.value, w.tst.ensures.value, w.target-rd-in-Select.ensures.value, w.fetch-rc.ensures.value.1, w.fetch-rc.ensures.value.0, w.fetch-rb.ensures.value.1, w.fetch-rb.ensures.value.0, w.fetch-ra.ensures.value.1, w.fetch-ra.ensures.value.0) (simp append_assoc),
+        rw w.in-Select.is (w.if-to-limit-in-Select.is, w.if-a-limit-else-to-limit-2.is, w.if-b-limit-else-a-limit.is, w.if-c-limit.is, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
+      let (hn, hsz, hld) = w.fetch_kind-how.ensures.value _ _ w.in-Some-fetch_kind.is in
+      (reach_ps w.in-Load.from w.in-Load.offset (Rattle.wasmc.specs.Pieces.load_bytes_of w.in-Some-fetch_kind.field-0.0) ++ (Piece.Do (Inst.LoadReg w.in-Some-fetch_kind.field-0.0 (Rattle.wasmc.specs.Pieces.target_reg w.in-Load.to) Rattle.wasmc.specs.Pieces.BASE 0) ∷ keep_from_ps w.in-Load.to (Rattle.wasmc.specs.Pieces.target_reg w.in-Load.to)),
+        rw (w.keep_from-in-Load.ensures.value, w.act-in-Load.ensures.value, w.target-rd-in-Load.ensures.value, w.reach.ensures.value, hn) (simp append_assoc),
+        rw w.in-Load.is (w.if-to-limit-in-Load.is, w.if-from-limit-else-to-limit-2.is, w.if-offset-ge2147483584.is, w.in-Some-fetch_kind.field-0.0, hsz, hld, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
+      let (hn, hsz) = w.store_kind-how.ensures.value _ _ w.in-Some-store_kind.is in
+      (reach_ps w.in-Store.at w.in-Store.offset (Rattle.wasmc.specs.Pieces.store_bytes_of w.in-Some-store_kind.field-0.0) ++ (fetch_ps w.in-Store.from 1 ++ [ Piece.Do (Inst.StoreReg w.in-Some-store_kind.field-0.0 (fetch_reg w.in-Store.from 1) Rattle.wasmc.specs.Pieces.BASE 0) ]),
+        rw (w.act-in-Store.ensures.value, w.fetch-rv.ensures.value.1, w.fetch-rv.ensures.value.0, w.reach-in-Store.ensures.value, hn) (simp append_assoc),
+        rw w.in-Store.is (w.if-at-limit.is, w.if-from-limit-else-at-limit.is, w.if-offset-ge2147483584-else-from-limit.is, w.in-Some-store_kind.field-0.0, hsz, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
+      (Rattle.wasmc.specs.Pieces.memory_size_ps 0 ++ (Piece.Do (Rattle.arm64.specs.Forms.shifting Rattle.arm64.types.ShiftOp.Lsr true 0 0 16) ∷ keep_ps w.in-Size.to),
+        rw (w.keep-in-Size.ensures.value, w.act-in-Size.ensures.value, w.shift_by.ensures.value, w.memory_size.ensures.value) (simp append_assoc),
+        rw w.in-Size.is (w.if-to-limit-in-Size.is, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦
+      (let r = fetch_reg w.in-Grow.from 1 in
+       fetch_ps w.in-Grow.from 1 ++ ([ Piece.Do (Rattle.arm64.specs.Forms.lowering 0 r), Piece.Do (Rattle.arm64.specs.Forms.shifting Rattle.arm64.types.ShiftOp.Lsl true 0 0 16) ]
+            ++ (Rattle.wasmc.specs.Pieces.memory_size_ps 1 ++ ([ Piece.Do (Inst.Alu Rattle.arm64.types.AluOp.Add true 0 0 1), Piece.Do (Rattle.arm64.specs.Forms.shifting Rattle.arm64.types.ShiftOp.Lsr true 2 1 16) ]
+            ++ (Rattle.wasmc.specs.Pieces.const_ps X16 ((w.in-Grow.most + 1) * 65536) ++ ([ Piece.Do (Rattle.arm64.specs.Forms.comparing true 0 X16), Piece.Do (Inst.Csel true 0 1 0 Rattle.arm64.types.Cond.Hs) ]
+            ++ (Rattle.wasmc.specs.Pieces.const_ps 3 4294967295 ++ ([ Piece.Do (Inst.Csel true 2 3 2 Rattle.arm64.types.Cond.Hs), Piece.Do (Inst.StoreReg Rattle.arm64.types.Store.X 0 Rattle.wasmc.specs.Pieces.BASE 17) ] ++ keep_from_ps w.in-Grow.to 2))))))),
+        w.growing.ensures.value, rw w.in-Grow.is (omega, omega, omega, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦
+      (Rattle.wasmc.specs.Pieces.const_ps 17 (Rattle.wasmc.specs.Slots.global_at w.in-Get.global) ++ (Piece.Do (Inst.LoadReg Rattle.arm64.types.Load.X (Rattle.wasmc.specs.Pieces.target_reg w.in-Get.to) Rattle.wasmc.specs.Pieces.BASE 17) ∷ keep_from_ps w.in-Get.to (Rattle.wasmc.specs.Pieces.target_reg w.in-Get.to)),
+        rw (w.keep_from-in-Get.ensures.value, w.act-in-Get.ensures.value, w.number-in-Get.ensures.value, w.global_at.ensures.value, w.target-rd-in-Get.ensures.value) (simp append_assoc),
+        rw w.in-Get.is (w.if-to-limit-in-Get.is, w.if-global-ge8191.is, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦
+      (fetch_ps w.in-Put.from 0 ++ (Rattle.wasmc.specs.Pieces.const_ps 17 (Rattle.wasmc.specs.Slots.global_at w.in-Put.global) ++ [ Piece.Do (Inst.StoreReg Rattle.arm64.types.Store.X (fetch_reg w.in-Put.from 0) Rattle.wasmc.specs.Pieces.BASE 17) ]),
+        rw (w.act-in-Put.ensures.value, w.number-in-Put.ensures.value, w.global_at-in-Put.ensures.value, w.fetch-rv-in-Put.ensures.value.1, w.fetch-rv-in-Put.ensures.value.0) (simp append_assoc),
+        rw w.in-Put.is (w.if-from-limit-in-Put.is, w.if-global-ge8191-else-from-limit.is, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))) ↦
+      (copying_ps w.in-Copy.to w.in-Copy.from w.in-Copy.count,
+        rw (w.push-in-Copy.ensures.value, w.starting-in-Copy.ensures.value, w.push.ensures.value, w.starting.ensures.value, w.bounding-in-Copy.ensures.value, w.bounding.ensures.value) (simp append_assoc),
+        rw w.in-Copy.is (w.if-to-limit-in-Copy.is, w.if-from-limit-else-to-limit-4.is, w.if-count-limit.is, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))))) ↦
+      (filling_ps w.in-Fill.to w.in-Fill.value w.in-Fill.count,
+        rw (w.push-in-Fill.ensures.value, w.act-in-Fill.ensures.value, w.low.ensures.value, w.fetch-rc-in-Fill.ensures.value.1, w.fetch-rc-in-Fill.ensures.value.0, w.bounding-in-Fill.ensures.value) (simp append_assoc),
+        rw w.in-Fill.is (w.if-to-limit-in-Fill.is, w.if-value-limit.is, w.if-count-limit-else-value-limit.is, refl))
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr w)))))))))))))) ↦
+      (Rattle.wasmc.specs.Pieces.const_ps 0 w.in-Word.value ++ (Rattle.wasmc.specs.Pieces.const_ps 17 w.in-Word.at ++ [ Piece.Do (Inst.StoreReg Rattle.arm64.types.Store.X 0 Rattle.wasmc.specs.Pieces.BASE 17) ]),
+        rw (w.act-in-Word.ensures.value, w.number-in-Word-2.ensures.value, w.number-in-Word.ensures.value) (simp append_assoc),
+        rw w.in-Word.is (w.ranges-value.value, w.has_room.ensures.value w.if-not-has_room.is, refl))
+]

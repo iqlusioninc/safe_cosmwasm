@@ -1,0 +1,763 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Floating-point operation rules bridging `Rattle.arm64.specs.Lemmas.Floats` to `Rattle.wasm.specs.Numerics`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use size
+from ArmThread.Floats use compare, format, width
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use Fits, State, does, put, put_fits, put_other, put_same, put_v, put_v_fits, read, read_64_fits, read_lt, read_v
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Constants use loading
+use Rattle.arm64.specs.Lemmas.Floats as FL
+from Rattle.arm64.specs.Lemmas.Blocks use all_append
+from Rattle.arm64.specs.Meaning use cond_bits, meaning, one
+from Rattle.arm64.types use Cond, FloatOp, FloatUn, Inst
+from Rattle.wasm.specs.Numerics use
+    fadd_, fdemote_, fdiv_, feq_, fge_, fgt_, fle_, float_bits as n_float_bits, flt_, fmax_, fmin_, fmul_,
+    fne_, fpromote_, fsqrt_, fsub_, fwhole_, itrunc, itrunc_sat_s, itrunc_sat_u, itrunc_s, itrunc_u
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.crate.proofs.Machine.Places use Frame, Gives, Holds, flagged, scratch, scratch_v
+from Rattle.wasmc.crate.proofs.Machine.Running use
+    Acts, acts_append, acts_const, acts_of_all, acts_one, acts_then, prog_of
+from Rattle.wasmc.specs.Pieces use
+    acts, calc_ps, cast_high_of, cast_low_of, cast_ps, cast_strict_of, change_ps, const_ps, cut,
+    float_calc, format_of, is_wide, one_nan as p_one_nan, picked, rel_cond, related, settled_ps, way_of
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.types use
+    elf-STACK_WORDS, pieces-Calc as Calc, pieces-Change as Change, pieces-Piece as Piece,
+    pieces-Relation as Relation, pieces-Size as Size
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Format, binary32, binary64, is_nan
+from RattleSep.Proofs.Ieee.Bits use to_bits-lt
+from RattleSep.Proofs.Ieee.Fits use
+    add-fits, div-fits, mul-fits, of_int-fits, rounded-fits, sqrt-fits, sub-fits, to_whole-fits
+from RattleSep.Proofs.Ieee.Nan use is_nan-of_int
+from RattleTriples.Tests use T
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Alignment between ARM64 float lemmas and Wasm `Numerics`
+
+pub format_eq : (s : Size) → format (one (is_wide s)) ≡ format_of s
+format_eq Size.S32 = refl
+format_eq Size.S64 = refl
+
+pub one_nan_eq : (s : Size) → FL.one_nan (format_of s) ≡ p_one_nan s
+one_nan_eq Size.S32 = refl
+one_nan_eq Size.S64 = refl
+
+pub float_bits_eq : (f : Format) (v : RattleIeee.Float.Float) → FL.float_bits f v ≡ n_float_bits f v
+unfolding n_float_bits
+float_bits_eq binary32 v = refl
+float_bits_eq binary64 v = refl
+
+pub float_two_eq : (op : FloatOp) (s : Size) (a b : ℕ)
+    → FL.float_two_spec op (format_of s) a b ≡ float_calc op (format_of s) a b
+unfolding fadd_ fsub_ fmul_ fdiv_ fmax_ fmin_ n_float_bits
+float_two_eq FloatOp.Add Size.S32 a b = refl
+float_two_eq FloatOp.Add Size.S64 a b = refl
+float_two_eq FloatOp.Sub Size.S32 a b = refl
+float_two_eq FloatOp.Sub Size.S64 a b = refl
+float_two_eq FloatOp.Mul Size.S32 a b = refl
+float_two_eq FloatOp.Mul Size.S64 a b = refl
+float_two_eq FloatOp.Div Size.S32 a b = refl
+float_two_eq FloatOp.Div Size.S64 a b = refl
+float_two_eq FloatOp.Max Size.S32 a b = refl
+float_two_eq FloatOp.Max Size.S64 a b = refl
+float_two_eq FloatOp.Min Size.S32 a b = refl
+float_two_eq FloatOp.Min Size.S64 a b = refl
+
+pub float_un_eq : (op : FloatUn) (s : Size) (a : ℕ)
+    → FL.float_un_spec op (format_of s) a
+      ≡ elim op [
+          | FloatUn.Sqrt ↦ N.fsqrt_ (format_of s) a
+          | FloatUn.Up ↦ N.fwhole_ (way_of FloatUn.Up) (format_of s) a
+          | FloatUn.Down ↦ N.fwhole_ (way_of FloatUn.Down) (format_of s) a
+          | FloatUn.Cut ↦ N.fwhole_ (way_of FloatUn.Cut) (format_of s) a
+          | FloatUn.Near ↦ N.fwhole_ (way_of FloatUn.Near) (format_of s) a
+        ]
+unfolding fsqrt_ fwhole_ n_float_bits
+float_un_eq FloatUn.Sqrt Size.S32 a = refl
+float_un_eq FloatUn.Sqrt Size.S64 a = refl
+float_un_eq FloatUn.Up Size.S32 a = refl
+float_un_eq FloatUn.Up Size.S64 a = refl
+float_un_eq FloatUn.Down Size.S32 a = refl
+float_un_eq FloatUn.Down Size.S64 a = refl
+float_un_eq FloatUn.Cut Size.S32 a = refl
+float_un_eq FloatUn.Cut Size.S64 a = refl
+float_un_eq FloatUn.Near Size.S32 a = refl
+float_un_eq FloatUn.Near Size.S64 a = refl
+
+pub fcmp_rel_eq : (how : Relation) (s : Size) (a b : ℕ)
+    → one (holds (cond_bits (rel_cond how)) (compare (one (is_wide s)) a b))
+      ≡ related how (format_of s) a b
+unfolding feq_ fne_ flt_ fgt_ fle_ fge_ N.fcompare_
+fcmp_rel_eq Relation.Eq Size.S32 a b = ap one (FL.fcmp_holds_eq false a b)
+fcmp_rel_eq Relation.Eq Size.S64 a b = ap one (FL.fcmp_holds_eq true a b)
+fcmp_rel_eq Relation.Ne Size.S32 a b = ap one (FL.fcmp_holds_ne false a b)
+fcmp_rel_eq Relation.Ne Size.S64 a b = ap one (FL.fcmp_holds_ne true a b)
+fcmp_rel_eq Relation.Lt Size.S32 a b = ap one (FL.fcmp_holds_mi false a b)
+fcmp_rel_eq Relation.Lt Size.S64 a b = ap one (FL.fcmp_holds_mi true a b)
+fcmp_rel_eq Relation.Gt Size.S32 a b = ap one (FL.fcmp_holds_gt false a b)
+fcmp_rel_eq Relation.Gt Size.S64 a b = ap one (FL.fcmp_holds_gt true a b)
+fcmp_rel_eq Relation.Le Size.S32 a b = ap one (FL.fcmp_holds_ls false a b)
+fcmp_rel_eq Relation.Le Size.S64 a b = ap one (FL.fcmp_holds_ls true a b)
+fcmp_rel_eq Relation.Ge Size.S32 a b = ap one (FL.fcmp_holds_ge false a b)
+fcmp_rel_eq Relation.Ge Size.S64 a b = ap one (FL.fcmp_holds_ge true a b)
+
+pub fpromote_eq : (a : ℕ) → FL.fpromote a ≡ fpromote_ a
+unfolding fpromote_
+fpromote_eq a = refl
+
+pub fdemote_eq : (a : ℕ) → FL.fdemote a ≡ fdemote_ a
+unfolding fdemote_
+fdemote_eq a = refl
+
+pub itrunc_s_eq : (N : ℕ) (x : RattleIeee.Float.Float) → FL.itrunc_s N x ≡ itrunc_s N x
+unfolding itrunc_s
+itrunc_s_eq N x = refl
+
+pub itrunc_u_eq : (N : ℕ) (x : RattleIeee.Float.Float) → FL.itrunc_u N x ≡ itrunc_u N x
+unfolding itrunc_u
+itrunc_u_eq N x = refl
+
+pub itrunc_sat_s_eq : (N : ℕ) (x : RattleIeee.Float.Float) → FL.itrunc_sat_s N x ≡ itrunc_sat_s N x
+unfolding itrunc_sat_s
+itrunc_sat_s_eq N x = refl
+
+pub itrunc_sat_u_eq : (N : ℕ) (x : RattleIeee.Float.Float) → FL.itrunc_sat_u N x ≡ itrunc_sat_u N x
+unfolding itrunc_sat_u
+itrunc_sat_u_eq N x = refl
+
+itrunc_false_eq : (sg : Bool) (n : ℕ) (v : RattleIeee.Float.Float)
+    → itrunc false sg n v ≡ cond sg (itrunc_s n v) (itrunc_u n v)
+itrunc_false_eq true _ _ = refl
+itrunc_false_eq false _ _ = refl
+
+itrunc_true_eq : (sg : Bool) (n : ℕ) (v : RattleIeee.Float.Float)
+    → itrunc true sg n v ≡ some (cond sg (itrunc_sat_s n v) (itrunc_sat_u n v))
+itrunc_true_eq true _ _ = refl
+itrunc_true_eq false _ _ = refl
+
+-- ---- Result bounds (< 2^64)
+
+float_bits_lt : (f : Format) (v : RattleIeee.Float.Float) → T (RattleSep.Proofs.Ieee.Class.fits f v)
+    → FL.float_bits f v < 2 ^ 64
+float_bits_lt binary32 v good = by_nan (is_nan v)
+  where
+    by_nan : (b : Bool) → cond b (FL.one_nan binary32) (to_bits binary32 v) < 2 ^ 64
+    by_nan true = omega
+    by_nan false = omega (to_bits-lt binary32 v good)
+float_bits_lt binary64 v good = by_nan (is_nan v)
+  where
+    by_nan : (b : Bool) → cond b (FL.one_nan binary64) (to_bits binary64 v) < 2 ^ 64
+    by_nan true = omega
+    by_nan false = to_bits-lt binary64 v good
+
+cond_lt64 : (c : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond c x y < 2 ^ 64
+cond_lt64 true x _ = x
+cond_lt64 false _ y = y
+
+fmax_lt : (f : Format) (a b : ℕ) → FL.one_nan f < 2 ^ 64 → a < 2 ^ 64 → b < 2 ^ 64 → FL.fmax f a b < 2 ^ 64
+unfolding FL.fmax
+fmax_lt binary32 a b nl al bl =
+    cond_lt64 (is_nan (of_bits binary32 a) || is_nan (of_bits binary32 b)) nl
+      (cond_lt64 (RattleIeee.Compare.lt (of_bits binary32 a) (of_bits binary32 b)) bl
+        (cond_lt64 (RattleIeee.Compare.lt (of_bits binary32 b) (of_bits binary32 a)) al
+          (cond_lt64 (native.Bool.ltb a (top binary32)) al bl)))
+fmax_lt binary64 a b nl al bl =
+    cond_lt64 (is_nan (of_bits binary64 a) || is_nan (of_bits binary64 b)) nl
+      (cond_lt64 (RattleIeee.Compare.lt (of_bits binary64 a) (of_bits binary64 b)) bl
+        (cond_lt64 (RattleIeee.Compare.lt (of_bits binary64 b) (of_bits binary64 a)) al
+          (cond_lt64 (native.Bool.ltb a (top binary64)) al bl)))
+
+fmin_lt : (f : Format) (a b : ℕ) → FL.one_nan f < 2 ^ 64 → a < 2 ^ 64 → b < 2 ^ 64 → FL.fmin f a b < 2 ^ 64
+unfolding FL.fmin
+fmin_lt binary32 a b nl al bl =
+    cond_lt64 (is_nan (of_bits binary32 a) || is_nan (of_bits binary32 b)) nl
+      (cond_lt64 (RattleIeee.Compare.lt (of_bits binary32 a) (of_bits binary32 b)) al
+        (cond_lt64 (RattleIeee.Compare.lt (of_bits binary32 b) (of_bits binary32 a)) bl
+          (cond_lt64 (native.Bool.ltb a (top binary32)) bl al)))
+fmin_lt binary64 a b nl al bl =
+    cond_lt64 (is_nan (of_bits binary64 a) || is_nan (of_bits binary64 b)) nl
+      (cond_lt64 (RattleIeee.Compare.lt (of_bits binary64 a) (of_bits binary64 b)) al
+        (cond_lt64 (RattleIeee.Compare.lt (of_bits binary64 b) (of_bits binary64 a)) bl
+          (cond_lt64 (native.Bool.ltb a (top binary64)) bl al)))
+
+nan32_lt : FL.one_nan binary32 < 2 ^ 64
+nan32_lt = omega
+
+nan64_lt : FL.one_nan binary64 < 2 ^ 64
+nan64_lt = omega
+
+float_two_lt : (op : FloatOp) (s : Size) (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64
+    → FL.float_two_spec op (format_of s) a b < 2 ^ 64
+float_two_lt FloatOp.Add s a b _ _ = float_bits_lt (format_of s) _ (add-fits (format_of s) (of_bits (format_of s) a) (of_bits (format_of s) b))
+float_two_lt FloatOp.Sub s a b _ _ = float_bits_lt (format_of s) _ (sub-fits (format_of s) (of_bits (format_of s) a) (of_bits (format_of s) b))
+float_two_lt FloatOp.Mul s a b _ _ = float_bits_lt (format_of s) _ (mul-fits (format_of s) (of_bits (format_of s) a) (of_bits (format_of s) b))
+float_two_lt FloatOp.Div s a b _ _ = float_bits_lt (format_of s) _ (div-fits (format_of s) (of_bits (format_of s) a) (of_bits (format_of s) b))
+float_two_lt FloatOp.Max Size.S32 a b al bl = fmax_lt binary32 a b nan32_lt al bl
+float_two_lt FloatOp.Max Size.S64 a b al bl = fmax_lt binary64 a b nan64_lt al bl
+float_two_lt FloatOp.Min Size.S32 a b al bl = fmin_lt binary32 a b nan32_lt al bl
+float_two_lt FloatOp.Min Size.S64 a b al bl = fmin_lt binary64 a b nan64_lt al bl
+
+float_un_lt : (op : FloatUn) (s : Size) (a : ℕ) → FL.float_un_spec op (format_of s) a < 2 ^ 64
+float_un_lt FloatUn.Sqrt s a = float_bits_lt (format_of s) _ (sqrt-fits (format_of s) (of_bits (format_of s) a))
+float_un_lt FloatUn.Near s a = float_bits_lt (format_of s) _ (to_whole-fits RattleIeee.Arithmetic.ties_even (format_of s) (of_bits (format_of s) a))
+float_un_lt FloatUn.Up s a = float_bits_lt (format_of s) _ (to_whole-fits RattleIeee.Arithmetic.toward_positive (format_of s) (of_bits (format_of s) a))
+float_un_lt FloatUn.Down s a = float_bits_lt (format_of s) _ (to_whole-fits RattleIeee.Arithmetic.toward_negative (format_of s) (of_bits (format_of s) a))
+float_un_lt FloatUn.Cut s a = float_bits_lt (format_of s) _ (to_whole-fits RattleIeee.Arithmetic.toward_zero (format_of s) (of_bits (format_of s) a))
+
+fpromote_lt : (a : ℕ) → a < 2 ^ 32 → FL.fpromote a < 2 ^ 64
+fpromote_lt a small = by_n (nan_bits binary32 a)
+  where
+    by_n : (b : Bool)
+        → cond b (a / 2147483648 * 9223372036854775808 + 9221120237041090560 + a % 4194304 * 536870912)
+            (to_bits binary64 (rounded binary64 (of_bits binary32 a))) < 2 ^ 64
+    by_n true = omega small
+    by_n false = to_bits-lt binary64 (rounded binary64 (of_bits binary32 a)) (rounded-fits binary64 (of_bits binary32 a))
+
+fdemote_lt : (a : ℕ) → a < 2 ^ 64 → FL.fdemote a < 2 ^ 64
+fdemote_lt a small = by_n (nan_bits binary64 a)
+  where
+    by_n : (b : Bool)
+        → cond b (a / 9223372036854775808 * 2147483648 + 2143289344 + a % 2251799813685248 / 536870912)
+            (to_bits binary32 (rounded binary32 (of_bits binary64 a))) < 2 ^ 64
+    by_n true = omega small
+    by_n false = omega (to_bits-lt binary32 (rounded binary32 (of_bits binary64 a)) (rounded-fits binary32 (of_bits binary64 a)))
+
+itrunc_sat_s_lt : (s : Size) (v : RattleIeee.Float.Float) → FL.itrunc_sat_s (Rattle.wasmc.specs.Pieces.bits_of s) v < 2 ^ 64
+itrunc_sat_s_lt Size.S32 (RattleIeee.Float.nan _ _ _) = omega
+itrunc_sat_s_lt Size.S64 (RattleIeee.Float.nan _ _ _) = omega
+itrunc_sat_s_lt Size.S32 (RattleIeee.Float.inf true) = omega
+itrunc_sat_s_lt Size.S32 (RattleIeee.Float.inf false) = omega
+itrunc_sat_s_lt Size.S64 (RattleIeee.Float.inf true) = omega
+itrunc_sat_s_lt Size.S64 (RattleIeee.Float.inf false) = omega
+itrunc_sat_s_lt Size.S32 (RattleIeee.Float.fin true _ _) = omega
+itrunc_sat_s_lt Size.S32 (RattleIeee.Float.fin false _ _) = omega
+itrunc_sat_s_lt Size.S64 (RattleIeee.Float.fin true _ _) = omega
+itrunc_sat_s_lt Size.S64 (RattleIeee.Float.fin false _ _) = omega
+
+itrunc_sat_u_lt : (s : Size) (v : RattleIeee.Float.Float) → FL.itrunc_sat_u (Rattle.wasmc.specs.Pieces.bits_of s) v < 2 ^ 64
+itrunc_sat_u_lt Size.S32 (RattleIeee.Float.nan _ _ _) = omega
+itrunc_sat_u_lt Size.S64 (RattleIeee.Float.nan _ _ _) = omega
+itrunc_sat_u_lt Size.S32 (RattleIeee.Float.inf true) = omega
+itrunc_sat_u_lt Size.S32 (RattleIeee.Float.inf false) = omega
+itrunc_sat_u_lt Size.S64 (RattleIeee.Float.inf true) = omega
+itrunc_sat_u_lt Size.S64 (RattleIeee.Float.inf false) = omega
+itrunc_sat_u_lt Size.S32 (RattleIeee.Float.fin true _ _) = omega
+itrunc_sat_u_lt Size.S32 (RattleIeee.Float.fin false _ _) = omega
+itrunc_sat_u_lt Size.S64 (RattleIeee.Float.fin true _ _) = omega
+itrunc_sat_u_lt Size.S64 (RattleIeee.Float.fin false _ _) = omega
+
+-- ---- Frame-parameterized float operation rules
+
+pub size_eq : (s : Size) → size (one (is_wide s)) ≡ Rattle.wasmc.specs.Pieces.bits_of s
+size_eq Size.S32 = refl
+size_eq Size.S64 = refl
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+cast_low_lt_w : (fr : Size) (sg : Bool) (t : Size) → cast_low_of fr sg t < 2 ^ width (one (is_wide fr))
+cast_low_lt_w Size.S32 false Size.S32 = omega
+cast_low_lt_w Size.S64 false Size.S32 = omega
+cast_low_lt_w Size.S32 true Size.S32 = omega
+cast_low_lt_w Size.S64 true Size.S32 = omega
+cast_low_lt_w Size.S32 false Size.S64 = omega
+cast_low_lt_w Size.S64 false Size.S64 = omega
+cast_low_lt_w Size.S32 true Size.S64 = omega
+cast_low_lt_w Size.S64 true Size.S64 = omega
+
+cast_high_lt_w : (fr : Size) (sg : Bool) (t : Size) → cast_high_of fr sg t < 2 ^ width (one (is_wide fr))
+cast_high_lt_w Size.S32 false Size.S32 = omega
+cast_high_lt_w Size.S64 false Size.S32 = omega
+cast_high_lt_w Size.S32 true Size.S32 = omega
+cast_high_lt_w Size.S64 true Size.S32 = omega
+cast_high_lt_w Size.S32 false Size.S64 = omega
+cast_high_lt_w Size.S64 false Size.S64 = omega
+cast_high_lt_w Size.S32 true Size.S64 = omega
+cast_high_lt_w Size.S64 true Size.S64 = omega
+
+mod_w128 : (b : Bool) (u : ℕ) → u % 2 ^ 128 % 2 ^ width (one b) ≡ u % 2 ^ width (one b)
+mod_w128 true u = omega
+mod_w128 false u = omega
+
+cast_low_lt64 : (fr : Size) (sg : Bool) (t : Size) → cast_low_of fr sg t < 2 ^ 64
+cast_low_lt64 Size.S32 false Size.S32 = omega
+cast_low_lt64 Size.S64 false Size.S32 = omega
+cast_low_lt64 Size.S32 true Size.S32 = omega
+cast_low_lt64 Size.S64 true Size.S32 = omega
+cast_low_lt64 Size.S32 false Size.S64 = omega
+cast_low_lt64 Size.S64 false Size.S64 = omega
+cast_low_lt64 Size.S32 true Size.S64 = omega
+cast_low_lt64 Size.S64 true Size.S64 = omega
+
+cast_high_lt64 : (fr : Size) (sg : Bool) (t : Size) → cast_high_of fr sg t < 2 ^ 64
+cast_high_lt64 Size.S32 false Size.S32 = omega
+cast_high_lt64 Size.S64 false Size.S32 = omega
+cast_high_lt64 Size.S32 true Size.S32 = omega
+cast_high_lt64 Size.S64 true Size.S32 = omega
+cast_high_lt64 Size.S32 false Size.S64 = omega
+cast_high_lt64 Size.S64 false Size.S64 = omega
+cast_high_lt64 Size.S32 true Size.S64 = omega
+cast_high_lt64 Size.S64 true Size.S64 = omega
+
+cast_low_eq : (fr : Size) (sg : Bool) (t : Size) → cast_low_of fr sg t ≡ FL.cast_low (is_wide fr) sg (is_wide t)
+cast_low_eq Size.S32 false Size.S32 = refl
+cast_low_eq Size.S64 false Size.S32 = refl
+cast_low_eq Size.S32 true Size.S32 = refl
+cast_low_eq Size.S64 true Size.S32 = refl
+cast_low_eq Size.S32 false Size.S64 = refl
+cast_low_eq Size.S64 false Size.S64 = refl
+cast_low_eq Size.S32 true Size.S64 = refl
+cast_low_eq Size.S64 true Size.S64 = refl
+
+cast_high_eq : (fr : Size) (sg : Bool) (t : Size) → cast_high_of fr sg t ≡ FL.cast_high (is_wide fr) sg (is_wide t)
+cast_high_eq Size.S32 false Size.S32 = refl
+cast_high_eq Size.S64 false Size.S32 = refl
+cast_high_eq Size.S32 true Size.S32 = refl
+cast_high_eq Size.S64 true Size.S32 = refl
+cast_high_eq Size.S32 false Size.S64 = refl
+cast_high_eq Size.S64 false Size.S64 = refl
+cast_high_eq Size.S32 true Size.S64 = refl
+cast_high_eq Size.S64 true Size.S64 = refl
+
+cast_strict_eq : (fr : Size) (sg : Bool) (t : Size) → cast_strict_of fr sg t ≡ FL.cast_strict (is_wide fr) sg (is_wide t)
+cast_strict_eq Size.S32 false Size.S32 = refl
+cast_strict_eq Size.S64 false Size.S32 = refl
+cast_strict_eq Size.S32 true Size.S32 = refl
+cast_strict_eq Size.S64 true Size.S32 = refl
+cast_strict_eq Size.S32 false Size.S64 = refl
+cast_strict_eq Size.S64 false Size.S64 = refl
+cast_strict_eq Size.S32 true Size.S64 = refl
+cast_strict_eq Size.S64 true Size.S64 = refl
+
+cut_eq_read : (s : Size) (st : State) → Fits st → (r : ℕ) → cut s (State.x st r) ≡ read st r (width (one (is_wide s)))
+cut_eq_read Size.S32 st fits r = refl
+cut_eq_read Size.S64 st fits r = sym (read_64_fits st fits r)
+
+cut_lt : (s : Size) (v : ℕ) → v < 2 ^ 64 → cut s v < 2 ^ 64
+cut_lt Size.S32 v _ = omega
+cut_lt Size.S64 v h = h
+
+settled_eq_acts : (s : Size)
+    → settled_ps s ≡ acts ([ Inst.Fcmp (is_wide s) 0 0, Inst.FromFloat (is_wide s) 0 0 ]
+        ++ loading 1 (FL.one_nan (format (one (is_wide s))))
+        ++ [ Inst.Csel true 0 1 0 Cond.Vs ])
+settled_eq_acts s =
+    rw (format_eq s, one_nan_eq s)
+      (ap (acts [ Inst.Fcmp (is_wide s) 0 0, Inst.FromFloat (is_wide s) 0 0 ] ++◌)
+          (sym (acts_append (loading 1 (p_one_nan s)) [ Inst.Csel true 0 1 0 Cond.Vs ]))
+      ∙ sym (acts_append [ Inst.Fcmp (is_wide s) 0 0, Inst.FromFloat (is_wide s) 0 0 ]
+              (loading 1 (p_one_nan s) ++ [ Inst.Csel true 0 1 0 Cond.Vs ])))
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  pub float_bin_gives : (op : FloatOp) (s : Size) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (acts ([ Inst.ToFloat (is_wide s) 0 0, Inst.ToFloat (is_wide s) 1 1, Inst.Float op (is_wide s) 0 0 1 ]) ++ settled_ps s) st
+          (some (float_calc op (format_of s) (cut s (State.x st 0)) (cut s (State.x st 1))))
+  float_bin_gives op s e st holds =
+      let d = is_wide s in
+      let f = format (one d) in
+      let w = width (one d) in
+      let a = read st 0 w in
+      let b = read st 1 w in
+      let raw = ArmThread.Floats.two (Rattle.arm64.specs.Meaning.float_opcode op) (one d) a b in
+      let res = FL.float_two_spec op f a b in
+      let s_v = put_v (put_v st 1 b) 0 raw in
+      let s_fl = Straight.flagged s_v (compare (one d) raw raw) in
+      let s1 = put s_fl 1 (FL.one_nan f) in
+      let t = put s1 0 res in
+      let h_fl : Holds limit F e s_fl =
+        flagged limit F few room e s_v _ (scratch_v limit F few room e (put_v st 1 b) 0 raw (scratch_v limit F few room e st 1 b holds)) in
+      let h_t : Holds limit F e t =
+        scratch limit F few room e s1 0 res (scratch limit F few room e s_fl 1 (FL.one_nan f) h_fl (inl omega)) (inl omega) in
+      let is_all = FL.float_binop_all (prog_of F.perm) op d 0 1 1 0 1 st holds.formed omega omega omega omega in
+      let ps_eq : acts [ Inst.ToFloat d 0 0, Inst.ToFloat d 1 1, Inst.Float op d 0 0 1 ] ++ settled_ps s
+          ≡ acts ([ Inst.ToFloat d 0 0, Inst.ToFloat d 1 1, Inst.Float op d 0 0 1 ]
+              ++ [ Inst.Fcmp d 0 0, Inst.FromFloat d 0 0 ]
+              ++ loading 1 (FL.one_nan f)
+              ++ [ Inst.Csel true 0 1 0 Cond.Vs ]) =
+        ap (acts [ Inst.ToFloat d 0 0, Inst.ToFloat d 1 1, Inst.Float op d 0 0 1 ] ++◌) (settled_eq_acts s)
+        ∙ sym (acts_append [ Inst.ToFloat d 0 0, Inst.ToFloat d 1 1, Inst.Float op d 0 0 1 ]
+            ([ Inst.Fcmp d 0 0, Inst.FromFloat d 0 0 ] ++ loading 1 (FL.one_nan f) ++ [ Inst.Csel true 0 1 0 Cond.Vs ])) in
+      let a_eq : a ≡ cut s (State.x st 0) = sym (cut_eq_read s st holds.formed 0) in
+      let b_eq : b ≡ cut s (State.x st 1) = sym (cut_eq_read s st holds.formed 1) in
+      let res_lt : res < 2 ^ 64 =
+        rw (format_eq s) (float_two_lt op s a b (rw a_eq (cut_lt s _ (holds.formed.registers 0))) (rw b_eq (cut_lt s _ (holds.formed.registers 1)))) in
+      let res_eq : res ≡ float_calc op (format_of s) (cut s (State.x st 0)) (cut s (State.x st 1)) =
+        rw (format_eq s, a_eq, b_eq) (float_two_eq op s (cut s (State.x st 0)) (cut s (State.x st 1))) in
+      (t, subst (λ ps. Acts F.perm ps st (some t)) (sym ps_eq)
+          (acts_of_all F.perm ([ Inst.ToFloat d 0 0, Inst.ToFloat d 1 1, Inst.Float op d 0 0 1 ]
+              ++ [ Inst.Fcmp d 0 0, Inst.FromFloat d 0 0 ]
+              ++ loading 1 (FL.one_nan f)
+              ++ [ Inst.Csel true 0 1 0 Cond.Vs ]) st t is_all),
+        h_t, put_same s1 0 res omega ∙ mod64 res_lt ∙ res_eq)
+
+  pub float_pick_gives : (least_ : Bool) (s : Size) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (calc_ps s (Calc.Pick least_)) st
+          (some (picked least_ (format_of s) (cut s (State.x st 0)) (cut s (State.x st 1))))
+  float_pick_gives true s e st holds = float_bin_gives FloatOp.Min s e st holds
+  float_pick_gives false s e st holds = float_bin_gives FloatOp.Max s e st holds
+
+  pub float_cmp_gives : (how : Relation) (s : Size) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (calc_ps s (Calc.Compare how)) st
+          (some (related how (format_of s) (cut s (State.x st 0)) (cut s (State.x st 1))))
+  float_cmp_gives how s e st h_ =
+      let d = is_wide s in
+      let w = width (one d) in
+      let a = read st 0 w in
+      let b = read st 1 w in
+      let res = one (holds (cond_bits (rel_cond how)) (compare (one d) a b)) in
+      let s_v = put_v (put_v st 0 a) 1 b in
+      let s_fl = Straight.flagged s_v (compare (one d) a b) in
+      let t = put s_fl 0 res in
+      let h_fl : Holds limit F e s_fl =
+        flagged limit F few room e s_v _ (scratch_v limit F few room e (put_v st 0 a) 1 b (scratch_v limit F few room e st 0 a h_)) in
+      let h_t : Holds limit F e t = scratch limit F few room e s_fl 0 res h_fl (inl omega) in
+      let is_all = FL.float_cmp_all (prog_of F.perm) d (rel_cond how) 0 0 1 0 1 st h_.formed omega in
+      let a_eq : a ≡ cut s (State.x st 0) = sym (cut_eq_read s st h_.formed 0) in
+      let b_eq : b ≡ cut s (State.x st 1) = sym (cut_eq_read s st h_.formed 1) in
+      let res_lt : res < 2 ^ 64 = one_lt (holds (cond_bits (rel_cond how)) (compare (one d) a b)) in
+      let res_eq : res ≡ related how (format_of s) (cut s (State.x st 0)) (cut s (State.x st 1)) =
+        rw (a_eq, b_eq) (fcmp_rel_eq how s (cut s (State.x st 0)) (cut s (State.x st 1))) in
+      (t, acts_of_all F.perm [ Inst.ToFloat d 0 0, Inst.ToFloat d 1 1, Inst.Fcmp d 0 1, Rattle.arm64.specs.Forms.setting 0 (rel_cond how) ] st t is_all, h_t, put_same s_fl 0 res omega ∙ mod64 res_lt ∙ res_eq)
+    where
+      one_lt : (c : Bool) → one c < 2 ^ 64
+      one_lt true = omega
+      one_lt false = omega
+
+  pub float_un_gives : (op : FloatUn) (s : Size) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (change_ps (Change.One op s)) st
+          (some (elim op [
+            | FloatUn.Sqrt ↦ N.fsqrt_ (format_of s) (cut s (State.x st 0))
+            | FloatUn.Up ↦ N.fwhole_ (way_of FloatUn.Up) (format_of s) (cut s (State.x st 0))
+            | FloatUn.Down ↦ N.fwhole_ (way_of FloatUn.Down) (format_of s) (cut s (State.x st 0))
+            | FloatUn.Cut ↦ N.fwhole_ (way_of FloatUn.Cut) (format_of s) (cut s (State.x st 0))
+            | FloatUn.Near ↦ N.fwhole_ (way_of FloatUn.Near) (format_of s) (cut s (State.x st 0))
+          ]))
+  float_un_gives op s e st holds =
+      let d = is_wide s in
+      let f = format (one d) in
+      let w = width (one d) in
+      let a = read st 0 w in
+      let raw = cond (eqb (Rattle.arm64.specs.Meaning.float_one_opcode op) 3)
+          (ArmThread.Floats.unary RattleIeee.Arithmetic.sqrt (one d) a)
+          (ArmThread.Floats.round_whole (Rattle.arm64.specs.Meaning.float_one_opcode op) (one d) a) in
+      let res = FL.float_un_spec op f a in
+      let s_v = put_v st 0 raw in
+      let s_fl = Straight.flagged s_v (compare (one d) raw raw) in
+      let s1 = put s_fl 1 (FL.one_nan f) in
+      let t = put s1 0 res in
+      let h_fl : Holds limit F e s_fl =
+        flagged limit F few room e s_v _ (scratch_v limit F few room e st 0 raw holds) in
+      let h_t : Holds limit F e t =
+        scratch limit F few room e s1 0 res (scratch limit F few room e s_fl 1 (FL.one_nan f) h_fl (inl omega)) (inl omega) in
+      let is_all = FL.float_unop_all (prog_of F.perm) op d 0 1 0 st holds.formed omega omega omega in
+      let ps_eq : acts [ Inst.ToFloat d 0 0, Inst.FloatOne op d 0 0 ] ++ settled_ps s
+          ≡ acts ([ Inst.ToFloat d 0 0, Inst.FloatOne op d 0 0 ]
+              ++ [ Inst.Fcmp d 0 0, Inst.FromFloat d 0 0 ]
+              ++ loading 1 (FL.one_nan f)
+              ++ [ Inst.Csel true 0 1 0 Cond.Vs ]) =
+        ap (acts [ Inst.ToFloat d 0 0, Inst.FloatOne op d 0 0 ] ++◌) (settled_eq_acts s)
+        ∙ sym (acts_append [ Inst.ToFloat d 0 0, Inst.FloatOne op d 0 0 ]
+            ([ Inst.Fcmp d 0 0, Inst.FromFloat d 0 0 ] ++ loading 1 (FL.one_nan f) ++ [ Inst.Csel true 0 1 0 Cond.Vs ])) in
+      let a_eq : a ≡ cut s (State.x st 0) = sym (cut_eq_read s st holds.formed 0) in
+      let res_lt : res < 2 ^ 64 = rw (format_eq s) (float_un_lt op s a) in
+      let res_eq : res ≡ elim op [
+            | FloatUn.Sqrt ↦ N.fsqrt_ (format_of s) (cut s (State.x st 0))
+            | FloatUn.Up ↦ N.fwhole_ (way_of FloatUn.Up) (format_of s) (cut s (State.x st 0))
+            | FloatUn.Down ↦ N.fwhole_ (way_of FloatUn.Down) (format_of s) (cut s (State.x st 0))
+            | FloatUn.Cut ↦ N.fwhole_ (way_of FloatUn.Cut) (format_of s) (cut s (State.x st 0))
+            | FloatUn.Near ↦ N.fwhole_ (way_of FloatUn.Near) (format_of s) (cut s (State.x st 0))
+          ] = rw (format_eq s, a_eq) (float_un_eq op s (cut s (State.x st 0))) in
+      (t, subst (λ ps. Acts F.perm ps st (some t)) (sym ps_eq)
+          (acts_of_all F.perm ([ Inst.ToFloat d 0 0, Inst.FloatOne op d 0 0 ]
+              ++ [ Inst.Fcmp d 0 0, Inst.FromFloat d 0 0 ]
+              ++ loading 1 (FL.one_nan f)
+              ++ [ Inst.Csel true 0 1 0 Cond.Vs ]) st t is_all),
+        h_t, put_same s1 0 res omega ∙ mod64 res_lt ∙ res_eq)
+
+  pub of_int_gives : (to from_ : Size) (sg : Bool) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (change_ps (Change.OfInt to from_ sg)) st
+          (some (N.fconvert_ (format_of to) (cond sg (N.signed_ (Rattle.wasmc.specs.Pieces.bits_of from_) (cut from_ (State.x st 0))) (RattleIntegers.Integer.pos (cut from_ (State.x st 0))))))
+  unfolding N.fconvert_
+  of_int_gives to from_ sg e st holds =
+      let d = is_wide to in
+      let w = is_wide from_ in
+      let f = format (one d) in
+      let n = size (one w) in
+      let a = read st 0 n in
+      let res = FL.float_bits f (of_int f (cond sg (Rattle.arm64.specs.Lemmas.Values.signed n a) (RattleIntegers.Integer.pos a))) in
+      let s1 = put_v st 0 res in
+      let t = put s1 0 res in
+      let h_t : Holds limit F e t =
+        scratch limit F few room e s1 0 res (scratch_v limit F few room e st 0 res holds) (inl omega) in
+      let is_all = FL.of_int_all (prog_of F.perm) sg w d 0 0 st holds.formed in
+      let a_eq : a ≡ cut from_ (State.x st 0) = sym (cut_eq_read from_ st holds.formed 0) in
+      let res_lt : res < 2 ^ 64 = float_bits_lt f _ (of_int-fits f _) in
+      let res_eq : res ≡ n_float_bits (format_of to) (of_int (format_of to) (cond sg (N.signed_ (Rattle.wasmc.specs.Pieces.bits_of from_) (cut from_ (State.x st 0))) (RattleIntegers.Integer.pos (cut from_ (State.x st 0))))) =
+        rw (format_eq to, a_eq, size_eq from_) (float_bits_eq (format_of to) _) in
+      (t, acts_of_all F.perm [ Inst.OfInt sg w d 0 0, Inst.FromFloat d 0 0 ] st t is_all, h_t, put_same s1 0 res omega ∙ mod64 res_lt ∙ res_eq)
+
+  pub promote_gives : (e : Slots) (st : State) → Holds limit F e st
+      → Gives limit F e (change_ps Change.Promote) st (some (fpromote_ (State.x st 0 % 4294967296)))
+  promote_gives e st holds =
+      let a = read st 0 32 in
+      let res = FL.fpromote a in
+      let s1 = put_v st 0 res in
+      let t = put s1 0 res in
+      let h_t : Holds limit F e t =
+        scratch limit F few room e s1 0 res (scratch_v limit F few room e st 0 res holds) (inl omega) in
+      let is_all = FL.promote_all (prog_of F.perm) 0 0 st holds.formed in
+      let res_lt : res < 2 ^ 64 = fpromote_lt a (read_lt st 0 32) in
+      (t, acts_of_all F.perm [ Inst.ToFloat false 0 0, Inst.Widen 0 0, Inst.FromFloat true 0 0 ] st t is_all, h_t, put_same s1 0 res omega ∙ mod64 res_lt ∙ fpromote_eq a)
+
+  pub demote_gives : (e : Slots) (st : State) → Holds limit F e st
+      → Gives limit F e (change_ps Change.Demote) st (some (fdemote_ (State.x st 0)))
+  demote_gives e st holds =
+      let a = State.x st 0 in
+      let res = FL.fdemote a in
+      let s1 = put_v st 0 res in
+      let t = put s1 0 res in
+      let h_t : Holds limit F e t =
+        scratch limit F few room e s1 0 res (scratch_v limit F few room e st 0 res holds) (inl omega) in
+      let is_all = FL.demote_all (prog_of F.perm) 0 0 st holds.formed in
+      let res_lt : res < 2 ^ 64 = fdemote_lt a (holds.formed.registers 0) in
+      (t, acts_of_all F.perm [ Inst.ToFloat true 0 0, Inst.Narrow 0 0, Inst.FromFloat false 0 0 ] st t is_all, h_t, put_same s1 0 res omega ∙ mod64 res_lt ∙ fdemote_eq a)
+
+  pub cast_gives : (from_ : Size) (sg : Bool) (to : Size) (sat : Bool) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (change_ps (Change.Cast from_ sg to sat)) st
+          (itrunc sat sg (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+  cast_gives from_ sg to true e st holds =
+      let d = is_wide from_ in
+      let tw = is_wide to in
+      let f = format (one d) in
+      let n = size (one tw) in
+      let ww = width (one d) in
+      let a = read st 0 ww in
+      let res = cond sg (FL.itrunc_sat_s n (of_bits f a)) (FL.itrunc_sat_u n (of_bits f a)) in
+      let s1 = put_v st 0 a in
+      let t = put s1 0 res in
+      let h_t : Holds limit F e t =
+        scratch limit F few room e s1 0 res (scratch_v limit F few room e st 0 a holds) (inl omega) in
+      let is_all = FL.trunc_sat_all (prog_of F.perm) sg tw d 0 0 st in
+      let a_eq : a ≡ cut from_ (State.x st 0) = sym (cut_eq_read from_ st holds.formed 0) in
+      let res_lt : res < 2 ^ 64 = rw (size_eq to, format_eq from_) (by_sg sg) in
+      let res_eq : res ≡ cond sg (itrunc_sat_s (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+          (itrunc_sat_u (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0)))) =
+        rw (size_eq to, format_eq from_, a_eq) (by_sg_eq sg) in
+      subst (Gives limit F e (cast_ps from_ sg to true) st)
+        (sym (itrunc_true_eq sg (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0)))))
+        (t, acts_of_all F.perm [ Inst.ToFloat d 0 0, Inst.ToInt sg tw d 0 0 ] st t is_all, h_t, put_same s1 0 res omega ∙ mod64 res_lt ∙ res_eq)
+    where
+      by_sg : (b : Bool) → cond b (FL.itrunc_sat_s (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (read st 0 (width (one (is_wide from_))))))
+          (FL.itrunc_sat_u (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (read st 0 (width (one (is_wide from_)))))) < 2 ^ 64
+      by_sg true = itrunc_sat_s_lt to _
+      by_sg false = itrunc_sat_u_lt to _
+      by_sg_eq : (b : Bool) → cond b (FL.itrunc_sat_s (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+          (FL.itrunc_sat_u (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+          ≡ cond b (itrunc_sat_s (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+              (itrunc_sat_u (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+      by_sg_eq true = itrunc_sat_s_eq _ _
+      by_sg_eq false = itrunc_sat_u_eq _ _
+  cast_gives from_ sg to false e st h_ =
+      let d = is_wide from_ in
+      let tw = is_wide to in
+      let f = format (one d) in
+      let n = size (one tw) in
+      let ww = width (one d) in
+      let a = read st 0 ww in
+      let lo_val = cast_low_of from_ sg to in
+      let hi_val = cast_high_of from_ sg to in
+      let lo_c = cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge in
+      let lo_lt : lo_val < 2 ^ 64 = cast_low_lt64 from_ sg to in
+      let hi_lt : hi_val < 2 ^ 64 = cast_high_lt64 from_ sg to in
+      let a_eq : a ≡ cut from_ (State.x st 0) = sym (cut_eq_read from_ st h_.formed 0) in
+      let lo_ok = holds (cond_bits lo_c) (compare (one d) a lo_val) in
+      let hi_ok = holds (cond_bits Cond.Mi) (compare (one d) a hi_val) in
+      let bounds = FL.trunc_bounds_is d sg tw a in
+      let spec_eq : cond (lo_ok && hi_ok)
+          (some (cond sg (FL.itrunc_sat_s n (of_bits f a)) (FL.itrunc_sat_u n (of_bits f a)))) none
+          ≡ cond sg (itrunc_s n (of_bits (format_of from_) (cut from_ (State.x st 0))))
+              (itrunc_u n (of_bits (format_of from_) (cut from_ (State.x st 0)))) =
+        rw (cast_strict_eq from_ sg to, cast_low_eq from_ sg to, cast_high_eq from_ sg to,
+            sym (FL.to_signed_bits_is tw d a), sym (FL.to_unsigned_bits_is tw d a))
+          (bounds ∙ rw (format_eq from_, a_eq) (by_sg_spec sg)) in
+      let s1 = put_v st 0 a in
+      let d1 = FL.to_float_does F.perm d 0 0 st in
+      let s2 = put s1 1 lo_val in
+      let f1 = put_v_fits st h_.formed 0 a in
+      let a_lo = acts_const F.perm 1 lo_val s1 f1 omega lo_lt in
+      let rv0_s2 : read_v s2 0 ww ≡ a =
+        ap (λ u. u % 2 ^ ww) (ArmThread.Proofs.Straight.put_v_same st 0 a) ∙ mod_w128 d a ∙ mod-eq_of_lt (read_lt st 0 ww) in
+      let lo_mod : read s2 1 ww ≡ lo_val =
+        ap (λ u. u % 2 ^ ww) (put_same s1 1 lo_val omega ∙ mod64 lo_lt) ∙ mod-eq_of_lt (cast_low_lt_w from_ sg to) in
+      let s3 = put_v s2 1 lo_val in
+      let d2 : does F.perm (meaning (Inst.ToFloat d 1 1)) s2 ≡ some s3 =
+        FL.to_float_does F.perm d 1 1 s2 ∙ ap (λ u. some (put_v s2 1 u)) lo_mod in
+      let s4 = Straight.flagged s3 (compare (one d) a lo_val) in
+      let rv1_s3 : read_v s3 1 ww ≡ lo_val =
+        ap (λ u. u % 2 ^ ww) (ArmThread.Proofs.Straight.put_v_same s2 1 lo_val) ∙ mod_w128 d lo_val ∙ mod-eq_of_lt (cast_low_lt_w from_ sg to) in
+      let rv0_s3 : read_v s3 0 ww ≡ a =
+        ap (λ u. u % 2 ^ ww) (ArmThread.Proofs.Straight.put_v_other s2 1 0 lo_val omega) ∙ rv0_s2 in
+      let d3 : does F.perm (meaning (Inst.Fcmp d 0 1)) s3 ≡ some s4 =
+        FL.fcmp_does F.perm d 0 1 s3
+        ∙ ap (λ fl. some (Straight.flagged s3 fl)) (ap (λ u. compare (one d) u (read_v s3 1 ww)) rv0_s3 ∙ ap (compare (one d) a) rv1_s3) in
+      let h4 : Holds limit F e s4 =
+        flagged limit F few room e s3 _
+          (scratch_v limit F few room e s2 1 lo_val
+            (scratch limit F few room e s1 1 lo_val (scratch_v limit F few room e st 0 a h_) (inl omega))) in
+      let goal_eq : cond (lo_ok && hi_ok)
+          (some (cond sg (FL.itrunc_sat_s n (of_bits f a)) (FL.itrunc_sat_u n (of_bits f a)))) none
+          ≡ itrunc false sg (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0))) =
+        spec_eq
+        ∙ ap (λ m. cond sg (itrunc_s m (of_bits (format_of from_) (cut from_ (State.x st 0))))
+            (itrunc_u m (of_bits (format_of from_) (cut from_ (State.x st 0))))) (size_eq to)
+        ∙ sym (itrunc_false_eq sg (Rattle.wasmc.specs.Pieces.bits_of to) (of_bits (format_of from_) (cut from_ (State.x st 0)))) in
+      subst (Gives limit F e (cast_ps from_ sg to false) st) goal_eq
+        (by_lo_ok s1 d1 s2 a_lo s3 d2 s4 refl refl rv0_s3 d3 h4 lo_ok refl)
+    where
+      by_sg_spec : (b : Bool) → cond b (FL.itrunc_s (size (one (is_wide to))) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+          (FL.itrunc_u (size (one (is_wide to))) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+          ≡ cond b (itrunc_s (size (one (is_wide to))) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+              (itrunc_u (size (one (is_wide to))) (of_bits (format_of from_) (cut from_ (State.x st 0))))
+      by_sg_spec true = itrunc_s_eq _ _
+      by_sg_spec false = itrunc_u_eq _ _
+      by_res_lt : (b : Bool) → cond b (FL.itrunc_sat_s (size (one (is_wide to))) (of_bits (format (one (is_wide from_))) (read st 0 (width (one (is_wide from_))))))
+          (FL.itrunc_sat_u (size (one (is_wide to))) (of_bits (format (one (is_wide from_))) (read st 0 (width (one (is_wide from_)))))) < 2 ^ 64
+      by_res_lt true = rw (size_eq to) (itrunc_sat_s_lt to _)
+      by_res_lt false = rw (size_eq to) (itrunc_sat_u_lt to _)
+      by_lo_ok : (s1 : State) → does F.perm (meaning (Inst.ToFloat (is_wide from_) 0 0)) st ≡ some s1
+          → (s2 : State) → Acts F.perm (const_ps 1 (cast_low_of from_ sg to)) s1 (some s2)
+          → (s3 : State) → does F.perm (meaning (Inst.ToFloat (is_wide from_) 1 1)) s2 ≡ some s3
+          → (s4 : State) → State.flags s4 ≡ compare (one (is_wide from_)) (read st 0 (width (one (is_wide from_)))) (cast_low_of from_ sg to)
+          → State.v s4 0 ≡ State.v s3 0
+          → read_v s3 0 (width (one (is_wide from_))) ≡ read st 0 (width (one (is_wide from_)))
+          → does F.perm (meaning (Inst.Fcmp (is_wide from_) 0 1)) s3 ≡ some s4
+          → Holds limit F e s4
+          → (b : Bool) → holds (cond_bits (cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge))
+              (compare (one (is_wide from_)) (read st 0 (width (one (is_wide from_)))) (cast_low_of from_ sg to)) ≡ b
+          → Gives limit F e (cast_ps from_ sg to false) st
+              (cond (b && holds (cond_bits Cond.Mi) (compare (one (is_wide from_)) (read st 0 (width (one (is_wide from_)))) (cast_high_of from_ sg to)))
+                (some (cond sg (FL.itrunc_sat_s (size (one (is_wide to))) (of_bits (format (one (is_wide from_))) (read st 0 (width (one (is_wide from_))))))
+                    (FL.itrunc_sat_u (size (one (is_wide to))) (of_bits (format (one (is_wide from_))) (read st 0 (width (one (is_wide from_))))))))
+                none)
+      by_lo_ok s1 d1 s2 a_lo s3 d2 s4 fl4 v0_s4 rv0_s3 d3 h4 false hlo =
+          let d = is_wide from_ in
+          let lo_c = cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge in
+          let rest_lo = [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard lo_c ]
+              ++ (const_ps 1 (cast_high_of from_ sg to)
+              ++ [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard Cond.Mi ]
+              ++ [ Piece.Do (Inst.ToInt sg (is_wide to) d 0 0) ]) in
+          let ps_eq : ((const_ps 1 (cast_low_of from_ sg to)
+              ++ ([ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard lo_c ]
+              ++ (const_ps 1 (cast_high_of from_ sg to)
+              ++ [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard Cond.Mi ])))
+              ++ [ Piece.Do (Inst.ToInt sg (is_wide to) d 0 0) ])
+              ≡ const_ps 1 (cast_low_of from_ sg to) ++ rest_lo = simp append_assoc in
+          (s1, d1, subst (λ ps. Acts F.perm ps s1 none) (sym ps_eq)
+            (acts_then F.perm (const_ps 1 (cast_low_of from_ sg to)) rest_lo s1 s2 none a_lo
+              (s3, d2, (s4, d3, inl (ap (holds (cond_bits lo_c)) fl4 ∙ hlo, refl)))))
+      by_lo_ok s1 d1 s2 a_lo s3 d2 s4 fl4 v0_s4 rv0_s3 d3 h4 true hlo =
+          let d = is_wide from_ in
+          let ww = width (one d) in
+          let a = read st 0 ww in
+          let hi_val = cast_high_of from_ sg to in
+          let hi_lt : hi_val < 2 ^ 64 = cast_high_lt64 from_ sg to in
+          let s5 = put s4 1 hi_val in
+          let a_hi = acts_const F.perm 1 hi_val s4 h4.formed omega hi_lt in
+          let s6 = put_v s5 1 hi_val in
+          let hi_mod : read s5 1 ww ≡ hi_val =
+            ap (λ u. u % 2 ^ ww) (put_same s4 1 hi_val omega ∙ mod64 hi_lt) ∙ mod-eq_of_lt (cast_high_lt_w from_ sg to) in
+          let d5 : does F.perm (meaning (Inst.ToFloat d 1 1)) s5 ≡ some s6 =
+            FL.to_float_does F.perm d 1 1 s5 ∙ ap (λ u. some (put_v s5 1 u)) hi_mod in
+          let s7 = Straight.flagged s6 (compare (one d) a hi_val) in
+          let rv0_s6 : read_v s6 0 ww ≡ a =
+            ap (λ u. u % 2 ^ ww) (ArmThread.Proofs.Straight.put_v_other s5 1 0 hi_val omega ∙ v0_s4) ∙ rv0_s3 in
+          let rv1_s6 : read_v s6 1 ww ≡ hi_val =
+            ap (λ u. u % 2 ^ ww) (ArmThread.Proofs.Straight.put_v_same s5 1 hi_val) ∙ mod_w128 d hi_val ∙ mod-eq_of_lt (cast_high_lt_w from_ sg to) in
+          let d6 : does F.perm (meaning (Inst.Fcmp d 0 1)) s6 ≡ some s7 =
+            FL.fcmp_does F.perm d 0 1 s6
+            ∙ ap (λ fl. some (Straight.flagged s6 fl)) (ap (λ u. compare (one d) u (read_v s6 1 ww)) rv0_s6 ∙ ap (compare (one d) a) rv1_s6) in
+          let h7 : Holds limit F e s7 =
+            flagged limit F few room e s6 _
+              (scratch_v limit F few room e s5 1 hi_val
+                (scratch limit F few room e s4 1 hi_val h4 (inl omega))) in
+          let lo_c = cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge in
+          by_hi_ok s1 d1 s2 a_lo s3 d2 s4 d3 (ap (holds (cond_bits lo_c)) fl4 ∙ hlo) s5 a_hi s6 d5 s7 refl rv0_s6 d6 h7 (holds (cond_bits Cond.Mi) (compare (one d) a hi_val)) refl
+        where
+          by_hi_ok : (s1 : State) → does F.perm (meaning (Inst.ToFloat (is_wide from_) 0 0)) st ≡ some s1
+              → (s2 : State) → Acts F.perm (const_ps 1 (cast_low_of from_ sg to)) s1 (some s2)
+              → (s3 : State) → does F.perm (meaning (Inst.ToFloat (is_wide from_) 1 1)) s2 ≡ some s3
+              → (s4 : State) → does F.perm (meaning (Inst.Fcmp (is_wide from_) 0 1)) s3 ≡ some s4
+              → holds (cond_bits (cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge)) (State.flags s4) ≡ true
+              → (s5 : State) → Acts F.perm (const_ps 1 (cast_high_of from_ sg to)) s4 (some s5)
+              → (s6 : State) → does F.perm (meaning (Inst.ToFloat (is_wide from_) 1 1)) s5 ≡ some s6
+              → (s7 : State) → State.flags s7 ≡ compare (one (is_wide from_)) (read st 0 (width (one (is_wide from_)))) (cast_high_of from_ sg to)
+              → read_v s7 0 (width (one (is_wide from_))) ≡ read st 0 (width (one (is_wide from_)))
+              → does F.perm (meaning (Inst.Fcmp (is_wide from_) 0 1)) s6 ≡ some s7
+              → Holds limit F e s7
+              → (bh : Bool) → holds (cond_bits Cond.Mi) (compare (one (is_wide from_)) (read st 0 (width (one (is_wide from_)))) (cast_high_of from_ sg to)) ≡ bh
+              → Gives limit F e (cast_ps from_ sg to false) st
+                  (cond bh
+                    (some (cond sg (FL.itrunc_sat_s (size (one (is_wide to))) (of_bits (format (one (is_wide from_))) (read st 0 (width (one (is_wide from_))))))
+                        (FL.itrunc_sat_u (size (one (is_wide to))) (of_bits (format (one (is_wide from_))) (read st 0 (width (one (is_wide from_))))))))
+                    none)
+          by_hi_ok s1 d1 s2 a_lo s3 d2 s4 d3 hlo s5 a_hi s6 d5 s7 fl7 rv0_s6 d6 h7 false hhi =
+              let d = is_wide from_ in
+              let lo_c = cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge in
+              let rest_hi = [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard Cond.Mi, Piece.Do (Inst.ToInt sg (is_wide to) d 0 0) ] in
+              let rest_lo = [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard lo_c ] ++ (const_ps 1 (cast_high_of from_ sg to) ++ rest_hi) in
+              let ps_eq : ((const_ps 1 (cast_low_of from_ sg to)
+                  ++ ([ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard lo_c ]
+                  ++ (const_ps 1 (cast_high_of from_ sg to)
+                  ++ [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard Cond.Mi ])))
+                  ++ [ Piece.Do (Inst.ToInt sg (is_wide to) d 0 0) ])
+                  ≡ const_ps 1 (cast_low_of from_ sg to) ++ rest_lo = simp append_assoc in
+              (s1, d1, subst (λ ps. Acts F.perm ps s1 none) (sym ps_eq)
+                (acts_then F.perm (const_ps 1 (cast_low_of from_ sg to)) rest_lo s1 s2 none a_lo
+                  (s3, d2, (s4, d3, inr (hlo, acts_then F.perm (const_ps 1 (cast_high_of from_ sg to)) rest_hi s4 s5 none a_hi
+                    (s6, d5, (s7, d6, inl (ap (holds (cond_bits Cond.Mi)) fl7 ∙ hhi, refl))))))))
+          by_hi_ok s1 d1 s2 a_lo s3 d2 s4 d3 hlo s5 a_hi s6 d5 s7 fl7 rv0_s6 d6 h7 true hhi =
+              let d = is_wide from_ in
+              let tw = is_wide to in
+              let f = format (one d) in
+              let n = size (one tw) in
+              let a = read st 0 (width (one d)) in
+              let res = cond sg (FL.itrunc_sat_s n (of_bits f a)) (FL.itrunc_sat_u n (of_bits f a)) in
+              let t = put s7 0 res in
+              let d7 : does F.perm (meaning (Inst.ToInt sg tw d 0 0)) s7 ≡ some t =
+                FL.to_int_does F.perm sg tw d 0 0 s7
+                ∙ ap (λ u. some (put s7 0 u))
+                    (ap (λ x. cond sg (ArmThread.Floats.to_signed_bits n (one d) x) (ArmThread.Floats.to_unsigned_bits n (one d) x)) rv0_s6
+                    ∙ rw (FL.to_signed_bits_is tw d a, FL.to_unsigned_bits_is tw d a) refl) in
+              let h_t : Holds limit F e t = scratch limit F few room e s7 0 res h7 (inl omega) in
+              let lo_c = cond (cast_strict_of from_ sg to) Cond.Gt Cond.Ge in
+              let rest_hi = [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard Cond.Mi, Piece.Do (Inst.ToInt sg tw d 0 0) ] in
+              let rest_lo = [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard lo_c ] ++ (const_ps 1 (cast_high_of from_ sg to) ++ rest_hi) in
+              let ps_eq : ((const_ps 1 (cast_low_of from_ sg to)
+                  ++ ([ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard lo_c ]
+                  ++ (const_ps 1 (cast_high_of from_ sg to)
+                  ++ [ Piece.Do (Inst.ToFloat d 1 1), Piece.Do (Inst.Fcmp d 0 1), Piece.Guard Cond.Mi ])))
+                  ++ [ Piece.Do (Inst.ToInt sg tw d 0 0) ])
+                  ≡ const_ps 1 (cast_low_of from_ sg to) ++ rest_lo = simp append_assoc in
+              (t, (s1, d1, subst (λ ps. Acts F.perm ps s1 (some t)) (sym ps_eq)
+                (acts_then F.perm (const_ps 1 (cast_low_of from_ sg to)) rest_lo s1 s2 (some t) a_lo
+                  (s3, d2, (s4, d3, inr (hlo, acts_then F.perm (const_ps 1 (cast_high_of from_ sg to)) rest_hi s4 s5 (some t) a_hi
+                    (s6, d5, (s7, d6, inr (ap (holds (cond_bits Cond.Mi)) fl7 ∙ hhi, acts_one F.perm (Inst.ToInt sg tw d 0 0) s7 t d7)))))))),
+                h_t, put_same s7 0 res omega ∙ mod64 (by_res_lt sg))

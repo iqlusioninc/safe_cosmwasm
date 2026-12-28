@@ -1,0 +1,140 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Examples of a call of the host, worked out by the rules: one for each kind of message. The messages are those of `Messages`, as both sides
+-- write them.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Flow use begin
+from Rattle.wasmc.specs.Messages use Line, Says, Tells, said, told, words
+from Rattle.wasmc.specs.Module use Finish, Func, Import, Part, Parts, Result, Talk, run
+from Rattle.wasmc.specs.Speech use word_of
+from Rattle.wasmc.specs.World use World
+from RattleLemmas.Memory use load_bytes
+from native.List use replicate
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev ins : (op a : ℕ) → module-Ins
+ins op a = record { op = op; a = a; b = 0; x = 0; v = 0; cost = 1 }
+
+abbrev code : (params : ℕ) → List module-Ins → Func
+code params list = record { code = list; targets = []; params = params; locals = 0; gives = true; words = 10 }
+
+-- Function 0 is host function 7 with one argument. Function 1 calls it with its own argument. The host may call function 2, which gives
+-- back what it got.
+abbrev main : Func
+main = code 1 [ ins 16 0, ins 11 0 ]
+
+abbrev all : Parts
+all = record {
+  funcs = [ some (Part.Host (record { id = 7; params = 1; gives = true; words = 20 })), some (Part.Code main), some (Part.Code (code 1 [ ins 11 0 ])) ];
+  hands = [];
+  offers = [ 2 ];
+}
+
+abbrev world : List ℕ → World
+world memory = record { memory = memory; globals = []; most = 1 }
+
+-- What comes of it with 100 gas, when the memory has 8 bytes. The host gets 99, since the call costs 1.
+abbrev comes : (messages : List (List ℕ)) → Result
+comes messages = run all 5 main 1000 (begin [ 33 ] (world [ 1, 2, 3, 4, 5, 6, 7, 8 ]) 100) (record { coming = messages; log = [] })
+
+abbrev asks : Line
+asks = Line.Said (said (Says.Asks 7 33 0 0 0 99))
+
+abbrev tells : Tells → Line
+tells it = Line.Told (told it)
+
+-- It gives 9 and leaves 50 gas. The `end` costs 1 more.
+gives : comes [ told (Tells.Gives 9 50) ]
+    ≡ some (Finish.Gives 9 (world [ 1, 2, 3, 4, 5, 6, 7, 8 ]) 49, record { coming = []; log = [ asks, tells (Tells.Gives 9 50) ] })
+unfolding word_of load_bytes little_endian replicate
+gives = refl
+
+-- It takes three bytes from address 2 on.
+takes : comes [ told (Tells.Take 2 3), told (Tells.Gives 9 50) ]
+    ≡ some (Finish.Gives 9 (world [ 1, 2, 3, 4, 5, 6, 7, 8 ]) 49, record { coming = []; log = [ asks, tells (Tells.Take 2 3), Line.Said [ 3, 4, 5 ], tells (Tells.Gives 9 50) ] })
+unfolding word_of load_bytes little_endian replicate
+takes = refl
+
+-- For no bytes, nothing is sent.
+takes_none : comes [ told (Tells.Take 8 0), told (Tells.Gives 9 50) ]
+    ≡ some (Finish.Gives 9 (world [ 1, 2, 3, 4, 5, 6, 7, 8 ]) 49, record { coming = []; log = [ asks, tells (Tells.Take 8 0), tells (Tells.Gives 9 50) ] })
+unfolding word_of load_bytes little_endian replicate
+takes_none = refl
+
+-- The last byte isn't there. That is a trap, and the host isn't told.
+takes_too_far : comes [ told (Tells.Take 6 3), told (Tells.Gives 9 50) ]
+    ≡ some (Finish.Trapped, record { coming = [ told (Tells.Gives 9 50) ]; log = [ asks, tells (Tells.Take 6 3) ] })
+unfolding word_of load_bytes little_endian replicate
+takes_too_far = refl
+
+-- It puts two bytes at address 6. They come after the six words, in a message of their own.
+puts : comes [ words [ 2, 6, 2, 0, 0, 0 ], [ 70, 80 ], told (Tells.Gives 9 50) ]
+    ≡ some (Finish.Gives 9 (world [ 1, 2, 3, 4, 5, 6, 70, 80 ]) 49, record { coming = []; log = [ asks, Line.Told (words [ 2, 6, 2, 0, 0, 0 ]), Line.Told [ 70, 80 ], tells (Tells.Gives 9 50) ] })
+unfolding word_of load_bytes little_endian replicate
+puts = refl
+
+-- It is a trap before the bytes are received.
+puts_too_far : comes [ words [ 2, 7, 2, 0, 0, 0 ], [ 70, 80 ] ]
+    ≡ some (Finish.Trapped, record { coming = [ [ 70, 80 ] ]; log = [ asks, Line.Told (words [ 2, 7, 2, 0, 0, 0 ]) ] })
+unfolding word_of load_bytes little_endian replicate
+puts_too_far = refl
+
+-- It calls function 2 with 44 and 60 gas, and hears that this gave 44 and left 59.
+calls : comes [ told (Tells.Calls 0 44 0 0 60), told (Tells.Gives 9 50) ]
+    ≡ some (Finish.Gives 9 (world [ 1, 2, 3, 4, 5, 6, 7, 8 ]) 49, record { coming = []; log = [ asks, tells (Tells.Calls 0 44 0 0 60), Line.Said (said (Says.Returns 44 59)), tells (Tells.Gives 9 50) ] })
+unfolding word_of load_bytes little_endian replicate
+calls = refl
+
+-- It may call only what it is offered.
+calls_nothing : comes [ told (Tells.Calls 1 44 0 0 60) ]
+    ≡ some (Finish.Broken, record { coming = []; log = [ asks, tells (Tells.Calls 1 44 0 0 60) ] })
+unfolding word_of load_bytes little_endian replicate
+calls_nothing = refl
+
+-- It can't make gas, neither for a call
+calls_with_more : comes [ told (Tells.Calls 0 44 0 0 100) ]
+    ≡ some (Finish.Broken, record { coming = []; log = [ asks, tells (Tells.Calls 0 44 0 0 100) ] })
+unfolding word_of load_bytes little_endian replicate
+calls_with_more = refl
+
+-- nor at the end.
+gives_more : comes [ told (Tells.Gives 9 100) ]
+    ≡ some (Finish.Broken, record { coming = []; log = [ asks, tells (Tells.Gives 9 100) ] })
+unfolding word_of load_bytes little_endian replicate
+gives_more = refl
+
+-- It may end the run,
+traps : comes [ told Tells.Traps ]
+    ≡ some (Finish.Trapped, record { coming = []; log = [ asks, tells Tells.Traps ] })
+unfolding word_of load_bytes little_endian replicate
+traps = refl
+
+-- also for the gas.
+spends : comes [ told Tells.Spends ]
+    ≡ some (Finish.Spent, record { coming = []; log = [ asks, tells Tells.Spends ] })
+unfolding word_of load_bytes little_endian replicate
+spends = refl
+
+-- There is no message 7.
+nonsense : comes [ words [ 7, 0, 0, 0, 0, 0 ] ]
+    ≡ some (Finish.Broken, record { coming = []; log = [ asks, Line.Told (words [ 7, 0, 0, 0, 0, 0 ]) ] })
+unfolding word_of load_bytes little_endian replicate
+nonsense = refl
+
+-- A message that isn't whole
+short : comes [ [ 4, 0, 0 ] ]
+    ≡ some (Finish.Broken, record { coming = []; log = [ asks, Line.Told [ 4, 0, 0 ] ] })
+unfolding word_of load_bytes little_endian replicate
+short = refl
+
+-- or none at all is a host that is gone.
+gone : comes [] ≡ some (Finish.Broken, record { coming = []; log = [ asks ] })
+unfolding word_of load_bytes little_endian replicate
+gone = refl

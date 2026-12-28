@@ -1,0 +1,309 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ARM64 code of each operation, and of a list of them, does to `State` what the operation does to `Slots`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use State, put, put_fits, put_other, put_same, read_64_fits
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use moving, testing
+from Rattle.arm64.specs.Lemmas.Forms use csel_does, moving_does, testing_does
+from Rattle.arm64.specs.Meaning use cond_bits
+from Rattle.arm64.types use Cond, Inst
+from Rattle.wasm.specs.Access use loaded
+from Rattle.wasmc.crate.proofs.Machine.Above use
+    Leaves, fetch_reg_ne, get_leaves, grow_leaves, keep_put_target, load_leaves, put_leaves,
+    size_leaves, store_leaves, target_reg_lt31, word_leaves
+from Rattle.wasmc.crate.proofs.Machine.Bytes use copy_leaves, fill_leaves
+from Rattle.wasmc.crate.proofs.Machine.Calculations use
+    calculates, changes, cut_eq_read, direct_acts, imm_direct_acts
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, Scratch, far_bytes, fetches, fits_word, first, flagged, high_reg, keeps,
+    keeps_from, kind, loads, low_reg, memory, move_to_reg, scratch
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_const, acts_one, acts_then, acts_trap
+from Rattle.wasmc.specs.Pieces use
+    Codes, CodesAll, acts, binary_ps, binary_with_ps, calc_ps, change_ps, const_ps, cut,
+    direct_insts, fetch_ps, fetch_reg, fetched, held_reg, imm_direct, keep_from_ps, keep_ps, load_bytes_of,
+    load_ps, target_reg
+from Rattle.wasmc.specs.Slots use Slots, does, far, given, with, word_at
+from Rattle.wasmc.specs.Starts use after_all
+from Rattle.wasmc.types use elf-ROOM, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Tests use by_equality
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub from Rattle.wasmc.crate.proofs.Machine.Above use Leaves
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+either_lt : (c : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond c x y < 2 ^ 64
+either_lt true x _ = x
+either_lt false _ y = y
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  stores : (ps : List Piece) (to : ℕ) (e : Slots) (s : State) (it : Option ℕ)
+      → to < limit
+      → Rattle.wasmc.crate.proofs.Machine.Places.Gives limit F e ps s it
+      → Leaves limit F (ps ++ keep_ps to) s (given e to it)
+  stores ps to e s none _ acts = acts_trap F.perm ps (keep_ps to) s acts
+  stores ps to e s (some v) near (s1, acts, h1, is) =
+      let (t, ak, ht, _) = keeps limit F few room to e s1 h1 near in
+      (t, acts_then F.perm ps (keep_ps to) s s1 (some t) acts ak,
+        subst (λ w. Holds limit F (with e to w) t) is ht)
+
+  move_to_scratch : (scr ra : ℕ) (e : Slots) (s : State) → Holds limit F e s → Scratch scr
+      → (t : State) × Acts F.perm (cond (eqb ra scr) [] [ Piece.Do (moving scr ra) ]) s (some t)
+        × Holds limit F e t × (State.x t scr ≡ State.x s ra)
+        × ((r : ℕ) → r ≢ scr → State.x t r ≡ State.x s r)
+  move_to_scratch scr ra e s holds sc = by_equality ra scr
+    (λ eq. (s, rw ((eqb-eq-true_iff ra scr).1 eq) refl, holds, ap (State.x s) (sym eq), λ _ _. refl))
+    (λ ne.
+      let t = put s scr (State.x s ra) in
+      let d = moving_does F.perm scr ra s holds.formed in
+      let scr_lt : scr < 31 = Rattle.wasmc.crate.proofs.Machine.Places.scratch_lt31 scr sc in
+      (t, rw ((eqb-eq-false_iff ra scr).1 ne) (acts_one F.perm (moving scr ra) s t d),
+        scratch limit F few room e s scr (State.x s ra) holds sc,
+        put_same s scr (State.x s ra) scr_lt ∙ mod64 (holds.formed.registers ra),
+        λ r ner. put_other s scr r (State.x s ra) ner))
+
+  follows_on : (fst_ ps : List Piece) (e : Slots) (s s1 : State) (it : Option ℕ)
+      → Acts F.perm fst_ s (some s1)
+      → Rattle.wasmc.crate.proofs.Machine.Places.Gives limit F e ps s1 it
+      → Rattle.wasmc.crate.proofs.Machine.Places.Gives limit F e (fst_ ++ ps) s it
+  follows_on fst_ ps e s s1 none acts more = acts_then F.perm fst_ ps s s1 none acts more
+  follows_on fst_ ps e s s1 (some v) acts (t, more, ht, is) =
+      (t, acts_then F.perm fst_ ps s s1 (some t) acts more, ht, is)
+
+  pub one : (op : Op) (ps : List Piece) (e : Slots) (s : State)
+      → Codes limit op ps
+      → Holds limit F e s
+      → Leaves limit F ps s (does op e)
+  one Op.Keep ps e s codes holds = rw codes (s, refl, holds)
+  one (Op.Const to v) ps e s (near, small, is) holds =
+      let rd = target_reg to in
+      let s1 = put s rd v in
+      let a1 = acts_const F.perm rd v s holds.formed (target_reg_lt31 to) small in
+      let (t, ak, ht) = keep_put_target limit F few room to e s s1 v holds near small
+        (put_fits s holds.formed rd v)
+        (Rattle.wasmc.crate.proofs.Machine.Places.put_mem s rd v)
+        (put_same s rd v (target_reg_lt31 to) ∙ mod64 small)
+        (λ r ne. put_other s rd r v ne) in
+      rw is (t, acts_then F.perm (const_ps rd v) (keep_from_ps to rd) s s1 (some t) a1 ak, ht)
+  one (Op.Move to from) ps e s (near, near_from, is) holds =
+      rw is (elim (kind to) [
+        | first _ hr ↦
+            let (t, a, ht, _) = move_to_reg limit F few room to _ from e s holds hr near near_from in
+            (t, rw hr a, ht)
+        | low_reg _ _ hr ↦
+            let (t, a, ht, _) = move_to_reg limit F few room to _ from e s holds hr near near_from in
+            (t, rw hr a, ht)
+        | high_reg _ _ hr ↦
+            let (t, a, ht, _) = move_to_reg limit F few room to _ from e s holds hr near near_from in
+            (t, rw hr a, ht)
+        | memory _ hr ↦
+            let (s1, a1, h1, rf_eq, _, _, _, _) = fetches limit F few room from 0 e s holds (inl omega) near_from in
+            let rf = fetch_reg from 0 in
+            let (t, ak, ht, _) = keeps_from limit F few room to rf e s1 h1 near (fetch_reg_ne from 0 _ (inr (inl refl)) omega) in
+            let eq_ps : elim (held_reg to) [ | some r ↦ load_ps r from | none ↦ fetch_ps from 0 ++ keep_from_ps to (fetch_reg from 0) ]
+                ≡ fetch_ps from 0 ++ keep_from_ps to rf =
+              ap (λ o. elim o [ | some r ↦ load_ps r from | none ↦ fetch_ps from 0 ++ keep_from_ps to (fetch_reg from 0) ]) hr in
+            (t, subst (λ ps'. Acts F.perm ps' s (some t)) (sym eq_ps)
+                (acts_then F.perm (fetch_ps from 0) (keep_from_ps to rf) s s1 (some t) a1 ak),
+              subst (λ w. Holds limit F (with e to w) t) rf_eq ht)
+      ])
+  one (Op.Un op to from) ps e s (near, near_from, how, same, valid, is) holds =
+      let (s1, a1, h1, x0_eq, _, _, _, _) = loads limit F few room 0 from e s holds (inl omega) near_from in
+      let g = follows_on (load_ps 0 from) (change_ps how) e s s1 _ a1
+        (changes limit F few room how valid e s1 h1) in
+      rw (is, same (e from), sym (std.List.append_assoc (load_ps 0 from) (change_ps how) (keep_ps to)))
+        (stores (load_ps 0 from ++ change_ps how) to e s _ near (rw x0_eq at g))
+  one (Op.Bin op to a b) ps e s (near, near_a, near_b, sz, how, same, is) holds =
+      let (s1, a1, h1, ra_eq, _, _, _, _) = fetches limit F few room a 0 e s holds (inl omega) near_a in
+      let ra = fetch_reg a 0 in
+      let (s2, a2, h2, rb_eq, oth2, _, _, _) = fetches limit F few room b 1 e s1 h1 (inl omega) near_b in
+      let rb = fetch_reg b 1 in
+      let ra2 : State.x s2 ra ≡ e a = oth2 ra (fetch_reg_ne a 0 1 (inl omega) omega) (fetch_reg_ne a 0 _ (inr (inl refl)) omega) ∙ ra_eq in
+      let rd = target_reg to in
+      let pre = acts_then F.perm (fetch_ps a 0) (fetch_ps b 1) s s1 (some s2) a1 a2 in
+      rw (is, same (e a) (e b)) (by_direct (direct_insts how sz rd ra rb) refl s2 pre h2 ra2 rb_eq)
+    where
+      by_direct : (di : Option (List Inst)) → direct_insts how sz (target_reg to) (fetch_reg a 0) (fetch_reg b 1) ≡ di
+          → (s2 : State) → Acts F.perm (fetch_ps a 0 ++ fetch_ps b 1) s (some s2)
+          → Holds limit F e s2
+          → State.x s2 (fetch_reg a 0) ≡ e a → State.x s2 (fetch_reg b 1) ≡ e b
+          → Leaves limit F (binary_ps sz how to a b) s (given e to (Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz (e b))))
+      by_direct (some insts) eq s2 pre h2 ra2 rb2 =
+          let (s3, a3, res, calc_eq, r_lt, xrd, oth, _, m_eq, ft) =
+            direct_acts F.perm how sz (target_reg to) (fetch_reg a 0) (fetch_reg b 1) insts s2 eq h2.formed (target_reg_lt31 to) in
+          let (t, ak, ht) = keep_put_target limit F few room to e s2 s3 res h2 near r_lt ft m_eq xrd oth in
+          let res_eq : Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz (e b)) ≡ some res =
+            rw (sym ra2, sym rb2) calc_eq in
+          rw (eq, res_eq) (t, subst (λ ps'. Acts F.perm ps' s (some t))
+              (std.List.append_assoc (fetch_ps a 0) (fetch_ps b 1) (acts insts ++ keep_from_ps to (target_reg to)))
+              (acts_then F.perm (fetch_ps a 0 ++ fetch_ps b 1) (acts insts ++ keep_from_ps to (target_reg to)) s s2 (some t) pre
+                (acts_then F.perm (acts insts) (keep_from_ps to (target_reg to)) s2 s3 (some t) a3 ak)), ht)
+      by_direct none eq s2 pre h2 ra2 rb2 =
+          let ra = fetch_reg a 0 in
+          let rb = fetch_reg b 1 in
+          let m0 = cond (eqb ra 0) [] [ Piece.Do (moving 0 ra) ] in
+          let m1 = cond (eqb rb 1) [] [ Piece.Do (moving 1 rb) ] in
+          let (s3, a3, h3, s3_0, oth3) = move_to_scratch 0 ra e s2 h2 (inl omega) in
+          let s3_rb : State.x s3 rb ≡ e b = oth3 rb (fetch_reg_ne b 1 0 (inl omega) omega) ∙ rb2 in
+          let (s4, a4, h4, s4_1, oth4) = move_to_scratch 1 rb e s3 h3 (inl omega) in
+          let s4_0 : State.x s4 0 ≡ e a = oth4 0 omega ∙ s3_0 ∙ ra2 in
+          let s4_1' : State.x s4 1 ≡ e b = s4_1 ∙ s3_rb in
+          let g0 = calculates limit F few room how sz e s4 h4 in
+          let g1 = follows_on m1 (calc_ps sz how) e s3 s4 _ a4 (rw (s4_0, s4_1') at g0) in
+          let g2 = follows_on m0 (m1 ++ calc_ps sz how) e s2 s3 _ a3 g1 in
+          let g3 = follows_on (fetch_ps a 0 ++ fetch_ps b 1) (m0 ++ (m1 ++ calc_ps sz how)) e s s2 _ pre g2 in
+          let st = stores ((fetch_ps a 0 ++ fetch_ps b 1) ++ (m0 ++ (m1 ++ calc_ps sz how))) to e s _ near g3 in
+          let eq_ps : fetch_ps a 0 ++ (fetch_ps b 1 ++ (m0 ++ (m1 ++ (calc_ps sz how ++ keep_ps to))))
+              ≡ ((fetch_ps a 0 ++ fetch_ps b 1) ++ (m0 ++ (m1 ++ calc_ps sz how))) ++ keep_ps to =
+            simp std.List.append_assoc in
+          subst (λ ps'. Leaves limit F ps' s (given e to (Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz (e b)))))
+            (sym (ap (λ o. fetch_ps a 0 ++ (fetch_ps b 1 ++ elim o [
+              | some all ↦ acts all ++ keep_from_ps to (target_reg to)
+              | none ↦ m0 ++ (m1 ++ (calc_ps sz how ++ keep_ps to))
+            ])) eq ∙ eq_ps)) st
+  one (Op.Imm op to a v) ps e s (near, near_a, v_lt, sz, how, same, is) holds =
+      let (s1, a1, h1, ra_eq, _, _, _, _) = fetches limit F few room a 0 e s holds (inl omega) near_a in
+      let ra = fetch_reg a 0 in
+      let rd = target_reg to in
+      rw (is, same (e a) v) (by_imm (imm_direct sz how rd ra v) refl s1 a1 h1 ra_eq)
+    where
+      by_imm : (id : Option (List Piece)) → imm_direct sz how (target_reg to) (fetch_reg a 0) v ≡ id
+          → (s1 : State) → Acts F.perm (fetch_ps a 0) s (some s1) → Holds limit F e s1 → State.x s1 (fetch_reg a 0) ≡ e a
+          → Leaves limit F (binary_with_ps sz how to a v) s (given e to (Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz v)))
+      by_imm (some ps') eq s1 a1 h1 ra1 =
+          let (s2, a2, res, calc_eq, r_lt, xrd, oth, _, m_eq, ft) =
+            imm_direct_acts F.perm sz how (target_reg to) (fetch_reg a 0) v ps' s1 eq h1.formed (target_reg_lt31 to) v_lt in
+          let (t, ak, ht) = keep_put_target limit F few room to e s1 s2 res h1 near r_lt ft m_eq xrd oth in
+          let res_eq : Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz v) ≡ some res =
+            rw (sym ra1) calc_eq in
+          rw (eq, res_eq) (t, acts_then F.perm (fetch_ps a 0) (ps' ++ keep_from_ps to (target_reg to)) s s1 (some t) a1
+            (acts_then F.perm ps' (keep_from_ps to (target_reg to)) s1 s2 (some t) a2 ak), ht)
+      by_imm none eq s1 a1 h1 ra1 =
+          let ra = fetch_reg a 0 in
+          let rd = target_reg to in
+          let s2 = put s1 1 v in
+          let a2 = acts_const F.perm 1 v s1 h1.formed omega v_lt in
+          let h2 = scratch limit F few room e s1 1 v h1 (inl omega) in
+          let ra2 : State.x s2 ra ≡ e a = put_other s1 1 ra v (fetch_reg_ne a 0 1 (inl omega) omega) ∙ ra1 in
+          let x2_1 : State.x s2 1 ≡ v = put_same s1 1 v omega ∙ mod64 v_lt in
+          let pre = acts_then F.perm (fetch_ps a 0) (const_ps 1 v) s s1 (some s2) a1 a2 in
+          rw eq (by_dir (direct_insts how sz rd ra 1) refl s2 pre h2 ra2 x2_1)
+        where
+          by_dir : (di : Option (List Inst)) → direct_insts how sz (target_reg to) (fetch_reg a 0) 1 ≡ di
+              → (s2 : State) → Acts F.perm (fetch_ps a 0 ++ const_ps 1 v) s (some s2) → Holds limit F e s2
+              → State.x s2 (fetch_reg a 0) ≡ e a → State.x s2 1 ≡ v
+              → Leaves limit F (fetch_ps a 0 ++ (const_ps 1 v ++ elim di [
+                  | some all ↦ acts all ++ keep_from_ps to (target_reg to)
+                  | none ↦ cond (eqb (fetch_reg a 0) 0) [] [ Piece.Do (moving 0 (fetch_reg a 0)) ] ++ (calc_ps sz how ++ keep_ps to)
+                ])) s (given e to (Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz v)))
+          by_dir (some insts) eq2 s2 pre h2 ra2 x2_1 =
+              let (s3, a3, res, calc_eq, r_lt, xrd, oth, _, m_eq, ft) =
+                direct_acts F.perm how sz (target_reg to) (fetch_reg a 0) 1 insts s2 eq2 h2.formed (target_reg_lt31 to) in
+              let (t, ak, ht) = keep_put_target limit F few room to e s2 s3 res h2 near r_lt ft m_eq xrd oth in
+              let res_eq : Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz v) ≡ some res =
+                rw (sym ra2, sym x2_1) calc_eq in
+              rw res_eq (t, subst (λ ps'. Acts F.perm ps' s (some t))
+                  (std.List.append_assoc (fetch_ps a 0) (const_ps 1 v) (acts insts ++ keep_from_ps to (target_reg to)))
+                  (acts_then F.perm (fetch_ps a 0 ++ const_ps 1 v) (acts insts ++ keep_from_ps to (target_reg to)) s s2 (some t) pre
+                    (acts_then F.perm (acts insts) (keep_from_ps to (target_reg to)) s2 s3 (some t) a3 ak)), ht)
+          by_dir none eq2 s2 pre h2 ra2 x2_1 =
+              let ra = fetch_reg a 0 in
+              let (s3, a3, h3, s3_0, oth3) = move_to_scratch 0 ra e s2 h2 (inl omega) in
+              let s3_0' : State.x s3 0 ≡ e a = s3_0 ∙ ra2 in
+              let s3_1 : State.x s3 1 ≡ v = oth3 1 omega ∙ x2_1 in
+              let g = calculates limit F few room how sz e s3 h3 in
+              subst (λ ps'. Leaves limit F ps' s (given e to (Rattle.wasmc.specs.Pieces.calculated how sz (cut sz (e a)) (cut sz v))))
+                (simp std.List.append_assoc)
+                (stores ((fetch_ps a 0 ++ const_ps 1 v) ++ (cond (eqb ra 0) [] [ Piece.Do (moving 0 ra) ] ++ calc_ps sz how))
+                  to e s _ near
+                  (follows_on (fetch_ps a 0 ++ const_ps 1 v) _ e s s2 _ pre
+                    (rw (s3_0', s3_1) at (follows_on (cond (eqb ra 0) [] [ Piece.Do (moving 0 ra) ]) (calc_ps sz how) e s2 s3 _ a3 g))))
+  one (Op.Select to a b c') ps e s (near, near_a, near_b, near_c, is) holds =
+      let (s1, a1, h1, ra_eq, _, _, _, _) = fetches limit F few room a 0 e s holds (inl omega) near_a in
+      let ra = fetch_reg a 0 in
+      let (s2, a2, h2, rb_eq, oth2, _, _, _) = fetches limit F few room b 2 e s1 h1 (inl omega) near_b in
+      let rb = fetch_reg b 2 in
+      let ra2 : State.x s2 ra ≡ e a = oth2 ra (fetch_reg_ne a 0 2 (inl omega) omega) (fetch_reg_ne a 0 _ (inr (inl refl)) omega) ∙ ra_eq in
+      let (s3, a3, h3, rc_eq, oth3, _, _, _) = fetches limit F few room c' 1 e s2 h2 (inl omega) near_c in
+      let rc = fetch_reg c' 1 in
+      let ra3 : State.x s3 ra ≡ e a = oth3 ra (fetch_reg_ne a 0 1 (inl omega) omega) (fetch_reg_ne a 0 _ (inr (inl refl)) omega) ∙ ra2 in
+      let rb3 : State.x s3 rb ≡ e b = oth3 rb (fetch_reg_ne b 2 1 (inl omega) omega) (fetch_reg_ne b 2 _ (inr (inl refl)) omega) ∙ rb_eq in
+      let rd = target_reg to in
+      let fl = ArmThread.Numbers.logic_flags 32 (Straight.read s3 rc 32) in
+      let s4 = Straight.flagged s3 fl in
+      let d4 : Does F.perm (testing false rc) s3 s4 = testing_does F.perm false rc s3 in
+      let h4 = flagged limit F few room e s3 fl h3 in
+      let cond_eq : ArmThread.Numbers.holds (cond_bits Cond.Ne) fl ≡ not (eqb (e c' % 4294967296) 0) =
+        ap (λ w. not (eqb (w % 4294967296) 0)) rc_eq in
+      let res = cond (eqb (e c' % 4294967296) 0) (e b) (e a) in
+      let res_lt : res < 2 ^ 64 = either_lt _ (fits_word limit F few room b e s holds near_b) (fits_word limit F few room a e s holds near_a) in
+      let s5 = put s4 rd res in
+      let d5 : Does F.perm (Inst.Csel true rd ra rb Cond.Ne) s4 s5 =
+        csel_does F.perm true rd ra rb Cond.Ne s4
+        ∙ rw (cond_eq, read_64_fits s4 h4.formed ra, read_64_fits s4 h4.formed rb, ra3, rb3)
+            (ap (λ w. some (put s4 rd w)) (swap (eqb (e c' % 4294967296) 0) (e a) (e b))) in
+      let (t, ak, ht) = keep_put_target limit F few room to e s4 s5 res h4 near res_lt
+        (put_fits s4 h4.formed rd res)
+        (Rattle.wasmc.crate.proofs.Machine.Places.put_mem s4 rd res)
+        (put_same s4 rd res (target_reg_lt31 to) ∙ mod64 res_lt)
+        (λ r ne. put_other s4 rd r res ne) in
+      rw is (t, acts_then F.perm (fetch_ps a 0) _ s s1 (some t) a1
+          (acts_then F.perm (fetch_ps b 2) _ s1 s2 (some t) a2
+            (acts_then F.perm (fetch_ps c' 1) _ s2 s3 (some t) a3 (s4, d4, (s5, d5, ak)))), ht)
+    where
+      swap : (c : Bool) (x y : ℕ) → cond (not c) x y ≡ cond c y x
+      swap true _ _ = refl
+      swap false _ _ = refl
+  one (Op.Load op to from offset) ps e s (near, near_from, low, how, size_is, same, is) holds =
+      let n = load_bytes_of how in
+      let p = Rattle.wasmc.specs.Slots.reached e from offset in
+      let L = load_bytes (far e) n p in
+      let value : loaded op L ≡ fetched how L =
+        same L (load_bytes-lt (far e) (far_bytes limit F few room e s holds) n p) in
+      rw (is, size_is, value) (load_leaves limit F few room how to from offset e s holds near near_from low)
+  one (Op.Store op at from offset) ps e s (near, near_from, low, how, size_is, is) holds =
+      rw (is, size_is) (store_leaves limit F few room how at from offset e s holds near near_from low)
+  one (Op.Size to) ps e s (near, is) holds =
+      rw is (size_leaves limit F few room to e s holds near)
+  one (Op.Grow to from most) ps e s (near, near_from, few_pages, is) holds =
+      rw is (grow_leaves limit F few room to from most e s holds near near_from few_pages)
+  one (Op.Get to global) ps e s (near, few_g, is) holds =
+      rw is (get_leaves limit F few room to global e s holds near few_g)
+  one (Op.Put global from) ps e s (near_from, few_g, is) holds =
+      rw is (put_leaves limit F few room global from e s holds near_from few_g)
+  one (Op.Copy to from count) ps e s (near, near_from, near_count, is) holds =
+      rw is (copy_leaves limit F few room to from count e s holds near near_from near_count)
+  one (Op.Fill to value count) ps e s (near, near_value, near_count, is) holds =
+      rw is (fill_leaves limit F few room to value count e s holds near near_value near_count)
+  one (Op.Word at v) ps e s (small, has_room, is) holds =
+      rw is (word_leaves limit F few room at v e s holds small has_room)
+
+  pub all : (ops : List Op) (ps : List Piece) (e : Slots) (s : State)
+      → CodesAll limit ops ps
+      → Holds limit F e s
+      → Leaves limit F ps s (after_all ops e)
+  all [] ps e s is holds = rw is (s, refl, holds)
+  all (op ∷ ops) ps e s (fst_, after, is, codes, more) holds =
+      rw is (joined (does op e) (one op fst_ e s codes holds) λ e' s1. all ops after e' s1 more)
+    where
+      later : (s1 : State) (it : Option Slots) → Acts F.perm fst_ s (some s1) → Leaves limit F after s1 it → Leaves limit F (fst_ ++ after) s it
+      later s1 none acts ends = acts_then F.perm fst_ after s s1 none acts ends
+      later s1 (some f) acts (t, ends, ht) = (t, acts_then F.perm fst_ after s s1 (some t) acts ends, ht)
+
+      joined : (it : Option Slots) → Leaves limit F fst_ s it
+          → ((e' : Slots) (s1 : State) → Holds limit F e' s1 → Leaves limit F after s1 (after_all ops e'))
+          → Leaves limit F (fst_ ++ after) s (elim it [ some e' ↦ after_all ops e' | none ↦ none ])
+      joined none acts _ = acts_trap F.perm fst_ after s acts
+      joined (some e') (s1, acts, h1) rest = later s1 (after_all ops e') acts (rest e' s1 h1)

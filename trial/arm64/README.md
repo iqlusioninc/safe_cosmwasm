@@ -1,13 +1,18 @@
-# ARM64: a model of the processor and of Linux, and a proved encoder
+# ARM64: a model of the processor and of Linux, an encoder, and `wasmc`
 
-This is the start of an ARM64 version of [`../compiler`](../compiler). **No theorem covers a whole ARM64 program yet.** The compiler
-exists and passes its tests, but it isn't proved, so it isn't in this repository.
+This is an ARM64 version of [`../compiler`](../compiler). It includes the processor and Linux model, the proved
+encoder, and the ARM64 `wasmc` compiler, proved end-to-end against that model for both standalone functions and
+hosted contracts.
 
 - `ArmThread/` is the model that the proof stands on, and `ArmThread/Proofs` is what is proved about the model itself.
 - `encoder/` is the crate `arm64`: the instructions that the compiler uses, their words, and their proof.
-- `tests/` compares the model with qemu, and puts deliberate mistakes into the encoder.
+- `wasmc/` is the ARM64 compiler crate, adapted from `../compiler/wasmc` to emit ARM64 machine code using `arm64`.
+- `tests/` compares the model and compiled programs with qemu, and puts deliberate mistakes into the encoder.
 
-`./try TOOLCHAIN WORK` checks all of it, with the toolchain that `../compiler/scripts/setup.sh` makes. `tests/bugs.py TOOLCHAIN WORK` and
+`./try TOOLCHAIN WORK [dev|logic|encoder|library|goals|prove]` checks the parts or all of it, with the toolchain that
+`../compiler/scripts/setup.sh` makes. `prove` (the default) checks `ArmThread` (`logic`), proves `arm64` (`encoder`),
+proves `sig` and `wasm` (`library`), proves `wasmc` (`goals`), and runs `rattle verdict` to write the verified
+executable `WORK/out/wasmc`. `dev` builds `WORK/out/dev` without proofs. `tests/bugs.py TOOLCHAIN WORK` and
 `tests/qemu.sh TOOLCHAIN OTHER_WORK` run the tests.
 
 ## The model
@@ -50,18 +55,16 @@ The tools in `tests` compare the model with qemu 10.0. They don't prove anything
 
 - **One instruction at a time:** `gen.py` makes random words of every class the model decodes, including fields that the compiler never uses. It gives each word a random state, biased toward edge values: NaNs with payloads, signaling NaNs, subnormals, the least integer divided by −1, shift counts past the width, and addresses that wrap. It runs each word once on qemu and records the state before and after. Each case becomes a declaration `test … ≡ true`, which `antt check` proves by computing the model. Words that the model must refuse become `refused … ≡ true`.
 - **Whole programs:**
-  - `whole.py` compiles small WebAssembly functions for ARM64 and runs each file on qemu. It needs the compiler, so it can't be run from this repository yet.
-  - In the model, the program runs from what `Loading` sets up, with FPCR not zero at the start, through every step and every call, to its exit.
+  - `whole.py WORK/out/wasmc qemu-aarch64 OUT.antt SEED COUNT` compiles small WebAssembly functions for ARM64 and runs each file on qemu.
+  - In the model, the program runs from what `Loading` sets up, with FPCR zero or not zero at the start (`FPCR=62914560` checks `0x03C00000`), through every step and every call, to its exit.
   - The model must give the same output and the same exit status.
 - **Receiving:** `recv.py` runs `echo.s`, which receives from a socket with `MSG_WAITALL` and writes back what came. On qemu, the system calls go to the real kernel.
 
 On 28 December 2026, every test agreed:
 
-- **One instruction at a time:** 41,040 cases, 14,400 of them floating point, and 10,260 refused words.
-- **Whole programs:** 220 compiled programs.
+- **One instruction at a time:** 41,040 cases, 14,400 of them floating point, and 10,260 refused words (checked with `--no-cache`).
+- **Whole programs:** 220 compiled programs in the earlier unproved build, plus 100 programs from the verified `WORK/out/wasmc` executable (50 with FPCR zero, 50 with FPCR `0x03C00000`).
 - **Receiving:** 30 `echo` runs.
-
-The 51,300 instruction declarations were checked with `--no-cache`.
 
 ## What is proved on it
 
@@ -84,10 +87,19 @@ The 51,300 instruction declarations were checked with `--no-cache`.
     - `Memory`: loads and stores (register, unscaled down-offset, `Push` and `Pop`, including signed loads) against `load_bytes` and `store_bytes` of `RattleLemmas.Memory`.
     - `Floats`: canonical NaN settling (`settle_all`), float unary/binary operations (`Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Sqrt`, `Ceil`, `Floor`, `Trunc`, `Nearest`) including `fmin`/`fmax` NaN and signed-zero rules, comparisons (`Fcmp` + `Cset`), bitwise `fabs`/`fneg`/`fcopysign`, `fpromote`/`fdemote`, `int -> float` (`OfInt`), saturating `float -> int` (`ToInt`), and the 8 trapping-truncation bound lemmas (`trunc_bounds_is`).
 
-`tests/bugs.py` makes 20 deliberate mistakes in the crate, one at a time. The proof refuses each of them. The first run let one through, a branch one instruction out of reach, because the specification did not ask for that. Now it does.
+- **In the crate `wasmc`, about the whole ARM64 compiler:**
+  - `compile` (`body.rt`): if it returns a file, `Shows` holds by `ArmThread` — loading via `ArmThread.Loading`, decoding and executing every instruction, printing the result or remaining gas, and exiting with the specified status (`Prints` or `Fails_with`).
+  - `hosted` (`body.rt`): if it returns a file, every import has a host number in `1..=29` (`named`) and `Ends_so` / `Served_by` holds on descriptor 3 for any host replies.
+  - `elf.rt`: the generated 176-byte ELF64 AArch64 header satisfies `Parses` against `ArmThread.Loading`.
+  - `link.rt`: decimal printing and exit code emitted at the end of a standalone program behave as specified.
+  - `rattle verdict` links `arm64`, `sig`, `wasm`, and `wasmc` with their theorems into the verified executable `WORK/out/wasmc`.
+
+`tests/bugs.py` makes 20 deliberate mistakes in the encoder crate, one at a time. The proof refuses each of them. The first run let one through, a branch one instruction out of reach, because the specification did not ask for that. Now it does.
 
 ## Not yet
 
-- The rest of the compiler's Arm code is not proved: `pieces.rt` (operations on slots), calls, the emitter, the messages to the host, the printing, and the file's header. No theorem covers a whole compiled program yet.
-- The model has not been compared with Arm's own model (Sail), or with a real processor.
+- Deliberate compiler-bug tests for ARM64 `wasmc` beyond the 20 encoder bugs in `tests/bugs.py`: `../tools/compiler_bugs.py` currently targets the x86-64 compiler in `../compiler/wasmc`.
+- Running the CosmWasm contract suites (`../tools/contracts.py`, `../host`) against ARM64 `wasmc`, and joining the ARM64 theorem with the host in `../joined` (which currently targets `../compiler`).
+- The model has not been compared with Arm's own model (Sail), or with a real ARM64 processor (tested on qemu 10.0 only).
 - Two names are x86-only, and nothing in the model needs them: `SampleSource` in the events, and the numbering of `Sysno`.
+- The same front-end and compiler limits apply as in [`../compiler/README.md`](../compiler/README.md): `job.rt` is only tested, imports with more than 4 arguments, `bls12_381_aggregate_g2`, and `abort` are not supported, and decoding/instantiation limits remain the same.

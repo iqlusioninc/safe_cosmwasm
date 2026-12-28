@@ -1,0 +1,190 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How `ArmThread.Loading` reads `header_bytes size stack ++ code`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Access
+from ArmThread.Loading use
+    access_of, byte_at, content_at, entry, header_count, headers_at, holder, holders, holds_address,
+    is_loadable, number, p_filesz, p_flags, p_memsz, p_offset, p_type, p_vaddr, permission_at
+from Rattle.wasmc.specs.Elf use Fits, Parses, header_bytes, le_bytes
+from Rattle.wasmc.specs.Process use as_bytes
+from Rattle.wasmc.types use elf-BASE, elf-HEADERS, elf-TOP
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub length_header : (size stack : ℕ) → length (header_bytes size stack) ≡ 176
+length_header size stack = refl
+
+byte_at_cons_suc : (b : Byte) (rest : List Byte) (k : ℕ) → byte_at (b ∷ rest) (suc k) ≡ byte_at rest k
+byte_at_cons_suc b rest k = refl
+
+byte_at_as_bytes_get_or : (xs : List ℕ) (i : ℕ) → byte_at (as_bytes xs) i ≡ get_or xs i 0 % 256
+byte_at_as_bytes_get_or [] zero = refl
+byte_at_as_bytes_get_or [] (suc i) = refl
+byte_at_as_bytes_get_or (x ∷ xs) zero = BitVec.toNat_ofNat 8 x
+byte_at_as_bytes_get_or (x ∷ xs) (suc i) = byte_at_as_bytes_get_or xs i
+
+number_as_bytes_le : (w v : ℕ) (rest : List ℕ) → v < 256 ^ w → number (as_bytes (le_bytes w v ++ rest)) 0 w ≡ v
+number_as_bytes_le zero zero rest _ = refl
+number_as_bytes_le zero (suc v) rest h = absurd omega
+number_as_bytes_le (suc w) v rest h =
+    let tail : number (as_bytes (le_bytes w (v / 256) ++ rest)) 0 w ≡ v / 256 =
+      number_as_bytes_le w (v / 256) rest omega in
+    let hd : Bits.toNat (Bits.ofNat 8 (v % 256)) ≡ v % 256 =
+      BitVec.toNat_ofNat 8 (v % 256) ∙ omega in
+    let shift : number (Bits.ofNat 8 (v % 256) ∷ as_bytes (le_bytes w (v / 256) ++ rest)) 1 w
+        ≡ number (as_bytes (le_bytes w (v / 256) ++ rest)) 0 w =
+      number_shift (Bits.ofNat 8 (v % 256)) (as_bytes (le_bytes w (v / 256) ++ rest)) 0 w in
+    ap (λ x. x + 256 * number (Bits.ofNat 8 (v % 256) ∷ as_bytes (le_bytes w (v / 256) ++ rest)) 1 w) hd
+    ∙ ap (λ x. v % 256 + 256 * x) (shift ∙ tail)
+    ∙ omega
+  where
+    number_shift : (b : Byte) (xs : List Byte) (at k : ℕ)
+        → number (b ∷ xs) (suc at) k ≡ number xs at k
+    number_shift b xs at zero = refl
+    number_shift b xs at (suc k) =
+        let next : suc at + 1 ≡ suc (at + 1) = omega in
+        ap (λ x. byte_at xs at + 256 * x) (rw next (number_shift b xs (at + 1) k))
+
+-- Skip `k` bytes at the front of `number`.
+number_cons_suc : (b : Byte) (xs : List Byte) (at w : ℕ)
+    → number (b ∷ xs) (suc at) w ≡ number xs at w
+number_cons_suc b xs at zero = refl
+number_cons_suc b xs at (suc w) =
+    let next : suc at + 1 ≡ suc (at + 1) = omega in
+    ap (λ x. byte_at xs at + 256 * x) (rw next (number_cons_suc b xs (at + 1) w))
+
+number_skip : (prefix_ rest : List Byte) (n w : ℕ)
+    → length prefix_ ≡ n
+    → number (prefix_ ++ rest) n w ≡ number rest 0 w
+number_skip [] rest zero w _ = refl
+number_skip [] rest (suc n) w h = absurd omega
+number_skip (b ∷ bs) rest zero w h = absurd omega
+number_skip (b ∷ bs) rest (suc n) w h =
+    number_cons_suc b (bs ++ rest) n w ∙ number_skip bs rest n w omega
+
+-- Extract the 4 variable 8-byte fields from `header_bytes size stack ++ code`.
+p_filesz_0 : (size stack : ℕ) (code : List ℕ) → size < 2 ^ 64
+    → p_filesz (as_bytes (header_bytes size stack ++ code)) 0 ≡ size
+unfolding BitVec.toNat BitVec.ofNat
+p_filesz_0 size stack code small =
+    number_as_bytes_le 8 size
+      (le_bytes 8 size ++ (le_bytes 8 65536 ++ (le_bytes 4 1 ++ (le_bytes 4 6
+       ++ (le_bytes 8 0 ++ (le_bytes 8 (elf-TOP - stack) ++ (le_bytes 8 (elf-TOP - stack)
+       ++ (le_bytes 8 0 ++ (le_bytes 8 stack ++ (le_bytes 8 65536 ++ code))))))))))
+      omega
+
+p_memsz_0 : (size stack : ℕ) (code : List ℕ) → size < 2 ^ 64
+    → p_memsz (as_bytes (header_bytes size stack ++ code)) 0 ≡ size
+unfolding BitVec.toNat BitVec.ofNat
+p_memsz_0 size stack code small =
+    number_as_bytes_le 8 size
+      (le_bytes 8 65536 ++ (le_bytes 4 1 ++ (le_bytes 4 6
+       ++ (le_bytes 8 0 ++ (le_bytes 8 (elf-TOP - stack) ++ (le_bytes 8 (elf-TOP - stack)
+       ++ (le_bytes 8 0 ++ (le_bytes 8 stack ++ (le_bytes 8 65536 ++ code)))))))))
+      omega
+
+p_vaddr_1 : (size stack : ℕ) (code : List ℕ) → elf-TOP - stack < 2 ^ 64
+    → p_vaddr (as_bytes (header_bytes size stack ++ code)) 1 ≡ elf-TOP - stack
+unfolding BitVec.toNat BitVec.ofNat
+p_vaddr_1 size stack code small =
+    number_as_bytes_le 8 (elf-TOP - stack)
+      (le_bytes 8 (elf-TOP - stack) ++ (le_bytes 8 0 ++ (le_bytes 8 stack ++ (le_bytes 8 65536 ++ code))))
+      omega
+
+p_memsz_1 : (size stack : ℕ) (code : List ℕ) → stack < 2 ^ 64
+    → p_memsz (as_bytes (header_bytes size stack ++ code)) 1 ≡ stack
+unfolding BitVec.toNat BitVec.ofNat
+p_memsz_1 size stack code small =
+    number_as_bytes_le 8 stack (le_bytes 8 65536 ++ code) omega
+
+pub parses : (size stack : ℕ) (code : List ℕ)
+    → length (header_bytes size stack ++ code) ≡ size
+    → Fits size stack
+    → Parses (header_bytes size stack ++ code) stack
+unfolding BitVec.toNat BitVec.ofNat
+parses size stack code whole (aligned, room, below) =
+    let exe = header_bytes size stack ++ code in
+    let f = as_bytes exe in
+    let sz_lt : size < 2 ^ 64 = omega below in
+    let st_lt : stack < 2 ^ 64 = omega below in
+    let va_lt : elf-TOP - stack < 2 ^ 64 = omega in
+    let pt0 : p_type f 0 ≡ 1 = refl in
+    let pt1 : p_type f 1 ≡ 1 = refl in
+    let pf0 : p_flags f 0 ≡ 5 = refl in
+    let pf1 : p_flags f 1 ≡ 6 = refl in
+    let po0 : p_offset f 0 ≡ 0 = refl in
+    let po1 : p_offset f 1 ≡ 0 = refl in
+    let pv0 : p_vaddr f 0 ≡ elf-BASE = refl in
+    let pv1 : p_vaddr f 1 ≡ elf-TOP - stack = p_vaddr_1 size stack code va_lt in
+    let fs0 : p_filesz f 0 ≡ size = p_filesz_0 size stack code sz_lt in
+    let fs1 : p_filesz f 1 ≡ 0 = refl in
+    let ms0 : p_memsz f 0 ≡ size = p_memsz_0 size stack code sz_lt in
+    let ms1 : p_memsz f 1 ≡ stack = p_memsz_1 size stack code st_lt in
+    let h_count : header_count f ≡ 2 = refl in
+    let loadable : is_loadable f ≡ true = refl in
+    let ent : entry f ≡ elf-BASE + elf-HEADERS = refl in
+    let h0_eq : (a : ℕ) → holds_address f 0 a ≡ (leb elf-BASE a && ltb a (elf-BASE + size)) =
+      λ a. rw (pv0, ms0) refl in
+    let h1_eq : (a : ℕ) → holds_address f 1 a ≡ (leb (elf-TOP - stack) a && ltb a elf-TOP) =
+      λ a.
+        let below_eq : elf-TOP - stack + stack ≡ elf-TOP = omega below in
+        rw (pv1, ms1, below_eq) refl in
+    let perm_eq : (a : ℕ) → permission_at f a ≡
+        cond (leb elf-BASE a && ltb a (elf-BASE + length exe)) Access.read_execute
+          (cond (leb (elf-TOP - stack) a && ltb a elf-TOP) Access.read_write Access.unmapped) =
+      λ a. perm_at a h_count pf0 pf1 (h0_eq a) (h1_eq a) (leb elf-BASE a && ltb a (elf-BASE + size)) (leb (elf-TOP - stack) a && ltb a elf-TOP) refl refl in
+    let content_code : (a : ℕ) → leb elf-BASE a && ltb a (elf-BASE + length exe) ≡ true
+        → content_at f a ≡ get_or exe (a - elf-BASE) 0 % 256 =
+      λ a in_c.
+        let in0 : holds_address f 0 a ≡ true = rw (h0_eq a, sym whole) in_c in
+        let out1 : holds_address f 1 a ≡ false = rw (h1_eq a) (grind_qf only (below, in_c, whole)) in
+        let h_is : holder f 2 a ≡ 0 = rw (out1, in0) refl in
+        let idx_lt : ltb (a - elf-BASE) size ≡ true = grind_qf only (in_c, whole) in
+        let z_add : 0 + (a - elf-BASE) ≡ a - elf-BASE = omega in
+        rw (h_count, h_is, pv0, po0, fs0, idx_lt, z_add) (byte_at_as_bytes_get_or exe (a - elf-BASE)) in
+    let content_stack : (a : ℕ) → leb (elf-TOP - stack) a && ltb a elf-TOP ≡ true
+        → content_at f a ≡ 0 =
+      λ a in_s.
+        let in1 : holds_address f 1 a ≡ true = rw (h1_eq a) in_s in
+        let h_is : holder f 2 a ≡ 1 = rw in1 refl in
+        let lt_z : ltb (a - (elf-TOP - stack)) 0 ≡ false =
+          let no : a - (elf-TOP - stack) < 0 → ⊥ = λ h. omega h in
+          grind_qf only no in
+        rw (h_count, h_is, pv1, fs1, lt_z) refl in
+    (loadable, ent, perm_eq, content_code, content_stack)
+  where
+    perm_at : (a : ℕ)
+        → header_count (as_bytes (header_bytes size stack ++ code)) ≡ 2
+        → p_flags (as_bytes (header_bytes size stack ++ code)) 0 ≡ 5
+        → p_flags (as_bytes (header_bytes size stack ++ code)) 1 ≡ 6
+        → holds_address (as_bytes (header_bytes size stack ++ code)) 0 a ≡ (leb elf-BASE a && ltb a (elf-BASE + size))
+        → holds_address (as_bytes (header_bytes size stack ++ code)) 1 a ≡ (leb (elf-TOP - stack) a && ltb a elf-TOP)
+        → (c0 c1 : Bool)
+        → (leb elf-BASE a && ltb a (elf-BASE + size)) ≡ c0
+        → (leb (elf-TOP - stack) a && ltb a elf-TOP) ≡ c1
+        → permission_at (as_bytes (header_bytes size stack ++ code)) a ≡
+            cond (leb elf-BASE a && ltb a (elf-BASE + length (header_bytes size stack ++ code))) Access.read_execute
+              (cond (leb (elf-TOP - stack) a && ltb a elf-TOP) Access.read_write Access.unmapped)
+    perm_at a _ _ _ _ _ true true e0 e1 = absurd (grind_qf only (below, e0, e1))
+    perm_at a hc pf0 _ he0 he1 true false e0 e1 =
+        let h0 : holds_address (as_bytes (header_bytes size stack ++ code)) 0 a ≡ true = he0 ∙ e0 in
+        let h1 : holds_address (as_bytes (header_bytes size stack ++ code)) 1 a ≡ false = he1 ∙ e1 in
+        rw (hc, h0, h1) (sym (ap (λ n. cond (leb elf-BASE a && ltb a (elf-BASE + n)) Access.read_execute (cond (leb (elf-TOP - stack) a && ltb a elf-TOP) Access.read_write Access.unmapped)) whole ∙ rw e0 refl))
+    perm_at a hc _ pf1 he0 he1 false true e0 e1 =
+        let h0 : holds_address (as_bytes (header_bytes size stack ++ code)) 0 a ≡ false = he0 ∙ e0 in
+        let h1 : holds_address (as_bytes (header_bytes size stack ++ code)) 1 a ≡ true = he1 ∙ e1 in
+        rw (hc, h0, h1) (sym (ap (λ n. cond (leb elf-BASE a && ltb a (elf-BASE + n)) Access.read_execute (cond (leb (elf-TOP - stack) a && ltb a elf-TOP) Access.read_write Access.unmapped)) whole ∙ rw (e0, e1) refl))
+    perm_at a hc _ _ he0 he1 false false e0 e1 =
+        let h0 : holds_address (as_bytes (header_bytes size stack ++ code)) 0 a ≡ false = he0 ∙ e0 in
+        let h1 : holds_address (as_bytes (header_bytes size stack ++ code)) 1 a ≡ false = he1 ∙ e1 in
+        rw (hc, h0, h1) (sym (ap (λ n. cond (leb elf-BASE a && ltb a (elf-BASE + n)) Access.read_execute (cond (leb (elf-TOP - stack) a && ltb a elf-TOP) Access.read_write Access.unmapped)) whole ∙ rw (e0, e1) refl))

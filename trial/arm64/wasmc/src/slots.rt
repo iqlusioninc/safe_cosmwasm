@@ -1,0 +1,151 @@
+// Copyright 2026 Varun Chopra
+// SPDX-License-Identifier: Apache-2.0
+
+//! Straight-line WebAssembly as operations on numbered slots. The locals come first and the operands after them:
+//! the depth of the stack is known at each place in the code, so each value has a slot of its own.
+
+use crate::elf::ROOM;
+use wasm::module::Ins;
+
+ghost { from Rattle.wasmc.types use elf-ROOM as elf_ROOM };
+ghost { from Rattle.wasmc.specs.Slots use Simulates };
+ghost { from Rattle.wasmc.specs.World use Simulates_in };
+ghost { from Rattle.wasm.specs.Numerics use takes_one, takes_two };
+
+/// The operations name WebAssembly's opcodes.
+#[derive(Clone, Copy)]
+pub enum Op {
+    Keep,
+    Const { to: usize, value: u64 },
+    Move { to: usize, from: usize },
+    Un { op: u8, to: usize, from: usize },
+    Bin { op: u8, to: usize, a: usize, b: usize },
+    /// The same with a number that is known
+    Imm { op: u8, to: usize, a: usize, value: u64 },
+    /// a if c is not 0, or else b
+    Select { to: usize, a: usize, b: usize, c: usize },
+    /// From the memory, `offset` past the address in `from`
+    Load { op: u8, to: usize, from: usize, offset: u32 },
+    Store { op: u8, at: usize, from: usize, offset: u32 },
+    /// The memory's size in pages
+    Size { to: usize },
+    /// It grows by so many pages, if it has at most `most` then.
+    Grow { to: usize, from: usize, most: u32 },
+    /// The global with this number
+    Get { to: usize, global: usize },
+    Put { global: usize, from: usize },
+    /// So many bytes from the address in `from` go to the one in `to`, as if all were read first.
+    Copy { to: usize, from: usize, count: usize },
+    /// So many bytes from the address in `to` on become the low byte of `value`.
+    Fill { to: usize, value: usize, count: usize },
+    /// Eight bytes from `at` on, counted from where the memory begins
+    Word { at: usize, value: u64 },
+}
+
+/// How many arguments a function takes, and whether it gives a number
+#[derive(Clone, Copy)]
+pub struct Sig {
+    pub params: usize,
+    pub gives: bool,
+}
+
+/// What the module says of its globals, its memory and its functions, and of the function at hand
+#[derive(Clone, Copy)]
+pub struct Shape<'a> {
+    /// How many globals there are
+    pub globals: usize,
+    /// The most pages that the memory can have
+    pub most: u32,
+    /// Whether the function at hand gives a number
+    pub gives: bool,
+    /// The functions that can be called, by their numbers, or nothing for those that aren't compiled
+    pub calls: &'a [Option<Sig>],
+    /// The types that indirect calls use, by their numbers
+    pub hands: &'a [Option<Sig>],
+    /// The first functions are imports, and there are so many.
+    pub imports: usize,
+    /// The functions that the host may call, by their numbers
+    pub offers: &'a [usize],
+    /// Whether the program has a host, for the imports
+    pub host: bool,
+}
+
+const NOP: u8 = 1;
+const DROP: u8 = 26;
+const SELECT: u8 = 27;
+const LOCAL_GET: u8 = 32;
+const LOCAL_SET: u8 = 33;
+const LOCAL_TEE: u8 = 34;
+const GLOBAL_GET: u8 = 35;
+const GLOBAL_SET: u8 = 36;
+const MEMORY_SIZE: u8 = 63;
+const MEMORY_GROW: u8 = 64;
+// The decoder's numbers for the two that have a longer opcode
+const MEMORY_COPY: u8 = 240;
+const MEMORY_FILL: u8 = 241;
+
+/// One instruction, where the frame has so many numbers, and how many it has afterwards.
+pub fn one(i: Ins, count: usize, depth: usize, shape: Shape<'_>) -> Option<(Op, usize)>
+    requires { count ≤ depth }
+    ensures fits { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → count ≤ next }
+    ensures same { (op : _) (next : ℕ) → result ≡ Option.some (op, next) → i.op ≢ 11 → Simulates_in shape i depth op next }
+{
+    let have = depth - count;
+    let a = i.a as usize;
+    match i.op {
+        NOP => Some((Op::Keep, depth)),
+        DROP if have >= 1 => Some((Op::Keep, depth - 1)),
+        SELECT if have >= 3 => Some((
+            Op::Select { to: depth - 3, a: depth - 3, b: depth - 2, c: depth - 1 },
+            depth - 2,
+        )),
+        LOCAL_GET if a < count && depth < usize::MAX => Some((Op::Move { to: depth, from: a }, depth + 1)),
+        LOCAL_SET if a < count && have >= 1 => Some((Op::Move { to: a, from: depth - 1 }, depth - 1)),
+        LOCAL_TEE if a < count && have >= 1 => Some((Op::Move { to: a, from: depth - 1 }, depth)),
+        GLOBAL_GET if a < shape.globals && depth < usize::MAX => Some((Op::Get { to: depth, global: a }, depth + 1)),
+        GLOBAL_SET if a < shape.globals && have >= 1 => Some((Op::Put { global: a, from: depth - 1 }, depth - 1)),
+        40..=53 if have >= 1 => Some((Op::Load { op: i.op, to: depth - 1, from: depth - 1, offset: capped(i.a) }, depth)),
+        54..=62 if have >= 2 => Some((Op::Store { op: i.op, at: depth - 2, from: depth - 1, offset: capped(i.a) }, depth - 2)),
+        MEMORY_SIZE if depth < usize::MAX => Some((Op::Size { to: depth }, depth + 1)),
+        MEMORY_GROW if have >= 1 => Some((Op::Grow { to: depth - 1, from: depth - 1, most: shape.most }, depth)),
+        MEMORY_COPY if have >= 3 => {
+            Some((Op::Copy { to: depth - 3, from: depth - 2, count: depth - 1 }, depth - 3))
+        }
+        MEMORY_FILL if have >= 3 => {
+            Some((Op::Fill { to: depth - 3, value: depth - 2, count: depth - 1 }, depth - 3))
+        }
+        65..=68 if depth < usize::MAX => Some((Op::Const { to: depth, value: i.v }, depth + 1)),
+        op => {
+            if is_unary(op) {
+                if have >= 1 {
+                    Some((Op::Un { op, to: depth - 1, from: depth - 1 }, depth))
+                } else {
+                    None
+                }
+            } else if is_binary(op) && have >= 2 {
+                Some((Op::Bin { op, to: depth - 2, a: depth - 2, b: depth - 1 }, depth - 1))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// An offset past every memory traps for each address, and so does the least such offset.
+fn capped(offset: u32) -> u32
+    ensures { (result ≡ offset) ⊎ ((elf_ROOM < offset) × (elf_ROOM < result)) }
+{
+    if offset as u64 > ROOM { (ROOM + 1) as u32 } else { offset }
+}
+
+fn is_unary(op: u8) -> bool
+    ensures { result ≡ takes_one op }
+{
+    matches!(op, 69 | 80 | 103..=105 | 121..=123 | 139..=145 | 153..=159 | 167..=196 | 224..=231)
+}
+
+fn is_binary(op: u8) -> bool
+    ensures { result ≡ takes_two op }
+{
+    matches!(op, 70..=79 | 81..=90 | 106..=120 | 124..=138 | 91..=102 | 146..=152 | 160..=166)
+}

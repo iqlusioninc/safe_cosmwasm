@@ -1,0 +1,59 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes that spell ARM64 machine code.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌/◌
+from Rattle.arm64.specs.Constants use exiting
+from Rattle.arm64.specs.Meaning use Codes, In_reach, IsWord, meaning, word_bytes
+from Rattle.arm64.types use Cond, Inst
+from Rattle.wasmc.specs.Machine use Exits
+from Rattle.wasmc.specs.Pieces use asking, turning
+from Rattle.wasmc.types use pieces-Piece as Piece, pieces-Round as Round
+from RattleIntegers.Integer use negsuc, pos
+from native.List use length
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub TrapStatus : ℕ
+TrapStatus = 2
+
+-- These bytes are the instructions, one after another.
+abbrev pub Spelled : (code : List ℕ) → List Inst → Type 0
+Spelled = Codes
+
+-- A trap sequence that jumps over `exit(TRAPPED)` when the condition holds.
+abbrev pub guard_insts : Cond → ℕ → List Inst
+guard_insts c stop_len = Inst.BCond c (pos (stop_len + 1)) ∷ exiting TrapStatus
+
+abbrev pub check_insts : Bool → ℕ → ℕ → List Inst
+check_insts wide r stop_len = Inst.Cbnz wide r (pos (stop_len + 1)) ∷ exiting TrapStatus
+
+-- A loop: the question, a jump out if `Eq`, the turn, and a jump back to the question.
+abbrev pub Loops : (code : List ℕ) → Round → Type 0
+Loops code r =
+    (first turn : List Inst)
+    × (asking r ≡ some first) × (turning r ≡ some turn)
+    × (length first < 1001) × (length turn < 1001)
+    × (let out = pos (length turn + 2) in
+       let back = negsuc (length first + length turn) in
+       Spelled code (first ++ (Inst.BCond Cond.Eq out ∷ (turn ++ [ Inst.B back ]))))
+
+abbrev pub Spells : (code : List ℕ) → List Piece → Type 0
+Spells code [] = code ≡ []
+Spells code (Piece.Do i ∷ rest) =
+    (w : ℕ) × (after : List ℕ) × (code ≡ word_bytes w ++ after)
+    × (IsWord w (meaning i) × In_reach i) × Spells after rest
+Spells code (Piece.Guard c ∷ rest) =
+    (part after : List ℕ) × (code ≡ part ++ after)
+    × Spelled part (guard_insts c (length (exiting TrapStatus)))
+    × Spells after rest
+Spells code (Piece.NonZero wide r ∷ rest) =
+    (part after : List ℕ) × (code ≡ part ++ after)
+    × Spelled part (check_insts wide r (length (exiting TrapStatus)))
+    × Spells after rest
+Spells code (Piece.Loop r ∷ rest) =
+    (part after : List ℕ) × (code ≡ part ++ after)
+    × Loops part r × Spells after rest

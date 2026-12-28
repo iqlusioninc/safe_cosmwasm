@@ -1,14 +1,21 @@
 #!/bin/bash
 # Copyright 2026 iqlusion
 # SPDX-License-Identifier: Apache-2.0
-# try TOOLCHAIN WORK [logic|prove]: TOOLCHAIN is from ../compiler/scripts/setup.sh. In WORK, checks the model and its proofs (logic),
-# or then proves the encoder.
+# try TOOLCHAIN WORK [dev|logic|encoder|library|goals|prove]: TOOLCHAIN is from ../compiler/scripts/setup.sh.
+# In WORK, builds wasmc without proofs (dev), checks ArmThread (logic), proves arm64 (encoder) or sig+wasm (library),
+# shows open goals (goals), or proves wasmc and writes the verified executable WORK/out/wasmc (prove, default).
 set -euo pipefail
 here=$(dirname "$(realpath "$0")") tc=$(realpath "$1") what=${3:-prove}; mkdir -p "$2"; work=$(realpath "$2")
-rm -rf "$work"/{ArmThread,encoder,scripts}; cp -r "$here"/{ArmThread,encoder,scripts} "$work"/
-run() { "$here/../tools/jail" "$tc" "$work" bash "scripts/$1.sh"; }
+rm -rf "$work"/{ArmThread,encoder,wasmc,scripts,sig,runtime}; cp -r "$here"/{ArmThread,encoder,wasmc,scripts} "$work"/
+python3 "$here/../signatures/scripts/library.py" "$here/../signatures" "$work/sig"
+python3 "$here/../compiler/scripts/library.py" "$here/../runtime/wasm" "$work/runtime"
+run() { "$here/../tools/jail" "$tc" "$work" bash "scripts/$1.sh" "${@:2}"; }
 case $what in
+  dev) run dev wasmc ;;
   logic) run logic ;;
-  prove) [ -e "$work/logic/roots" ] || run logic; run encoder ;;
+  encoder) [ -e "$work/logic/roots" ] || run logic; run encoder ;;
+  library) [ -e "$work/logic/roots" ] || run logic; run library ;;
+  goals) [ -e "$work/logic/roots" ] || run logic; [ -e "$work/clib/arm64.untyped" ] || run encoder; [ -e "$work/clib/wasm.untyped" ] || run library; run theorem wasmc ;;
+  prove) [ -e "$work/logic/roots" ] || run logic; [ -e "$work/clib/arm64.untyped" ] || run encoder; [ -e "$work/clib/wasm.untyped" ] || run library; run theorem wasmc; run verdict wasmc ;;
   *) echo "try: $what?" >&2; exit 1 ;;
 esac

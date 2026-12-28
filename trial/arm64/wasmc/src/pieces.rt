@@ -1,0 +1,1414 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Machine code for operations on slots, for ARM64. Slot 0, the gas, is in `x19`, slots 1 to 7 in `x9` to `x15`, and 8 to 10
+//! in `x22` to `x24`.
+//! The others are below the stack pointer, `x21`. `x20` has where the WebAssembly's memory begins. An operation works in
+//! `x0` to `x7` and in `x16` and `x17`, and puts the result in its slot. `x18` isn't used: some systems keep it.
+
+use arm64::{AluOp, Cond, FloatOp, FloatUn, ImmOp, Inst, Load, ShiftOp, Store, ZR, cmp, constant, cset, low, mov, shift_by, tst};
+use crate::elf::{ROOM, SPACE, STACK, STACK_TOP};
+use crate::slots::Op;
+
+ghost { use Rattle.wasm.specs.Numerics as N };
+ghost { from std.Logic use ◌⊎◌ };
+ghost { use Rattle.arm64.specs.Forms };
+ghost { from Rattle.arm64.types use AluOp, Cond, Inst, ShiftOp, Store };
+ghost { from Rattle.wasm.specs.Access use loaded, size };
+ghost { from Rattle.wasmc.specs.Slots use global_at as slot_global_at };
+ghost {
+  from Rattle.wasmc.specs.Pieces use
+    Codes, Has_room, acts, add_number_ps, alu_of, asking as asking_spec, below_sign as below_sign_spec,
+    binary_ps, binary_with_ps, bits_of as bits_of_spec, bounding_ps, byte_at_insts, calc_ps,
+    calculated, cast_high_of, cast_low_of, cast_ps, cast_strict_of, change_ps, changed,
+    check_room_ps, compare_ps, cond_of, const_ps, cut, depth as depth_spec, direct_insts,
+    fetch_ps, fetch_reg, fetched, guard_ps, held_reg, is_wide as is_wide_spec, just_insts,
+    keep_from_ps, keep_ps, least as least_spec, load_bytes_of, load_ps, lower_ps,
+    memory_size_ps, one_nan as one_nan_spec, pay_ps, raise_ps, reach_ps, settled_ps,
+    show_gas_ps, start as start_spec, starting_ps, store_bytes_of, target_reg, test_slot_ps,
+    turning as turning_spec
+};
+ghost {
+  from Rattle.wasmc.specs.Speech use
+    address_of_ps, all_went_ps, hear_words_ps, hushing_ps, say_words_ps, share_bytes_ps, too_much_ps
+};
+
+/// What compiled code is made of.
+#[derive(Clone, Copy)]
+pub enum Piece {
+    Do { inst: Inst },
+    /// The program ends with the trap's status unless the condition holds.
+    Guard { cond: Cond },
+    /// And if the register is zero, in its low half or all of it
+    NonZero { wide: bool, reg: u32 },
+    /// It does something to one byte after another.
+    Loop { round: Round },
+}
+
+/// What a loop does each time. `x1` has a byte's number, counted from the address in a slot.
+#[derive(Clone, Copy)]
+pub enum Round {
+    /// Copies the byte below it. It ends at 0.
+    Back { to: usize, from: usize },
+    /// Copies this byte. It ends at the count.
+    On { to: usize, from: usize, count: usize },
+    /// Sets the byte below it. It ends at 0.
+    Fill { to: usize, value: usize },
+}
+
+#[derive(Clone, Copy)]
+pub enum Size {
+    S32,
+    S64,
+}
+
+#[derive(Clone, Copy)]
+pub enum Test {
+    Eq,
+    Ne,
+    LtS,
+    LtU,
+    GtS,
+    GtU,
+    LeS,
+    LeU,
+    GeS,
+    GeU,
+}
+
+#[derive(Clone, Copy)]
+pub enum Arith {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Clone, Copy)]
+pub enum Turn {
+    Shl,
+    ShrS,
+    ShrU,
+    Rotl,
+    Rotr,
+}
+
+/// What this compiler can do to two numbers.
+#[derive(Clone, Copy)]
+pub enum Calc {
+    Alu { op: Arith },
+    Mul,
+    Shift { op: Turn },
+    Is { test: Test },
+    Div,
+    Rem,
+    DivSigned,
+    RemSigned,
+    CopySign,
+    Float { op: FloatOp },
+    Compare { how: Relation },
+    Pick { least: bool },
+}
+
+#[derive(Clone, Copy)]
+pub enum Relation {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    High,
+    Low,
+}
+
+/// And to one.
+#[derive(Clone, Copy)]
+pub enum Change {
+    IsZero { s: Size },
+    Low,
+    /// From 8 or 16 bits
+    Sign { bits: u32, s: Size },
+    SignLow,
+    Zeros { side: Side, s: Size },
+    Ones { s: Size },
+    Same,
+    Abs { s: Size },
+    Neg { s: Size },
+    One { op: FloatUn, s: Size },
+    OfInt { to: Size, from: Size, signed: bool },
+    Promote,
+    Demote,
+    Cast { from: Size, signed: bool, to: Size, sat: bool },
+}
+
+/// The gas
+const GAS: u32 = 19;
+/// Where the WebAssembly's memory begins
+const BASE: u32 = 20;
+/// The stack pointer
+pub const SP: u32 = 21;
+/// Scratch registers that no slot is in
+const X16: u32 = 16;
+const X17: u32 = 17;
+/// Slots past these are in memory.
+const HELD: usize = 11;
+/// Slots past this are refused, so that each displacement fits.
+pub const MOST_SLOTS: usize = 1_000_000;
+/// Offsets from here on are refused.
+const MOST_OFFSET: u32 = 0x7fff_ffc0;
+const MOST_GLOBALS: usize = 8191;
+const MOST_PAGES: u32 = 512;
+
+const WRITE: u64 = 64;
+const RECVFROM: u64 = 207;
+const MSG_WAITALL: u64 = 256;
+const HOST: u64 = 3;
+
+fn act(out: &mut Vec<Piece>, inst: Inst)
+    ensures { out.new ≡ out.old ++ [ types.pieces-Piece.Do inst ] }
+{
+    out.push(Piece::Do { inst });
+}
+
+fn number(out: &mut Vec<Piece>, rd: u32, value: u64)
+    ensures { out.new ≡ out.old ++ const_ps rd value }
+{
+    let mut all = Vec::new();
+    constant(&mut all, rd, value);
+    let mut k = 0;
+    while k < all.len() {
+        act(out, all[k]);
+        k += 1;
+    }
+}
+
+/// The register of a slot that is in one
+fn held(slot: usize) -> Option<u32>
+    ensures { result ≡ held_reg slot }
+{
+    if slot == 0 {
+        Some(GAS)
+    } else if slot < 8 {
+        Some(slot as u32 + 8)
+    } else if slot < HELD {
+        Some(slot as u32 + 14)
+    } else {
+        None
+    }
+}
+
+/// How far below the stack pointer a slot in memory is
+fn depth(slot: usize) -> u64
+    requires { (10 ≤ slot) × (slot < 2 ^ 50) }
+    ensures { result ≡ depth_spec slot }
+{
+    8 * (slot as u64 - 10)
+}
+
+/// Copies the slot to the register.
+pub fn load(out: &mut Vec<Piece>, rd: u32, slot: usize)
+    requires { slot < 2 ^ 50 }
+    ensures { out.new ≡ out.old ++ load_ps rd slot }
+{
+    match held(slot) {
+        Some(r) => {
+            if r != rd {
+                act(out, mov(rd, r));
+            }
+        }
+        None => {
+            let by = depth(slot);
+            if by <= 256 {
+                act(out, Inst::LoadDown { rt: rd, rn: SP, by: by as u32 });
+            } else {
+                number(out, X16, 0u64.wrapping_sub(by));
+                act(out, Inst::LoadReg { how: Load::X, rt: rd, rn: SP, rm: X16 });
+            }
+        }
+    }
+}
+
+/// Copies the register to the slot.
+pub fn keep_from(out: &mut Vec<Piece>, slot: usize, rs: u32)
+    requires { slot < 2 ^ 50 }
+    ensures { out.new ≡ out.old ++ keep_from_ps slot rs }
+{
+    match held(slot) {
+        Some(r) => {
+            if r != rs {
+                act(out, mov(r, rs));
+            }
+        }
+        None => {
+            let by = depth(slot);
+            if by <= 256 {
+                act(out, Inst::StoreDown { rt: rs, rn: SP, by: by as u32 });
+            } else {
+                number(out, X16, 0u64.wrapping_sub(by));
+                act(out, Inst::StoreReg { how: Store::X, rt: rs, rn: SP, rm: X16 });
+            }
+        }
+    }
+}
+
+/// Puts `x0` in a slot.
+pub fn keep(out: &mut Vec<Piece>, slot: usize)
+    requires { slot < 2 ^ 50 }
+    ensures { out.new ≡ out.old ++ keep_ps slot }
+{
+    keep_from(out, slot, 0);
+}
+
+/// The register that has the slot: its own, or `scratch` with the slot copied there
+fn fetch(out: &mut Vec<Piece>, slot: usize, scratch: u32) -> u32
+    requires { slot < 2 ^ 50 }
+    ensures { (result ≡ fetch_reg slot scratch) × (out.new ≡ out.old ++ fetch_ps slot scratch) }
+{
+    match held(slot) {
+        Some(r) => r,
+        None => {
+            load(out, scratch, slot);
+            scratch
+        }
+    }
+}
+
+/// Where a result for the slot is made
+fn target(slot: usize) -> u32
+    ensures { result ≡ target_reg slot }
+{
+    match held(slot) {
+        Some(r) => r,
+        None => 0,
+    }
+}
+
+/// Clears FPCR, puts the stack pointer a word below where the stack ends, and the base of the memory where it ends.
+pub fn start() -> Vec<Piece>
+    ensures { result ≡ start_spec }
+{
+    let mut out = Vec::new();
+    act(&mut out, Inst::WriteFpcr { rt: ZR });
+    number(&mut out, SP, STACK_TOP - 8);
+    number(&mut out, BASE, STACK_TOP);
+    out
+}
+
+/// A register less, or plus, a number
+fn add_number(out: &mut Vec<Piece>, rd: u32, rn: u32, value: u64, minus: bool, flags: bool)
+    ensures { out.new ≡ out.old ++ add_number_ps rd rn value minus flags }
+{
+    if value < 4096 {
+        let op = match (minus, flags) {
+            (false, false) => ImmOp::Add,
+            (false, true) => ImmOp::Adds,
+            (true, false) => ImmOp::Sub,
+            (true, true) => ImmOp::Subs,
+        };
+        act(out, Inst::AluImm { op, wide: true, rd, rn, imm: value as u32, high: false });
+    } else {
+        number(out, X17, value);
+        let op = match (minus, flags) {
+            (false, false) => AluOp::Add,
+            (false, true) => AluOp::Adds,
+            (true, false) => AluOp::Sub,
+            (true, true) => AluOp::Subs,
+        };
+        act(out, Inst::Alu { op, wide: true, rd, rn, rm: X17 });
+    }
+}
+
+/// Takes the gas from slot 0. The flags say `Lo` if there is less.
+pub fn pay(out: &mut Vec<Piece>, cost: u32)
+    ensures { out.new ≡ out.old ++ pay_ps cost }
+{
+    add_number(out, GAS, GAS, cost as u64, true, true);
+}
+
+/// The flags say `Lo` if fewer words of the stack are left than frames of these sizes and a return address need.
+pub fn check_room(out: &mut Vec<Piece>, words: usize, inner: usize)
+    requires { (words ≤ types.elf-STACK_WORDS) × (inner ≤ types.elf-STACK_WORDS) }
+    ensures { out.new ≡ out.old ++ check_room_ps words inner }
+{
+    number(out, X16, STACK_TOP - STACK + 8 * (words as u64 + 1 + inner as u64));
+    act(out, cmp(true, SP, X16));
+}
+
+/// Moves the stack pointer below a frame of so many words.
+pub fn lower(out: &mut Vec<Piece>, words: usize)
+    requires { words ≤ types.elf-STACK_WORDS }
+    ensures { out.new ≡ out.old ++ lower_ps words }
+{
+    add_number(out, SP, SP, 8 * words as u64, true, false);
+}
+
+/// Moves it back.
+pub fn raise(out: &mut Vec<Piece>, words: usize)
+    requires { words ≤ types.elf-STACK_WORDS }
+    ensures { out.new ≡ out.old ++ raise_ps words }
+{
+    add_number(out, SP, SP, 8 * words as u64, false, false);
+}
+
+/// Copies the gas that is left to `x0`.
+pub fn show_gas(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ show_gas_ps }
+{
+    act(out, mov(0, GAS));
+}
+
+/// Tests the low half of the slot. The flags say `Eq` if it is zero.
+pub fn test_slot(out: &mut Vec<Piece>, slot: usize)
+    requires { slot < 2 ^ 50 }
+    ensures { out.new ≡ out.old ++ test_slot_ps slot }
+{
+    let r = fetch(out, slot, 1);
+    act(out, tst(false, r));
+}
+
+/// Compares the low half of `x1` with this number.
+pub fn compare(out: &mut Vec<Piece>, k: u32)
+    ensures { out.new ≡ out.old ++ compare_ps k }
+{
+    if k < 4096 {
+        act(out, Inst::AluImm { op: ImmOp::Subs, wide: false, rd: ZR, rn: 1, imm: k, high: false });
+    } else {
+        number(out, X16, k as u64);
+        act(out, cmp(false, 1, X16));
+    }
+}
+
+/// Adds the code of an operation on the first `limit` slots, or gives false if there is none.
+pub fn generate(out: &mut Vec<Piece>, op: Op, limit: usize) -> bool
+    requires { limit < 2 ^ 50 }
+    ensures { result ≡ true → (ps : List _) × (out.new ≡ out.old ++ ps) × Codes limit op ps }
+{
+    match op {
+        Op::Keep => true,
+        Op::Const { to, value } => {
+            if to >= limit {
+                return false;
+            }
+            let rd = target(to);
+            number(out, rd, value);
+            keep_from(out, to, rd);
+            true
+        }
+        Op::Move { to, from } => {
+            if to >= limit || from >= limit {
+                return false;
+            }
+            match held(to) {
+                Some(r) => load(out, r, from),
+                None => {
+                    let r = fetch(out, from, 0);
+                    keep_from(out, to, r);
+                }
+            }
+            true
+        }
+        Op::Un { op, to, from } => {
+            if to >= limit || from >= limit {
+                return false;
+            }
+            let Some(how) = change(op) else {
+                return false
+            };
+            load(out, 0, from);
+            push_change(out, how);
+            keep(out, to);
+            true
+        }
+        Op::Bin { op, to, a, b } => {
+            if to >= limit || a >= limit || b >= limit {
+                return false;
+            }
+            let Some((s, how)) = calc(op) else {
+                return false
+            };
+            push_binary(out, s, how, to, a, b);
+            true
+        }
+        Op::Imm { op, to, a, value } => {
+            if to >= limit || a >= limit {
+                return false;
+            }
+            let Some((s, how)) = calc(op) else {
+                return false
+            };
+            push_binary_with(out, s, how, to, a, value);
+            true
+        }
+        Op::Select { to, a, b, c } => {
+            if to >= limit || a >= limit || b >= limit || c >= limit {
+                return false;
+            }
+            let ra = fetch(out, a, 0);
+            let rb = fetch(out, b, 2);
+            let rc = fetch(out, c, 1);
+            let rd = target(to);
+            act(out, tst(false, rc));
+            act(out, Inst::Csel { wide: true, rd, rn: ra, rm: rb, cond: Cond::Ne });
+            keep_from(out, to, rd);
+            true
+        }
+        Op::Load { op, to, from, offset } => {
+            if to >= limit || from >= limit || offset >= MOST_OFFSET {
+                return false;
+            }
+            let Some((how, n)) = fetch_kind(op) else {
+                return false
+            };
+            reach(out, from, offset, n);
+            let rd = target(to);
+            act(out, Inst::LoadReg { how, rt: rd, rn: BASE, rm: 0 });
+            keep_from(out, to, rd);
+            true
+        }
+        Op::Store { op, at, from, offset } => {
+            if at >= limit || from >= limit || offset >= MOST_OFFSET {
+                return false;
+            }
+            let Some((how, n)) = store_kind(op) else {
+                return false
+            };
+            reach(out, at, offset, n);
+            let rv = fetch(out, from, 1);
+            act(out, Inst::StoreReg { how, rt: rv, rn: BASE, rm: 0 });
+            true
+        }
+        Op::Size { to } => {
+            if to >= limit {
+                return false;
+            }
+            memory_size(out, 0);
+            act(out, shift_by(ShiftOp::Lsr, true, 0, 0, 16));
+            keep(out, to);
+            true
+        }
+        Op::Grow { to, from, most } => {
+            if to >= limit || from >= limit || most > MOST_PAGES {
+                return false;
+            }
+            growing(out, to, from, most);
+            true
+        }
+        Op::Get { to, global } => {
+            if to >= limit || global >= MOST_GLOBALS {
+                return false;
+            }
+            let rd = target(to);
+            number(out, X17, global_at(global));
+            act(out, Inst::LoadReg { how: Load::X, rt: rd, rn: BASE, rm: X17 });
+            keep_from(out, to, rd);
+            true
+        }
+        Op::Put { global, from } => {
+            if from >= limit || global >= MOST_GLOBALS {
+                return false;
+            }
+            let rv = fetch(out, from, 0);
+            number(out, X17, global_at(global));
+            act(out, Inst::StoreReg { how: Store::X, rt: rv, rn: BASE, rm: X17 });
+            true
+        }
+        Op::Copy { to, from, count } => {
+            if to >= limit || from >= limit || count >= limit {
+                return false;
+            }
+            bounding(out, to, count);
+            bounding(out, from, count);
+            starting(out, to, from, count);
+            out.push(Piece::Loop { round: Round::Back { to, from } });
+            starting(out, to, from, count);
+            out.push(Piece::Loop { round: Round::On { to, from, count } });
+            true
+        }
+        Op::Fill { to, value, count } => {
+            if to >= limit || value >= limit || count >= limit {
+                return false;
+            }
+            bounding(out, to, count);
+            let rc = fetch(out, count, 1);
+            act(out, low(1, rc));
+            out.push(Piece::Loop { round: Round::Fill { to, value } });
+            true
+        }
+        Op::Word { at, value } => {
+            if !has_room(at, value) {
+                return false;
+            }
+            number(out, 0, value);
+            number(out, X17, at as u64);
+            act(out, Inst::StoreReg { how: Store::X, rt: 0, rn: BASE, rm: X17 });
+            true
+        }
+    }
+}
+
+/// The memory's size in bytes goes to the register.
+fn memory_size(out: &mut Vec<Piece>, rd: u32)
+    ensures { out.new ≡ out.old ++ memory_size_ps rd }
+{
+    number(out, X17, ROOM);
+    act(out, Inst::LoadReg { how: Load::X, rt: rd, rn: BASE, rm: X17 });
+}
+
+/// It traps unless the address that ends in `x1` is at most the memory's size.
+fn guard(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ guard_ps }
+{
+    memory_size(out, X17);
+    act(out, cmp(true, 1, X17));
+    out.push(Piece::Guard { cond: Cond::Ls });
+}
+
+/// `x0` gets the address of an access of `n` bytes, from the low half of the slot and the offset, from the memory's
+/// beginning. It traps if the access doesn't end inside the memory. The address has 32 bits, so nothing wraps around.
+fn reach(out: &mut Vec<Piece>, slot: usize, offset: u32, n: u32)
+    requires { (slot < 2 ^ 50) × (offset < 2147483584) × (n ≤ 8) }
+    ensures { out.new ≡ out.old ++ reach_ps slot offset n }
+{
+    let r = fetch(out, slot, 1);
+    act(out, low(0, r));
+    add_number(out, 1, 0, (offset + n) as u64, false, false);
+    guard(out);
+    if offset > 0 {
+        add_number(out, 0, 0, offset as u64, false, false);
+    }
+}
+
+fn fetch_kind(op: u8) -> Option<(Load, u32)>
+    ensures {
+        (how : _) (n : ℕ) → result ≡ Option.some (how, n)
+        → (n ≡ load_bytes_of how) × (size op ≡ load_bytes_of how)
+          × ((a : ℕ) → a < 256 ^ load_bytes_of how → loaded op a ≡ fetched how a)
+    }
+{
+    Some(match op {
+        40 | 42 | 53 => (Load::W, 4),
+        41 | 43 => (Load::X, 8),
+        44 => (Load::SbW, 1),
+        45 | 49 => (Load::B, 1),
+        46 => (Load::ShW, 2),
+        47 | 51 => (Load::H, 2),
+        48 => (Load::SbX, 1),
+        50 => (Load::ShX, 2),
+        52 => (Load::Sw, 4),
+        _ => return None,
+    })
+}
+
+fn store_kind(op: u8) -> Option<(Store, u32)>
+    ensures {
+        (how : _) (n : ℕ) → result ≡ Option.some (how, n)
+        → (n ≡ store_bytes_of how) × (size op ≡ store_bytes_of how)
+    }
+{
+    Some(match op {
+        54 | 56 | 62 => (Store::W, 4),
+        55 | 57 => (Store::X, 8),
+        58 | 60 => (Store::B, 1),
+        59 | 61 => (Store::H, 2),
+        _ => return None,
+    })
+}
+
+/// The new size goes to the memory and the old one in pages to the slot. If the new one is too large, the size stays,
+/// and the slot gets the number for a failure.
+fn growing(out: &mut Vec<Piece>, to: usize, from: usize, most: u32)
+    requires { (to < 2 ^ 50) × (from < 2 ^ 50) × (most ≤ 512) }
+    ensures {
+        let r = fetch_reg from 1 in
+        out.new ≡ out.old ++ (fetch_ps from 1 ++ ([ types.pieces-Piece.Do (Forms.lowering 0 r), types.pieces-Piece.Do (Forms.shifting ShiftOp.Lsl true 0 0 16) ]
+            ++ (memory_size_ps 1 ++ ([ types.pieces-Piece.Do (Inst.Alu AluOp.Add true 0 0 1), types.pieces-Piece.Do (Forms.shifting ShiftOp.Lsr true 2 1 16) ]
+            ++ (const_ps 16 ((most + 1) * 65536) ++ ([ types.pieces-Piece.Do (Forms.comparing true 0 16), types.pieces-Piece.Do (Inst.Csel true 0 1 0 Cond.Hs) ]
+            ++ (const_ps 3 4294967295 ++ ([ types.pieces-Piece.Do (Inst.Csel true 2 3 2 Cond.Hs), types.pieces-Piece.Do (Inst.StoreReg Store.X 0 20 17) ] ++ keep_from_ps to 2))))))))
+    }
+{
+    let r = fetch(out, from, 1);
+    act(out, low(0, r));
+    act(out, shift_by(ShiftOp::Lsl, true, 0, 0, 16));
+    memory_size(out, 1);
+    act(out, Inst::Alu { op: AluOp::Add, wide: true, rd: 0, rn: 0, rm: 1 });
+    act(out, shift_by(ShiftOp::Lsr, true, 2, 1, 16));
+    number(out, X16, (most as u64 + 1) * 65536);
+    act(out, cmp(true, 0, X16));
+    act(out, Inst::Csel { wide: true, rd: 0, rn: 1, rm: 0, cond: Cond::Hs });
+    number(out, 3, 0xffff_ffff);
+    act(out, Inst::Csel { wide: true, rd: 2, rn: 3, rm: 2, cond: Cond::Hs });
+    act(out, Inst::StoreReg { how: Store::X, rt: 0, rn: BASE, rm: X17 });
+    keep_from(out, to, 2);
+}
+
+/// It traps unless so many bytes from the address on are inside the memory. `x0` has the address then.
+fn bounding(out: &mut Vec<Piece>, at: usize, count: usize)
+    requires { (at < 2 ^ 50) × (count < 2 ^ 50) }
+    ensures { out.new ≡ out.old ++ bounding_ps at count }
+{
+    let ra = fetch(out, at, 0);
+    act(out, low(0, ra));
+    let rc = fetch(out, count, 1);
+    act(out, low(1, rc));
+    act(out, Inst::Alu { op: AluOp::Add, wide: true, rd: 1, rn: 0, rm: 1 });
+    guard(out);
+}
+
+/// The same, for lines
+pub fn check_range(out: &mut Vec<Piece>, at: usize, count: usize)
+    requires { (at < 2 ^ 50) × (count < 2 ^ 50) }
+    ensures { out.new ≡ out.old ++ bounding_ps at count }
+{
+    bounding(out, at, count);
+}
+
+/// `x1` gets the count if the bytes have to be copied from the last one down, and otherwise 0.
+fn starting(out: &mut Vec<Piece>, to: usize, from: usize, count: usize)
+    requires { (to < 2 ^ 50) × (from < 2 ^ 50) × (count < 2 ^ 50) }
+    ensures { out.new ≡ out.old ++ starting_ps to from count }
+{
+    let rc = fetch(out, count, 1);
+    act(out, low(1, rc));
+    let rt = fetch(out, to, 0);
+    act(out, low(0, rt));
+    let rf = fetch(out, from, 2);
+    act(out, low(2, rf));
+    act(out, cmp(true, 0, 2));
+    act(out, Inst::Csel { wide: true, rd: 1, rn: ZR, rm: 1, cond: Cond::Ls });
+}
+
+/// The instructions of pieces that are only instructions
+fn pieces_to(out: &mut Vec<Inst>, p: &[Piece])
+    ensures { out.new ≡ out.old ++ just_insts p.now }
+{
+    let mut k = 0;
+    while k < p.len() {
+        if let Piece::Do { inst } = p[k] {
+            out.push(inst);
+        }
+        k += 1;
+    }
+}
+
+/// `x0` gets the low half of the slot, plus `x1`.
+fn byte_at(out: &mut Vec<Inst>, slot: usize)
+    requires { slot < 2 ^ 50 }
+    ensures { out.new ≡ out.old ++ byte_at_insts slot }
+{
+    let mut p = Vec::new();
+    let r = fetch(&mut p, slot, 0);
+    pieces_to(out, &p);
+    out.push(low(0, r));
+    out.push(Inst::Alu { op: AluOp::Add, wide: true, rd: 0, rn: 0, rm: 1 });
+}
+
+/// A loop ends if `Eq` holds after these.
+pub fn asking(round: Round) -> Option<Vec<Inst>>
+    ensures { result ≡ asking_spec round }
+{
+    let mut out = Vec::new();
+    match round {
+        Round::Back { to, from } => out.push(tst(true, 1)),
+        Round::On { to, from, count } => {
+            if count >= MOST_SLOTS {
+                return None;
+            }
+            let mut p = Vec::new();
+            let r = fetch(&mut p, count, 2);
+            pieces_to(&mut out, &p);
+            out.push(low(2, r));
+            out.push(cmp(true, 1, 2));
+        }
+        Round::Fill { to, value } => out.push(tst(true, 1)),
+    }
+    Some(out)
+}
+
+/// Otherwise it does these and asks again.
+pub fn turning(round: Round) -> Option<Vec<Inst>>
+    ensures { result ≡ turning_spec round }
+{
+    let less = Inst::AluImm { op: ImmOp::Sub, wide: true, rd: 1, rn: 1, imm: 1, high: false };
+    let more = Inst::AluImm { op: ImmOp::Add, wide: true, rd: 1, rn: 1, imm: 1, high: false };
+    let read = Inst::LoadReg { how: Load::B, rt: 2, rn: BASE, rm: 0 };
+    let write = Inst::StoreReg { how: Store::B, rt: 2, rn: BASE, rm: 0 };
+    let mut out = Vec::new();
+    match round {
+        Round::Back { to, from } => {
+            if to >= MOST_SLOTS || from >= MOST_SLOTS {
+                return None;
+            }
+            out.push(less);
+            byte_at(&mut out, from);
+            out.push(read);
+            byte_at(&mut out, to);
+            out.push(write);
+        }
+        Round::On { to, from, count } => {
+            if to >= MOST_SLOTS || from >= MOST_SLOTS {
+                return None;
+            }
+            byte_at(&mut out, from);
+            out.push(read);
+            byte_at(&mut out, to);
+            out.push(write);
+            out.push(more);
+        }
+        Round::Fill { to, value } => {
+            if to >= MOST_SLOTS || value >= MOST_SLOTS {
+                return None;
+            }
+            out.push(less);
+            let mut p = Vec::new();
+            let r = fetch(&mut p, value, 2);
+            pieces_to(&mut out, &p);
+            if r != 2 {
+                out.push(mov(2, r));
+            }
+            byte_at(&mut out, to);
+            out.push(write);
+        }
+    }
+    Some(out)
+}
+
+fn global_at(global: usize) -> u64
+    requires { global < 8191 }
+    ensures { result ≡ slot_global_at global }
+{
+    ROOM + 8 * (global as u64 + 1)
+}
+
+/// The size has to stay a number of pages that there is room for.
+fn has_room(at: usize, value: u64) -> bool
+    ensures { result ≡ true → Has_room at value }
+{
+    let at = at as u64;
+    if at >= ROOM + 8 {
+        at <= SPACE - 8
+    } else if at == ROOM {
+        value <= ROOM && value % 65536 == 0
+    } else {
+        at <= ROOM - 8
+    }
+}
+
+// ---- Messages to the host and from it
+
+/// The address of a slot in memory goes to `x1`.
+fn address_of(out: &mut Vec<Piece>, slot: usize)
+    requires { (11 ≤ slot) × (slot < 2 ^ 50) }
+    ensures { out.new ≡ out.old ++ address_of_ps slot }
+{
+    add_number(out, 1, SP, depth(slot), true, false);
+}
+
+/// Sends the six words in the slots from this one on.
+pub fn say_words(out: &mut Vec<Piece>, from: usize)
+    requires { (10 ≤ from) × (from < 2 ^ 49) }
+    ensures { out.new ≡ out.old ++ say_words_ps from }
+{
+    address_of(out, from + 6);
+    number(out, 2, 48);
+    number(out, 0, HOST);
+    number(out, 8, WRITE);
+}
+
+/// Asks for six words, which go to the slots from this one on.
+pub fn hear_words(out: &mut Vec<Piece>, to: usize)
+    requires { (10 ≤ to) × (to < 2 ^ 49) }
+    ensures { out.new ≡ out.old ++ hear_words_ps to }
+{
+    address_of(out, to + 6);
+    number(out, 2, 48);
+    number(out, 0, HOST);
+    number(out, 3, MSG_WAITALL);
+    number(out, 4, 0);
+    number(out, 8, RECVFROM);
+}
+
+/// Sends or asks for so many bytes of the memory.
+pub fn share_bytes(out: &mut Vec<Piece>, at: usize, count: usize, ask: bool)
+    requires { (at < 2 ^ 49) × (count < 2 ^ 49) }
+    ensures { out.new ≡ out.old ++ share_bytes_ps at count ask }
+{
+    let rc = fetch(out, count + 1, 2);
+    act(out, low(2, rc));
+    let ra = fetch(out, at + 1, 1);
+    act(out, low(1, ra));
+    act(out, Inst::Alu { op: AluOp::Add, wide: true, rd: 1, rn: BASE, rm: 1 });
+    number(out, 0, HOST);
+    if ask {
+        number(out, 3, MSG_WAITALL);
+        number(out, 4, 0);
+        number(out, 8, RECVFROM);
+    } else {
+        number(out, 8, WRITE);
+    }
+}
+
+/// The flags say `Eq` if all bytes went.
+pub fn all_went(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ all_went_ps }
+{
+    act(out, cmp(true, 0, 2));
+}
+
+/// The slots in registers get 0.
+pub fn hush(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ hushing_ps }
+{
+    let mut slot = 1;
+    while slot < HELD {
+        act(out, Inst::MovZ { wide: true, rd: slot as u32 + if slot < 8 { 8 } else { 14 }, imm: 0, hw: 0 });
+        slot += 1;
+    }
+}
+
+/// The flags say `Lo` if the gas is less than what is in `x1`.
+pub fn too_much(out: &mut Vec<Piece>)
+    ensures { out.new ≡ out.old ++ too_much_ps }
+{
+    act(out, cmp(true, GAS, 1));
+}
+
+// ---- Arithmetic
+
+fn calc(op: u8) -> Option<(Size, Calc)>
+    ensures {
+        (s : _) (how : _) → result ≡ Option.some (s, how)
+        → (x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y)
+    }
+{
+    let (s, base) = match op {
+        70..=79 => (Size::S32, op - 70),
+        106..=120 => (Size::S32, op - 106 + 10),
+        81..=90 => (Size::S64, op - 81),
+        124..=138 => (Size::S64, op - 124 + 10),
+        91 => return Some((Size::S32, Calc::Compare { how: Relation::Eq })),
+        92 => return Some((Size::S32, Calc::Compare { how: Relation::Ne })),
+        93 => return Some((Size::S32, Calc::Compare { how: Relation::Lt })),
+        94 => return Some((Size::S32, Calc::Compare { how: Relation::Gt })),
+        95 => return Some((Size::S32, Calc::Compare { how: Relation::Le })),
+        96 => return Some((Size::S32, Calc::Compare { how: Relation::Ge })),
+        97 => return Some((Size::S64, Calc::Compare { how: Relation::Eq })),
+        98 => return Some((Size::S64, Calc::Compare { how: Relation::Ne })),
+        99 => return Some((Size::S64, Calc::Compare { how: Relation::Lt })),
+        100 => return Some((Size::S64, Calc::Compare { how: Relation::Gt })),
+        101 => return Some((Size::S64, Calc::Compare { how: Relation::Le })),
+        102 => return Some((Size::S64, Calc::Compare { how: Relation::Ge })),
+        150 => return Some((Size::S32, Calc::Pick { least: true })),
+        151 => return Some((Size::S32, Calc::Pick { least: false })),
+        164 => return Some((Size::S64, Calc::Pick { least: true })),
+        165 => return Some((Size::S64, Calc::Pick { least: false })),
+        152 => return Some((Size::S32, Calc::CopySign)),
+        166 => return Some((Size::S64, Calc::CopySign)),
+        146 => return Some((Size::S32, Calc::Float { op: FloatOp::Add })),
+        147 => return Some((Size::S32, Calc::Float { op: FloatOp::Sub })),
+        148 => return Some((Size::S32, Calc::Float { op: FloatOp::Mul })),
+        149 => return Some((Size::S32, Calc::Float { op: FloatOp::Div })),
+        160 => return Some((Size::S64, Calc::Float { op: FloatOp::Add })),
+        161 => return Some((Size::S64, Calc::Float { op: FloatOp::Sub })),
+        162 => return Some((Size::S64, Calc::Float { op: FloatOp::Mul })),
+        163 => return Some((Size::S64, Calc::Float { op: FloatOp::Div })),
+        _ => return None,
+    };
+    let how = match base {
+        0 => Calc::Is { test: Test::Eq },
+        1 => Calc::Is { test: Test::Ne },
+        2 => Calc::Is { test: Test::LtS },
+        3 => Calc::Is { test: Test::LtU },
+        4 => Calc::Is { test: Test::GtS },
+        5 => Calc::Is { test: Test::GtU },
+        6 => Calc::Is { test: Test::LeS },
+        7 => Calc::Is { test: Test::LeU },
+        8 => Calc::Is { test: Test::GeS },
+        9 => Calc::Is { test: Test::GeU },
+        10 => Calc::Alu { op: Arith::Add },
+        11 => Calc::Alu { op: Arith::Sub },
+        12 => Calc::Mul,
+        13 => Calc::DivSigned,
+        14 => Calc::Div,
+        15 => Calc::RemSigned,
+        16 => Calc::Rem,
+        17 => Calc::Alu { op: Arith::And },
+        18 => Calc::Alu { op: Arith::Or },
+        19 => Calc::Alu { op: Arith::Xor },
+        20 => Calc::Shift { op: Turn::Shl },
+        21 => Calc::Shift { op: Turn::ShrS },
+        22 => Calc::Shift { op: Turn::ShrU },
+        23 => Calc::Shift { op: Turn::Rotl },
+        24 => Calc::Shift { op: Turn::Rotr },
+        _ => return None,
+    };
+    Some((s, how))
+}
+
+fn change(op: u8) -> Option<Change>
+    ensures {
+        (how : _) → result ≡ Option.some how
+        → ((a : ℕ) → N.unop op a ≡ changed how a)
+          × ((bits : ℕ) (s : _) → how ≡ types.pieces-Change.Sign bits s → 1 ≤ bits)
+          × ((bits : ℕ) (s : _) → how ≡ types.pieces-Change.Sign bits s → (bits ≡ 8) ⊎ (bits ≡ 16))
+    }
+{
+    Some(match op {
+        69 => Change::IsZero { s: Size::S32 },
+        80 => Change::IsZero { s: Size::S64 },
+        103 => Change::Zeros { side: Side::High, s: Size::S32 },
+        104 => Change::Zeros { side: Side::Low, s: Size::S32 },
+        105 => Change::Ones { s: Size::S32 },
+        121 => Change::Zeros { side: Side::High, s: Size::S64 },
+        122 => Change::Zeros { side: Side::Low, s: Size::S64 },
+        123 => Change::Ones { s: Size::S64 },
+        139 => Change::Abs { s: Size::S32 },
+        140 => Change::Neg { s: Size::S32 },
+        153 => Change::Abs { s: Size::S64 },
+        154 => Change::Neg { s: Size::S64 },
+        141 => Change::One { op: FloatUn::Up, s: Size::S32 },
+        142 => Change::One { op: FloatUn::Down, s: Size::S32 },
+        143 => Change::One { op: FloatUn::Cut, s: Size::S32 },
+        144 => Change::One { op: FloatUn::Near, s: Size::S32 },
+        145 => Change::One { op: FloatUn::Sqrt, s: Size::S32 },
+        155 => Change::One { op: FloatUn::Up, s: Size::S64 },
+        156 => Change::One { op: FloatUn::Down, s: Size::S64 },
+        157 => Change::One { op: FloatUn::Cut, s: Size::S64 },
+        158 => Change::One { op: FloatUn::Near, s: Size::S64 },
+        159 => Change::One { op: FloatUn::Sqrt, s: Size::S64 },
+        168 => Change::Cast { from: Size::S32, signed: true, to: Size::S32, sat: false },
+        169 => Change::Cast { from: Size::S32, signed: false, to: Size::S32, sat: false },
+        170 => Change::Cast { from: Size::S64, signed: true, to: Size::S32, sat: false },
+        171 => Change::Cast { from: Size::S64, signed: false, to: Size::S32, sat: false },
+        174 => Change::Cast { from: Size::S32, signed: true, to: Size::S64, sat: false },
+        175 => Change::Cast { from: Size::S32, signed: false, to: Size::S64, sat: false },
+        176 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: false },
+        177 => Change::Cast { from: Size::S64, signed: false, to: Size::S64, sat: false },
+        224 => Change::Cast { from: Size::S32, signed: true, to: Size::S32, sat: true },
+        225 => Change::Cast { from: Size::S32, signed: false, to: Size::S32, sat: true },
+        226 => Change::Cast { from: Size::S64, signed: true, to: Size::S32, sat: true },
+        227 => Change::Cast { from: Size::S64, signed: false, to: Size::S32, sat: true },
+        228 => Change::Cast { from: Size::S32, signed: true, to: Size::S64, sat: true },
+        229 => Change::Cast { from: Size::S32, signed: false, to: Size::S64, sat: true },
+        230 => Change::Cast { from: Size::S64, signed: true, to: Size::S64, sat: true },
+        231 => Change::Cast { from: Size::S64, signed: false, to: Size::S64, sat: true },
+        178 => Change::OfInt { to: Size::S32, from: Size::S32, signed: true },
+        179 => Change::OfInt { to: Size::S32, from: Size::S32, signed: false },
+        180 => Change::OfInt { to: Size::S32, from: Size::S64, signed: true },
+        181 => Change::OfInt { to: Size::S32, from: Size::S64, signed: false },
+        183 => Change::OfInt { to: Size::S64, from: Size::S32, signed: true },
+        184 => Change::OfInt { to: Size::S64, from: Size::S32, signed: false },
+        185 => Change::OfInt { to: Size::S64, from: Size::S64, signed: true },
+        186 => Change::OfInt { to: Size::S64, from: Size::S64, signed: false },
+        182 => Change::Demote,
+        187 => Change::Promote,
+        189 | 191 => Change::Same,
+        167 | 173 | 188 | 190 => Change::Low,
+        172 | 196 => Change::SignLow,
+        192 => Change::Sign { bits: 8, s: Size::S32 },
+        193 => Change::Sign { bits: 16, s: Size::S32 },
+        194 => Change::Sign { bits: 8, s: Size::S64 },
+        195 => Change::Sign { bits: 16, s: Size::S64 },
+        _ => return None,
+    })
+}
+
+fn is_wide(s: Size) -> bool
+    ensures { result ≡ is_wide_spec s }
+{
+    match s {
+        Size::S32 => false,
+        Size::S64 => true,
+    }
+}
+
+fn bits_of(s: Size) -> u32
+    ensures { result ≡ bits_of_spec s }
+{
+    match s {
+        Size::S32 => 32,
+        Size::S64 => 64,
+    }
+}
+
+fn alu(op: Arith) -> AluOp
+    ensures { result ≡ alu_of op }
+{
+    match op {
+        Arith::Add => AluOp::Add,
+        Arith::Sub => AluOp::Sub,
+        Arith::And => AluOp::And,
+        Arith::Or => AluOp::Orr,
+        Arith::Xor => AluOp::Eor,
+    }
+}
+
+fn cond(test: Test) -> Cond
+    ensures { result ≡ cond_of test }
+{
+    match test {
+        Test::Eq => Cond::Eq,
+        Test::Ne => Cond::Ne,
+        Test::LtS => Cond::Lt,
+        Test::LtU => Cond::Lo,
+        Test::GtS => Cond::Gt,
+        Test::GtU => Cond::Hi,
+        Test::LeS => Cond::Le,
+        Test::LeU => Cond::Ls,
+        Test::GeS => Cond::Ge,
+        Test::GeU => Cond::Hs,
+    }
+}
+
+/// An operation that is one instruction, or two, from registers `rn` and `rm` to `rd`
+fn direct(how: Calc, s: Size, rd: u32, rn: u32, rm: u32) -> Option<Vec<Inst>>
+    ensures { result ≡ direct_insts how s rd rn rm }
+{
+    let wide = is_wide(s);
+    Some(match how {
+        Calc::Alu { op } => vec![Inst::Alu { op: alu(op), wide, rd, rn, rm }],
+        Calc::Mul => vec![Inst::Madd { wide, rd, rn, rm, ra: ZR }],
+        Calc::Shift { op: Turn::Shl } => vec![Inst::Shift { op: ShiftOp::Lsl, wide, rd, rn, rm }],
+        Calc::Shift { op: Turn::ShrS } => vec![Inst::Shift { op: ShiftOp::Asr, wide, rd, rn, rm }],
+        Calc::Shift { op: Turn::ShrU } => vec![Inst::Shift { op: ShiftOp::Lsr, wide, rd, rn, rm }],
+        Calc::Shift { op: Turn::Rotr } => vec![Inst::Shift { op: ShiftOp::Ror, wide, rd, rn, rm }],
+        Calc::Is { test } => vec![cmp(wide, rn, rm), cset(rd, cond(test))],
+        _ => return None,
+    })
+}
+
+fn push_all(out: &mut Vec<Piece>, all: &[Inst])
+    ensures { out.new ≡ out.old ++ acts all.now }
+{
+    let mut k = 0;
+    while k < all.len() {
+        act(out, all[k]);
+        k += 1;
+    }
+}
+
+fn push_binary(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, b: usize)
+    requires { (to < 2 ^ 50) × (a < 2 ^ 50) × (b < 2 ^ 50) }
+    ensures { out.new ≡ out.old ++ binary_ps s how to a b }
+{
+    let ra = fetch(out, a, 0);
+    let rb = fetch(out, b, 1);
+    let rd = target(to);
+    match direct(how, s, rd, ra, rb) {
+        Some(all) => {
+            push_all(out, &all);
+            keep_from(out, to, rd);
+        }
+        None => {
+            if ra != 0 {
+                act(out, mov(0, ra));
+            }
+            if rb != 1 {
+                act(out, mov(1, rb));
+            }
+            push_calc(out, s, how);
+            keep(out, to);
+        }
+    }
+}
+
+/// An operation with a number that is known
+fn push_binary_with(out: &mut Vec<Piece>, s: Size, how: Calc, to: usize, a: usize, value: u64)
+    requires { (to < 2 ^ 50) × (a < 2 ^ 50) }
+    ensures { out.new ≡ out.old ++ binary_with_ps s how to a value }
+{
+    let wide = is_wide(s);
+    let bits = bits_of(s) as u64;
+    let ra = fetch(out, a, 0);
+    let rd = target(to);
+    let small = value < 4096;
+    match how {
+        Calc::Alu { op: Arith::Add } => {
+            if small {
+                act(out, Inst::AluImm { op: ImmOp::Add, wide, rd, rn: ra, imm: value as u32, high: false });
+                keep_from(out, to, rd);
+                return;
+            }
+        }
+        Calc::Alu { op: Arith::Sub } => {
+            if small {
+                act(out, Inst::AluImm { op: ImmOp::Sub, wide, rd, rn: ra, imm: value as u32, high: false });
+                keep_from(out, to, rd);
+                return;
+            }
+        }
+        Calc::Shift { op } => {
+            let count = (value % bits) as u32;
+            let turn = match op {
+                Turn::Shl => ShiftOp::Lsl,
+                Turn::ShrS => ShiftOp::Asr,
+                Turn::ShrU => ShiftOp::Lsr,
+                Turn::Rotl => ShiftOp::Ror,
+                Turn::Rotr => ShiftOp::Ror,
+            };
+            let by = match op {
+                Turn::Rotl => (bits as u32 - count) % bits as u32,
+                _ => count,
+            };
+            if by == 0 {
+                act(out, if wide { mov(rd, ra) } else { low(rd, ra) });
+            } else {
+                act(out, shift_by(turn, wide, rd, ra, by));
+            }
+            keep_from(out, to, rd);
+            return;
+        }
+        Calc::Is { test } => {
+            if small {
+                act(out, Inst::AluImm { op: ImmOp::Subs, wide, rd: ZR, rn: ra, imm: value as u32, high: false });
+                act(out, cset(rd, cond(test)));
+                keep_from(out, to, rd);
+                return;
+            }
+        }
+        _ => {}
+    }
+    number(out, 1, value);
+    match direct(how, s, rd, ra, 1) {
+        Some(all) => {
+            push_all(out, &all);
+            keep_from(out, to, rd);
+        }
+        None => {
+            if ra != 0 {
+                act(out, mov(0, ra));
+            }
+            push_calc(out, s, how);
+            keep(out, to);
+        }
+    }
+}
+
+/// The least signed number
+fn least(s: Size) -> u64
+    ensures { result ≡ least_spec s }
+{
+    match s {
+        Size::S32 => 1 << 31,
+        Size::S64 => 1 << 63,
+    }
+}
+
+/// All bits below the sign are 1.
+fn below_sign(s: Size) -> u64
+    ensures { result ≡ below_sign_spec s }
+{
+    match s {
+        Size::S32 => 0x7fff_ffff,
+        Size::S64 => 0x7fff_ffff_ffff_ffff,
+    }
+}
+
+/// The NaN that every node gets
+fn one_nan(s: Size) -> u64
+    ensures { result ≡ one_nan_spec s }
+{
+    match s {
+        Size::S32 => 0x7fc0_0000,
+        Size::S64 => 0x7ff8_0000_0000_0000,
+    }
+}
+
+/// From `x0` and `x1` to `x0`.
+fn push_calc(out: &mut Vec<Piece>, s: Size, how: Calc)
+    ensures { out.new ≡ out.old ++ calc_ps s how }
+{
+    let wide = is_wide(s);
+    match how {
+        Calc::Shift { op: Turn::Rotl } => {
+            act(out, Inst::Alu { op: AluOp::Sub, wide, rd: 1, rn: ZR, rm: 1 });
+            act(out, Inst::Shift { op: ShiftOp::Ror, wide, rd: 0, rn: 0, rm: 1 });
+        }
+        Calc::Div => {
+            out.push(Piece::NonZero { wide, reg: 1 });
+            act(out, Inst::Udiv { wide, rd: 0, rn: 0, rm: 1 });
+        }
+        Calc::Rem => {
+            out.push(Piece::NonZero { wide, reg: 1 });
+            act(out, Inst::Udiv { wide, rd: 2, rn: 0, rm: 1 });
+            act(out, Inst::Msub { wide, rd: 0, rn: 2, rm: 1, ra: 0 });
+        }
+        Calc::DivSigned => {
+            // It traps where `x1` is 0, and for the least number by -1, whose quotient doesn't fit: only then is
+            // `x2` 0.
+            out.push(Piece::NonZero { wide, reg: 1 });
+            number(out, 2, least(s));
+            act(out, Inst::Alu { op: AluOp::Sub, wide, rd: 2, rn: 2, rm: 0 });
+            act(out, Inst::MovN { wide: true, rd: 3, imm: 0, hw: 0 });
+            act(out, Inst::Alu { op: AluOp::Eor, wide, rd: 3, rn: 1, rm: 3 });
+            act(out, Inst::Alu { op: AluOp::Orr, wide, rd: 2, rn: 2, rm: 3 });
+            out.push(Piece::NonZero { wide, reg: 2 });
+            act(out, Inst::Sdiv { wide, rd: 0, rn: 0, rm: 1 });
+        }
+        Calc::RemSigned => {
+            // The processor's quotient of the least number by -1 is the least number, and the remainder is 0 then.
+            out.push(Piece::NonZero { wide, reg: 1 });
+            act(out, Inst::Sdiv { wide, rd: 2, rn: 0, rm: 1 });
+            act(out, Inst::Msub { wide, rd: 0, rn: 2, rm: 1, ra: 0 });
+        }
+        Calc::CopySign => {
+            number(out, 2, below_sign(s));
+            act(out, Inst::Alu { op: AluOp::And, wide: true, rd: 0, rn: 0, rm: 2 });
+            number(out, 2, least(s));
+            act(out, Inst::Alu { op: AluOp::And, wide: true, rd: 1, rn: 1, rm: 2 });
+            act(out, Inst::Alu { op: AluOp::Orr, wide: true, rd: 0, rn: 0, rm: 1 });
+        }
+        Calc::Float { op } => {
+            act(out, Inst::ToFloat { double: wide, rd: 0, rn: 0 });
+            act(out, Inst::ToFloat { double: wide, rd: 1, rn: 1 });
+            act(out, Inst::Float { op, double: wide, rd: 0, rn: 0, rm: 1 });
+            push_settled(out, s);
+        }
+        Calc::Pick { least } => {
+            // The processor's least of the two zeros is the negative one, as the rule wants it.
+            act(out, Inst::ToFloat { double: wide, rd: 0, rn: 0 });
+            act(out, Inst::ToFloat { double: wide, rd: 1, rn: 1 });
+            let op = if least { FloatOp::Min } else { FloatOp::Max };
+            act(out, Inst::Float { op, double: wide, rd: 0, rn: 0, rm: 1 });
+            push_settled(out, s);
+        }
+        Calc::Compare { how } => {
+            // With a NaN the flags say unordered, and of these conditions only `Ne` holds then.
+            act(out, Inst::ToFloat { double: wide, rd: 0, rn: 0 });
+            act(out, Inst::ToFloat { double: wide, rd: 1, rn: 1 });
+            act(out, Inst::Fcmp { double: wide, rn: 0, rm: 1 });
+            let c = match how {
+                Relation::Eq => Cond::Eq,
+                Relation::Ne => Cond::Ne,
+                Relation::Lt => Cond::Mi,
+                Relation::Gt => Cond::Gt,
+                Relation::Le => Cond::Ls,
+                Relation::Ge => Cond::Ge,
+            };
+            act(out, cset(0, c));
+        }
+        _ => {
+            let Some(all) = direct(how, s, 0, 0, 1) else {
+                return
+            };
+            push_all(out, &all);
+        }
+    }
+}
+
+/// The result in `d0` goes to `x0`, unless it is a NaN: a comparison with itself tells that.
+fn push_settled(out: &mut Vec<Piece>, s: Size)
+    ensures { out.new ≡ out.old ++ settled_ps s }
+{
+    let wide = is_wide(s);
+    act(out, Inst::Fcmp { double: wide, rn: 0, rm: 0 });
+    act(out, Inst::FromFloat { double: wide, rd: 0, rn: 0 });
+    number(out, 1, one_nan(s));
+    act(out, Inst::Csel { wide: true, rd: 0, rn: 1, rm: 0, cond: Cond::Vs });
+}
+
+/// From `x0` to `x0`
+fn push_change(out: &mut Vec<Piece>, how: Change)
+    requires { (bits : ℕ) (s : _) → how ≡ types.pieces-Change.Sign bits s → 1 ≤ bits }
+    ensures { out.new ≡ out.old ++ change_ps how }
+{
+    match how {
+        Change::IsZero { s } => {
+            act(out, tst(is_wide(s), 0));
+            act(out, cset(0, Cond::Eq));
+        }
+        Change::Low => act(out, low(0, 0)),
+        Change::Sign { bits, s } => act(out, Inst::Sbfm { wide: is_wide(s), rd: 0, rn: 0, immr: 0, imms: bits - 1 }),
+        Change::SignLow => act(out, Inst::Sbfm { wide: true, rd: 0, rn: 0, immr: 0, imms: 31 }),
+        Change::Zeros { side, s } => {
+            if let Side::Low = side {
+                act(out, Inst::Rbit { wide: is_wide(s), rd: 0, rn: 0 });
+            }
+            act(out, Inst::Clz { wide: is_wide(s), rd: 0, rn: 0 });
+        }
+        Change::Ones { s } => {
+            if !is_wide(s) {
+                act(out, low(0, 0));
+            }
+            act(out, Inst::ToFloat { double: true, rd: 0, rn: 0 });
+            act(out, Inst::Cnt { rd: 0, rn: 0 });
+            act(out, Inst::Addv { rd: 0, rn: 0 });
+            act(out, Inst::FromFloat { double: false, rd: 0, rn: 0 });
+        }
+        Change::Same => {}
+        Change::Abs { s } => {
+            number(out, 1, below_sign(s));
+            act(out, Inst::Alu { op: AluOp::And, wide: true, rd: 0, rn: 0, rm: 1 });
+        }
+        Change::Neg { s } => {
+            number(out, 1, least(s));
+            act(out, Inst::Alu { op: AluOp::Eor, wide: is_wide(s), rd: 0, rn: 0, rm: 1 });
+        }
+        Change::One { op, s } => {
+            let wide = is_wide(s);
+            act(out, Inst::ToFloat { double: wide, rd: 0, rn: 0 });
+            act(out, Inst::FloatOne { op, double: wide, rd: 0, rn: 0 });
+            push_settled(out, s);
+        }
+        Change::OfInt { to, from, signed } => {
+            // There is a float near every integer, so no NaN comes out.
+            let double = is_wide(to);
+            act(out, Inst::OfInt { signed, wide: is_wide(from), double, rd: 0, rn: 0 });
+            act(out, Inst::FromFloat { double, rd: 0, rn: 0 });
+        }
+        Change::Promote => {
+            // The processor keeps a NaN's sign and the top of its payload, as the rule wants it.
+            act(out, Inst::ToFloat { double: false, rd: 0, rn: 0 });
+            act(out, Inst::Widen { rd: 0, rn: 0 });
+            act(out, Inst::FromFloat { double: true, rd: 0, rn: 0 });
+        }
+        Change::Demote => {
+            act(out, Inst::ToFloat { double: true, rd: 0, rn: 0 });
+            act(out, Inst::Narrow { rd: 0, rn: 0 });
+            act(out, Inst::FromFloat { double: false, rd: 0, rn: 0 });
+        }
+        Change::Cast { from, signed, to, sat } => push_cast(out, from, signed, to, sat),
+    }
+}
+
+/// The bits of the least and of the first too large float, and whether the least one is itself too small
+fn bounds(from: Size, signed: bool, to: Size) -> (u64, bool, u64)
+    ensures { result ≡ (cast_low_of from signed to, cast_strict_of from signed to, cast_high_of from signed to) }
+{
+    match (from, signed, to) {
+        (Size::S32, false, Size::S32) => (0xbf80_0000, true, 0x4f80_0000),
+        (Size::S64, false, Size::S32) => (0xbff0_0000_0000_0000, true, 0x41f0_0000_0000_0000),
+        (Size::S32, true, Size::S32) => (0xcf00_0000, false, 0x4f00_0000),
+        (Size::S64, true, Size::S32) => (0xc1e0_0000_0020_0000, true, 0x41e0_0000_0000_0000),
+        (Size::S32, false, Size::S64) => (0xbf80_0000, true, 0x5f80_0000),
+        (Size::S64, false, Size::S64) => (0xbff0_0000_0000_0000, true, 0x43f0_0000_0000_0000),
+        (Size::S32, true, Size::S64) => (0xdf00_0000, false, 0x5f00_0000),
+        (Size::S64, true, Size::S64) => (0xc3e0_0000_0000_0000, false, 0x43e0_0000_0000_0000),
+    }
+}
+
+/// The processor's conversion gives the nearest integer that fits, and 0 for a NaN, which is what `sat` wants. Without it,
+/// a float outside the bounds, or a NaN, traps: the conditions don't hold for an unordered comparison.
+fn push_cast(out: &mut Vec<Piece>, from: Size, signed: bool, to: Size, sat: bool)
+    ensures { out.new ≡ out.old ++ cast_ps from signed to sat }
+{
+    let double = is_wide(from);
+    act(out, Inst::ToFloat { double, rd: 0, rn: 0 });
+    if !sat {
+        let (low_bits, strict, high_bits) = bounds(from, signed, to);
+        number(out, 1, low_bits);
+        act(out, Inst::ToFloat { double, rd: 1, rn: 1 });
+        act(out, Inst::Fcmp { double, rn: 0, rm: 1 });
+        out.push(Piece::Guard { cond: if strict { Cond::Gt } else { Cond::Ge } });
+        number(out, 1, high_bits);
+        act(out, Inst::ToFloat { double, rd: 1, rn: 1 });
+        act(out, Inst::Fcmp { double, rn: 0, rm: 1 });
+        out.push(Piece::Guard { cond: Cond::Mi });
+    }
+    act(out, Inst::ToInt { signed, wide: is_wide(to), double, rd: 0, rn: 0 });
+}

@@ -1,0 +1,443 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole lists of ARM64 pieces: what they do to a `State`, and that a process at their bytes does the same.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, size
+from ArmThread.Linux use Ends, Process, Runs, Trace
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Running use IsAt as RawIsAt, Program
+from ArmThread.Proofs.Straight use Fits, State, does, put, read
+from Rattle.arm64.specs.Constants use exiting, loading
+from Rattle.arm64.specs.Lemmas.Blocks use Gets, all, block_runs, one_runs
+from Rattle.arm64.specs.Lemmas.Forms use all_step, loading_does
+from Rattle.arm64.specs.Lemmas.Jumps use Lands, Place, b_runs, bcond_passed, bcond_taken, cbnz_passed, cbnz_taken
+from Rattle.arm64.specs.Meaning use Codes, Reaches, cond_bits, meaning, one, word_bytes
+from Rattle.arm64.types use Cond, Inst
+from Rattle.wasmc.crate.proofs.Machine.Rules use codes_len, codes_len_mod4, exits_of_codes, runs_weaken
+from Rattle.wasmc.specs.Assembled use Loops, Spells, TrapStatus, check_insts, guard_insts
+from Rattle.wasmc.specs.Machine use Code, IsAt, Setting
+from Rattle.wasmc.specs.Pieces use acts, asking, const_ps, turning
+from Rattle.wasmc.specs.Process use ExitStatus, exited, writes_succeed
+from Rattle.wasmc.types use pieces-Piece as Piece, pieces-Round as Round
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Canonical dummy `Program` carrying only `Permissions`, so straight-line lemmas apply without a full `Program`.
+abbrev pub prog_of : Permissions → Program
+prog_of p = record { permissions = p; base = 0; code = []; aligned = refl; low = omega }
+
+-- Straight-line instruction semantics on `State`.
+abbrev pub Does : Permissions → Inst → State → State → Type 0
+Does p i s t = does p (meaning i) s ≡ some t
+
+abbrev pub Makes : Permissions → List Inst → State → State → Type 0
+Makes p [] s t = s ≡ t
+Makes p (i ∷ rest) s t = (u : State) × Does p i s u × Makes p rest u t
+
+-- A loop that runs `n` turns of `turn` after `first`, exiting when `Cond.Eq` holds.
+abbrev pub Rounds : Permissions → (first turn : List Inst) → (n : ℕ) → (s t : State) → Type 0
+Rounds p first turn zero s t = Makes p first s t × (holds (cond_bits Cond.Eq) (State.flags t) ≡ true)
+Rounds p first turn (suc n) s t =
+    (u : State) × Makes p first s u × (holds (cond_bits Cond.Eq) (State.flags u) ≡ false)
+    × (v : State) × Makes p turn u v × Rounds p first turn n v t
+
+-- What a list of pieces does to a `State`. Gives `none` when a guard or divisor check traps.
+abbrev pub Acts : Permissions → List Piece → State → Option State → Type 0
+Acts p [] s result = result ≡ some s
+Acts p (Piece.Do i ∷ rest) s result = (u : State) × Does p i s u × Acts p rest u result
+Acts p (Piece.Guard c ∷ rest) s result =
+    ((holds (cond_bits c) (State.flags s) ≡ false) × (result ≡ none))
+    ⊎ ((holds (cond_bits c) (State.flags s) ≡ true) × Acts p rest s result)
+Acts p (Piece.NonZero wide r ∷ rest) s result =
+    ((eqb (read s r (size (one wide))) 0 ≡ true) × (result ≡ none))
+    ⊎ ((eqb (read s r (size (one wide))) 0 ≡ false) × Acts p rest s result)
+Acts p (Piece.Loop r ∷ rest) s result =
+    (first turn : List Inst) × (asking r ≡ some first) × (turning r ≡ some turn)
+    × (n : ℕ) × (t : State) × Rounds p first turn n s t × Acts p rest t result
+
+-- ---- Combinators on `Makes` and `Acts`
+
+some_eq : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_eq e = cc
+
+pub makes_then : (p : Permissions) (a b : List Inst) (s u t : State)
+    → Makes p a s u → Makes p b u t → Makes p (a ++ b) s t
+makes_then p [] b s u t eq more = subst (λ x. Makes p b x t) (sym eq) more
+makes_then p (i ∷ a) b s u t (v, d, rest) more = (v, d, makes_then p a b v u t rest more)
+
+makes_step : (p : Permissions) (i : Inst) (rest : List Inst) (s t : State)
+    → (o : Option State) → does p (meaning i) s ≡ o
+    → Option-elim o none (all (prog_of p) rest) ≡ some t
+    → ((u : State) → all (prog_of p) rest u ≡ some t → Makes p rest u t)
+    → Makes p (i ∷ rest) s t
+unfolding Option-elim
+makes_step p i rest s t none _ is _ = absurd (cc is)
+makes_step p i rest s t (some u) d is k = (u, d, k u is)
+
+pub makes_of_all : (p : Permissions) (is : List Inst) (s t : State)
+    → all (prog_of p) is s ≡ some t → Makes p is s t
+unfolding Option-elim
+makes_of_all p [] s t is = some_eq is
+makes_of_all p (i ∷ rest) s t is =
+    makes_step p i rest s t (does p (meaning i) s) refl is (λ u. makes_of_all p rest u t)
+
+pub all_of_makes : (x : Program) (is : List Inst) (s t : State)
+    → Makes x.permissions is s t → all x is s ≡ some t
+all_of_makes x [] s t eq = ap some eq
+all_of_makes x (i ∷ rest) s t (u, d, more) =
+    all_step x i rest s u (some t) d (all_of_makes x rest u t more)
+
+pub acts_of_makes : (p : Permissions) (is : List Inst) (s t : State)
+    → Makes p is s t → Acts p (acts is) s (some t)
+acts_of_makes p [] s t eq = ap some (sym eq)
+acts_of_makes p (i ∷ rest) s t (u, d, more) = (u, d, acts_of_makes p rest u t more)
+
+pub acts_of_all : (p : Permissions) (is : List Inst) (s t : State)
+    → all (prog_of p) is s ≡ some t → Acts p (acts is) s (some t)
+acts_of_all p is s t is_all = acts_of_makes p is s t (makes_of_all p is s t is_all)
+
+pub acts_one : (p : Permissions) (i : Inst) (s t : State)
+    → Does p i s t → Acts p [ Piece.Do i ] s (some t)
+acts_one p i s t d = (t, d, refl)
+
+pub acts_append : (xs ys : List Inst) → acts (xs ++ ys) ≡ acts xs ++ acts ys
+acts_append [] ys = refl
+acts_append (i ∷ xs) ys = ap (Piece.Do i ∷◌) (acts_append xs ys)
+
+pub acts_cond : (b : std.Bool.Bool) (xs ys : List Inst) → acts (std.Bool.cond b xs ys) ≡ std.Bool.cond b (acts xs) (acts ys)
+acts_cond true xs ys = refl
+acts_cond false xs ys = refl
+
+pub acts_then : (p : Permissions) (first second : List Piece) (s u : State) (result : Option State)
+    → Acts p first s (some u) → Acts p second u result → Acts p (first ++ second) s result
+acts_then p [] second s u result eq more = subst (λ x. Acts p second x result) (some_eq eq) more
+acts_then p (Piece.Do i ∷ rest) second s u result (v, d, is) more =
+    (v, d, acts_then p rest second v u result is more)
+acts_then p (Piece.Guard c ∷ rest) second s u result (inl (_, never)) more = absurd (cc never)
+acts_then p (Piece.Guard c ∷ rest) second s u result (inr (good, is)) more =
+    inr (good, acts_then p rest second s u result is more)
+acts_then p (Piece.NonZero wide r ∷ rest) second s u result (inl (_, never)) more = absurd (cc never)
+acts_then p (Piece.NonZero wide r ∷ rest) second s u result (inr (good, is)) more =
+    inr (good, acts_then p rest second s u result is more)
+acts_then p (Piece.Loop r ∷ rest) second s u result (first, turn, a_eq, t_eq, n, v, rds, is) more =
+    (first, turn, a_eq, t_eq, n, v, rds, acts_then p rest second v u result is more)
+
+pub acts_trap : (p : Permissions) (first second : List Piece) (s : State)
+    → Acts p first s none → Acts p (first ++ second) s none
+acts_trap p [] second s eq = absurd (cc eq)
+acts_trap p (Piece.Do i ∷ rest) second s (v, d, is) = (v, d, acts_trap p rest second v is)
+acts_trap p (Piece.Guard c ∷ rest) second s (inl trapped) = inl trapped
+acts_trap p (Piece.Guard c ∷ rest) second s (inr (good, is)) = inr (good, acts_trap p rest second s is)
+acts_trap p (Piece.NonZero wide r ∷ rest) second s (inl trapped) = inl trapped
+acts_trap p (Piece.NonZero wide r ∷ rest) second s (inr (good, is)) = inr (good, acts_trap p rest second s is)
+acts_trap p (Piece.Loop r ∷ rest) second s (first, turn, a_eq, t_eq, n, v, rds, is) =
+    (first, turn, a_eq, t_eq, n, v, rds, acts_trap p rest second v is)
+
+pub makes_const : (p : Permissions) (rd v : ℕ) (s : State)
+    → Fits s → rd < 31 → v < 2 ^ 64
+    → Makes p (loading rd v) s (put s rd v)
+makes_const p rd v s fits lt small =
+    makes_of_all p (loading rd v) s (put s rd v) (loading_does (prog_of p) rd v s fits lt small)
+
+pub acts_const : (p : Permissions) (rd v : ℕ) (s : State)
+    → Fits s → rd < 31 → v < 2 ^ 64
+    → Acts p (const_ps rd v) s (some (put s rd v))
+acts_const p rd v s fits lt small =
+    acts_of_makes p (loading rd v) s (put s rd v) (makes_const p rd v s fits lt small)
+
+-- ---- Splitting `Codes`
+
+pub codes_split : (bs : Code) (a b : List Inst) → Codes bs (a ++ b)
+    → (bs₁ bs₂ : Code) × (bs ≡ bs₁ ++ bs₂) × Codes bs₁ a × Codes bs₂ b
+codes_split bs [] b h = ([], bs, refl, refl, h)
+codes_split bs (i ∷ a) b (w, rest, eq, ok, hrest) =
+    let (bs₁, bs₂, req, h₁, h₂) = codes_split rest a b hrest in
+    (word_bytes w ++ bs₁, bs₂,
+      eq ∙ ap (word_bytes w ++◌) req ∙ sym (append_assoc (word_bytes w) bs₁ bs₂),
+      (w, bs₁, refl, ok, h₁), h₂)
+
+-- ---- Process bridge
+
+abbrev pub Trapped : Trace → Trace → ExitStatus → Type 0
+Trapped trace after status = (after ≡ trace) × (status ≡ exited TrapStatus)
+
+reassoc_part_end : (e p r : Code) → e ++ (p ++ r) ≡ (e ++ p) ++ r
+reassoc_part_end e p r = sym (append_assoc e p r)
+
+mod _ (x : Setting) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0) (trace : Trace) where
+  abbrev pub AtRuns : (earlier rest : Code) → State → Type 0
+  AtRuns earlier rest s =
+      (proc : Process) → IsAt x proc earlier rest s trace
+      → Runs x.prog.permissions writes_succeed Ended Goal proc
+
+  from_gets : (proc : Process) → proc.trace ≡ trace
+      → Gets x.prog writes_succeed Ended Goal trace proc.machine
+      → Runs x.prog.permissions writes_succeed Ended Goal proc
+  from_gets proc tr g =
+      let p₀ : Process = record { machine = proc.machine; trace = trace } in
+      let eq : p₀ ≡ proc = ap (λ t. record { machine = proc.machine; trace = t }) (sym tr) in
+      subst (Runs x.prog.permissions writes_succeed Ended Goal) eq g
+
+  mk_is_at : (m : ArmThread.Execution.Machine) (earlier rest : Code) (s : State)
+      → RawIsAt x.prog m earlier rest → ArmThread.Proofs.Straight.Stands m s
+      → x.file ≡ earlier ++ rest → IsAt x (record { machine = m; trace = trace }) earlier rest s trace
+  mk_is_at m earlier rest s raw stands is_f =
+      record { at = raw; stands = stands; is_file = is_f; traced = refl }
+
+  -- Structurally recursive execution of a compiled `Piece.Loop`.
+  run_rounds : (earlier part rest : Code) (first turn : List Inst)
+      (b_first b_turn : Code) (w_out w_back : ℕ)
+      → part ≡ b_first ++ (word_bytes w_out ++ (b_turn ++ word_bytes w_back))
+      → Codes b_first first → Codes b_turn turn
+      → w_out < 2 ^ 32 → ArmThread.Decoding.decode w_out ≡ some (meaning (Inst.BCond Cond.Eq (pos (length turn + 2))))
+      → w_back < 2 ^ 32 → ArmThread.Decoding.decode w_back ≡ some (meaning (Inst.B (negsuc (length first + length turn))))
+      → length first < 1001 → length turn < 1001
+      → length earlier % 4 ≡ 0
+      → x.file ≡ earlier ++ (part ++ rest)
+      → (n : ℕ) (s t : State)
+      → Rounds x.prog.permissions first turn n s t
+      → AtRuns (earlier ++ part) rest t
+      → AtRuns earlier (part ++ rest) s
+  run_rounds earlier part rest first turn b_first b_turn w_out w_back
+      part_is c_first c_turn w_out_lt w_out_dec w_back_lt w_back_dec
+      lf_lt lt_lt e_al file_is zero s t (asks, eq_t) k proc at_ =
+      let wo = word_bytes w_out in
+      let wb = word_bytes w_back in
+      let l_bf : length b_first ≡ 4 * length first = codes_len b_first first c_first in
+      let l_bt : length b_turn ≡ 4 * length turn = codes_len b_turn turn c_turn in
+      let p_eq : part ++ rest ≡ b_first ++ (wo ++ (b_turn ++ (wb ++ rest))) =
+        ap (◌++ rest) part_is
+        ∙ append_assoc b_first (wo ++ (b_turn ++ wb)) rest
+        ∙ ap (b_first ++◌) (append_assoc wo (b_turn ++ wb) rest
+          ∙ ap (wo ++◌) (append_assoc b_turn wb rest)) in
+      let raw0 : RawIsAt x.prog proc.machine earlier (b_first ++ (wo ++ (b_turn ++ (wb ++ rest)))) =
+        rw p_eq at at_.at in
+      from_gets proc at_.traced (
+        block_runs x.prog writes_succeed Ended Goal trace first s t proc.machine
+          earlier b_first (wo ++ (b_turn ++ (wb ++ rest)))
+          (all_of_makes x.prog first s t asks) c_first raw0 at_.stands
+          λ m₁ raw₁ stands₁.
+            let raw₁' : RawIsAt x.prog m₁ (earlier ++ b_first) (word_bytes w_out ++ (b_turn ++ (wb ++ rest))) =
+              raw₁ in
+            let pl_end : Place x.prog (earlier ++ part) rest = record {
+              whole = x.is_code ∙ file_is ∙ reassoc_part_end earlier part rest;
+              in_step = omega (e_al, length-append earlier part, ap length part_is,
+                length-append b_first (wo ++ (b_turn ++ wb)),
+                length-append wo (b_turn ++ wb), length-append b_turn wb, l_bf, l_bt);
+            } in
+            let lands_out : Lands (length (earlier ++ b_first)) (pos (length turn + 2)) (length (earlier ++ part)) =
+              omega (length-append earlier b_first, length-append earlier part,
+                ap length part_is, length-append b_first (wo ++ (b_turn ++ wb)),
+                length-append wo (b_turn ++ wb), length-append b_turn wb, l_bt) in
+            bcond_taken x.prog writes_succeed Ended Goal trace t m₁ (earlier ++ b_first) (b_turn ++ (wb ++ rest))
+              w_out w_out_lt raw₁' stands₁ Cond.Eq (pos (length turn + 2)) (earlier ++ part) rest
+              w_out_dec eq_t (grind_qf only lt_lt) pl_end lands_out
+              λ m₂ raw₂ stands₂.
+                k (record { machine = m₂; trace = trace })
+                  (mk_is_at m₂ (earlier ++ part) rest t raw₂ stands₂
+                    (file_is ∙ reassoc_part_end earlier part rest)))
+  run_rounds earlier part rest first turn b_first b_turn w_out w_back
+      part_is c_first c_turn w_out_lt w_out_dec w_back_lt w_back_dec
+      lf_lt lt_lt e_al file_is (suc n') s t (u, asks, eq_f, v, turns, more) k proc at_ =
+      let wo = word_bytes w_out in
+      let wb = word_bytes w_back in
+      let l_bf : length b_first ≡ 4 * length first = codes_len b_first first c_first in
+      let l_bt : length b_turn ≡ 4 * length turn = codes_len b_turn turn c_turn in
+      let p_eq : part ++ rest ≡ b_first ++ (wo ++ (b_turn ++ (wb ++ rest))) =
+        ap (◌++ rest) part_is
+        ∙ append_assoc b_first (wo ++ (b_turn ++ wb)) rest
+        ∙ ap (b_first ++◌) (append_assoc wo (b_turn ++ wb) rest
+          ∙ ap (wo ++◌) (append_assoc b_turn wb rest)) in
+      let raw0 : RawIsAt x.prog proc.machine earlier (b_first ++ (wo ++ (b_turn ++ (wb ++ rest)))) =
+        rw p_eq at at_.at in
+      from_gets proc at_.traced (
+        block_runs x.prog writes_succeed Ended Goal trace first s u proc.machine
+          earlier b_first (wo ++ (b_turn ++ (wb ++ rest)))
+          (all_of_makes x.prog first s u asks) c_first raw0 at_.stands
+          λ m₁ raw₁ stands₁.
+            bcond_passed x.prog writes_succeed Ended Goal trace u m₁ (earlier ++ b_first) (b_turn ++ (wb ++ rest))
+              w_out w_out_lt raw₁ stands₁ Cond.Eq (pos (length turn + 2)) w_out_dec eq_f
+              λ m₂ raw₂ stands₂.
+                block_runs x.prog writes_succeed Ended Goal trace turn u v m₂
+                  ((earlier ++ b_first) ++ wo) b_turn (wb ++ rest)
+                  (all_of_makes x.prog turn u v turns) c_turn raw₂ stands₂
+                  λ m₃ raw₃ stands₃.
+                    let pl_head : Place x.prog earlier (part ++ rest) = record {
+                      whole = x.is_code ∙ file_is;
+                      in_step = e_al;
+                    } in
+                    let lands_back : Lands (length (((earlier ++ b_first) ++ wo) ++ b_turn)) (negsuc (length first + length turn)) (length earlier) =
+                      omega (length-append ((earlier ++ b_first) ++ wo) b_turn,
+                        length-append (earlier ++ b_first) wo,
+                        length-append earlier b_first, l_bf, l_bt) in
+                    b_runs x.prog writes_succeed Ended Goal trace v m₃
+                      (((earlier ++ b_first) ++ wo) ++ b_turn) rest
+                      w_back w_back_lt raw₃ stands₃ (negsuc (length first + length turn)) earlier (part ++ rest)
+                      w_back_dec (grind_qf only (lf_lt, lt_lt)) pl_head lands_back
+                      λ m₄ raw₄ stands₄.
+                        run_rounds earlier part rest first turn b_first b_turn w_out w_back
+                          part_is c_first c_turn w_out_lt w_out_dec w_back_lt w_back_dec
+                          lf_lt lt_lt e_al file_is n' v t more k
+                          (record { machine = m₄; trace = trace })
+                          (mk_is_at m₄ earlier (part ++ rest) v raw₄ stands₄ file_is))
+
+  -- From bytes that spell `ps`, a process reaches `k` (on `some t`) or `trap` (on `none`).
+  pub goes : (ps : List Piece) (earlier code rest : Code) (s : State) (result : Option State)
+      → Spells code ps
+      → Acts x.prog.permissions ps s result
+      → ((t : State) → result ≡ some t → AtRuns (earlier ++ code) rest t)
+      → (result ≡ none → Ended trace (exited TrapStatus))
+      → AtRuns earlier (code ++ rest) s
+  goes [] earlier code rest s result eq ends k trap proc at_ =
+      let at' : IsAt x proc (earlier ++ code) rest s trace =
+        rw (eq, append-nil earlier) (rw eq at at_) in
+      k s ends proc at'
+  goes (Piece.Do i ∷ ps) earlier code rest s result
+      (w, after, eq, ((w_lt, w_dec), _), more) (u, d, acts_) k trap proc at_ =
+      let raw0 : RawIsAt x.prog proc.machine earlier (word_bytes w ++ (after ++ rest)) =
+        rw (eq, append_assoc (word_bytes w) after rest) at at_.at in
+      let file_is : x.file ≡ (earlier ++ word_bytes w) ++ (after ++ rest) =
+        at_.is_file ∙ ap (earlier ++◌) (ap (◌++ rest) eq ∙ append_assoc (word_bytes w) after rest)
+        ∙ sym (append_assoc earlier (word_bytes w) (after ++ rest)) in
+      from_gets proc at_.traced (
+        one_runs x.prog writes_succeed Ended Goal trace i s u proc.machine earlier code (after ++ rest) w
+          d w_lt w_dec raw0 at_.stands
+          λ m₁ raw₁ stands₁.
+            goes ps (earlier ++ word_bytes w) after rest u result more acts_
+              (λ t is_t proc₁ at₁.
+                let at₁' : IsAt x proc₁ (earlier ++ code) rest t trace =
+                  rw (eq, sym (append_assoc earlier (word_bytes w) after)) at₁ in
+                k t is_t proc₁ at₁')
+              trap (record { machine = m₁; trace = trace })
+              (mk_is_at m₁ (earlier ++ word_bytes w) (after ++ rest) u raw₁ stands₁ file_is))
+  goes (Piece.Guard c ∷ ps) earlier code rest s result
+      (part, after, eq, (w, stop_bs, p_eq, ((w_lt, w_dec), _), stop_codes), more) acts_ k trap proc at_ =
+      let code_eq : code ++ rest ≡ word_bytes w ++ (stop_bs ++ (after ++ rest)) =
+        ap (◌++ rest) eq ∙ append_assoc part after rest
+        ∙ ap (◌++ (after ++ rest)) p_eq ∙ append_assoc (word_bytes w) stop_bs (after ++ rest) in
+      let raw0 : RawIsAt x.prog proc.machine earlier (word_bytes w ++ (stop_bs ++ (after ++ rest))) =
+        rw code_eq at at_.at in
+      let l_stop : length stop_bs ≡ 4 * length (exiting TrapStatus) =
+        codes_len stop_bs (exiting TrapStatus) stop_codes in
+      let l_p : length part ≡ 4 + length stop_bs =
+        ap length p_eq ∙ length-append (word_bytes w) stop_bs in
+      from_gets proc at_.traced (
+        elim acts_ [
+          | inl (bad, never) ↦
+              bcond_passed x.prog writes_succeed Ended Goal trace s proc.machine earlier (stop_bs ++ (after ++ rest))
+                w w_lt raw0 at_.stands c (pos (length (exiting TrapStatus) + 1)) w_dec bad
+                λ m₁ raw₁ stands₁.
+                  let file₁ : x.file ≡ (earlier ++ word_bytes w) ++ (stop_bs ++ (after ++ rest)) =
+                    at_.is_file ∙ ap (earlier ++◌) code_eq ∙ sym (append_assoc earlier (word_bytes w) (stop_bs ++ (after ++ rest))) in
+                  let exits_trap = exits_of_codes stop_bs TrapStatus omega stop_codes in
+                  runs_weaken
+                    (exits_trap x (earlier ++ word_bytes w) (after ++ rest) s trace
+                      (record { machine = m₁; trace = trace })
+                      (mk_is_at m₁ (earlier ++ word_bytes w) (stop_bs ++ (after ++ rest)) s raw₁ stands₁ file₁))
+                    (λ tr st (tr_eq, st_eq). rw (tr_eq, st_eq) (trap never))
+                    (λ _ f. absurd f)
+          | inr (good, rest_acts) ↦
+              let file_next : x.file ≡ (earlier ++ part) ++ (after ++ rest) =
+                at_.is_file ∙ ap (earlier ++◌) (ap (◌++ rest) eq ∙ append_assoc part after rest)
+                ∙ sym (append_assoc earlier part (after ++ rest)) in
+              let pl_next : Place x.prog (earlier ++ part) (after ++ rest) = record {
+                whole = x.is_code ∙ file_next;
+                in_step = omega (raw0.in_step, length-append earlier part, l_p, l_stop);
+              } in
+              let lands_skip : Lands (length earlier) (pos (length (exiting TrapStatus) + 1)) (length (earlier ++ part)) =
+                omega (length-append earlier part, l_p, l_stop) in
+              bcond_taken x.prog writes_succeed Ended Goal trace s proc.machine earlier (stop_bs ++ (after ++ rest))
+                w w_lt raw0 at_.stands c (pos (length (exiting TrapStatus) + 1)) (earlier ++ part) (after ++ rest)
+                w_dec good (grind_qf) pl_next lands_skip
+                λ m₁ raw₁ stands₁.
+                  goes ps (earlier ++ part) after rest s result more rest_acts
+                    (λ t is_t proc₁ at₁.
+                      let at₁' : IsAt x proc₁ (earlier ++ code) rest t trace =
+                        rw (eq, sym (append_assoc earlier part after)) at₁ in
+                      k t is_t proc₁ at₁')
+                    trap (record { machine = m₁; trace = trace })
+                    (mk_is_at m₁ (earlier ++ part) (after ++ rest) s raw₁ stands₁ file_next)
+        ])
+  goes (Piece.NonZero wide r ∷ ps) earlier code rest s result
+      (part, after, eq, (w, stop_bs, p_eq, ((w_lt, w_dec), _), stop_codes), more) acts_ k trap proc at_ =
+      let code_eq : code ++ rest ≡ word_bytes w ++ (stop_bs ++ (after ++ rest)) =
+        ap (◌++ rest) eq ∙ append_assoc part after rest
+        ∙ ap (◌++ (after ++ rest)) p_eq ∙ append_assoc (word_bytes w) stop_bs (after ++ rest) in
+      let raw0 : RawIsAt x.prog proc.machine earlier (word_bytes w ++ (stop_bs ++ (after ++ rest))) =
+        rw code_eq at at_.at in
+      let l_stop : length stop_bs ≡ 4 * length (exiting TrapStatus) =
+        codes_len stop_bs (exiting TrapStatus) stop_codes in
+      let l_p : length part ≡ 4 + length stop_bs =
+        ap length p_eq ∙ length-append (word_bytes w) stop_bs in
+      from_gets proc at_.traced (
+        elim acts_ [
+          | inl (bad, never) ↦
+              cbnz_passed x.prog writes_succeed Ended Goal trace s proc.machine earlier (stop_bs ++ (after ++ rest))
+                w w_lt raw0 at_.stands wide r (pos (length (exiting TrapStatus) + 1)) w_dec bad
+                λ m₁ raw₁ stands₁.
+                  let file₁ : x.file ≡ (earlier ++ word_bytes w) ++ (stop_bs ++ (after ++ rest)) =
+                    at_.is_file ∙ ap (earlier ++◌) code_eq ∙ sym (append_assoc earlier (word_bytes w) (stop_bs ++ (after ++ rest))) in
+                  let exits_trap = exits_of_codes stop_bs TrapStatus omega stop_codes in
+                  runs_weaken
+                    (exits_trap x (earlier ++ word_bytes w) (after ++ rest) s trace
+                      (record { machine = m₁; trace = trace })
+                      (mk_is_at m₁ (earlier ++ word_bytes w) (stop_bs ++ (after ++ rest)) s raw₁ stands₁ file₁))
+                    (λ tr st (tr_eq, st_eq). rw (tr_eq, st_eq) (trap never))
+                    (λ _ f. absurd f)
+          | inr (good, rest_acts) ↦
+              let file_next : x.file ≡ (earlier ++ part) ++ (after ++ rest) =
+                at_.is_file ∙ ap (earlier ++◌) (ap (◌++ rest) eq ∙ append_assoc part after rest)
+                ∙ sym (append_assoc earlier part (after ++ rest)) in
+              let pl_next : Place x.prog (earlier ++ part) (after ++ rest) = record {
+                whole = x.is_code ∙ file_next;
+                in_step = omega (raw0.in_step, length-append earlier part, l_p, l_stop);
+              } in
+              let lands_skip : Lands (length earlier) (pos (length (exiting TrapStatus) + 1)) (length (earlier ++ part)) =
+                omega (length-append earlier part, l_p, l_stop) in
+              cbnz_taken x.prog writes_succeed Ended Goal trace s proc.machine earlier (stop_bs ++ (after ++ rest))
+                w w_lt raw0 at_.stands wide r (pos (length (exiting TrapStatus) + 1)) (earlier ++ part) (after ++ rest)
+                w_dec good (grind_qf) pl_next lands_skip
+                λ m₁ raw₁ stands₁.
+                  goes ps (earlier ++ part) after rest s result more rest_acts
+                    (λ t is_t proc₁ at₁.
+                      let at₁' : IsAt x proc₁ (earlier ++ code) rest t trace =
+                        rw (eq, sym (append_assoc earlier part after)) at₁ in
+                      k t is_t proc₁ at₁')
+                    trap (record { machine = m₁; trace = trace })
+                    (mk_is_at m₁ (earlier ++ part) (after ++ rest) s raw₁ stands₁ file_next)
+        ])
+  goes (Piece.Loop r ∷ ps) earlier code rest s result
+      (part, after, eq, (f1, t1, a1, t1_eq, lf_lt, lt_lt, spelled), more)
+      (f2, t2, a2, t2_eq, n, u, rds, rest_acts) k trap proc at_ =
+      let feq : f1 ≡ f2 = some_eq (sym a1 ∙ a2) in
+      let teq : t1 ≡ t2 = some_eq (sym t1_eq ∙ t2_eq) in
+      let spelled' = rw (feq, teq) at spelled in
+      let (b_first, tail1, p_eq1, c_first, c_tail1) =
+        codes_split part f2 (Inst.BCond Cond.Eq (pos (length t2 + 2)) ∷ (t2 ++ [ Inst.B (negsuc (length f2 + length t2)) ])) spelled' in
+      let (w_out, tail2, t1_is, ((w_out_lt, w_out_dec), _), c_tail2) = c_tail1 in
+      let (b_turn, tail3, t2_is, c_turn, c_tail3) = codes_split tail2 t2 [ Inst.B (negsuc (length f2 + length t2)) ] c_tail2 in
+      let (w_back, tail4, t3_is, ((w_back_lt, w_back_dec), _), c_nil) = c_tail3 in
+      let part_is : part ≡ b_first ++ (word_bytes w_out ++ (b_turn ++ word_bytes w_back)) =
+        p_eq1 ∙ ap (b_first ++◌) (t1_is ∙ ap (word_bytes w_out ++◌) (t2_is ∙ ap (b_turn ++◌) (t3_is ∙ ap (word_bytes w_back ++◌) c_nil ∙ append-nil (word_bytes w_back)))) in
+      let file_p : x.file ≡ earlier ++ (part ++ (after ++ rest)) =
+        at_.is_file ∙ ap (earlier ++◌) (ap (◌++ rest) eq ∙ append_assoc part after rest) in
+      let at_p : IsAt x proc earlier (part ++ (after ++ rest)) s trace =
+        rw (eq, append_assoc part after rest) at at_ in
+      run_rounds earlier part (after ++ rest) f2 t2 b_first b_turn w_out w_back
+        part_is c_first c_turn w_out_lt w_out_dec w_back_lt w_back_dec
+        (rw feq at lf_lt) (rw teq at lt_lt) at_.at.in_step file_p n s u rds
+        (goes ps (earlier ++ part) after rest u result more rest_acts
+          (λ v is_v proc₁ at₁.
+            let at₁' : IsAt x proc₁ (earlier ++ code) rest v trace =
+              rw (eq, sym (append_assoc earlier part after)) at₁ in
+            k v is_v proc₁ at₁')
+          trap)
+        proc at_p

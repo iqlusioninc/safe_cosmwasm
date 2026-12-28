@@ -1,0 +1,72 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Adapted from Rattle's examples/exprc (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+-- Lists, and lists of bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.wasmc.specs.Process use as_bytes
+use X86.Std.List
+from native.List use drop, get_elem?, length, take
+from std.List use List, [], append_assoc, map-append, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  last_of : (first : A) (rest : List A) (x : A)
+      → get_elem? (first ∷ rest) (length rest) ≡ some x
+      → first ∷ rest ≡ take (length rest) (first ∷ rest) ++ [ x ]
+  last_of _ [] _ is = cc
+  last_of first (next ∷ rest) x is = ap (first ∷◌) (last_of next rest x is)
+
+  has_last : (first : A) (rest : List A) → get_elem? (first ∷ rest) (length rest) ≡ none → ⊥
+  has_last _ [] is = cc
+  has_last _ (next ∷ rest) is = has_last next rest is
+
+  pub popped : (list kept : List A) (x : A)
+      → get_elem? list (length list - 1) ≡ some x
+      → kept ≡ take (length list - 1) list
+      → list ≡ kept ++ [ x ]
+  popped [] _ _ is _ = absurd cc
+  popped (first ∷ rest) kept x is keeps =
+      let same : suc (length rest) - 1 ≡ length rest = omega in
+      rw (keeps, same) (last_of first rest x (rw same at is))
+
+  pub was_empty : (list : List A) → get_elem? list (length list - 1) ≡ none → list ≡ []
+  was_empty [] _ = refl
+  was_empty (first ∷ rest) is =
+      let same : suc (length rest) - 1 ≡ length rest = omega in
+      absurd (has_last first rest (rw same at is))
+
+pub appended : {A : Type 0} {old more new : List A} → Appends Equal old more new → new ≡ old ++ more
+appended {A} {old} {more} (copy, same, is) = is ∙ ap (old ++◌) (equal_clones more copy same)
+
+pub as_bytes-append : (a b : List ℕ) → as_bytes (a ++ b) ≡ as_bytes a ++ as_bytes b
+as_bytes-append = map-append _
+
+pub length-as_bytes : (a : List ℕ) → List.length (as_bytes a) ≡ length a
+length-as_bytes [] = refl
+length-as_bytes (x ∷ a) = ap suc (length-as_bytes a)
+
+pub then : {A : Type 0} {middle last : List A} (start x y : List A)
+    → middle ≡ start ++ x
+    → last ≡ middle ++ y
+    → last ≡ start ++ (x ++ y)
+then start x y first second = second ∙ ap (◌++ y) first ∙ append_assoc start x y
+
+-- What is left of a list from one of its places on.
+pub drop_suc : {A : Type 0} (list : List A) (n : ℕ) (x : A)
+    → get_elem? list n ≡ some x
+    → drop n list ≡ x ∷ drop (suc n) list
+drop_suc [] n x is = absurd cc
+drop_suc (first ∷ rest) zero x is = cc
+drop_suc (first ∷ rest) (suc n) x is = drop_suc rest n x is
+
+pub drop_at : {A : Type 0} (list : List A) (n next : ℕ) (x : A)
+    → get_elem? list n ≡ some x
+    → next ≡ n + 1
+    → drop n list ≡ x ∷ drop next list
+drop_at list n next x is last =
+    let same : next ≡ suc n = omega in rw same (drop_suc list n x is)

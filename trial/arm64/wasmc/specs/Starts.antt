@@ -1,0 +1,33 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a compiled program puts in the slots before the function begins: the frame with its gas, the memory's bytes, the
+-- memory's size and the globals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.wasm.specs.Access use slice
+from Rattle.wasmc.specs.Slots use Slots, does, global_at, setting
+from Rattle.wasmc.types use elf-ROOM, slots-Op as Op
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, ◌++◌, ◌∷◌
+from native.List use get_or, length
+
+-- The first n words of the memory. It is zeroed already, so a word of zeros needs nothing.
+abbrev pub filling : (memory : List ℕ) (n : ℕ) → List Op
+filling memory zero = []
+filling memory (suc n) =
+    let v = of_little_endian (slice memory (8 * n) 8) in filling memory n ++ cond (eqb v 0) [] [ Op.Word (8 * n) v ]
+
+-- The first n globals
+abbrev pub listing : (globals : List ℕ) (n : ℕ) → List Op
+listing globals zero = []
+listing globals (suc n) = listing globals n ++ [ Op.Word (global_at n) (get_or globals n 0) ]
+
+abbrev pub starting : (all memory globals : List ℕ) → List Op
+starting all memory globals =
+    setting 0 all ++ filling memory (length memory / 8) ++ [ Op.Word elf-ROOM (length memory) ] ++ listing globals (length globals)
+
+-- The slots after these operations, or none after a trap.
+abbrev pub after_all : List Op → Slots → Option Slots
+after_all [] e = Some e
+after_all (op ∷ rest) e = elim (does op e) [ Some after ↦ after_all rest after | None ↦ None ]

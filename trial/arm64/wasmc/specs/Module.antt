@@ -1,0 +1,288 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a function runs that calls others, and the host. `Flow` has the rest of the instructions. A call runs the other function to its end
+-- first, and then this one goes on.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.wasm.specs.Access use slice, with_mem
+from Rattle.wasm.specs.Machine use type_of
+from Rattle.wasm.types use module-FuncType, module-Import, module-Ins, module-Module
+from Rattle.wasmc.specs.Flow use At, End, Next, acts, begin
+from Rattle.wasmc.specs.Messages use Line, Log, MOST, said
+use Rattle.wasmc.specs.Messages as Messages
+from Rattle.wasmc.specs.Speech use word_of
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.World use World, with_memory
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use drop, get_elem?, get_or, length, replicate, take
+
+-- A function: its code, how many arguments it takes, its other locals, whether it gives a number, and the words that its
+-- frame takes of the stack.
+pub record Func : Type 0 where
+  pub code : List module-Ins
+  pub targets : List ℕ
+  pub params : ℕ
+  pub locals : ℕ
+  pub gives : Bool
+  pub words : ℕ
+
+-- A function of the host, by its number in the interpreter's `host.rt`. The compiler makes a small function for it, whose frame takes
+-- these words.
+pub record Import : Type 0 where
+  pub id : ℕ
+  pub params : ℕ
+  pub gives : Bool
+  pub words : ℕ
+
+pub data Part : Type 0 where
+  Code : (f : Func) → Part
+  Host : (h : Import) → Part
+
+abbrev pub params_of : Part → ℕ
+params_of (Part.Code f) = f.params
+params_of (Part.Host h) = h.params
+
+abbrev pub gives_of : Part → Bool
+gives_of (Part.Code f) = f.gives
+gives_of (Part.Host h) = h.gives
+
+abbrev pub words_of : Part → ℕ
+words_of (Part.Code f) = f.words
+words_of (Part.Host h) = h.words
+
+-- How a function ends. After `Deep` the stack had no room for one more frame, and after `Outside` the code called a function that
+-- isn't compiled. After `Broken` the host was gone, or asked for what it may not.
+pub data Finish : Type 0 where
+  Gives : (r : ℕ) (w : World) (gas : ℕ) → Finish
+  Trapped : Finish
+  Spent : Finish
+  Deep : Finish
+  Outside : Finish
+  Broken : Finish
+
+-- What the host will still send, as the bytes of each time that the program receives, and what was said until now. When nothing more
+-- comes, the host is gone.
+pub record Talk : Type 0 where
+  pub coming : List (List ℕ)
+  pub log : Log
+
+-- What n steps come to, or `None` if they aren't enough.
+abbrev pub Result : Type 0
+Result = Option (Finish × Talk)
+
+-- The memory and the globals are those of the last step.
+abbrev pub finish : World → End → Finish
+finish w (End.Gives r gas) = Finish.Gives r w gas
+finish w End.Trapped = Finish.Trapped
+finish w End.Spent = Finish.Spent
+
+-- The arguments are on top, and the other locals begin as 0.
+abbrev pub entering : Func → (s : List ℕ) (w : World) (gas : ℕ) → At
+entering g s w gas = begin (drop (length s - g.params) s ++ replicate g.locals 0) w gas
+
+abbrev pub returned : Part → (r : ℕ) (w : World) (gas : ℕ) → At → At
+returned g r w gas m = record {
+  pc = m.pc + 1; s = under (params_of g) m.s ++ cond (gives_of g) [ r ] []; w = w; labels = m.labels; gas = gas
+}
+
+-- An indirect call with a type goes through a small function that the compiler makes for the type. It takes the arguments and then the
+-- index, and its frame takes these words of the stack. `aims` has the function for each place of the table, or nothing for a place that is
+-- empty or has a function of another type.
+pub record Hand : Type 0 where
+  pub params : ℕ
+  pub gives : Bool
+  pub words : ℕ
+  pub aims : List (Option ℕ)
+
+-- The functions by their numbers, and the types of indirect calls by theirs. `None` is for what isn't compiled. `offers` has the numbers of
+-- the functions that the host may call.
+pub record Parts : Type 0 where
+  pub funcs : List (Option Part)
+  pub hands : List (Option Hand)
+  pub offers : List ℕ
+
+-- What is left after a call that came to `it`
+abbrev pub passed : (it : Result) (back : ℕ → World → ℕ → Talk → Result) → Result
+passed it back = elim it [
+  | None ↦ None
+  | Some (Finish.Gives r w gas, t) ↦ back r w gas t
+  | Some (Finish.Trapped, t) ↦ Some (Finish.Trapped, t)
+  | Some (Finish.Spent, t) ↦ Some (Finish.Spent, t)
+  | Some (Finish.Deep, t) ↦ Some (Finish.Deep, t)
+  | Some (Finish.Outside, t) ↦ Some (Finish.Outside, t)
+  | Some (Finish.Broken, t) ↦ Some (Finish.Broken, t)
+]
+
+-- What is at a place of a list, unless nothing is there
+abbrev pub found : {A : Type 0} → (it : Option (Option A)) (missing : Result) (then : A → Result) → Result
+found it missing then = elim it [ | None ↦ missing | Some None ↦ missing | Some (Some a) ↦ then a ]
+
+-- Without the index, which is on top
+abbrev pub below : At → At
+below m = record { pc = m.pc; s = under 1 m.s; w = m.w; labels = m.labels; gas = m.gas }
+
+-- ---- The host
+
+abbrev pub says : Messages.Says → Talk → Talk
+says it t = record { coming = t.coming; log = t.log ++ [ Line.Said (said it) ] }
+
+-- The next n bytes from the host, or the end.
+abbrev pub hears : (n : ℕ) → Talk → (List ℕ → Talk → Result) → Result
+hears n t then = elim t.coming [
+  | [] ↦ Some (Finish.Broken, t)
+  | text ∷ rest ↦
+      let t' : Talk = record { coming = rest; log = t.log ++ [ Line.Told text ] } in
+      cond (eqb (length text) n) (then text t') (Some (Finish.Broken, t'))
+]
+
+-- What the host may have a function do that `Comes_to` is about: the function, the words of the stack for its frame and those of the
+-- functions that it calls, and where it begins
+abbrev pub Runs : Type 0
+Runs = Func → (room : ℕ) → At → Talk → Result
+
+-- One thing that the host asks for, or the result that it gives. `again` is what comes after it. Its addresses and lengths have 32 bits, like all
+-- of WebAssembly's, and so do the numbers of the message and the function. The function that the compiler makes for this has `words` words of the stack, and `room` is for it and what the host calls.
+abbrev pub answers : Parts → Runs → (again : World → ℕ → Talk → Result) → (words room : ℕ) (w : World) (gas : ℕ) → (text : List ℕ) → Talk → Result
+answers all go again words room w gas text t =
+  let kind = word_of text 0 % 4294967296 in
+  let p = word_of text 1 % 4294967296 in
+  let n = word_of text 2 % 4294967296 in
+  let left_gas = word_of text 5 in
+  cond (eqb kind 1)
+    (cond (ltb (length w.memory) (p + n)) (Some (Finish.Trapped, t))
+      (again w gas (cond (eqb n 0) t (says (Messages.Says.Sends (slice w.memory p n)) t)))) (
+  cond (eqb kind 2)
+    (cond (ltb (length w.memory) (p + n)) (Some (Finish.Trapped, t))
+      (cond (eqb n 0) (again w gas t) (hears n t λ bytes t. again (with_memory w (with_mem w.memory p bytes)) gas t))) (
+  cond (eqb kind 3)
+    (cond (ltb gas left_gas) (Some (Finish.Broken, t)) (elim (get_elem? all.offers p) [
+      | None ↦ Some (Finish.Broken, t)
+      | Some k ↦ found (get_elem? all.funcs k) (Some (Finish.Outside, t)) λ it. elim it [
+          | Part.Host _ ↦ Some (Finish.Outside, t)
+          | Part.Code g ↦ cond (ltb room (words + 1 + g.words)) (Some (Finish.Deep, t))
+              (passed (go g (room - (words + 1)) (entering g (take g.params [ word_of text 2, word_of text 3, word_of text 4 ]) w left_gas) t)
+                (λ r w gas t. again w gas (says (Messages.Says.Returns (cond g.gives r 0) gas) t)))
+        ]
+    ])) (
+  cond (eqb kind 4)
+    (cond (ltb gas left_gas) (Some (Finish.Broken, t)) (Some (Finish.Gives (word_of text 1) w left_gas, t))) (
+  cond (eqb kind 5) (Some (Finish.Trapped, t)) (
+  cond (eqb kind 6) (Some (Finish.Spent, t))
+    (Some (Finish.Broken, t)))))))
+
+-- After its call, the host asks for one thing after another, at most `left` times with the result.
+abbrev pub serves : Parts → Runs → (left : ℕ) (words room : ℕ) (w : World) (gas : ℕ) → Talk → Result
+serves all go zero words room w gas t = Some (Finish.Broken, t)
+serves all go (suc left) words room w gas t = hears 48 t (answers all go (serves all go left words room) words room w gas)
+
+-- The arguments of a call of the host are those on top. What it doesn't have is 0.
+abbrev pub asked : Import → (s : List ℕ) (gas : ℕ) → Messages.Says
+asked h s gas =
+    let args = drop (length s - h.params) s in
+    Messages.Says.Asks h.id (get_or args 0 0) (get_or args 1 0) (get_or args 2 0) (get_or args 3 0) gas
+
+-- Function g, with its arguments on top of s
+abbrev pub calls : Parts → Runs → Part → (room : ℕ) (s : List ℕ) (w : World) (gas : ℕ) → Talk → Result
+calls all go (Part.Code g) room s w gas t = go g room (entering g s w gas) t
+calls all go (Part.Host h) room s w gas t = serves all go MOST h.words room w gas (says (asked h s gas) t)
+
+-- What n steps of f come to, and of all that it calls. The stack has `room` words for f's frame and
+-- those of the functions that it calls. Each call also takes a word to come back to.
+abbrev pub run : (all : Parts) (n : ℕ) → Func → (room : ℕ) → At → Talk → Result
+run all zero f room m t = None
+run all (suc n) f room m t = elim (get_elem? f.code m.pc) [
+  | None ↦ Some (Finish.Trapped, t)
+  | Some i ↦
+      let gas = m.gas - i.cost in
+      cond (ltb m.gas i.cost) (Some (Finish.Spent, t)) (
+      cond (eqb i.op 16)
+        (found (get_elem? all.funcs i.a) (Some (Finish.Outside, t)) λ g.
+          cond (ltb room (f.words + 1 + words_of g)) (Some (Finish.Deep, t))
+            (passed (calls all (run all n) g (room - (f.words + 1)) m.s m.w gas t) (λ r w gas t. run all n f room (returned g r w gas m) t))) (
+      cond (eqb i.op 17)
+        (found (get_elem? all.hands i.a) (Some (Finish.Outside, t)) λ h.
+          cond (ltb room (f.words + 1 + h.words)) (Some (Finish.Deep, t))
+            (found (get_elem? h.aims (top 0 m.s % 4294967296)) (Some (Finish.Trapped, t)) λ k.
+              found (get_elem? all.funcs k) (Some (Finish.Outside, t)) λ g.
+                cond (ltb (room - (f.words + 1)) (h.words + 1 + words_of g)) (Some (Finish.Deep, t))
+                  (passed (calls all (run all n) g (room - (f.words + 1) - (h.words + 1)) (under 1 m.s) m.w gas t)
+                    (λ r w gas t. run all n f room (returned g r w gas (below m)) t))))
+        (elim (acts f.targets i m.pc m.s m.w m.labels gas) [
+          | Next.Goes after ↦ run all n f room after t
+          | Next.Ends e ↦ Some (finish m.w e, t)
+        ])))
+]
+
+-- The function comes to this end when the host sends `told`, and then `log` is what was said.
+abbrev pub Comes_to : Parts → Func → (room : ℕ) (frame : List ℕ) (w : World) (gas : ℕ) (told : List (List ℕ)) → Finish → Log → Type 0
+Comes_to all f room frame w gas told e log =
+    (n : ℕ) × (rest : List (List ℕ))
+    × (run all n f room (begin frame w gas) (record { coming = told; log = [] }) ≡ Some (e, record { coming = rest; log = log }))
+
+-- ---- The functions of a module
+
+-- Every import is one of the interpreter's host functions, which have the numbers 1 to 29.
+abbrev pub Named : module-Module → Type 0
+Named m = (k : ℕ) (i : module-Import) → get_elem? m.imports k ≡ Some i → (1 ≤ i.host) × (i.host ≤ 29)
+
+-- Function k of the module, by its place among all functions, of which the imports come first. A frame of it takes so many words.
+abbrev pub func_of : module-Module → (k : ℕ) → Option Part
+func_of m k = cond (ltb k (length m.imports)) (elim (get_elem? m.imports k) [
+  | None ↦ None
+  | Some i ↦ elim (get_elem? m.types i.ty) [
+      | None ↦ None
+      | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (Part.Host (record {
+          id = i.host; params = length ty.params; gives = eqb (length ty.results) 1; words = 20;
+        })))
+    ]
+]) (elim (get_elem? m.funcs (k - length m.imports)) [
+  | None ↦ None
+  | Some f ↦ elim (get_elem? m.types f.ty) [
+      | None ↦ None
+      | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (Part.Code (record {
+          code = f.code; targets = f.targets; params = length ty.params; locals = f.locals; gives = eqb (length ty.results) 1; words = f.words;
+        })))
+    ]
+])
+
+-- All of them from k on. `made` says of each whether it is compiled.
+abbrev pub funcs_of : module-Module → (k : ℕ) (made : List Bool) → List (Option Part)
+funcs_of m k [] = []
+funcs_of m k (it ∷ rest) = cond it (func_of m k) None ∷ funcs_of m (suc k) rest
+
+abbrev pub same_values : List ℕ → List ℕ → Bool
+same_values [] [] = true
+same_values [] (_ ∷ _) = false
+same_values (_ ∷ _) [] = false
+same_values (a ∷ s) (b ∷ t) = cond (eqb a b) (same_values s t) false
+
+-- Function f of the table, if it has the type `ty`. An empty place has the number 2 ^ 64 - 1.
+abbrev pub aim : module-Module → module-FuncType → (f : ℕ) → Option ℕ
+aim m ty f = cond (eqb f 18446744073709551615) None (elim (type_of m f) [
+  | None ↦ None
+  | Some t ↦ elim (get_elem? m.types t) [
+      | None ↦ None
+      | Some its ↦ cond (same_values its.params ty.params) (cond (same_values its.results ty.results) (Some f) None) None
+    ]
+])
+
+abbrev pub aims_of : module-Module → module-FuncType → (table : List ℕ) → List (Option ℕ)
+aims_of m ty [] = []
+aims_of m ty (f ∷ rest) = aim m ty f ∷ aims_of m ty rest
+
+-- The frame for an indirect call, by the number of parameters
+abbrev pub hand_words : ℕ → ℕ
+hand_words params = cond (ltb 8 params) (params + 2) 10
+
+abbrev pub hand_of : module-Module → (table : List ℕ) (t : ℕ) → Option Hand
+hand_of m table t = elim (get_elem? m.types t) [
+  | None ↦ None
+  | Some ty ↦ cond (ltb 1 (length ty.results)) None (Some (record {
+      params = length ty.params; gives = eqb (length ty.results) 1; words = hand_words (length ty.params); aims = aims_of m ty table;
+    }))
+]
+
+abbrev pub hands_of : module-Module → (table : List ℕ) (t : ℕ) (made : List Bool) → List (Option Hand)
+hands_of m table t [] = []
+hands_of m table t (it ∷ rest) = cond it (hand_of m table t) None ∷ hands_of m table (suc t) rest

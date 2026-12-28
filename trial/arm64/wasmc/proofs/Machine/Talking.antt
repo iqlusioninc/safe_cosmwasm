@@ -1,0 +1,336 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A message to the program's host, and one from it, on ARM64 `State`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, can_read, can_write, next_address
+from ArmThread.Linux use
+    Process, Runs, Trace, can_write_all, has_no_outputs, has_no_signal, int_argument, is_error,
+    received, received_of, request
+from ArmThread.Proofs.Running use IsAt as RawIsAt
+from ArmThread.Proofs.Straight use Fits, State, put_other, put_same, stands_fits
+from Rattle.arm64.specs.Lemmas.Calls use ofNat_toNat_byte, reads_bytes, svc_receives, svc_writes, writes_bytes
+from Rattle.arm64.specs.Meaning use Codes
+from Rattle.arm64.types use Inst
+from Rattle.wasmc.crate.proofs.Machine.Rules use is_error_eq_isErrno
+from Rattle.wasmc.crate.proofs.Machine.Running use AtRuns
+from Rattle.wasmc.specs.Conversation use IsReceived, IsSent, Receiving, Sending
+from Rattle.wasmc.specs.Machine use Code, IsAt, Setting
+from Rattle.wasmc.specs.Pieces use HOST as HOST_NUM, MSG_WAITALL, RECVFROM, WRITE
+from Rattle.wasmc.specs.Process use ExitStatus, HOST, raised_signal, receives, writes, writes_succeed
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+use X86.Std.List as Lists
+from X86.Init use eqBits, ◌#◌, ◌==◌
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, SyscallReply
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use Event
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Bytes written into memory by a `recvfrom` call.
+pub record IsFilled (old : ℕ → ℕ) (first : ℕ) (text : List Byte) (new : ℕ → ℕ) : Type 0 where
+  pub inside : (index : ℕ) (b : Byte) → Lists.get? text index ≡ some b → new (first + index) ≡ Bits.toNat b
+  pub outside : (a : ℕ) → (a < first) ⊎ (first + length text ≤ a) → new a ≡ old a
+
+-- ARM64 `Svc` preserves every register except `X0`.
+abbrev pub Kept : State → State → ℕ → Type 0
+Kept s t result = (State.x t 0 ≡ result) × ((r : ℕ) → r ≢ 0 → State.x t r ≡ State.x s r)
+
+some_eq : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_eq e = cc
+
+int_arg_3 : int_argument (Bits.ofNat 64 HOST_NUM) ≡ HOST
+unfolding int_argument HOST HOST_NUM
+int_arg_3 = BitVec.ext _ _ (BitVec.toNat_ofNat 64 _ ∙ rw (BitVec.toNat_ofNat 64 3) omega)
+
+host_ne_1 : (HOST == 1 # 64) ≡ false
+unfolding BitVec.toNat BitVec.ofNat
+host_ne_1 = grind_qf
+
+host_eq_host : (HOST == HOST) ≡ true
+host_eq_host = grind_qf
+
+-- ---- Memory and permission helpers
+
+reads_bytes_of : (p : Permissions) (mem : ℕ → ℕ) (first : ℕ) (text : List Byte)
+    → first + length text < 2 ^ 64
+    → ((index : ℕ) (b : Byte) → Lists.get? text index ≡ some b
+        → (can_read (p (first + index)) ≡ true) × (Bits.toNat b ≡ mem (first + index)))
+    → reads_bytes p mem first (length text) ≡ some text
+unfolding Option-elim
+reads_bytes_of p mem first [] low there = refl
+reads_bytes_of p mem first (b ∷ rest) low there =
+    let (cr0, b0) = there 0 b refl in
+    let cr : can_read (p first) ≡ true = subst (λ a. can_read (p a) ≡ true) omega cr0 in
+    let b_eq : Bits.ofNat 8 (mem first) ≡ b =
+      ap (Bits.ofNat 8) (sym (subst (λ a. Bits.toNat b ≡ mem a) omega b0)) ∙ ofNat_toNat_byte b in
+    let nxt : next_address first ≡ first + 1 = omega in
+    let tail = reads_bytes_of p mem (first + 1) rest omega λ i c found.
+      let (cr_i, c_i) = there (suc i) c found in
+      let place : first + suc i ≡ first + 1 + i = omega in
+      (rw place at cr_i, rw place at c_i) in
+    rw (cr, nxt, tail, b_eq) refl
+
+can_write_all_of : (p : Permissions) (first size : ℕ)
+    → first + size < 2 ^ 64
+    → ((i : ℕ) → i < size → can_write (p (first + i)) ≡ true)
+    → can_write_all p first size ≡ true
+can_write_all_of p first zero low ok = refl
+can_write_all_of p first (suc k) low ok =
+    let cw0 : can_write (p first) ≡ true = subst (λ a. can_write (p a) ≡ true) omega (ok 0 omega) in
+    let nxt : next_address first ≡ first + 1 = omega in
+    let tail = can_write_all_of p (first + 1) k omega λ i lt.
+      subst (λ a. can_write (p a) ≡ true) omega (ok (suc i) omega) in
+    rw (cw0, nxt, tail) refl
+
+writes_bytes_outside : (mem : ℕ → ℕ) (first : ℕ) (text : List Byte) (a : ℕ)
+    → first + length text < 2 ^ 64
+    → (a < first) ⊎ (first + length text ≤ a)
+    → writes_bytes mem first text a ≡ mem a
+writes_bytes_outside mem first [] a low away = refl
+writes_bytes_outside mem first (b ∷ rest) a low away =
+    let ne : a ≢ first = λ eq. elim away [ inl lt ↦ omega (eq, lt) | inr ge ↦ omega (eq, ge) ] in
+    let nxt : next_address first ≡ first + 1 = omega in
+    let away' : (a < first + 1) ⊎ (first + 1 + length rest ≤ a) =
+      elim away [ inl lt ↦ inl omega | inr ge ↦ inr omega ] in
+    let mem' : ℕ → ℕ = λ p. cond (eqb p first) (Bits.toNat b) (mem p) in
+    let step : writes_bytes mem' (first + 1) rest a ≡ mem' a =
+      writes_bytes_outside mem' (first + 1) rest a omega away' in
+    let head : mem' a ≡ mem a = rw ((eqb-eq-false_iff a first).1 ne) refl in
+    rw nxt step ∙ head
+
+writes_bytes_inside : (mem : ℕ → ℕ) (first : ℕ) (text : List Byte) (index : ℕ) (b : Byte)
+    → first + length text < 2 ^ 64
+    → Lists.get? text index ≡ some b
+    → writes_bytes mem first text (first + index) ≡ Bits.toNat b
+writes_bytes_inside mem first [] index b low found = absurd (cc found)
+writes_bytes_inside mem first (b0 ∷ rest) zero b low found =
+    let eq_b : b0 ≡ b = some_eq found in
+    let place : first + 0 ≡ first = omega in
+    let nxt : next_address first ≡ first + 1 = omega in
+    rw (place, nxt)
+      (writes_bytes_outside (λ p. cond (eqb p first) (Bits.toNat b0) (mem p)) (first + 1) rest first omega (inl omega)
+      ∙ rw ((eqb-eq-true_iff first first).1 refl) (ap Bits.toNat eq_b))
+writes_bytes_inside mem first (b0 ∷ rest) (suc i) b low found =
+    let nxt : next_address first ≡ first + 1 = omega in
+    let place : first + suc i ≡ first + 1 + i = omega in
+    rw (nxt, place) (writes_bytes_inside (λ p. cond (eqb p first) (Bits.toNat b0) (mem p)) (first + 1) rest i b omega found)
+
+writes_bytes_filled : (mem : ℕ → ℕ) (first : ℕ) (text : List Byte)
+    → first + length text < 2 ^ 64
+    → IsFilled mem first text (writes_bytes mem first text)
+writes_bytes_filled mem first text low = record {
+  inside = λ index b found. writes_bytes_inside mem first text index b low found;
+  outside = λ a away. writes_bytes_outside mem first text a low away;
+}
+
+-- ---- Reply conversions
+
+nil_of_len0 : {A : Type 0} (l : List A) → eqb (length l) 0 ≡ true → l ≡ []
+nil_of_len0 [] _ = refl
+nil_of_len0 (_ ∷ _) e = absurd (grind_qf only e)
+
+is_sent_of_admits : (size : ℕ) (reply : SyscallReply)
+    → (has_no_outputs reply && (is_error reply.result || leb (Bits.toNat reply.result) size)) ≡ true
+    → IsSent size reply
+unfolding has_no_outputs
+is_sent_of_admits size reply adm =
+    let no_out_b : eqb (length reply.outputs) 0 ≡ true = grind_qf only adm in
+    let rest_b : (is_error reply.result || leb (Bits.toNat reply.result) size) ≡ true = grind_qf only (adm, no_out_b) in
+    record {
+      no_outputs = nil_of_len0 reply.outputs no_out_b;
+      at_most = by_err (is_error reply.result) refl rest_b;
+    }
+  where
+    by_err : (b : Bool) → is_error reply.result ≡ b → (b || leb (Bits.toNat reply.result) size) ≡ true
+        → (isErrno reply.result ≡ true) ⊎ (Bits.toNat reply.result ≤ size)
+    by_err true he _ = inl (sym (is_error_eq_isErrno reply.result) ∙ he)
+    by_err false _ hr = inr (grind_qf only hr)
+
+is_received_of_received : (size : ℕ) (reply : SyscallReply) (bytes : List Byte)
+    → received reply size ≡ some bytes
+    → IsReceived size reply bytes
+unfolding received
+is_received_of_received size reply bytes rec = by_out reply.outputs refl rec
+  where
+    by_out : (os : List (List Byte)) → reply.outputs ≡ os → received_of os reply.result size ≡ some bytes → IsReceived size reply bytes
+    by_out [] _ e = absurd (cc e)
+    by_out (bs ∷ []) eq_os e =
+        by_ok (leb (length bs) size) refl
+          (is_error reply.result) refl
+          (leb (Bits.toNat reply.result) (length bs) && leb (Bits.toNat reply.result) size) refl e
+      where
+        by_ok : (b1 : Bool) → leb (length bs) size ≡ b1
+            → (b2 : Bool) → is_error reply.result ≡ b2
+            → (b3 : Bool) → (leb (Bits.toNat reply.result) (length bs) && leb (Bits.toNat reply.result) size) ≡ b3
+            → cond (b1 && (b2 || b3)) (some bs) none ≡ some bytes
+            → IsReceived size reply bytes
+        by_ok false _ _ _ _ _ e1 = absurd (cc e1)
+        by_ok true h1 true h2 _ _ e1 =
+            let eq_bs : bs ≡ bytes = some_eq e1 in
+            record {
+              has_bytes = eq_os ∙ ap (λ x. [ x ]) eq_bs;
+              fits = rw (sym eq_bs) (grind_qf only h1);
+              counted = inl (sym (is_error_eq_isErrno reply.result) ∙ h2);
+            }
+        by_ok true h1 false _ false _ e1 = absurd (cc e1)
+        by_ok true h1 false _ true h3 e1 =
+            let eq_bs : bs ≡ bytes = some_eq e1 in
+            record {
+              has_bytes = eq_os ∙ ap (λ x. [ x ]) eq_bs;
+              fits = rw (sym eq_bs) (grind_qf only h1);
+              counted = inr (rw (sym eq_bs) (grind_qf only h3));
+            }
+    by_out (_ ∷ _ ∷ _) _ e = absurd (cc e)
+
+reply_no_sig : (call : Sysno) (args : List Arg) (reply : SyscallReply)
+    → raised_signal (Event.reply 0 (request call args) reply) ≡ none
+    → has_no_signal reply ≡ false → ⊥
+unfolding has_no_signal Option-elim raised_signal
+reply_no_sig call args reply is_none bad = let h : true ≡ false = rw is_none at bad in cc h
+
+-- ---- `Speaks` and `speaks`
+
+abbrev pub Speaks : (x : Setting) (trace : Trace) (Then : Trace → State → Type 0) → State → Type 0
+Speaks x trace Then s =
+    (State.x s 0 ≡ HOST_NUM)
+    × (((byte : Byte) × (more : List Byte)
+        × (State.x s 8 ≡ WRITE) × (State.x s 2 ≡ length (byte ∷ more)) × (State.x s 1 + length (byte ∷ more) < 2 ^ 64)
+        × ((index : ℕ) (b : Byte) → Lists.get? (byte ∷ more) index ≡ some b
+            → (can_read (x.prog.permissions (State.x s 1 + index)) ≡ true) × (Bits.toNat b ≡ State.memory s (State.x s 1 + index)))
+        × ((reply : SyscallReply) (t : State) (said : Trace) → Sending (byte ∷ more) reply said
+            → Kept s t (Bits.toNat reply.result) → Fits t → ((a : ℕ) → State.memory t a ≡ State.memory s a)
+            → Then (trace ++ said) t))
+      ⊎ ((size : ℕ)
+        × (State.x s 8 ≡ RECVFROM) × (State.x s 2 ≡ size) × (State.x s 3 ≡ MSG_WAITALL) × (State.x s 4 ≡ 0)
+        × (State.x s 1 + size < 2 ^ 64)
+        × ((index : ℕ) → index < size → can_write (x.prog.permissions (State.x s 1 + index)) ≡ true)
+        × ((reply : SyscallReply) (text : List Byte) (t : State) (told : Trace) → Receiving size text reply told
+            → Kept s t (Bits.toNat reply.result) → Fits t → IsFilled (State.memory s) (State.x s 1) text (State.memory t)
+            → Then (trace ++ told) t)))
+
+abbrev rep_send : SyscallReply
+rep_send = record { result = Bits.ofNat 64 0; outputs = []; signal = none }
+
+abbrev rep_recv : SyscallReply
+rep_recv = record { result = Bits.ofNat 64 0; outputs = [ [] ]; signal = none }
+
+adm_recv_0 : (sz : ℕ) → Option-elim (received rep_recv sz) false (λ _. true) ≡ true
+unfolding received received_of is_error Option-elim
+adm_recv_0 sz =
+    let z : Bits.toNat rep_recv.result ≡ 0 = BitVec.toNat_ofNat 64 0 ∙ omega in
+    let l0 : leb 0 sz ≡ true = grind_qf in
+    rw (z, l0) refl
+
+pub speaks : (x : Setting) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0)
+    (trace : Trace) (earlier first rest : Code) (Then : Trace → State → Type 0) (s : State)
+    → Codes first [ Inst.Svc ]
+    → ((trace' : Trace) (t : State) → Then trace' t → AtRuns x Ended Goal trace' (earlier ++ first) rest t)
+    → Speaks x trace Then s
+    → AtRuns x Ended Goal trace earlier (first ++ rest) s
+unfolding writes receives raised_signal
+speaks x Ended Goal trace earlier first rest Then s (w, after, eq_f, ((w_lt, w_dec), _), eq_nil) on
+    (x0_is, inl (byte, more, x8_is, x2_is, low, there, k)) proc at_ =
+    let text = byte ∷ more in
+    let first_is : first ≡ ArmThread.Proofs.Running.word_bytes w = eq_f ∙ rw eq_nil (std.List.append-nil _) in
+    let raw0 : RawIsAt x.prog proc.machine earlier (ArmThread.Proofs.Running.word_bytes w ++ rest) =
+      rw first_is at at_.at in
+    let rb : reads_bytes x.prog.permissions (State.memory s) (State.x s 1) (State.x s 2) ≡ some text =
+      rw x2_is (reads_bytes_of x.prog.permissions (State.memory s) (State.x s 1) text low there) in
+    let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.input text, Arg.value (Bits.ofNat 64 (State.x s 2)) ] in
+    let req = request Sysno.write args in
+    let adm_rep0 : (has_no_outputs rep_send && (is_error rep_send.result || leb (Bits.toNat rep_send.result) (State.x s 2))) ≡ true =
+      let z : Bits.toNat rep_send.result ≡ 0 = BitVec.toNat_ofNat 64 0 ∙ omega in
+      rw z grind_qf in
+    let desc : writes_succeed.describes tt 0 req ≡ true = rw (x0_is, int_arg_3, host_ne_1, host_eq_host) refl in
+    let wr_1 : writes (1 # 64) req ≡ false = rw (x0_is, int_arg_3, host_ne_1) refl in
+    let rep0_ok : writes_succeed.Replies tt 0 req rep_send tt = (λ bad. absurd (cc (sym wr_1 ∙ bad)), refl) in
+    let p₀ : Process = record { machine = proc.machine; trace = trace } in
+    let p_eq : p₀ ≡ proc = ap (λ tr. record { machine = proc.machine; trace = tr }) (sym at_.traced) in
+    subst (Runs x.prog.permissions writes_succeed Ended Goal) p_eq (
+      svc_writes x.prog writes_succeed Ended Goal trace s proc.machine earlier rest w text w_lt raw0 at_.stands w_dec x8_is rb
+        desc desc (rep_send, adm_rep0, rep0_ok)
+        (λ reply _ rep bad. reply_no_sig Sysno.write args reply rep.1 bad)
+        (λ reply nxt adm _ at1 stands1.
+          let t = ArmThread.Proofs.Straight.put s 0 (Bits.toNat reply.result) in
+          let sent : IsSent (length text) reply = is_sent_of_admits (length text) reply (rw x2_is at adm) in
+          let count = Bits.ofNat 64 (State.x s 2) in
+          let many : Bits.toNat count ≡ length text =
+            BitVec.toNat_ofNat 64 (State.x s 2) ∙ rw x2_is (mod-eq_of_lt (omega low)) in
+          let arg_eq : args ≡ [ Arg.value HOST, Arg.input text, Arg.value count ] =
+            rw (x0_is, int_arg_3) refl in
+          let call = Rattle.wasmc.specs.Conversation.writing HOST text count in
+          let said = [ Event.request 0 call, Event.reply 0 call reply ] in
+          let kept : Kept s t (Bits.toNat reply.result) =
+            (put_same s 0 (Bits.toNat reply.result) omega ∙ mod-eq_of_lt (BitVec.toNat_lt reply.result),
+              λ r ne. put_other s 0 r (Bits.toNat reply.result) ne) in
+          let at1' : IsAt x (record { machine = nxt; trace = trace ++ said }) (earlier ++ first) rest t (trace ++ said) =
+            record {
+              at = rw first_is at1;
+              stands = stands1;
+              is_file = at_.is_file ∙ sym (append_assoc earlier first rest);
+              traced = refl;
+            } in
+          let run_it = on (trace ++ said) t (k reply t said (count, many, sent, refl) kept (stands_fits nxt t stands1) (λ a. refl))
+            (record { machine = nxt; trace = trace ++ said }) at1' in
+          let tr_eq : (trace ++ [ Event.request 0 req ]) ++ [ Event.reply 0 req reply ] ≡ trace ++ said =
+            append_assoc trace [ Event.request 0 req ] [ Event.reply 0 req reply ] ∙ ap (λ a. trace ++ [ Event.request 0 (request Sysno.write a), Event.reply 0 (request Sysno.write a) reply ]) arg_eq in
+          subst (λ tr. Runs x.prog.permissions writes_succeed Ended Goal (record { machine = nxt; trace = tr })) (sym tr_eq) run_it))
+speaks x Ended Goal trace earlier first rest Then s (w, after, eq_f, ((w_lt, w_dec), _), eq_nil) on
+    (x0_is, inr (size, x8_is, x2_is, x3_is, x4_is, low, writable, k)) proc at_ =
+    let first_is : first ≡ ArmThread.Proofs.Running.word_bytes w = eq_f ∙ rw eq_nil (std.List.append-nil _) in
+    let raw0 : RawIsAt x.prog proc.machine earlier (ArmThread.Proofs.Running.word_bytes w ++ rest) =
+      rw first_is at at_.at in
+    let cw : can_write_all x.prog.permissions (State.x s 1) (State.x s 2) ≡ true =
+      rw x2_is (can_write_all_of x.prog.permissions (State.x s 1) size low writable) in
+    let args = [ Arg.value (int_argument (Bits.ofNat 64 (State.x s 0))), Arg.output (State.x s 2),
+                 Arg.value (Bits.ofNat 64 (State.x s 2)), Arg.value (Bits.ofNat 64 256), Arg.value (Bits.ofNat 64 0) ] in
+    let req = request Sysno.recvfrom args in
+    let adm_rep0 : Option-elim (received rep_recv (State.x s 2)) false (λ _. true) ≡ true =
+      adm_recv_0 (State.x s 2) in
+    let desc : writes_succeed.describes tt 0 req ≡ true = rw (x0_is, int_arg_3, host_eq_host) refl in
+    let rep0_ok : writes_succeed.Replies tt 0 req rep_recv tt = (λ bad. absurd (cc bad), refl) in
+    let p₀ : Process = record { machine = proc.machine; trace = trace } in
+    let p_eq : p₀ ≡ proc = ap (λ tr. record { machine = proc.machine; trace = tr }) (sym at_.traced) in
+    subst (Runs x.prog.permissions writes_succeed Ended Goal) p_eq (
+      svc_receives x.prog writes_succeed Ended Goal trace s proc.machine earlier rest w w_lt raw0 at_.stands w_dec x8_is x3_is x4_is cw
+        desc desc (rep_recv, adm_rep0, rep0_ok)
+        (λ reply _ rep bad. reply_no_sig Sysno.recvfrom args reply rep.1 bad)
+        (λ reply bytes nxt rec _ at1 stands1.
+          let s_mem = record s { memory = writes_bytes (State.memory s) (State.x s 1) bytes } in
+          let t = ArmThread.Proofs.Straight.put s_mem 0 (Bits.toNat reply.result) in
+          let rec' : IsReceived size reply bytes = is_received_of_received size reply bytes (rw x2_is at rec) in
+          let count = Bits.ofNat 64 (State.x s 2) in
+          let many : Bits.toNat count ≡ size =
+            BitVec.toNat_ofNat 64 (State.x s 2) ∙ rw x2_is (mod-eq_of_lt (omega low)) in
+          let arg_eq : args ≡ [ Arg.value HOST, Arg.output size, Arg.value count, Arg.value (256 # 64), Arg.value (0 # 64) ] =
+            rw (x0_is, int_arg_3, x2_is) refl in
+          let call = Rattle.wasmc.specs.Conversation.receiving HOST size count in
+          let told = [ Event.request 0 call, Event.reply 0 call reply ] in
+          let kept : Kept s t (Bits.toNat reply.result) =
+            (put_same s_mem 0 (Bits.toNat reply.result) omega ∙ mod-eq_of_lt (BitVec.toNat_lt reply.result),
+              λ r ne. put_other s_mem 0 r (Bits.toNat reply.result) ne) in
+          let filled : IsFilled (State.memory s) (State.x s 1) bytes (State.memory t) =
+            writes_bytes_filled (State.memory s) (State.x s 1) bytes (omega (low, rec'.fits)) in
+          let at1' : IsAt x (record { machine = nxt; trace = trace ++ told }) (earlier ++ first) rest t (trace ++ told) =
+            record {
+              at = rw first_is at1;
+              stands = stands1;
+              is_file = at_.is_file ∙ sym (append_assoc earlier first rest);
+              traced = refl;
+            } in
+          let run_it = on (trace ++ told) t (k reply bytes t told (count, many, rec', refl) kept (stands_fits nxt t stands1) filled)
+            (record { machine = nxt; trace = trace ++ told }) at1' in
+          let tr_eq : (trace ++ [ Event.request 0 req ]) ++ [ Event.reply 0 req reply ] ≡ trace ++ told =
+            append_assoc trace [ Event.request 0 req ] [ Event.reply 0 req reply ] ∙ ap (λ a. trace ++ [ Event.request 0 (request Sysno.recvfrom a), Event.reply 0 (request Sysno.recvfrom a) reply ]) arg_eq in
+          subst (λ tr. Runs x.prog.permissions writes_succeed Ended Goal (record { machine = nxt; trace = tr })) (sym tr_eq) run_it))

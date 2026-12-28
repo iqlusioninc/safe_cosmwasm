@@ -1,0 +1,307 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! All the functions of a module as lines, by their numbers. A function that has something that isn't supported is left out,
+//! and so is every import, unless the program has a host: code that calls one of these leaves the program there.
+//!
+//! After them come the bodies for the types of indirect calls. Each takes the arguments and then the index, and has two lines for
+//! each place of the table, which call its function or trap.
+
+use crate::flow::{Body, Carry, Exit, Line, Step, callee, depths, is_deep, lines};
+use crate::serve::import;
+use crate::slots::{Shape, Sig};
+use wasm::module::{FuncType, Ins, Module, same};
+use wasm::stack::indirect_words;
+
+ghost { from native.List use get_elem?, length };
+ghost { from Rattle.wasmc.specs.Module use Part, aim, aims_of, func_of, hand_of };
+ghost { from Rattle.wasmc.specs.Suits use Lands, Passes, Sound, Suits, Tried, Tried_hands, Ways, Whole_known };
+
+const CALL_INDIRECT: u8 = 17;
+const NULL: usize = usize::MAX;
+
+/// More places or arguments than any module has that is worth compiling
+const MOST_PLACES: usize = 100_000;
+
+/// Function `k` as lines, if it is what `g` says and everything in it is supported.
+fn function(m: &Module, k: usize, g: Sig, shape: Shape<'_>) -> Option<Body>
+    requires { Sound m.now }
+    ensures {
+        (b : _) → result ≡ Option.some b
+        → (f : _) × (func_of m.now k ≡ Some (Part.Code f)) × Suits shape f b × (g ≡ record { params = f.params; gives = f.gives })
+    }
+{
+    let imports = m.imports.len();
+    if k < imports || k - imports >= m.funcs.len() {
+        return None;
+    }
+    let f = &m.funcs[k - imports];
+    if f.ty >= m.types.len() {
+        return None;
+    }
+    let ty = &m.types[f.ty];
+    let params = ty.params.len();
+    let gives = ty.results.len() == 1;
+    if ty.results.len() > 1 || params != g.params || gives != g.gives {
+        return None;
+    }
+    let shape = Shape { globals: shape.globals, most: shape.most, gives, calls: shape.calls, hands: shape.hands, imports: shape.imports, offers: shape.offers, host: shape.host };
+    let count = params.checked_add(f.locals)?;
+    let depths = depths(&f.code, count, shape);
+    if !is_deep(&depths, 0, count) {
+        return None;
+    }
+    let lines = lines(&f.code, &f.targets, count, &depths, shape)?;
+    // Nothing is claimed of these numbers: code for any slot past them is refused.
+    let limit = most(&depths).saturating_add(1);
+    Some(Body { lines, params, locals: f.locals, gives, limit, words: f.words, depths })
+}
+
+/// The functions that can be called, when they are what `calls` says and call only those.
+fn attempt(m: &Module, shape: Shape<'_>) -> Vec<Option<Body>>
+    requires { Sound m.now }
+    requires { shape.imports ≡ length m.now.imports }
+    ensures { Tried m.now shape (length shape.calls.now) result }
+{
+    let calls = shape.calls;
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < calls.len() {
+        let it = match calls[k] {
+            Some(g) => if k < shape.imports { import(m, k, g, shape) } else { function(m, k, g, shape) },
+            None => None,
+        };
+        out.push(it);
+        k += 1;
+    }
+    out
+}
+
+/// Function f of the table, if it has the type `ty`
+fn aim_at(m: &Module, ty: &FuncType, f: usize) -> Option<usize>
+    ensures { result ≡ aim m.now ty.now f }
+{
+    if f == NULL {
+        return None;
+    }
+    let t = m.type_of(f)?;
+    if t >= m.types.len() {
+        return None;
+    }
+    let its = &m.types[t];
+    if same(&its.params, &ty.params) && same(&its.results, &ty.results) { Some(f) } else { None }
+}
+
+/// The two lines for a place of the table
+fn place(lines: &mut Vec<Line>, to: Option<usize>, calls: &[Option<Sig>], h: Sig) -> bool
+    ensures {
+        result ≡ true → (x y : _) × (lines.new ≡ lines.old ++ [ x, y ])
+        × ((base : _) (hand : _) → base.calls.now ≡ calls.now → h ≡ record { params = hand.params; gives = hand.gives } → Lands base hand x y to)
+    }
+{
+    let (first, second) = match to {
+        None => (Step::Trap, Step::Trap),
+        Some(f) => match callee(calls, f) {
+            None => (Step::Outside, Step::Trap),
+            Some(g) => {
+                if g.params != h.params || g.gives != h.gives {
+                    return false;
+                }
+                (Step::Call { f, first: 0 }, Step::Return { from: 0 })
+            }
+        },
+    };
+    lines.push(Line { cost: 0, step: first });
+    lines.push(Line { cost: 0, step: second });
+    true
+}
+
+/// Where the lines for each place begin
+fn ways(many: usize) -> Vec<Exit>
+    requires { many ≤ 100000 }
+    ensures { Ways many result }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < many {
+        out.push(Exit::To { to: 2 * k + 1, carry: Carry::Nothing });
+        k += 1;
+    }
+    out
+}
+
+/// The body for indirect calls with type `t`, if that is what `h` says.
+fn hand(m: &Module, table: &[usize], t: usize, h: Sig, calls: &[Option<Sig>]) -> Option<Body>
+    ensures {
+        (b : _) → result ≡ Option.some b → (base : _) → base.calls ≡ calls
+        → (it : _) × (hand_of m.now table.now t ≡ Some it) × Passes base it b × (h ≡ record { params = it.params; gives = it.gives })
+    }
+{
+    if t >= m.types.len() {
+        return None;
+    }
+    let ty = &m.types[t];
+    let params = ty.params.len();
+    let gives = ty.results.len() == 1;
+    if ty.results.len() > 1 || params != h.params || gives != h.gives || params > MOST_PLACES || table.len() > MOST_PLACES {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let other = Exit::To { to: 2 * table.len() + 1, carry: Carry::Nothing };
+    lines.push(Line { cost: 0, step: Step::Table { c: params, from: 0, ways: ways(table.len()), other } });
+    let mut k = 0;
+    while k < table.len() {
+        if !place(&mut lines, aim_at(m, ty, table[k]), calls, h) {
+            return None;
+        }
+        k += 1;
+    }
+    lines.push(Line { cost: 0, step: Step::Trap });
+    let limit = params + 3;
+    let words = indirect_words(params);
+    Some(Body { lines, params: params + 1, locals: 0, gives, limit, words, depths: Vec::new() })
+}
+
+/// Adds the bodies for the types, as `hands` says them.
+fn attempt_hands(out: &mut Vec<Option<Body>>, m: &Module, table: &[usize], calls: &[Option<Sig>], hands: &[Option<Sig>])
+    ensures {
+        (base : _) → base.calls ≡ calls → base.hands ≡ hands
+        → (more : _) × (out.new ≡ out.old ++ more) × Tried_hands m.now table.now base (length hands.now) more
+    }
+{
+    let mut t = 0;
+    while t < hands.len() {
+        let it = match hands[t] {
+            Some(h) => hand(m, table, t, h, calls),
+            None => None,
+        };
+        out.push(it);
+        t += 1;
+    }
+}
+
+/// Whether each of these that can be called has its body, from `first` on.
+fn settled(calls: &[Option<Sig>], bodies: &[Option<Body>], first: usize) -> bool
+    ensures {
+        result ≡ true
+        → (k : ℕ) (g : _) → get_elem? calls.now k ≡ Some (Some g) → (b : _) × (get_elem? bodies.now (first + k) ≡ Some (Some b))
+    }
+{
+    let mut k = 0;
+    while k < calls.len() {
+        if calls[k].is_some() && (first >= bodies.len() || k >= bodies.len() - first || bodies[first + k].is_none()) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// Without those that have no body. Nothing is claimed of this.
+fn without(calls: &[Option<Sig>], bodies: &[Option<Body>], first: usize) -> Vec<Option<Sig>> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < calls.len() {
+        let there = first < bodies.len() && k < bodies.len() - first && bodies[first + k].is_some();
+        out.push(if there { calls[k] } else { None });
+        k += 1;
+    }
+    out
+}
+
+fn sig(m: &Module, t: usize) -> Option<Sig> {
+    if t < m.types.len() && m.types[t].results.len() <= 1 {
+        Some(Sig { params: m.types[t].params.len(), gives: m.types[t].results.len() == 1 })
+    } else {
+        None
+    }
+}
+
+/// What the module says of its functions. Nothing is claimed of this.
+fn sigs(m: &Module, host: bool) -> Vec<Option<Sig>> {
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < m.imports.len() {
+        out.push(if host { sig(m, m.imports[k].ty) } else { None });
+        k += 1;
+    }
+    let mut k = 0;
+    while k < m.funcs.len() {
+        out.push(sig(m, m.funcs[k].ty));
+        k += 1;
+    }
+    out
+}
+
+/// Whether the code has an indirect call with this type.
+fn has(code: &[Ins], t: usize) -> bool {
+    let mut pc = 0;
+    while pc < code.len() {
+        if code[pc].op == CALL_INDIRECT && code[pc].a as usize == t {
+            return true;
+        }
+        pc += 1;
+    }
+    false
+}
+
+fn wanted(m: &Module, t: usize) -> bool {
+    let mut k = 0;
+    while k < m.funcs.len() {
+        if has(&m.funcs[k].code, t) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// The types that indirect calls use. Nothing is claimed of this.
+fn hand_sigs(m: &Module) -> Vec<Option<Sig>> {
+    let mut out = Vec::new();
+    let mut t = 0;
+    while t < m.types.len() {
+        out.push(if wanted(m, t) { sig(m, t) } else { None });
+        t += 1;
+    }
+    out
+}
+
+/// Leaving out a function changes those that call it, so this goes on until none is left out. It says how many of the bodies
+/// are for functions, and which can be called.
+/// With a host, the imports are bodies too, and it may call the functions in `offers`.
+pub fn functions(m: &Module, table: &[usize], globals: usize, most: u32, host: bool, offers: &[usize]) -> Option<(Vec<Option<Body>>, usize, Vec<Option<Sig>>)>
+    requires { Sound m.now }
+    ensures {
+        (bodies : _) (count : _) (calls : _) → result ≡ Option.some (bodies, count, calls)
+        → Whole_known m.now table.now globals most host offers.now bodies count calls
+    }
+{
+    let imports = m.imports.len();
+    let mut calls = sigs(m, host);
+    let mut hands = hand_sigs(m);
+    let mut rounds = calls.len().saturating_add(hands.len()).saturating_add(1);
+    while rounds > 0 {
+        let mut bodies = attempt(m, Shape { globals, most, gives: false, calls: &calls, hands: &hands, imports, offers, host });
+        attempt_hands(&mut bodies, m, table, &calls, &hands);
+        if settled(&calls, &bodies, 0) && settled(&hands, &bodies, calls.len()) {
+            let count = calls.len();
+            return Some((bodies, count, calls));
+        }
+        let fewer = without(&calls, &bodies, 0);
+        hands = without(&hands, &bodies, calls.len());
+        calls = fewer;
+        rounds -= 1;
+    }
+    None
+}
+
+fn most(numbers: &[usize]) -> usize {
+    let mut most = 0;
+    let mut next = 0;
+    while next < numbers.len() {
+        most = most.max(numbers[next]);
+        next += 1;
+    }
+    most
+}

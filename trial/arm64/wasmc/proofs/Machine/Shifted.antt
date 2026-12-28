@@ -1,0 +1,299 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pieces of a line do to an ARM64 `State` that has the gas in slot 0 and the body's slots after it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use State, flagged_fits, put, put_fits, put_other, put_same, read_64_fits
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use comparing
+from Rattle.arm64.specs.Lemmas.Forms use alu_imm_subs_does, comparing_does, testing_does
+from Rattle.arm64.specs.Lemmas.Values use compares, difference_flags
+from Rattle.arm64.specs.Meaning use cond_bits
+from Rattle.arm64.types use Cond, ImmOp, Inst
+from Rattle.wasm.specs.Access use loaded, size
+from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasmc.crate.proofs.Far use far_is, far_kept, near_with
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Operations use Leaves, one
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, add_number_subs, fetches, first, flagged, high_reg, in_register, kind, loads, low_reg, memory, scratch
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, acts_const, acts_one, acts_then
+from Rattle.wasmc.specs.Emitted use giving, pay, testing, up
+from Rattle.wasmc.specs.Pieces use Codes, GAS, X16, ZR, compare_ps, const_ps, fetch_ps, fetch_reg, held_reg, load_ps
+from Rattle.wasmc.specs.Slots use FAR, Slots, copied, does, far, filled, global_at, reached, with, with_far, word_at
+from Rattle.wasmc.types use elf-ROOM, elf-STACK_WORDS, pieces-Piece as Piece, slots-Op as Op
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- f is e with the gas before it, as far as the frame goes. The bytes above the stack are where they were.
+pub record Over (f : Slots) (gas : ℕ) (e : Slots) : Type 0 where
+  pub first : f 0 ≡ gas
+  pub others : (k : ℕ) → k + 1 < FAR → f (k + 1) ≡ e k
+  pub beyond : far f ≡ far e
+
+abbrev pub OverAll : Option Slots → (gas : ℕ) → Option Slots → Type 0
+OverAll (some f) gas (some e) = Over f gas e
+OverAll none gas none = Unit {0}
+OverAll _ gas _ = ⊥
+
+pub over_with : (f : Slots) (gas : ℕ) (e : Slots) (to v : ℕ) → to + 1 < FAR → Over f gas e
+    → Over (with f (to + 1) v) gas (with e to v)
+over_with f gas e to v near over = record {
+  first = with_other f (to + 1) v 0 (λ same. omega) ∙ over.first;
+  others = λ k below. by_equality k to
+    (λ same. rw same (with_same f (to + 1) v ∙ sym (with_same e to v)))
+    λ differs. with_other f (to + 1) v (k + 1) (λ same. differs omega) ∙ over.others k below ∙ sym (with_other e to v k differs);
+  beyond = far_kept f (to + 1) v near ∙ over.beyond ∙ sym (far_kept e to v omega);
+}
+
+pub over_far : (f : Slots) (gas : ℕ) (e : Slots) (bytes : ℕ → ℕ) → Over f gas e
+    → Over (with_far f bytes) gas (with_far e bytes)
+over_far f gas e bytes over = record {
+  first = near_with f bytes 0 omega ∙ over.first;
+  others = λ k below. near_with f bytes (k + 1) below ∙ over.others k below ∙ sym (near_with e bytes k omega);
+  beyond = far_is f bytes ∙ sym (far_is e bytes);
+}
+
+over_given : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (it : Option ℕ) → to + 1 < FAR → Over f gas e
+    → OverAll (elim it [ some r ↦ some (with f (to + 1) r) | none ↦ none ]) gas (elim it [ some r ↦ some (with e to r) | none ↦ none ])
+over_given f gas e to none near over = tt
+over_given f gas e to (some r) near over = over_with f gas e to r near over
+
+over_unless : (b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e
+    → OverAll (cond b none (some f)) gas (cond b none (some e))
+over_unless true f gas e over = tt
+over_unless false f gas e over = over
+
+over_twice : (a b : Bool) (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e
+    → OverAll (cond a none (cond b none (some f))) gas (cond a none (cond b none (some e)))
+over_twice true b f gas e over = tt
+over_twice false b f gas e over = over_unless b f gas e over
+
+over_either : (b : Bool) (f f' : Slots) (gas : ℕ) (e e' : Slots) → Over f gas e → Over f' gas e'
+    → Over (cond b f f') gas (cond b e e')
+over_either true f f' gas e e' fst_ snd_ = fst_
+over_either false f f' gas e e' fst_ snd_ = snd_
+
+pub over_does : (limit : ℕ) → limit ≤ 1000000 → (op : Op) (ps : List Piece) (f : Slots) (gas : ℕ) (e : Slots)
+    → Codes limit (up op) ps → Over f gas e → OverAll (does (up op) f) gas (does op e)
+over_does limit few Op.Keep ps f gas e codes over = over
+over_does limit few (Op.Const to v) ps f gas e (near, _, _) over = over_with f gas e to v omega over
+over_does limit few (Op.Move to from) ps f gas e (near, near_from, _) over =
+    rw (over.others from omega) (over_with f gas e to (e from) omega over)
+over_does limit few (Op.Un op to from) ps f gas e (near, near_from, _, _, _, _) over =
+    rw (over.others from omega) (over_given f gas e to (unop op (e from)) omega over)
+over_does limit few (Op.Bin op to a b) ps f gas e (near, near_a, near_b, _, _, _, _) over =
+    rw (over.others a omega, over.others b omega) (over_given f gas e to (binop op (e a) (e b)) omega over)
+over_does limit few (Op.Imm op to a v) ps f gas e (near, near_a, _, _, _, _, _) over =
+    rw (over.others a omega) (over_given f gas e to (binop op (e a) v) omega over)
+over_does limit few (Op.Select to a b c) ps f gas e (near, near_a, near_b, near_c, _) over =
+    rw (over.others a omega, over.others b omega, over.others c omega)
+      (over_with f gas e to (cond (eqb (e c % 4294967296) 0) (e b) (e a)) omega over)
+over_does limit few (Op.Load op to from offset) ps f gas e (near, near_from, _, _, _, _, _) over =
+    let p = reached e from offset in
+    rw (over.others from omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (p + size op)) _ gas _
+        (over_with f gas e to (loaded op (load_bytes (far e) (size op) p)) omega over))
+over_does limit few (Op.Store op at from offset) ps f gas e (near, near_from, _, _, _, _) over =
+    let p = reached e at offset in
+    rw (over.others at omega, over.others from omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (p + size op)) _ gas _
+        (over_far f gas e (store_bytes (far e) (size op) p (e from)) over))
+over_does limit few (Op.Size to) ps f gas e (near, _) over =
+    rw over.beyond (over_with f gas e to (word_at e elf-ROOM / 65536) omega over)
+over_does limit few (Op.Grow to from most) ps f gas e (near, near_from, _, _) over =
+    let S = word_at e elf-ROOM in
+    let P = e from % 4294967296 in
+    let bytes = store_bytes (far e) 8 elf-ROOM (S + P * 65536) in
+    rw (over.others from omega, over.beyond)
+      (over_either (ltb most (S / 65536 + P)) _ _ gas _ _
+        (over_with f gas e to 4294967295 omega over)
+        (over_with (with_far f bytes) gas (with_far e bytes) to (S / 65536) omega (over_far f gas e bytes over)))
+over_does limit few (Op.Get to global) ps f gas e (near, _, _) over =
+    rw over.beyond (over_with f gas e to (word_at e (global_at global)) omega over)
+over_does limit few (Op.Put global from) ps f gas e (near, _, _) over =
+    rw (over.others from omega, over.beyond)
+      (over_far f gas e (store_bytes (far e) 8 (global_at global) (e from)) over)
+over_does limit few (Op.Copy to from count) ps f gas e (near, near_from, near_count, _) over =
+    let d = e to % 4294967296 in
+    let p = e from % 4294967296 in
+    let n = e count % 4294967296 in
+    rw (over.others to omega, over.others from omega, over.others count omega, over.beyond)
+      (over_twice (ltb (word_at e elf-ROOM) (d + n)) (ltb (word_at e elf-ROOM) (p + n)) _ gas _
+        (over_far f gas e (copied (far e) d p n) over))
+over_does limit few (Op.Fill to value count) ps f gas e (near, near_value, near_count, _) over =
+    let d = e to % 4294967296 in
+    let n = e count % 4294967296 in
+    rw (over.others to omega, over.others value omega, over.others count omega, over.beyond)
+      (over_unless (ltb (word_at e elf-ROOM) (d + n)) _ gas _ (over_far f gas e (filled (far e) d (e value) n) over))
+over_does limit few (Op.Word at v) ps f gas e codes over =
+    rw over.beyond (over_far f gas e (store_bytes (far e) 8 at v) over)
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  -- The state has this gas and these slots.
+  pub record Has (gas : ℕ) (e : Slots) (s : State) : Type 0 where
+    pub slots : Slots
+    pub holds : Holds limit F slots s
+    pub over : Over slots gas e
+
+  pub gas_is_there : (gas : ℕ) (e : Slots) (s : State) → 1 ≤ limit → Has gas e s → State.x s GAS ≡ gas
+  unfolding Rattle.wasmc.crate.proofs.Machine.Places.held
+  gas_is_there gas e s some_slots has = has.holds.values 0 some_slots ∙ has.over.first
+
+  abbrev pub Then : List Piece → State → (gas : ℕ) → Option Slots → Type 0
+  Then ps s gas (some e) = (t : State) × Acts F.perm ps s (some t) × Has gas e t
+  Then ps s gas none = Acts F.perm ps s none
+
+  pub operates : (op : Op) (ps : List Piece) (gas : ℕ) (e : Slots) (s : State)
+      → Codes limit (up op) ps → Has gas e s → Then ps s gas (does op e)
+  operates op ps gas e s codes has =
+      pair (does (up op) has.slots) (does op e) (one limit F few room (up op) ps has.slots s codes has.holds)
+        (over_does limit few op ps has.slots gas e codes has.over)
+    where
+      pair : (a b : Option Slots) → Leaves limit F ps s a → OverAll a gas b → Then ps s gas b
+      pair none none leaves _ = leaves
+      pair none (some _) _ over = absurd over
+      pair (some _) none _ over = absurd over
+      pair (some f) (some _) (t, acts, holds) over = (t, acts, record { slots = f; holds = holds; over = over })
+
+  -- After the test, `Eq` holds if the slot is 0 as an i32.
+  pub tests : (at gas : ℕ) (e : Slots) (s : State) → at + 1 < limit → Has gas e s
+      → (t : State) × Acts F.perm (testing at) s (some t) × Has gas e t
+        × (holds (cond_bits Cond.Eq) (State.flags t) ≡ eqb (e at % 4294967296) 0)
+  tests at gas e s inside has =
+      let f = has.slots in
+      let (s1, f_acts, held1, r_eq, _, _, _, _) = fetches limit F few room (at + 1) 1 f s has.holds (inl omega) inside in
+      let r = fetch_reg (at + 1) 1 in
+      let fl = ArmThread.Numbers.logic_flags 32 (Straight.read s1 r 32) in
+      let t = Straight.flagged s1 fl in
+      let d = testing_does F.perm false r s1 in
+      let rd_eq : Straight.read s1 r 32 ≡ e at % 4294967296 =
+        ap (λ v. v % 2 ^ 32) (r_eq ∙ has.over.others at omega) in
+      let eq_ans : holds (cond_bits Cond.Eq) fl ≡ eqb (e at % 4294967296) 0 =
+        ap (λ v. eqb v 0) rd_eq in
+      (t, acts_then F.perm (fetch_ps (at + 1) 1) [ Piece.Do (Rattle.arm64.specs.Forms.testing false r) ] s s1 (some t)
+          f_acts (acts_one F.perm (Rattle.arm64.specs.Forms.testing false r) s1 t d),
+        record { slots = f; holds = flagged limit F few room f s1 fl held1; over = has.over },
+        eq_ans)
+
+  -- The slot is in `x1`.
+  pub reads : (at gas : ℕ) (e : Slots) (s : State) → at + 1 < limit → Has gas e s
+      → (t : State) × Acts F.perm (load_ps 1 (at + 1)) s (some t) × Has gas e t × (State.x t 1 ≡ e at)
+  reads at gas e s inside has =
+      let f = has.slots in
+      let (t, a, ht, x_eq, _, _, _, _) = loads limit F few room 1 (at + 1) f s has.holds (inl omega) inside in
+      (t, a, record { slots = f; holds = ht; over = has.over }, x_eq ∙ has.over.others at omega)
+
+  -- After the comparison, `Ne` holds if the low 32 bits of `x1` aren't `k`.
+  pub compared : (k v gas : ℕ) (e : Slots) (s : State) → k < 4294967296 → Has gas e s → State.x s 1 ≡ v
+      → (t : State) × Acts F.perm (compare_ps k) s (some t) × Has gas e t × (State.x t 1 ≡ v)
+        × (holds (cond_bits Cond.Ne) (State.flags t) ≡ not (eqb (v % 4294967296) k))
+  unfolding compare_ps
+  compared k v gas e s small has there =
+      by_order k 4096
+        (λ lt.
+          let lb : ltb k 4096 ≡ true = grind_qf only lt in
+          let fl = difference_flags 32 (Straight.read s 1 32) k in
+          let t = Straight.flagged s fl in
+          let d = alu_imm_subs_does F.perm false ZR 1 k s lt in
+          let r1 : Straight.read s 1 32 ≡ v % 4294967296 = ap (λ w. w % 2 ^ 32) there in
+          let cmp_eq : holds (cond_bits Cond.Ne) fl ≡ not (eqb (v % 4294967296) k) =
+            compares false Cond.Ne (Straight.read s 1 32) k (not (eqb (Straight.read s 1 32) k))
+              (Straight.read_lt s 1 32) small refl
+            ∙ ap (λ w. not (eqb w k)) r1 in
+          (t, rw lb (acts_one F.perm (Inst.AluImm ImmOp.Subs false ZR 1 k false) s t d),
+            record { slots = has.slots; holds = flagged limit F few room has.slots s fl has.holds; over = has.over },
+            there, cmp_eq))
+        (λ ge.
+          let lb : ltb k 4096 ≡ false = grind_qf only ge in
+          let s1 = put s X16 k in
+          let h1 = scratch limit F few room has.slots s X16 k has.holds (inr (inl refl)) in
+          let fl = difference_flags 32 (Straight.read s1 1 32) (Straight.read s1 X16 32) in
+          let t = Straight.flagged s1 fl in
+          let d = comparing_does F.perm false 1 X16 s1 in
+          let x1_1 : State.x s1 1 ≡ v = put_other s X16 1 k omega ∙ there in
+          let r1 : Straight.read s1 1 32 ≡ v % 4294967296 = ap (λ w. w % 2 ^ 32) x1_1 in
+          let r16 : Straight.read s1 X16 32 ≡ k =
+            ap (λ w. w % 2 ^ 32) (put_same s X16 k omega) ∙ omega small in
+          let cmp_eq : holds (cond_bits Cond.Ne) fl ≡ not (eqb (v % 4294967296) k) =
+            compares false Cond.Ne (Straight.read s1 1 32) (Straight.read s1 X16 32)
+              (not (eqb (Straight.read s1 1 32) (Straight.read s1 X16 32)))
+              (Straight.read_lt s1 1 32) (Straight.read_lt s1 X16 32) refl
+            ∙ rw (r1, r16) refl in
+          (t, rw lb (acts_then F.perm (const_ps X16 k) [ Piece.Do (comparing false 1 X16) ] s s1 (some t)
+                (acts_const F.perm X16 k s has.holds.formed omega (omega small)) (acts_one F.perm (comparing false 1 X16) s1 t d)),
+            record { slots = has.slots; holds = flagged limit F few room has.slots s1 fl h1; over = has.over },
+            x1_1, cmp_eq))
+
+  -- What the function gives is in `x0`.
+  pub gives : (from gas : ℕ) (e : Slots) (s : State) → from + 1 < limit → Has gas e s
+      → (t : State) × Acts F.perm (giving from) s (some t) × Has gas e t × (State.x t 0 ≡ e from)
+  gives from gas e s inside has =
+      let f = has.slots in
+      let (t, a, ht, x_eq, _, _, _, _) = loads limit F few room 0 (from + 1) f s has.holds (inl omega) inside in
+      (t, a, record { slots = f; holds = ht; over = has.over }, x_eq ∙ has.over.others from omega)
+
+  pub pays : (cost gas : ℕ) (e : Slots) (s : State) → cost < 2147483648 → 1 ≤ limit → Has gas e s
+      → (t : State) × Acts F.perm (pay cost) s (some t)
+        × (holds (cond_bits Cond.Lo) (State.flags t) ≡ ltb gas cost)
+        × (ltb gas cost ≡ false → Has (gas - cost) e t)
+  unfolding Rattle.wasmc.crate.proofs.Machine.Places.held far with
+  pays cost gas e s small inside has =
+      let f = has.slots in
+      let gas_is : State.x s GAS ≡ gas = gas_is_there gas e s inside has in
+      let gas_lt : gas < 2 ^ 64 = subst (λ n. n < 2 ^ 64) gas_is (has.holds.formed.registers GAS) in
+      let (t, a, x_eq, fl_eq, oth, v_eq, m_eq, ft) =
+        add_number_subs F.perm GAS GAS cost s has.holds.formed omega omega (omega small) in
+      let lo_eq : holds (cond_bits Cond.Lo) (State.flags t) ≡ ltb gas cost =
+        ap (holds (cond_bits Cond.Lo)) fl_eq
+        ∙ rw gas_is (compares true Cond.Lo gas cost (ltb gas cost) gas_lt (omega small) refl) in
+      (t, a, lo_eq,
+        λ enough.
+          let less : cost ≤ gas = grind_qf only enough in
+          let new_gas : State.x t GAS ≡ gas - cost = x_eq ∙ rw gas_is (omega (less, gas_lt, small)) in
+          let ht : Holds limit F (with f 0 (gas - cost)) t = record {
+            formed = ft;
+            low = oth Rattle.wasmc.specs.Pieces.SP omega omega ∙ has.holds.low;
+            frozen = λ p low high. ap (λ m. m p) m_eq ∙ has.holds.frozen p low high;
+            base = oth Rattle.wasmc.specs.Pieces.BASE omega omega ∙ has.holds.base;
+            above = λ p. ap (λ m. m (Rattle.wasmc.types.elf-STACK_TOP + p)) m_eq ∙ has.holds.above p
+              ∙ sym (with_other f 0 (gas - cost) (FAR + p) (λ eq. omega));
+            sized = rw m_eq has.holds.sized;
+            values = λ k lt. by_equality k 0
+              (λ eq. rw eq (new_gas ∙ sym (with_same f 0 (gas - cost))))
+              (λ diff.
+                let stay : Rattle.wasmc.crate.proofs.Machine.Places.held F t k
+                    ≡ Rattle.wasmc.crate.proofs.Machine.Places.held F s k =
+                  unfold_held t m_eq oth k diff in
+                stay ∙ has.holds.values k lt ∙ sym (with_other f 0 (gas - cost) k diff));
+          } in
+          record {
+            slots = with f 0 (gas - cost);
+            holds = ht;
+            over = record {
+              first = with_same f 0 (gas - cost);
+              others = λ k below. with_other f 0 (gas - cost) (k + 1) (λ eq. omega) ∙ has.over.others k below;
+              beyond = far_kept f 0 (gas - cost) omega ∙ has.over.beyond;
+            };
+          })
+    where
+      unfold_held : (t : State) → (State.memory t ≡ State.memory s)
+          → ((r : ℕ) → r ≢ GAS → r ≢ Rattle.wasmc.specs.Pieces.X17 → State.x t r ≡ State.x s r)
+          → (k : ℕ) → k ≢ 0
+          → Rattle.wasmc.crate.proofs.Machine.Places.held F t k
+            ≡ Rattle.wasmc.crate.proofs.Machine.Places.held F s k
+      unfold_held t m_eq oth k diff = elim (kind k) [
+        | first eq _ ↦ absurd (diff eq)
+        | low_reg gek ltk hr ↦ rw hr (oth (k + 8) (omega (gek, ltk)) (omega (gek, ltk)))
+        | high_reg gek ltk hr ↦ rw hr (oth (k + 14) (omega (gek, ltk)) (omega (gek, ltk)))
+        | memory _ hr ↦ rw hr (ap (λ m. load_bytes m 8 (Rattle.wasmc.crate.proofs.Machine.Places.spot F k)) m_eq)
+      ]

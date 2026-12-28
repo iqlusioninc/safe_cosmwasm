@@ -1,0 +1,522 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code with jumps, calls, returns, and syscalls on ARM64, run from any place in `W`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Linux use Process, Runs, Trace
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Running use IsAt as RawIsAt
+from ArmThread.Proofs.Straight use State, put, put_other, put_same, stands_fits
+from Rattle.arm64.specs.Constants use exiting
+from Rattle.arm64.specs.Forms use opposite
+from Rattle.arm64.specs.Lemmas.Blocks use one_runs
+from Rattle.arm64.specs.Lemmas.Forms use holds_opposite
+from Rattle.arm64.specs.Lemmas.Jumps use Lands, Place, adr_runs, b_runs, bcond_passed, bcond_taken, ret_runs
+from Rattle.arm64.specs.Lemmas.Memory use Readable, Writable, pop_does, push_does
+from Rattle.arm64.specs.Meaning use Codes, cond_bits, meaning, word_bytes
+from Rattle.arm64.types use Cond, Inst
+from Rattle.wasmc.crate.proofs.Machine.Rules use codes_len, codes_len_mod4, exits_of_codes, runs_weaken
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, AtRuns, goes
+from Rattle.wasmc.crate.proofs.Machine.Talking use Speaks, speaks
+from Rattle.wasmc.specs.Assembled use Spells, TrapStatus, check_insts, guard_insts
+from Rattle.wasmc.specs.Emitted use Aimed, Aims, Part, Written, call_insts, jump_insts, ret_insts
+from Rattle.wasmc.specs.Machine use Code, IsAt, Setting
+from Rattle.wasmc.specs.Pieces use SP, X16
+from Rattle.wasmc.specs.Process use ExitStatus, exited, writes_succeed
+from Rattle.wasmc.types use pieces-Piece as Piece
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Memory use load_bytes, store_bytes
+from native.List use drop, get_elem?, length, length-append, take
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Places in a list
+
+pub drop_past : {A : Type 0} (first rest : List A) → drop (length first) (first ++ rest) ≡ rest
+drop_past [] rest = refl
+drop_past (v ∷ first) rest = drop_past first rest
+
+pub take_then_drop : {A : Type 0} (n : ℕ) (list : List A) → list ≡ take n list ++ drop n list
+take_then_drop zero list = refl
+take_then_drop (suc n) [] = refl
+take_then_drop (suc n) (v ∷ list) = ap (λ l. v ∷ l) (take_then_drop n list)
+
+pub long_take : {A : Type 0} (n : ℕ) (list : List A) → n ≤ length list → length (take n list) ≡ n
+long_take zero list low = refl
+long_take (suc n) [] low = absurd omega
+long_take (suc n) (v ∷ list) low = ap suc (long_take n list omega)
+
+pub take_prefix : {A : Type 0} (first rest : List A) → take (length first) (first ++ rest) ≡ first
+take_prefix [] rest = refl
+take_prefix (v ∷ first) rest = ap (v ∷◌) (take_prefix first rest)
+
+-- These bytes are so far into `W`.
+pub record Cut (W : Code) (at : ℕ) (bytes : List ℕ) : Type 0 where
+  pub is : drop at W ≡ bytes ++ drop (at + length bytes) W
+  pub low : at + length bytes ≤ length W
+
+pub cut_of : (W before bytes after : Code) → W ≡ before ++ (bytes ++ after) → Cut W (length before) bytes
+cut_of W before bytes after is = record {
+  is = rw is (drop_past before (bytes ++ after)
+      ∙ ap (λ l. bytes ++ l) (sym (rw (length-append before bytes) at
+          (ap (drop (length (before ++ bytes))) (sym (append_assoc before bytes after)) ∙ drop_past (before ++ bytes) after))));
+  low = omega (ap length is, length-append before (bytes ++ after), length-append bytes after);
+}
+
+pub first_of : {W : Code} {at : ℕ} (a b : List ℕ) → Cut W at (a ++ b) → Cut W at a × Cut W (at + length a) b
+first_of {W} {at} a b it =
+    let far : at + length (a ++ b) ≡ at + length a + length b = omega (length-append a b) in
+    let is : drop at W ≡ a ++ (b ++ drop (at + length a + length b) W) = it.is ∙ rw far (append_assoc a b _) in
+    let low : at + length a ≤ length W = omega (it.low, far) in
+    let mid : drop (at + length a) W ≡ b ++ drop (at + length a + length b) W =
+      sym (drop_drop at (length a) W) ∙ ap (drop (length a)) is ∙ drop_past a _ in
+    (record { is = is ∙ ap (λ l. a ++ l) (sym mid); low = low },
+      record { is = mid; low = omega (it.low, far) })
+  where
+    drop_drop : (n k : ℕ) (list : List ℕ) → drop k (drop n list) ≡ drop (n + k) list
+    drop_drop zero k list = let same : 0 + k ≡ k = omega in rw same refl
+    drop_drop (suc n) k [] = nothing k ∙ sym (nothing (suc n + k))
+      where
+        nothing : (k : ℕ) → drop {A = ℕ} k [] ≡ []
+        nothing zero = refl
+        nothing (suc k) = refl
+    drop_drop (suc n) k (v ∷ list) = let same : suc n + k ≡ suc (n + k) = omega in rw same (drop_drop n k list)
+
+pub take_more : {W : Code} {at : ℕ} {bytes : List ℕ} → Cut W at bytes → take at W ++ bytes ≡ take (at + length bytes) W
+take_more {W} {at} {bytes} cut =
+    let w_eq : W ≡ (take at W ++ bytes) ++ drop (at + length bytes) W =
+      take_then_drop at W ∙ ap (take at W ++◌) cut.is ∙ sym (append_assoc (take at W) bytes (drop (at + length bytes) W)) in
+    let len_t : length (take at W ++ bytes) ≡ at + length bytes =
+      length-append (take at W) bytes ∙ ap (◌+ length bytes) (long_take at W omega) in
+    sym (ap (take (at + length bytes)) w_eq
+      ∙ ap (λ n. take n ((take at W ++ bytes) ++ drop (at + length bytes) W)) (sym len_t)
+      ∙ take_prefix (take at W ++ bytes) (drop (at + length bytes) W))
+
+-- ---- Alignment
+
+pub spells_len_mod4 : (code : Code) (ps : List Piece) → Spells code ps → length code % 4 ≡ 0
+spells_len_mod4 code [] eq = rw eq refl
+spells_len_mod4 code (Piece.Do i ∷ rest) (w, after, eq, _, more) =
+    omega (ap length eq, length-append (word_bytes w) after, spells_len_mod4 after rest more)
+spells_len_mod4 code (Piece.Guard c ∷ rest) (part, after, eq, sp, more) =
+    omega (ap length eq, length-append part after, codes_len_mod4 part (guard_insts c (length (exiting TrapStatus))) sp, spells_len_mod4 after rest more)
+spells_len_mod4 code (Piece.NonZero wide r ∷ rest) (part, after, eq, sp, more) =
+    omega (ap length eq, length-append part after, codes_len_mod4 part (check_insts wide r (length (exiting TrapStatus))) sp, spells_len_mod4 after rest more)
+spells_len_mod4 code (Piece.Loop r ∷ rest) (part, after, eq, (f1, t1, _, _, _, _, sp), more) =
+    omega (ap length eq, length-append part after,
+      codes_len_mod4 part (f1 ++ (Inst.BCond Cond.Eq (pos (length t1 + 2)) ∷ (t1 ++ [ Inst.B (negsuc (length f1 + length t1)) ]))) sp,
+      spells_len_mod4 after rest more)
+
+-- ---- Return address on the stack
+
+abbrev pub pushed : State → ℕ → State
+pushed s v =
+    let top = State.x s SP - 8 in
+    put (record (put s X16 v) { memory = store_bytes (State.memory s) 8 top v }) SP top
+
+abbrev pub popped : State → State
+popped s =
+    put (put s X16 (load_bytes (State.memory s) 8 (State.x s SP))) SP (State.x s SP + 8)
+
+-- ---- Distances
+
+same_aim : {a b : ℕ} → some a ≡ some b → a ≡ b
+same_aim e = cc
+
+lands_of : (base from_w aim_w : ℕ) (by : ℤ)
+    → pos from_w +ℤ by ≡ pos aim_w → Lands (base + 4 * from_w) by (base + 4 * aim_w)
+lands_of base from_w aim_w (pos n) is = let sum : from_w + n ≡ aim_w = cc in omega sum
+lands_of base from_w aim_w (negsuc n) is = let sum : from_w ≡ aim_w + suc n = grind_qf only is in omega sum
+
+from_gets : (x : Setting) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0)
+    (trace : Trace) (proc : Process) → proc.trace ≡ trace
+    → Runs x.prog.permissions writes_succeed Ended Goal (record { machine = proc.machine; trace = trace })
+    → Runs x.prog.permissions writes_succeed Ended Goal proc
+from_gets x Ended Goal trace proc tr g =
+    subst (Runs x.prog.permissions writes_succeed Ended Goal)
+      (ap (λ t. record { machine = proc.machine; trace = t }) (sym tr)) g
+
+-- ---- Running inside `W`
+
+mod _ (x : Setting) (prefix W : Code) (whole : x.file ≡ prefix ++ W) (aligned : length prefix % 4 ≡ 0) where
+  abbrev pub address_at : ℕ → ℕ
+  address_at at = x.prog.base + (length prefix + at)
+
+  pub address_low : (at : ℕ) → at ≤ length W → address_at at < 2 ^ 63
+  address_low at low = omega (x.prog.low, ap length x.is_code, ap length whole, length-append prefix W, low)
+
+  place_at : (at : ℕ) → at ≤ length W → at % 4 ≡ 0 → Place x.prog (prefix ++ take at W) (drop at W)
+  place_at at low al = record {
+    whole = x.is_code ∙ whole ∙ ap (prefix ++◌) (take_then_drop at W) ∙ sym (append_assoc prefix (take at W) (drop at W));
+    in_step = omega (length-append prefix (take at W), long_take at W low, aligned, al);
+  }
+
+  mod _ (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0) (starts : List ℕ) where
+    abbrev pub From : Trace → ℕ → State → Type 0
+    From trace at s = AtRuns x Ended Goal trace (prefix ++ take at W) (drop at W) s
+
+    mk_at : (trace : Trace) (m : ArmThread.Execution.Machine) (at : ℕ) (s : State)
+        → RawIsAt x.prog m (prefix ++ take at W) (drop at W)
+        → ArmThread.Proofs.Straight.Stands m s
+        → IsAt x (record { machine = m; trace = trace }) (prefix ++ take at W) (drop at W) s trace
+    mk_at trace m at s raw stands = record {
+      at = raw;
+      stands = stands;
+      is_file = whole ∙ ap (prefix ++◌) (take_then_drop at W) ∙ sym (append_assoc prefix (take at W) (drop at W));
+      traced = refl;
+    }
+
+    -- What the parts do to a state: they run on to what comes next, or leave for a line.
+    abbrev pub Walks : (trace : Trace) → List Part → (Falls : Trace → State → Type 0) (Leaps : Trace → ℕ → State → Type 0) → State → Type 0
+    Walks trace [] Falls Leaps s = Falls trace s
+    Walks trace (Part.Straight ps ∷ rest) Falls Leaps s =
+        ((t : State) × Acts x.prog.permissions ps s (some t) × Walks trace rest Falls Leaps t)
+        ⊎ (Acts x.prog.permissions ps s none × Ended trace (exited TrapStatus))
+    Walks trace (Part.Skip ps to ∷ rest) Falls Leaps s =
+        (b : Bool) × (holds (cond_bits Cond.Ne) (State.flags s) ≡ b)
+        × cond b (Walks trace rest Falls Leaps s) ((t : State) × Acts x.prog.permissions ps s (some t) × Leaps trace to t)
+    Walks trace (Part.Jump none to ∷ rest) Falls Leaps s = Leaps trace to s
+    Walks trace (Part.Jump (some k) to ∷ rest) Falls Leaps s =
+        (b : Bool) × (holds (cond_bits k) (State.flags s) ≡ b)
+        × cond b (Leaps trace to s) (Walks trace rest Falls Leaps s)
+    Walks trace (Part.Syscall ∷ rest) Falls Leaps s = Speaks x trace (λ trace' t. Walks trace' rest Falls Leaps t) s
+    Walks trace (Part.Call f ∷ rest) Falls Leaps s =
+        (8 ≤ State.x s SP) × Writable x.prog.permissions (State.x s SP - 8) 8
+        × ((back : ℕ) → back ≤ length W → back % 4 ≡ 0
+          → ((trace' : Trace) (t : State) → Walks trace' rest Falls Leaps t → From trace' back t)
+          → (aim : ℕ) × (get_elem? starts f ≡ some aim) × (aim ≤ length W)
+            × From trace aim (pushed s (address_at back)))
+
+    abbrev pub Line : List ℕ → Trace → ℕ → State → Type 0
+    Line offsets trace to s = (aim : ℕ) × (get_elem? offsets to ≡ some aim) × (aim ≤ length W) × From trace aim s
+
+    advance_from : (trace : Trace) (at : ℕ) (first : Code) (cut : Cut W at first) (s : State)
+        → AtRuns x Ended Goal trace ((prefix ++ take at W) ++ first) (drop (at + length first) W) s
+        → From trace (at + length first) s
+    advance_from trace at first cut s runs proc at_ =
+        let eq_pre : (prefix ++ take at W) ++ first ≡ prefix ++ take (at + length first) W =
+          append_assoc prefix (take at W) first ∙ ap (prefix ++◌) (take_more cut) in
+        runs proc (subst (λ e. IsAt x proc e (drop (at + length first) W) s trace) (sym eq_pre) at_)
+
+    branch_to : (trace : Trace) (at to : ℕ) (by : ℤ) (w : ℕ) (bytes : Code)
+        → w < 2 ^ 32 → ArmThread.Decoding.decode w ≡ some (meaning (Inst.B by))
+        → Rattle.arm64.specs.Meaning.Reaches 26 by
+        → Cut W at (word_bytes w)
+        → at % 4 ≡ 0 → to % 4 ≡ 0 → to ≤ length W
+        → pos (at / 4) +ℤ by ≡ pos (to / 4)
+        → (s : State) → From trace to s → From trace at s
+    branch_to trace at to by w bytes w_lt w_dec reach cut at_al to_al to_low lands_ s runs proc at_ =
+        let raw0 : RawIsAt x.prog proc.machine (prefix ++ take at W) (word_bytes w ++ drop (at + 4) W) =
+          rw cut.is at at_.at in
+        let l_pre : length (prefix ++ take at W) ≡ length prefix + 4 * (at / 4) =
+          length-append prefix (take at W) ∙ omega (long_take at W (omega cut.low), at_al) in
+        let l_to : length (prefix ++ take to W) ≡ length prefix + 4 * (to / 4) =
+          length-append prefix (take to W) ∙ omega (long_take to W to_low, to_al) in
+        let lands_b : Lands (length (prefix ++ take at W)) by (length (prefix ++ take to W)) =
+          rw (l_pre, l_to) (lands_of (length prefix) (at / 4) (to / 4) by lands_) in
+        from_gets x Ended Goal trace proc at_.traced (
+          b_runs x.prog writes_succeed Ended Goal trace s proc.machine (prefix ++ take at W) (drop (at + 4) W) w w_lt raw0 at_.stands
+            by (prefix ++ take to W) (drop to W) w_dec reach (place_at to to_low to_al) lands_b
+            λ m₁ raw₁ stands₁. runs (record { machine = m₁; trace = trace }) (mk_at trace m₁ to s raw₁ stands₁))
+
+    jumps_none : (offsets : List ℕ) (trace : Trace) (at to : ℕ) (bytes : Code) (s : State)
+        → Aimed offsets at none to bytes → Cut W at bytes → Line offsets trace to s → From trace at s
+    jumps_none offsets trace at to bytes s (by, aim', (w, nil_, eq_b, ((w_lt, w_dec), reach), eq_n), there, at_al, aim_al, lands_)
+        cut (aim, is, low, runs) proc at_ =
+        let eq_aim : aim' ≡ aim = same_aim (sym there ∙ is) in
+        let b_is : bytes ≡ word_bytes w = eq_b ∙ rw eq_n (append-nil _) in
+        let lands' : pos (at / 4) +ℤ by ≡ pos (aim / 4) =
+          let step : at / 4 + (length (word_bytes w) / 4 - 1) ≡ at / 4 = omega in
+          rw (step, eq_aim) at (rw (ap length b_is) at lands_) in
+        branch_to trace at aim by w bytes w_lt w_dec reach (rw b_is at cut) at_al (rw eq_aim at aim_al) low lands' s runs proc at_
+
+    jumps_some : (offsets : List ℕ) (k : Cond) (trace : Trace) (at to : ℕ) (bytes : Code) (s : State) (b : Bool)
+        → Aimed offsets at (some k) to bytes → Cut W at bytes
+        → holds (cond_bits k) (State.flags s) ≡ b
+        → cond b (Line offsets trace to s) (From trace (at + length bytes) s)
+        → From trace at s
+    jumps_some offsets k trace at to bytes s true
+        (by, aim', (wc, after1, eq1, ((wc_lt, wc_dec), rc), (wb, nil_, eq2, ((wb_lt, wb_dec), rb), eq_n)), there, at_al, aim_al, lands_)
+        cut flag (aim, is, low, runs) proc at_ =
+        let eq_aim : aim' ≡ aim = same_aim (sym there ∙ is) in
+        let b_is : bytes ≡ word_bytes wc ++ word_bytes wb = eq1 ∙ ap (word_bytes wc ++◌) (eq2 ∙ rw eq_n (append-nil _)) in
+        let (cut1, cut2) = first_of (word_bytes wc) (word_bytes wb) (rw b_is at cut) in
+        let raw0 : RawIsAt x.prog proc.machine (prefix ++ take at W) (word_bytes wc ++ drop (at + 4) W) =
+          rw cut1.is at at_.at in
+        let opp_f : holds (cond_bits (opposite k)) (State.flags s) ≡ false =
+          holds_opposite k (State.flags s) ∙ rw flag refl in
+        let lands' : pos ((at + 4) / 4) +ℤ by ≡ pos (aim / 4) =
+          omega_lands (ap length b_is) eq_aim lands_ in
+        from_gets x Ended Goal trace proc at_.traced (
+          bcond_passed x.prog writes_succeed Ended Goal trace s proc.machine (prefix ++ take at W) (drop (at + 4) W) wc wc_lt raw0 at_.stands
+            (opposite k) (pos 2) wc_dec opp_f
+            λ m₁ raw₁ stands₁.
+              let at₁ : IsAt x (record { machine = m₁; trace = trace }) (prefix ++ take (at + 4) W) (drop (at + 4) W) s trace =
+                subst (λ e. IsAt x (record { machine = m₁; trace = trace }) e (drop (at + 4) W) s trace)
+                  (append_assoc prefix (take at W) (word_bytes wc) ∙ ap (prefix ++◌) (take_more cut1))
+                  (record {
+                    at = raw₁;
+                    stands = stands₁;
+                    is_file = at_.is_file ∙ ap ((prefix ++ take at W) ++◌) cut1.is ∙ sym (append_assoc (prefix ++ take at W) (word_bytes wc) (drop (at + 4) W));
+                    traced = refl;
+                  }) in
+              branch_to trace (at + 4) aim by wb (word_bytes wb) wb_lt wb_dec rb cut2 (omega at_al) (rw eq_aim at aim_al) low lands' s runs
+                (record { machine = m₁; trace = trace }) at₁)
+      where
+        omega_lands : length bytes ≡ 8 → aim' ≡ aim
+            → pos (at / 4 + (length bytes / 4 - 1)) +ℤ by ≡ pos (aim' / 4)
+            → pos ((at + 4) / 4) +ℤ by ≡ pos (aim / 4)
+        omega_lands len_b eq_a l =
+            let step : at / 4 + (length bytes / 4 - 1) ≡ (at + 4) / 4 = omega len_b in
+            rw (step, eq_a) at l
+    jumps_some offsets k trace at to bytes s false
+        (by, aim', (wc, after1, eq1, ((wc_lt, wc_dec), rc), (wb, nil_, eq2, ((wb_lt, wb_dec), rb), eq_n)), there, at_al, aim_al, lands_)
+        cut flag runs proc at_ =
+        let b_is : bytes ≡ word_bytes wc ++ word_bytes wb = eq1 ∙ ap (word_bytes wc ++◌) (eq2 ∙ rw eq_n (append-nil _)) in
+        let l_b : length bytes ≡ 8 = ap length b_is ∙ length-append (word_bytes wc) (word_bytes wb) in
+        let (cut1, _) = first_of (word_bytes wc) (word_bytes wb) (rw b_is at cut) in
+        let raw0 : RawIsAt x.prog proc.machine (prefix ++ take at W) (word_bytes wc ++ drop (at + 4) W) =
+          rw cut1.is at at_.at in
+        let opp_t : holds (cond_bits (opposite k)) (State.flags s) ≡ true =
+          holds_opposite k (State.flags s) ∙ rw flag refl in
+        let lands_skip : Lands (length (prefix ++ take at W)) (pos 2) (length (prefix ++ take (at + length bytes) W)) =
+          omega (length-append prefix (take at W), length-append prefix (take (at + length bytes) W),
+                 long_take at W (omega cut.low), long_take (at + length bytes) W cut.low, l_b) in
+        from_gets x Ended Goal trace proc at_.traced (
+          bcond_taken x.prog writes_succeed Ended Goal trace s proc.machine (prefix ++ take at W) (drop (at + 4) W) wc wc_lt raw0 at_.stands
+            (opposite k) (pos 2) (prefix ++ take (at + length bytes) W) (drop (at + length bytes) W)
+            wc_dec opp_t rc (place_at (at + length bytes) cut.low (omega (at_al, l_b))) lands_skip
+            λ m₁ raw₁ stands₁. runs (record { machine = m₁; trace = trace }) (mk_at trace m₁ (at + length bytes) s raw₁ stands₁))
+
+    -- A return goes where the word on the stack says.
+    pub returns : (trace : Trace) (at back : ℕ) (out : Code) (s : State)
+        → Codes out ret_insts → Cut W at out → back ≤ length W → back % 4 ≡ 0
+        → State.x s SP + 8 < 2 ^ 64
+        → Readable x.prog.permissions (State.x s SP) 8
+        → load_bytes (State.memory s) 8 (State.x s SP) ≡ address_at back
+        → From trace back (popped s)
+        → From trace at s
+    returns trace at back out s (w_pop, after1, eq1, ((wp_lt, wp_dec), _), (w_ret, nil_, eq2, ((wr_lt, wr_dec), _), eq_n))
+        cut back_low back_al sp_low readable there runs proc at_ =
+        let out_is : out ≡ word_bytes w_pop ++ word_bytes w_ret =
+          eq1 ∙ ap (word_bytes w_pop ++◌) (eq2 ∙ rw eq_n (append-nil _)) in
+        let (cut1, cut2) = first_of (word_bytes w_pop) (word_bytes w_ret) (rw out_is at cut) in
+        let raw0 : RawIsAt x.prog proc.machine (prefix ++ take at W) (word_bytes w_pop ++ drop (at + 4) W) =
+          rw cut1.is at at_.at in
+        let f0 = stands_fits proc.machine s at_.stands in
+        let d_pop = pop_does x.prog.permissions X16 SP s f0 sp_low readable in
+        let s1 = popped s in
+        let x16_1 : State.x s1 X16 ≡ address_at back =
+          put_other (put s X16 (load_bytes (State.memory s) 8 (State.x s SP))) SP X16 (State.x s SP + 8) omega
+          ∙ put_same s X16 (load_bytes (State.memory s) 8 (State.x s SP)) omega
+          ∙ omega (there, address_low back back_low) in
+        let l_back : x.prog.base + length (prefix ++ take back W) ≡ address_at back =
+          ap (x.prog.base +◌) (length-append prefix (take back W) ∙ ap (length prefix +◌) (long_take back W back_low)) in
+        from_gets x Ended Goal trace proc at_.traced (
+          one_runs x.prog writes_succeed Ended Goal trace (Inst.Pop X16 SP) s s1 proc.machine
+            (prefix ++ take at W) (word_bytes w_pop) (drop (at + 4) W) w_pop d_pop wp_lt wp_dec raw0 at_.stands
+            λ m₁ raw₁ stands₁.
+              let n_eq : at + length (word_bytes w_pop) + length (word_bytes w_ret) ≡ at + 8 = omega in
+              let raw₁' : RawIsAt x.prog m₁ (prefix ++ take (at + 4) W) (word_bytes w_ret ++ drop (at + 8) W) =
+                subst (λ e. RawIsAt x.prog m₁ e (word_bytes w_ret ++ drop (at + 8) W))
+                  (append_assoc prefix (take at W) (word_bytes w_pop) ∙ ap (prefix ++◌) (take_more cut1))
+                  (subst (λ n. RawIsAt x.prog m₁ (prefix ++ take at W ++ word_bytes w_pop) (word_bytes w_ret ++ drop n W))
+                    n_eq
+                    (rw cut2.is at raw₁)) in
+              ret_runs x.prog writes_succeed Ended Goal trace s1 m₁ (prefix ++ take (at + 4) W) (drop (at + 8) W)
+                w_ret wr_lt raw₁' stands₁ X16 (prefix ++ take back W) (drop back W) wr_dec (x16_1 ∙ sym l_back)
+                (place_at back back_low back_al)
+                λ m₂ raw₂ stands₂. runs (record { machine = m₂; trace = trace }) (mk_at trace m₂ back s1 raw₂ stands₂))
+
+    -- A way out ends the process.
+    pub stops : (trace : Trace) (status at : ℕ) (out : Code) (s : State)
+        → status < 256 → Codes out (exiting status) → Cut W at out
+        → Ended trace (exited status)
+        → From trace at s
+    stops trace status at out s small codes cut ended proc at_ =
+        let exits = exits_of_codes out status small codes in
+        let at' : IsAt x proc (prefix ++ take at W) (out ++ drop (at + length out) W) s trace =
+          rw cut.is at at_ in
+        runs_weaken (exits x (prefix ++ take at W) (drop (at + length out) W) s trace proc at')
+          (λ tr st (tr_eq, st_eq). rw (tr_eq, st_eq) ended)
+          (λ _ f. absurd f)
+
+    -- Bytes that spell the parts do what the parts do.
+    pub walk : (offsets : List ℕ) (trace : Trace) (parts : List Part) (at : ℕ) (bytes : Code) (s : State)
+        → Written offsets starts at bytes parts → Cut W at bytes
+        → Walks trace parts (λ trace' t. From trace' (at + length bytes) t) (Line offsets) s
+        → From trace at s
+    walk offsets trace [] at bytes s eq cut runs =
+        let same : at + length bytes ≡ at = rw eq omega in rw same at runs
+    walk offsets trace (Part.Straight ps ∷ rest) at bytes s (first, after, eq, sp, wr) cut runs = λ proc at_.
+        let (cut1, cut2) = first_of first after (rw eq at cut) in
+        let far : at + length first + length after ≡ at + length bytes = omega (ap length eq, length-append first after) in
+        let at_1 : IsAt x proc (prefix ++ take at W) (first ++ drop (at + length first) W) s trace =
+          rw cut1.is at at_ in
+        elim runs [
+          | inl (t, acts_, on) ↦
+              goes x Ended Goal trace ps (prefix ++ take at W) first (drop (at + length first) W) s (some t) sp acts_
+                (λ t' same_.
+                  let eq_t : t ≡ t' = cc same_ in
+                  let eq_pre : prefix ++ take (at + length first) W ≡ (prefix ++ take at W) ++ first =
+                    sym (append_assoc prefix (take at W) first ∙ ap (prefix ++◌) (take_more cut1)) in
+                  subst (λ u. AtRuns x Ended Goal trace ((prefix ++ take at W) ++ first) (drop (at + length first) W) u) eq_t
+                    (subst (λ e. AtRuns x Ended Goal trace e (drop (at + length first) W) t) eq_pre
+                      (walk offsets trace rest (at + length first) after t wr cut2 (rw far on))))
+                (λ never. absurd (cc never)) proc at_1
+          | inr (acts_, trap) ↦
+              goes x Ended Goal trace ps (prefix ++ take at W) first (drop (at + length first) W) s none sp acts_
+                (λ _ never. absurd (cc never)) (λ _. trap) proc at_1
+        ]
+    walk offsets trace (Part.Skip ps to ∷ rest) at bytes s (over, inner, leap, after, eq, sp_over, sp_inner, aimed_l, wr) cut (b, flag, runs) = λ proc at_.
+        let (cut_o, rest1) = first_of over (inner ++ (leap ++ after)) (rw eq at cut) in
+        let (cut_i, rest2) = first_of inner (leap ++ after) rest1 in
+        let (cut_l, cut_a) = first_of leap after rest2 in
+        let l_i = spells_len_mod4 inner ps sp_inner in
+        let past = at + length over + length inner + length leap in
+        let far : past + length after ≡ at + length bytes =
+          omega (ap length eq, length-append over (inner ++ (leap ++ after)), length-append inner (leap ++ after), length-append leap after) in
+        let (wo, nil_o, eq_o, ((wo_lt, wo_dec), ro), eq_no) = sp_over in
+        let o_is : over ≡ word_bytes wo = eq_o ∙ rw eq_no (append-nil _) in
+        let l_o : length over ≡ 4 = ap length o_is in
+        let at_al : at % 4 ≡ 0 = omega (at_.at.in_step, length-append prefix (take at W), long_take at W (omega cut.low), aligned) in
+        let l_l : length leap ≡ 4 =
+          let (by, _, (wl, _, eql, _, eqn), _, _, _, _) = aimed_l in
+          let leap_is : leap ≡ word_bytes wl = eql ∙ rw eqn (append-nil (word_bytes wl)) in
+          ap length leap_is in
+        let raw0 : RawIsAt x.prog proc.machine (prefix ++ take at W) (word_bytes wo ++ drop (at + 4) W) =
+          rw o_is at (rw cut_o.is at at_.at) in
+        let by_true : holds (cond_bits Cond.Ne) (State.flags s) ≡ true
+            → Walks trace rest (λ trace' t. From trace' (at + length bytes) t) (Line offsets) s
+            → Runs x.prog.permissions writes_succeed Ended Goal proc = λ h_t on.
+            let lands_s : Lands (length (prefix ++ take at W)) (pos (length inner / 4 + 2)) (length (prefix ++ take past W)) =
+              omega (length-append prefix (take at W), length-append prefix (take past W),
+                     long_take at W (omega cut.low), long_take past W (omega cut_a.low), l_o, l_i, l_l) in
+            from_gets x Ended Goal trace proc at_.traced (
+              bcond_taken x.prog writes_succeed Ended Goal trace s proc.machine (prefix ++ take at W) (drop (at + 4) W)
+                wo wo_lt raw0 at_.stands Cond.Ne (pos (length inner / 4 + 2)) (prefix ++ take past W) (drop past W)
+                wo_dec h_t ro (place_at past (omega cut_a.low) (omega (at_al, l_o, l_i, l_l))) lands_s
+                λ m₁ raw₁ stands₁. walk offsets trace rest past after s wr cut_a (rw far on) (record { machine = m₁; trace = trace }) (mk_at trace m₁ past s raw₁ stands₁)) in
+        let by_false : holds (cond_bits Cond.Ne) (State.flags s) ≡ false
+            → ((t : State) × Acts x.prog.permissions ps s (some t) × Line offsets trace to t)
+            → Runs x.prog.permissions writes_succeed Ended Goal proc = λ h_f (t, acts_, on).
+            from_gets x Ended Goal trace proc at_.traced (
+              bcond_passed x.prog writes_succeed Ended Goal trace s proc.machine (prefix ++ take at W) (drop (at + 4) W)
+                wo wo_lt raw0 at_.stands Cond.Ne (pos (length inner / 4 + 2)) wo_dec h_f
+                λ m₁ raw₁ stands₁.
+                  let at0 : IsAt x (record { machine = m₁; trace = trace }) ((prefix ++ take at W) ++ over) (drop (at + length over) W) s trace =
+                    record {
+                      at = rw (sym o_is, sym l_o) at raw₁;
+                      stands = stands₁;
+                      is_file = at_.is_file ∙ ap ((prefix ++ take at W) ++◌) cut_o.is ∙ sym (append_assoc (prefix ++ take at W) over (drop (at + length over) W));
+                      traced = refl;
+                    } in
+                  let at₁ : IsAt x (record { machine = m₁; trace = trace }) (prefix ++ take (at + length over) W) (inner ++ drop (at + length over + length inner) W) s trace =
+                    subst (λ e. IsAt x (record { machine = m₁; trace = trace }) e (inner ++ drop (at + length over + length inner) W) s trace)
+                      (append_assoc prefix (take at W) over ∙ ap (prefix ++◌) (take_more cut_o))
+                      (rw cut_i.is at at0) in
+                  goes x Ended Goal trace ps (prefix ++ take (at + length over) W) inner (drop (at + length over + length inner) W) s (some t) sp_inner acts_
+                    (λ t' same_.
+                      let eq_t : t ≡ t' = cc same_ in
+                      let eq_pre : prefix ++ take (at + length over + length inner) W ≡ (prefix ++ take (at + length over) W) ++ inner =
+                        sym (append_assoc prefix (take (at + length over) W) inner ∙ ap (prefix ++◌) (take_more cut_i)) in
+                      subst (λ u. AtRuns x Ended Goal trace ((prefix ++ take (at + length over) W) ++ inner) (drop (at + length over + length inner) W) u) eq_t
+                        (subst (λ e. AtRuns x Ended Goal trace e (drop (at + length over + length inner) W) t) eq_pre
+                          (jumps_none offsets trace (at + length over + length inner) to leap t aimed_l cut_l on)))
+                    (λ never. absurd (cc never)) (record { machine = m₁; trace = trace }) at₁) in
+        dispatch_bool b flag runs by_true by_false
+      where
+        dispatch_bool : {A B R : Type 0} (c : Bool) (h : holds (cond_bits Cond.Ne) (State.flags s) ≡ c)
+            → cond c A B
+            → (holds (cond_bits Cond.Ne) (State.flags s) ≡ true → A → R)
+            → (holds (cond_bits Cond.Ne) (State.flags s) ≡ false → B → R)
+            → R
+        dispatch_bool true h a ft _ = ft h a
+        dispatch_bool false h b' _ ff = ff h b'
+    walk offsets trace (Part.Jump none to ∷ rest) at bytes s (first, after, eq, aimed_, wr) cut runs =
+        jumps_none offsets trace at to first s aimed_ (first_of first after (rw eq at cut)).0 runs
+    walk offsets trace (Part.Jump (some k) to ∷ rest) at bytes s (first, after, eq, aimed_, wr) cut (b, flag, runs) =
+        let (cut1, cut2) = first_of first after (rw eq at cut) in
+        let far : at + length first + length after ≡ at + length bytes = omega (ap length eq, length-append first after) in
+        jumps_some offsets k trace at to first s b aimed_ cut1 flag
+          (either b runs λ on. walk offsets trace rest (at + length first) after s wr cut2 (rw far on))
+      where
+        either : (c : Bool) {A B C : Type 0} → cond c A B → (B → C) → cond c A C
+        either true a _ = a
+        either false b' on = on b'
+    walk offsets trace (Part.Call f ∷ rest) at bytes s
+        (first, after, eq, (by, aim', (wa, a1, eq1, ((wa_lt, wa_dec), ra), (wp, a2, eq2, ((wp_lt, wp_dec), _), (wb, nil_, eq3, ((wb_lt, wb_dec), rb), eq_n))), there, at_al, aim_al, lands_), wr)
+        cut (ge8, wr_st, k) = λ proc at_.
+        let (cut1, cut2) = first_of first after (rw eq at cut) in
+        let far : at + length first + length after ≡ at + length bytes = omega (ap length eq, length-append first after) in
+        let f_is : first ≡ word_bytes wa ++ (word_bytes wp ++ word_bytes wb) =
+          eq1 ∙ ap (word_bytes wa ++◌) (eq2 ∙ ap (word_bytes wp ++◌) (eq3 ∙ rw eq_n (append-nil _))) in
+        let l_f : length first ≡ 12 = ap length f_is ∙ length-append (word_bytes wa) (word_bytes wp ++ word_bytes wb) ∙ ap (4 +◌) (length-append (word_bytes wp) (word_bytes wb)) in
+        let (c_a, c_pb) = first_of (word_bytes wa) (word_bytes wp ++ word_bytes wb) (rw f_is at cut1) in
+        let (c_p, c_b) = first_of (word_bytes wp) (word_bytes wb) c_pb in
+        let (aim, is_aim, aim_low, go_aim) = k (at + length first) cut1.low (omega (at_al, l_f))
+          (λ trace' t on. walk offsets trace' rest (at + length first) after t wr cut2 (rw far on)) in
+        let eq_aim : aim' ≡ aim = same_aim (sym there ∙ is_aim) in
+        let raw0 : RawIsAt x.prog proc.machine (prefix ++ take at W) (word_bytes wa ++ drop (at + 4) W) =
+          rw c_a.is at at_.at in
+        let lands_ret : Lands (length (prefix ++ take at W)) (pos 3) (length (prefix ++ take (at + length first) W)) =
+          omega (length-append prefix (take at W), length-append prefix (take (at + length first) W),
+                 long_take at W (omega cut.low), long_take (at + length first) W cut1.low, l_f) in
+        let ret_addr : x.prog.base + length (prefix ++ take (at + length first) W) ≡ address_at (at + length first) =
+          ap (x.prog.base +◌) (length-append prefix (take (at + length first) W) ∙ ap (length prefix +◌) (long_take (at + length first) W cut1.low)) in
+        let s1 = put s X16 (address_at (at + length first)) in
+        let s2 = pushed s (address_at (at + length first)) in
+        from_gets x Ended Goal trace proc at_.traced (
+          adr_runs x.prog writes_succeed Ended Goal trace s proc.machine (prefix ++ take at W) (drop (at + 4) W)
+            wa wa_lt raw0 at_.stands X16 (pos 3) (prefix ++ take (at + length first) W) (drop (at + length first) W)
+            wa_dec ra (place_at (at + length first) cut1.low (omega (at_al, l_f))) lands_ret
+            λ m₁ raw₁ stands₁.
+              let stands₁' : ArmThread.Proofs.Straight.Stands m₁ s1 = rw ret_addr at stands₁ in
+              let f1 = stands_fits m₁ s1 stands₁' in
+              let sp1 : State.x s1 SP ≡ State.x s SP = put_other s X16 SP (address_at (at + length first)) omega in
+              let x16_1 : State.x s1 X16 ≡ address_at (at + length first) =
+                put_same s X16 (address_at (at + length first)) omega ∙ omega (address_low (at + length first) cut1.low) in
+              let d_push : ArmThread.Proofs.Straight.does x.prog.permissions (meaning (Inst.Push X16 SP)) s1 ≡ some s2 =
+                push_does x.prog.permissions X16 SP s1 f1 (rw sp1 ge8) (rw sp1 wr_st) ∙ rw (sp1, x16_1) refl in
+              let n8_eq : at + length (word_bytes wa) + length (word_bytes wp) ≡ at + 8 = omega in
+              let raw₁' : RawIsAt x.prog m₁ (prefix ++ take (at + 4) W) (word_bytes wp ++ drop (at + 8) W) =
+                subst (λ e. RawIsAt x.prog m₁ e (word_bytes wp ++ drop (at + 8) W))
+                  (append_assoc prefix (take at W) (word_bytes wa) ∙ ap (prefix ++◌) (take_more c_a))
+                  (subst (λ n. RawIsAt x.prog m₁ (prefix ++ take at W ++ word_bytes wa) (word_bytes wp ++ drop n W))
+                    n8_eq
+                    (rw c_p.is at raw₁)) in
+              one_runs x.prog writes_succeed Ended Goal trace (Inst.Push X16 SP) s1 s2 m₁
+                (prefix ++ take (at + 4) W) (word_bytes wp) (drop (at + 8) W) wp d_push wp_lt wp_dec raw₁' stands₁'
+                λ m₂ raw₂ stands₂.
+                  let at₂ : IsAt x (record { machine = m₂; trace = trace }) (prefix ++ take (at + 8) W) (drop (at + 8) W) s2 trace =
+                    subst (λ e. IsAt x (record { machine = m₂; trace = trace }) e (drop (at + 8) W) s2 trace)
+                      (append_assoc prefix (take (at + 4) W) (word_bytes wp) ∙ ap (prefix ++◌) (take_more c_p) ∙ ap (λ n. prefix ++ take n W) n8_eq)
+                      (record {
+                        at = raw₂;
+                        stands = stands₂;
+                        is_file = sym x.is_code ∙ (place_at (at + 4) (omega c_p.low) (omega at_al)).whole
+                          ∙ ap ((prefix ++ take (at + 4) W) ++◌) (rw n8_eq at c_p.is)
+                          ∙ sym (append_assoc (prefix ++ take (at + 4) W) (word_bytes wp) (drop (at + 8) W));
+                        traced = refl;
+                      }) in
+                  let lands_call : pos ((at + 8) / 4) +ℤ by ≡ pos (aim / 4) =
+                    let step : at / 4 + (length first / 4 - 1) ≡ (at + 8) / 4 = omega l_f in
+                    rw (step, eq_aim) at lands_ in
+                  branch_to trace (at + 8) aim by wb (word_bytes wb) wb_lt wb_dec rb (rw n8_eq at c_b) (omega at_al) (rw eq_aim at aim_al) aim_low lands_call s2 go_aim
+                    (record { machine = m₂; trace = trace }) at₂)
+    walk offsets trace (Part.Syscall ∷ rest) at bytes s (first, after, eq, sp, wr) cut runs = λ proc at_.
+        let (cut1, cut2) = first_of first after (rw eq at cut) in
+        let far : at + length first + length after ≡ at + length bytes = omega (ap length eq, length-append first after) in
+        let at_1 : IsAt x proc (prefix ++ take at W) (first ++ drop (at + length first) W) s trace =
+          rw cut1.is at at_ in
+        speaks x Ended Goal trace (prefix ++ take at W) first (drop (at + length first) W) _ s sp
+          (λ trace' t on.
+            let eq_pre : prefix ++ take (at + length first) W ≡ (prefix ++ take at W) ++ first =
+              sym (append_assoc prefix (take at W) first ∙ ap (prefix ++◌) (take_more cut1)) in
+            subst (λ e. AtRuns x Ended Goal trace' e (drop (at + length first) W) t) eq_pre
+              (walk offsets trace' rest (at + length first) after t wr cut2 (rw far on)))
+          runs proc at_1

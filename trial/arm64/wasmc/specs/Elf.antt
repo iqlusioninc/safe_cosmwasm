@@ -1,0 +1,63 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Linux should find in the ARM64 ELF file.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from ArmThread.Execution use Access
+from ArmThread.Loading use content_at, entry, is_loadable, permission_at
+from Rattle.wasmc.specs.Process use as_bytes
+from Rattle.wasmc.types use
+    elf-BASE, elf-EM_AARCH64, elf-ET_EXEC, elf-FILE_HEADER, elf-HEADERS, elf-PAGE,
+    elf-PT_LOAD, elf-READ_EXECUTE, elf-READ_WRITE, elf-SEGMENT_HEADER, elf-SPACE, elf-STACK, elf-TOP
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Little-endian bytes of a natural number
+abbrev pub le_bytes : (width value : ℕ) → List ℕ
+le_bytes zero _ = []
+le_bytes (suc w) v = (v % 256) ∷ le_bytes w (v / 256)
+
+-- Concatenated little-endian encodings of a list of numbers
+abbrev pub flat_le : (width : ℕ) → List ℕ → List ℕ
+flat_le width [] = []
+flat_le width (x ∷ rest) = le_bytes width x ++ flat_le width rest
+
+-- Exact 176-byte ELF64 AArch64 header produced by `elf.rt`'s `header`.
+abbrev pub header_bytes : (size stack : ℕ) → List ℕ
+header_bytes size stack =
+    [ 127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+    ++ (flat_le 2 [ elf-ET_EXEC, elf-EM_AARCH64 ]
+    ++ (flat_le 4 [ 1 ]
+    ++ (flat_le 8 [ elf-BASE + elf-HEADERS, elf-FILE_HEADER, 0 ]
+    ++ (flat_le 4 [ 0 ]
+    ++ (flat_le 2 [ elf-FILE_HEADER, elf-SEGMENT_HEADER, 2, 0, 0, 0 ]
+    ++ (flat_le 4 [ elf-PT_LOAD, elf-READ_EXECUTE ]
+    ++ (flat_le 8 [ 0, elf-BASE, elf-BASE, size, size, elf-PAGE ]
+    ++ (flat_le 4 [ elf-PT_LOAD, elf-READ_WRITE ]
+    ++ flat_le 8 [ 0, elf-TOP - stack, elf-TOP - stack, 0, stack, elf-PAGE ]))))))))
+
+-- The segment is whole pages, has room for the stack and the memory, and starts after the file ends.
+abbrev pub Fits : (file_size stack_size : ℕ) → Type 0
+Fits file_size stack_size =
+    (stack_size % elf-PAGE ≡ 0)
+    × (elf-STACK + elf-SPACE < stack_size)
+    × (elf-BASE + file_size + stack_size ≤ elf-TOP)
+
+-- The file is a loadable AArch64 ET_EXEC starting at BASE + HEADERS with an executable segment holding
+-- the file and a writable zero-initialized stack/memory segment.
+abbrev pub Parses : (executable : List ℕ) (stack_size : ℕ) → Type 0
+Parses executable stack_size =
+    let f = as_bytes executable in
+    (is_loadable f ≡ true)
+    × (entry f ≡ elf-BASE + elf-HEADERS)
+    × ((a : ℕ) → permission_at f a ≡
+        cond (leb elf-BASE a && ltb a (elf-BASE + length executable)) Access.read_execute
+          (cond (leb (elf-TOP - stack_size) a && ltb a elf-TOP) Access.read_write Access.unmapped))
+    × ((a : ℕ) → leb elf-BASE a && ltb a (elf-BASE + length executable) ≡ true
+        → content_at f a ≡ get_or executable (a - elf-BASE) 0 % 256)
+    × ((a : ℕ) → leb (elf-TOP - stack_size) a && ltb a elf-TOP ≡ true
+        → content_at f a ≡ 0)

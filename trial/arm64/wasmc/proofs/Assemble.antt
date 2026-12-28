@@ -1,0 +1,123 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Proofs for `assemble.rt`: ARM64 pieces assemble into bytes matching `Spells`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Assemble {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.arm64.specs.Constants use exiting
+from Rattle.arm64.types use Cond, Inst
+from Rattle.wasmc.crate.proofs.Lists use drop_at
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Assembled use Spelled, Spells, TrapStatus, check_insts, guard_insts
+from RattleIntegers.Integer use negsuc, pos
+from native.List use drop, drop_of_length-le, length
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+not_both : {A : Type 0} → true ≡ false → A
+not_both e = absurd (subst (λ b. std.Bool.cond b (RattleGenerated.Prelude.⊤) ⊥) e _)
+
+spelled_append : (a b : List ℕ) (is js : List Inst)
+    → Spelled a is → Spelled b js → Spelled (a ++ b) (is ++ js)
+spelled_append a b [] js ha hb = rw ha hb
+spelled_append a b (i ∷ is) js (w, rest, eq, ok, hrest) hb =
+    (w, rest ++ b, ap (◌++ b) eq ∙ append_assoc (Rattle.arm64.specs.Meaning.word_bytes w) rest b, ok, spelled_append rest b is js hrest hb)
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+pub assemble-add_guard-returns : needs.assemble-add_guard-returns-goal
+assemble-add_guard-returns it ok = elim it.after-if-add.branch [
+  | inl w ↦
+      let (p1, h1, sp1) = it.add.ensures.value w.if-add.is in
+      let (p2, h2, sp2) = w.add_all.ensures.value w.if-add_all.is in
+      let sp2' : Spelled p2 it.exit-stop.result = rw w.deref.ensures.value at sp2 in
+      let stop_is : it.exit-stop.result ≡ exiting TrapStatus = it.exit-stop.ensures.value in
+      let len_is : it.len.result ≡ length (exiting TrapStatus) = it.len.ensures.value ∙ ap length stop_is in
+      (p1 ++ p2, h2 ∙ ap (◌++ p2) h1 ∙ append_assoc it.args.code.old p1 p2,
+        rw (len_is, stop_is) at (spelled_append p1 p2 [ Inst.BCond it.args.cond (pos (it.len.result + 1)) ] it.exit-stop.result sp1 sp2'))
+  | inr w ↦ not_both (sym ok ∙ w.value-is)
+]
+
+pub assemble-add_check-returns : needs.assemble-add_check-returns-goal
+assemble-add_check-returns it ok = elim it.after-if-add.branch [
+  | inl w ↦
+      let (p1, h1, sp1) = it.add.ensures.value w.if-add.is in
+      let (p2, h2, sp2) = w.add_all.ensures.value w.if-add_all.is in
+      let sp2' : Spelled p2 it.exit-stop.result = rw w.deref.ensures.value at sp2 in
+      let stop_is : it.exit-stop.result ≡ exiting TrapStatus = it.exit-stop.ensures.value in
+      let len_is : it.len.result ≡ length (exiting TrapStatus) = it.len.ensures.value ∙ ap length stop_is in
+      (p1 ++ p2, h2 ∙ ap (◌++ p2) h1 ∙ append_assoc it.args.code.old p1 p2,
+        rw (len_is, stop_is) at (spelled_append p1 p2 [ Inst.Cbnz it.args.wide it.args.reg (pos (it.len.result + 1)) ] it.exit-stop.result sp1 sp2'))
+  | inr w ↦ not_both (sym ok ∙ w.value-is)
+]
+
+pub assemble-add_loop-returns : needs.assemble-add_loop-returns-goal
+assemble-add_loop-returns it ok = elim it.after-if-add_all.branch [
+  | inl w1 ↦
+      let (p1, h1, sp1) = it.add_all.ensures.value w1.if-add_all.is in
+      let (p2, h2, sp2) = w1.add.ensures.value w1.if-add.is in
+      let (p3, h3, sp3) = w1.add_all-then-add.ensures.value w1.if-add_all-then-add.is in
+      let (p4, h4, sp4) = w1.add-then-add_all.ensures.value w1.if-add-then-add_all.is in
+      let all_eq = h4 ∙ ap (◌++ p4) h3 ∙ ap (λ l. (l ++ p3) ++ p4) h2 ∙ ap (λ l. ((l ++ p2) ++ p3) ++ p4) h1 ∙ simp append_assoc in
+      let f = it.in-Some.field-0 in
+      let t = it.in-Some-turning.field-0 in
+      let sp1' : Spelled p1 f = rw it.deref.ensures.value at sp1 in
+      let sp3' : Spelled p3 t = rw w1.deref-then-add.ensures.value at sp3 in
+      let sp_all = spelled_append p1 (p2 ++ (p3 ++ p4)) f (Inst.BCond Cond.Eq it.out.result ∷ (t ++ [ Inst.B (RattleIntegers.Integer.neg_ℤ it.back.result) ])) sp1'
+                     (spelled_append p2 (p3 ++ p4) [ Inst.BCond Cond.Eq it.out.result ] (t ++ [ Inst.B (RattleIntegers.Integer.neg_ℤ it.back.result) ]) sp2
+                       (spelled_append p3 p4 t [ Inst.B (RattleIntegers.Integer.neg_ℤ it.back.result) ] sp3' sp4)) in
+      let sum_eq : length f + length t + 1 ≡ suc (length f + length t) = omega in
+      let sp_final = rw (it.out.is, it.back.is, it.len-2.ensures.value, it.len-3.ensures.value, it.len-4.ensures.value, sum_eq) at sp_all in
+      (p1 ++ (p2 ++ (p3 ++ p4)), all_eq,
+        (f, t,
+          sym it.asking-first.ensures.value ∙ it.in-Some.is,
+          sym it.turning-turn.ensures.value ∙ it.in-Some-turning.is,
+          omega (it.if-len-gt1000.is, it.len.ensures.value),
+          omega (it.if-len-gt1000-else-len-gt1000.is, it.len-else-len-gt1000.ensures.value),
+          sp_final))
+  | inr w1 ↦ not_both (sym ok ∙ w1.value-is)
+]
+
+pub assemble-assemble-loop-next-init : needs.assemble-assemble-loop-next-init-goal
+assemble-assemble-loop-next-init it = (omega, λ later spells. rw it.new-code.ensures.value spells)
+
+pub assemble-assemble-loop-next-preserved : needs.assemble-assemble-loop-next-preserved-goal
+assemble-assemble-loop-next-preserved it =
+    let (inside, all) = it.loop-next.invariant in
+    let next = drop_at _ _ _ _ it.element-pieces.is it.next.is in
+    (omega (it.next.is, it.loop-next-test.is, it.len.ensures.value), λ later spells.
+      elim it.match-pieces.branch [
+        | inl way ↦
+            let (p, added, sp) = way.add-fine.ensures.value (sym way.fine-is ∙ it.if-not-fine.is) in
+            let (w, after, eq, ok, empty) = sp in
+            rw (way.code-is, added, eq, empty, append_assoc)
+              (all _ (rw (next, way.in-Do.is) (w, later, refl, ok, spells)))
+        | inr (inl way) ↦
+            let (part, added, sp) = way.add_guard-fine.ensures.value (sym way.fine-is ∙ it.if-not-fine.is) in
+            rw (way.code-is, added, append_assoc)
+              (all _ (rw (next, way.in-Guard.is) (part, later, refl, sp, spells)))
+        | inr (inr (inl way)) ↦
+            let (part, added, sp) = way.add_check-fine.ensures.value (sym way.fine-is ∙ it.if-not-fine.is) in
+            rw (way.code-is, added, append_assoc)
+              (all _ (rw (next, way.in-NonZero.is) (part, later, refl, sp, spells)))
+        | inr (inr (inr way)) ↦
+            let (part, added, lp) = way.add_loop-fine.ensures.value (sym way.fine-is ∙ it.if-not-fine.is) in
+            rw (way.code-is, added, append_assoc)
+              (all _ (rw (next, way.in-Loop.is) (part, later, refl, lp, spells)))
+      ])
+
+pub assemble-assemble-loop-next-smaller : needs.assemble-assemble-loop-next-smaller-goal
+assemble-assemble-loop-next-smaller it = omega (it.next.is, it.loop-next-test.is, it.len.ensures.value)
+
+pub assemble-assemble-returns : needs.assemble-assemble-returns-goal
+assemble-assemble-returns it code is =
+    let (inside, all) = it.loop-next.invariant in
+    let over : drop it.loop-next.next it.args.pieces.now ≡ [] =
+      drop_of_length-le it.args.pieces.now (omega (it.loop-next-test.is, inside, it.len.ensures.value)) in
+    subst (λ c. Spells c it.args.pieces.now) (same is) (rw append-nil at (all [] (rw over refl)))

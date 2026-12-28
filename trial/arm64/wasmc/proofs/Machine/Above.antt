@@ -1,0 +1,636 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ARM64 code that reads and writes the bytes above the stack: memory, its size, globals, and words.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use Fits, State, put, put_fits, put_other, put_same, read_64_fits
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use comparing, lowering, shifting
+from Rattle.arm64.specs.Lemmas.Forms use alu_add_does, comparing_does, csel_does, lowering_does, shifting_does
+use Rattle.arm64.specs.Lemmas.Memory as Mem
+from Rattle.arm64.specs.Lemmas.Values use compares, difference_flags
+from Rattle.arm64.specs.Meaning use cond_bits
+from Rattle.arm64.types use AluOp, Cond, Inst, Load, ShiftOp, Store
+from Rattle.wasmc.crate.proofs.Far use unchanged
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, Scratch, add_number_add, far_bytes, fetches, first, flagged, held, high_reg,
+    holds_same_nonscratch, keeps, keeps_from, kind, low_reg, memory, new_size, put_mem, read_above,
+    readable_above, reg_inj, reg_lt31, reg_not_base, reg_not_scratch, reg_not_sp, scratch,
+    scratch_lt31, still_sized, writable_above, writes
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_const, acts_one, acts_then, acts_trap
+from Rattle.wasmc.specs.Pieces use
+    BASE, GAS, Has_room, SP, X16, X17, add_number_ps, const_ps, fetch_ps, fetch_reg, fetched, guard_ps,
+    held_reg, keep_from_ps, keep_ps, load_bytes_of, memory_size_ps, reach_ps, store_bytes_of,
+    target_reg
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, global_at, grown, reached, with, with_far, with_word, word_at
+from Rattle.wasmc.types use
+    elf-ROOM, elf-SPACE, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- After this code the slots are these, or it traps.
+abbrev pub Leaves : (limit : ℕ) → Frame → List Piece → State → Option Slots → Type 0
+Leaves limit F ps s (some e) = (t : State) × Acts F.perm ps s (some t) × Holds limit F e t
+Leaves limit F ps s none = Acts F.perm ps s none
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+pub target_reg_lt31 : (to : ℕ) → target_reg to < 31
+unfolding target_reg
+target_reg_lt31 to = elim (kind to) [
+  | first _ hr ↦ rw hr omega
+  | low_reg _ lt hr ↦ rw hr (omega lt)
+  | high_reg _ lt hr ↦ rw hr (omega lt)
+  | memory _ hr ↦ rw hr omega
+]
+
+pub fetch_reg_ne : (slot scr q : ℕ) → Scratch q → scr ≢ q → fetch_reg slot scr ≢ q
+unfolding fetch_reg
+fetch_reg_ne slot scr q sc ne = elim (kind slot) [
+  | first _ hr ↦ rw hr (reg_not_scratch slot _ q hr sc)
+  | low_reg _ _ hr ↦ rw hr (reg_not_scratch slot _ q hr sc)
+  | high_reg _ _ hr ↦ rw hr (reg_not_scratch slot _ q hr sc)
+  | memory _ hr ↦ rw hr ne
+]
+
+pub load_size_eq : (how : Load) → Mem.load_size how ≡ load_bytes_of how
+load_size_eq Load.X = refl
+load_size_eq Load.W = refl
+load_size_eq Load.H = refl
+load_size_eq Load.B = refl
+load_size_eq Load.SbX = refl
+load_size_eq Load.SbW = refl
+load_size_eq Load.ShX = refl
+load_size_eq Load.ShW = refl
+load_size_eq Load.Sw = refl
+
+pub load_bytes_le8 : (how : Load) → load_bytes_of how ≤ 8
+load_bytes_le8 Load.X = omega
+load_bytes_le8 Load.W = omega
+load_bytes_le8 Load.H = omega
+load_bytes_le8 Load.B = omega
+load_bytes_le8 Load.SbX = omega
+load_bytes_le8 Load.SbW = omega
+load_bytes_le8 Load.ShX = omega
+load_bytes_le8 Load.ShW = omega
+load_bytes_le8 Load.Sw = omega
+
+pub load_value_eq : (how : Load) (a : ℕ) → a < 256 ^ load_bytes_of how
+    → (Mem.load_value how a ≡ fetched how a) × (fetched how a < 2 ^ 64)
+load_value_eq Load.X a lt = (refl, omega lt)
+load_value_eq Load.W a lt = (refl, omega lt)
+load_value_eq Load.H a lt = (refl, omega lt)
+load_value_eq Load.B a lt = (refl, omega lt)
+load_value_eq Load.SbW a lt =
+    let m : a % 4294967296 % 256 ≡ a = omega lt in
+    (ap (λ x. Rattle.arm64.specs.Lemmas.Values.unsigned 32 (Rattle.arm64.specs.Lemmas.Values.signed 8 x)) (sym m),
+     omega (RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 32) (native.Bits.two-pow-pos 32) _))
+load_value_eq Load.ShW a lt =
+    let m : a % 4294967296 % 65536 ≡ a = omega lt in
+    (ap (λ x. Rattle.arm64.specs.Lemmas.Values.unsigned 32 (Rattle.arm64.specs.Lemmas.Values.signed 16 x)) (sym m),
+     omega (RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 32) (native.Bits.two-pow-pos 32) _))
+load_value_eq Load.SbX a lt =
+    let m : a % 256 ≡ a = omega lt in
+    (ap (λ x. Rattle.arm64.specs.Lemmas.Values.unsigned 64 (Rattle.arm64.specs.Lemmas.Values.signed 8 x)) (sym m),
+     RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 64) (native.Bits.two-pow-pos 64) _)
+load_value_eq Load.ShX a lt =
+    let m : a % 65536 ≡ a = omega lt in
+    (ap (λ x. Rattle.arm64.specs.Lemmas.Values.unsigned 64 (Rattle.arm64.specs.Lemmas.Values.signed 16 x)) (sym m),
+     RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 64) (native.Bits.two-pow-pos 64) _)
+load_value_eq Load.Sw a lt =
+    let m : a % 4294967296 ≡ a = omega lt in
+    (ap (λ x. Rattle.arm64.specs.Lemmas.Values.unsigned 64 (Rattle.arm64.specs.Lemmas.Values.signed 32 x)) (sym m),
+     RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 64) (native.Bits.two-pow-pos 64) _)
+
+pub store_size_eq : (how : Store) → Mem.store_bytes_count how ≡ store_bytes_of how
+store_size_eq Store.X = refl
+store_size_eq Store.W = refl
+store_size_eq Store.H = refl
+store_size_eq Store.B = refl
+
+pub store_bytes_le8 : (how : Store) → store_bytes_of how ≤ 8
+store_bytes_le8 Store.X = omega
+store_bytes_le8 Store.W = omega
+store_bytes_le8 Store.H = omega
+store_bytes_le8 Store.B = omega
+
+either_lt : (c : Bool) {x y : ℕ} → x < 2 ^ 64 → y < 2 ^ 64 → cond c x y < 2 ^ 64
+either_lt true x _ = x
+either_lt false _ y = y
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  -- After an instruction has written `v` directly into `target_reg to`, finish `keep_from_ps to (target_reg to)`.
+  pub keep_put_target : (to : ℕ) (e : Slots) (s s1 : State) (v : ℕ)
+      → Holds limit F e s → to < limit → v < 2 ^ 64
+      → Fits s1 → State.memory s1 ≡ State.memory s
+      → State.x s1 (target_reg to) ≡ v
+      → ((r : ℕ) → r ≢ target_reg to → State.x s1 r ≡ State.x s r)
+      → (t : State) × Acts F.perm (keep_from_ps to (target_reg to)) s1 (some t)
+        × Holds limit F (with e to v) t
+  unfolding held far
+  keep_put_target to e s s1 v holds inside small f1 m_eq x_to oth =
+      elim (kind to) [
+        | first _ hr ↦ by_reg GAS hr
+        | low_reg _ _ hr ↦ by_reg (to + 8) hr
+        | high_reg _ _ hr ↦ by_reg (to + 14) hr
+        | memory _ hr ↦
+            let h1 : Holds limit F e s1 =
+              holds_same_nonscratch limit F few room e s s1 holds f1 m_eq
+                (λ r k hkr. oth r (rw hr (reg_not_scratch k r 0 hkr (inl omega))))
+                (oth SP (rw hr omega))
+                (oth BASE (rw hr omega)) in
+            let (t, a, ht, _) = keeps limit F few room to e s1 h1 inside in
+            let eq_k : keep_ps to ≡ keep_from_ps to (target_reg to) =
+              ap (λ o. keep_from_ps to (elim o [ | some r ↦ r | none ↦ 0 ])) (sym hr) in
+            (t, subst (λ ps. Acts F.perm ps s1 (some t)) eq_k a, subst (λ w. Holds limit F (with e to w) t) (rw hr at x_to) ht)
+      ]
+    where
+      by_reg : (r : ℕ) → held_reg to ≡ some r
+          → (t : State) × Acts F.perm (keep_from_ps to (target_reg to)) s1 (some t)
+            × Holds limit F (with e to v) t
+      by_reg r hr =
+          let eq_rr : eqb r r ≡ true = (eqb-eq-true_iff r r).1 refl in
+          let x_r : State.x s1 r ≡ v = rw hr at x_to in
+          let oth_r : (q : ℕ) → q ≢ r → State.x s1 q ≡ State.x s q =
+            λ q ne. oth q (rw hr ne) in
+          let h_out : Holds limit F (with e to v) s1 = record {
+            formed = f1;
+            low = oth_r SP (λ eq. reg_not_sp to r hr (sym eq)) ∙ holds.low;
+            frozen = λ a low high. ap (λ m. m a) m_eq ∙ holds.frozen a low high;
+            base = oth_r BASE (λ eq. reg_not_base to r hr (sym eq)) ∙ holds.base;
+            above = λ a. ap (λ m. m (elf-STACK_TOP + a)) m_eq ∙ holds.above a
+              ∙ sym (with_other e to v (FAR + a) (λ eq. elim (kind to) [
+                  | first _ _ ↦ omega | low_reg _ _ _ ↦ omega | high_reg _ _ _ ↦ omega | memory _ h ↦ absurd (cc (sym hr ∙ h))
+                ]));
+            sized = rw m_eq holds.sized;
+            values = λ k lt. by_equality k to
+              (λ eq. rw eq (rw hr x_r ∙ sym (with_same e to v)))
+              (λ diff.
+                let stay : held F s1 k ≡ held F s k = elim (kind k) [
+                  | first _ hk ↦ rw hk (oth_r GAS (λ eq. diff (reg_inj k to r (hk ∙ ap some eq) hr)))
+                  | low_reg _ _ hk ↦ rw hk (oth_r (k + 8) (λ eq. diff (reg_inj k to r (hk ∙ ap some eq) hr)))
+                  | high_reg _ _ hk ↦ rw hk (oth_r (k + 14) (λ eq. diff (reg_inj k to r (hk ∙ ap some eq) hr)))
+                  | memory _ hk ↦ rw hk (ap (λ m. load_bytes m 8 (Rattle.wasmc.crate.proofs.Machine.Places.spot F k)) m_eq)
+                ] in
+                stay ∙ holds.values k lt ∙ sym (with_other e to v k diff));
+          } in
+          (s1, rw (hr, eq_rr) refl, h_out)
+
+  pub size_there : (e : Slots) (s : State) → Holds limit F e s
+      → (word_at e elf-ROOM ≤ elf-ROOM) × (word_at e elf-ROOM % 65536 ≡ 0)
+  size_there e s holds = rw (read_above limit F few room e s holds 8 elf-ROOM) at holds.sized
+
+  pub memory_size_acts : (rd : ℕ) (e : Slots) (s : State) → Holds limit F e s → Scratch rd
+      → (t : State) × Acts F.perm (memory_size_ps rd) s (some t)
+        × Holds limit F e t
+        × (State.x t rd ≡ word_at e elf-ROOM)
+        × (rd ≢ X17 → State.x t X17 ≡ elf-ROOM)
+        × ((r : ℕ) → r ≢ rd → r ≢ X17 → State.x t r ≡ State.x s r)
+  memory_size_acts rd e s holds sc =
+      let S = word_at e elf-ROOM in
+      let s1 = put s X17 elf-ROOM in
+      let h1 = scratch limit F few room e s X17 elf-ROOM holds (inr (inr (inl refl))) in
+      let x17_1 : State.x s1 X17 ≡ elf-ROOM = put_same s X17 elf-ROOM omega ∙ omega in
+      let addr_eq : (State.x s1 BASE + State.x s1 X17) % 2 ^ 64 ≡ elf-STACK_TOP + elf-ROOM =
+        ap (λ x. (x + State.x s1 X17) % 2 ^ 64) h1.base ∙ ap (λ y. (elf-STACK_TOP + y) % 2 ^ 64) x17_1 ∙ omega in
+      let there_is : load_bytes (State.memory s1) 8 ((State.x s1 BASE + State.x s1 X17) % 2 ^ 64) ≡ S =
+        ap (load_bytes (State.memory s1) 8) addr_eq ∙ read_above limit F few room e s1 h1 8 elf-ROOM in
+      let t = put s1 rd S in
+      let d : Does F.perm (Inst.LoadReg Load.X rd BASE X17) s1 t =
+        Mem.load_reg_does F.perm Load.X rd BASE X17 s1 h1.formed
+          (rw addr_eq omega) (rw addr_eq (readable_above limit F few room elf-ROOM 8 omega))
+        ∙ ap (λ v. some (put s1 rd v)) there_is in
+      let S_lt : S < 2 ^ 64 = omega (load_bytes-lt (far e) (far_bytes limit F few room e s holds) 8 elf-ROOM) in
+      (t, acts_then F.perm (const_ps X17 elf-ROOM) [ Piece.Do (Inst.LoadReg Load.X rd BASE X17) ] s s1 (some t)
+            (acts_const F.perm X17 elf-ROOM s holds.formed omega omega)
+            (acts_one F.perm (Inst.LoadReg Load.X rd BASE X17) s1 t d),
+        scratch limit F few room e s1 rd S h1 sc,
+        put_same s1 rd S (scratch_lt31 rd sc) ∙ mod64 S_lt,
+        λ ne. put_other s1 rd X17 S (λ eq. ne (sym eq)) ∙ put_same s X17 elf-ROOM omega ∙ omega,
+        λ r ne_rd ne_17. put_other s1 rd r S ne_rd ∙ put_other s X17 r elf-ROOM ne_17)
+
+  pub guard_acts : (e : Slots) (s : State) (end_ : ℕ) → Holds limit F e s → State.x s 1 ≡ end_ → end_ < 2 ^ 64
+      → ((end_ ≤ word_at e elf-ROOM) × (ltb (word_at e elf-ROOM) end_ ≡ false)
+          × (t : State) × Acts F.perm guard_ps s (some t) × Holds limit F e t
+          × ((r : ℕ) → r ≢ X17 → State.x t r ≡ State.x s r))
+        ⊎ ((word_at e elf-ROOM < end_) × (ltb (word_at e elf-ROOM) end_ ≡ true)
+          × Acts F.perm guard_ps s none)
+  guard_acts e s end_ h_ x1_eq end_lt =
+      let S = word_at e elf-ROOM in
+      let (s1, a1, h1, s1_17, _, oth) = memory_size_acts X17 e s h_ (inr (inr (inl refl))) in
+      let s1_1 : State.x s1 1 ≡ end_ = oth 1 omega omega ∙ x1_eq in
+      let fl = difference_flags 64 end_ S in
+      let t = Straight.flagged s1 fl in
+      let d : Does F.perm (comparing true 1 X17) s1 t =
+        comparing_does F.perm true 1 X17 s1
+        ∙ rw (read_64_fits s1 h1.formed 1, read_64_fits s1 h1.formed X17, s1_1, s1_17) refl in
+      let S_lt : S < 2 ^ 64 = omega (size_there e s h_).0 in
+      let cmp : holds (cond_bits Cond.Ls) fl ≡ not (ltb S end_) =
+        compares true Cond.Ls end_ S (not (ltb S end_)) end_lt S_lt refl in
+      by_order S end_
+        (λ out.
+          let is : ltb S end_ ≡ true = grind_qf only out in
+          inr (out, is, acts_then F.perm (memory_size_ps X17) [ Piece.Do (comparing true 1 X17), Piece.Guard Cond.Ls ] s s1 none a1
+            (t, d, inl (cmp ∙ rw is refl, refl))))
+        (λ ok.
+          let is : ltb S end_ ≡ false = grind_qf only ok in
+          inl (ok, is, t, acts_then F.perm (memory_size_ps X17) [ Piece.Do (comparing true 1 X17), Piece.Guard Cond.Ls ] s s1 (some t) a1
+            (t, d, inr (cmp ∙ rw is refl, refl)),
+            flagged limit F few room e s1 fl h1,
+            λ r ne. oth r ne ne))
+
+  pub reach_acts : (slot offset n : ℕ) (e : Slots) (s : State)
+      → Holds limit F e s → slot < limit → offset < 2147483584 → n ≤ 8
+      → ((reached e slot offset + n ≤ word_at e elf-ROOM)
+          × (ltb (word_at e elf-ROOM) (reached e slot offset + n) ≡ false)
+          × (t : State) × Acts F.perm (reach_ps slot offset n) s (some t)
+          × Holds limit F e t × (State.x t 0 ≡ reached e slot offset))
+        ⊎ ((word_at e elf-ROOM < reached e slot offset + n)
+          × (ltb (word_at e elf-ROOM) (reached e slot offset + n) ≡ true)
+          × Acts F.perm (reach_ps slot offset n) s none)
+  unfolding reach_ps
+  reach_acts slot offset n e s holds near low short =
+      let a = e slot % 4294967296 in
+      let p = reached e slot offset in
+      let end_ = p + n in
+      let (s1, a1, h1, r_eq, _, _, _, _) = fetches limit F few room slot 1 e s holds (inl omega) near in
+      let r = fetch_reg slot 1 in
+      let s2 = put s1 0 a in
+      let d2 : Does F.perm (lowering 0 r) s1 s2 =
+        lowering_does F.perm 0 r s1 h1.formed ∙ ap (λ w. some (put s1 0 (w % 4294967296))) r_eq in
+      let h2 = scratch limit F few room e s1 0 a h1 (inl omega) in
+      let s2_0 : State.x s2 0 ≡ a = put_same s1 0 a omega ∙ omega in
+      let (s3, a3, x3_1, oth3, _, _, m3, f3) = add_number_add F.perm 1 0 (offset + n) s2 h2.formed omega omega omega in
+      let s3_1 : State.x s3 1 ≡ end_ = x3_1 ∙ rw s2_0 omega in
+      let h3 : Holds limit F e s3 =
+        holds_same_nonscratch limit F few room e s2 s3 h2 f3 m3
+          (λ q k hk. oth3 q (reg_not_scratch k q 1 hk (inl omega)) (reg_not_scratch k q X17 hk (inr (inr (inl refl)))))
+          (oth3 SP omega omega) (oth3 BASE omega omega) in
+      let s3_0 : State.x s3 0 ≡ a = oth3 0 omega omega ∙ s2_0 in
+      let pre : Acts F.perm (fetch_ps slot 1 ++ (Piece.Do (lowering 0 r) ∷ add_number_ps 1 0 (offset + n) false false)) s (some s3) =
+        acts_then F.perm (fetch_ps slot 1) (Piece.Do (lowering 0 r) ∷ add_number_ps 1 0 (offset + n) false false) s s1 (some s3) a1
+          (s2, d2, a3) in
+      let tail = cond (ltb 0 offset) (add_number_ps 0 0 offset false false) [] in
+      elim (guard_acts e s3 end_ h3 s3_1 omega) [
+        | inr (out, is, trap) ↦
+            inr (out, is,
+              acts_then F.perm (fetch_ps slot 1)
+                (Piece.Do (lowering 0 r) ∷ (add_number_ps 1 0 (offset + n) false false ++ (guard_ps ++ tail)))
+                s s1 none a1
+                (s2, d2, acts_then F.perm (add_number_ps 1 0 (offset + n) false false) (guard_ps ++ tail) s2 s3 none a3
+                  (acts_trap F.perm guard_ps tail s3 trap)))
+        | inl (ok, is, s4, a4, h4, oth4) ↦
+            let s4_0 : State.x s4 0 ≡ a = oth4 0 omega ∙ s3_0 in
+            let (t, atail, ht, t0) = by_offset s4 h4 s4_0 in
+            inl (ok, is, t,
+              acts_then F.perm (fetch_ps slot 1)
+                (Piece.Do (lowering 0 r) ∷ (add_number_ps 1 0 (offset + n) false false ++ (guard_ps ++ tail)))
+                s s1 (some t) a1
+                (s2, d2, acts_then F.perm (add_number_ps 1 0 (offset + n) false false) (guard_ps ++ tail) s2 s3 (some t) a3
+                  (acts_then F.perm guard_ps tail s3 s4 (some t) a4 atail)),
+              ht, t0)
+      ]
+    where
+      by_offset : (s4 : State) → Holds limit F e s4 → State.x s4 0 ≡ e slot % 4294967296
+          → (t : State) × Acts F.perm (cond (ltb 0 offset) (add_number_ps 0 0 offset false false) []) s4 (some t)
+            × Holds limit F e t × (State.x t 0 ≡ reached e slot offset)
+      by_offset s4 h4 s4_0 = by_equality offset 0
+        (λ z.
+          let lb : ltb 0 offset ≡ false = rw z refl in
+          (s4, rw lb refl, h4, s4_0 ∙ rw z omega))
+        (λ nz.
+          let lb : ltb 0 offset ≡ true = grind_qf only nz in
+          let (t, a, x0, oth, _, _, mt, ft) = add_number_add F.perm 0 0 offset s4 h4.formed omega omega omega in
+          let ht : Holds limit F e t =
+            holds_same_nonscratch limit F few room e s4 t h4 ft mt
+              (λ q k hk. oth q (reg_not_scratch k q 0 hk (inl omega)) (reg_not_scratch k q X17 hk (inr (inr (inl refl)))))
+              (oth SP omega omega) (oth BASE omega omega) in
+          (t, rw lb a, ht, x0 ∙ rw s4_0 omega))
+
+  pub load_leaves : (how : Load) (to from offset : ℕ) (e : Slots) (s : State)
+      → Holds limit F e s → to < limit → from < limit → offset < 2147483584
+      → Leaves limit F (reach_ps from offset (load_bytes_of how) ++ (Piece.Do (Inst.LoadReg how (target_reg to) BASE 0) ∷ keep_from_ps to (target_reg to))) s
+          (cond (ltb (word_at e elf-ROOM) (reached e from offset + load_bytes_of how)) none
+            (some (with e to (fetched how (load_bytes (far e) (load_bytes_of how) (reached e from offset))))))
+  load_leaves how to from offset e s holds near near_from low =
+      let n = load_bytes_of how in
+      let p = reached e from offset in
+      let rest = Piece.Do (Inst.LoadReg how (target_reg to) BASE 0) ∷ keep_from_ps to (target_reg to) in
+      elim (reach_acts from offset n e s holds near_from low (load_bytes_le8 how)) [
+        | inr (_, is, trap) ↦ rw is (acts_trap F.perm (reach_ps from offset n) rest s trap)
+        | inl (ok, is, s1, a1, h1, s1_0) ↦
+            let (S_low, _) = size_there e s holds in
+            let addr_eq : (State.x s1 BASE + State.x s1 0) % 2 ^ 64 ≡ elf-STACK_TOP + p =
+              rw (h1.base, s1_0) omega in
+            let L = load_bytes (far e) n p in
+            let L_eq : load_bytes (State.memory s1) n ((State.x s1 BASE + State.x s1 0) % 2 ^ 64) ≡ L =
+              ap (load_bytes (State.memory s1) n) addr_eq ∙ read_above limit F few room e s1 h1 n p in
+            let L_lt : L < 256 ^ n = load_bytes-lt (far e) (far_bytes limit F few room e s holds) n p in
+            let (v_eq, v_lt) = load_value_eq how L L_lt in
+            let v = fetched how L in
+            let s2 = put s1 (target_reg to) v in
+            let d : Does F.perm (Inst.LoadReg how (target_reg to) BASE 0) s1 s2 =
+              rw (load_size_eq how) at (Mem.load_reg_does F.perm how (target_reg to) BASE 0 s1 h1.formed
+                (rw (load_size_eq how, addr_eq) omega)
+                (rw (load_size_eq how, addr_eq) (readable_above limit F few room p n omega)))
+              ∙ ap (λ w. some (put s1 (target_reg to) w)) (ap (Mem.load_value how) L_eq ∙ v_eq) in
+            let (t, ak, ht) = keep_put_target to e s1 s2 v h1 near v_lt
+              (put_fits s1 h1.formed (target_reg to) v) (put_mem s1 (target_reg to) v)
+              (put_same s1 (target_reg to) v (target_reg_lt31 to) ∙ mod64 v_lt)
+              (λ r ne. put_other s1 (target_reg to) r v ne) in
+            rw is (t, acts_then F.perm (reach_ps from offset n) rest s s1 (some t) a1 (s2, d, ak), ht)
+      ]
+
+  pub store_leaves : (how : Store) (at from offset : ℕ) (e : Slots) (s : State)
+      → Holds limit F e s → at < limit → from < limit → offset < 2147483584
+      → Leaves limit F (reach_ps at offset (store_bytes_of how) ++ (fetch_ps from 1 ++ [ Piece.Do (Inst.StoreReg how (fetch_reg from 1) BASE 0) ])) s
+          (cond (ltb (word_at e elf-ROOM) (reached e at offset + store_bytes_of how)) none
+            (some (with_far e (store_bytes (far e) (store_bytes_of how) (reached e at offset) (e from)))))
+  store_leaves how at from offset e s holds near near_from low =
+      let n = store_bytes_of how in
+      let p = reached e at offset in
+      let rest = fetch_ps from 1 ++ [ Piece.Do (Inst.StoreReg how (fetch_reg from 1) BASE 0) ] in
+      elim (reach_acts at offset n e s holds near low (store_bytes_le8 how)) [
+        | inr (_, is, trap) ↦ rw is (acts_trap F.perm (reach_ps at offset n) rest s trap)
+        | inl (ok, is, s1, a1, h1, s1_0) ↦
+            let (S_low, _) = size_there e s holds in
+            let (s2, a2, h2, rf_eq, oth2, _, _, _) = fetches limit F few room from 1 e s1 h1 (inl omega) near_from in
+            let s2_0 : State.x s2 0 ≡ p = oth2 0 omega omega ∙ s1_0 in
+            let addr_eq : (State.x s2 BASE + State.x s2 0) % 2 ^ 64 ≡ elf-STACK_TOP + p =
+              rw (h2.base, s2_0) omega in
+            let rf = fetch_reg from 1 in
+            let mem' = store_bytes (State.memory s2) n (elf-STACK_TOP + p) (e from) in
+            let t : State = record s2 { memory = mem' } in
+            let d : Does F.perm (Inst.StoreReg how rf BASE 0) s2 t =
+              rw (store_size_eq how) at (Mem.store_reg_does F.perm how rf BASE 0 s2 h2.formed
+                (rw (store_size_eq how, addr_eq) omega)
+                (rw (store_size_eq how, addr_eq) (writable_above limit F few room p n omega)))
+              ∙ rw (addr_eq, rf_eq) refl in
+            let ht = writes limit F few room e s2 n p (e from) (e from) h2 omega (λ _ _ . refl)
+              (still_sized limit F few room e s2 n p (e from) h2 (inl omega)) in
+            rw is (t, acts_then F.perm (reach_ps at offset n) rest s s1 (some t) a1
+              (acts_then F.perm (fetch_ps from 1) [ Piece.Do (Inst.StoreReg how rf BASE 0) ] s1 s2 (some t) a2
+                (acts_one F.perm (Inst.StoreReg how rf BASE 0) s2 t d)), ht)
+      ]
+
+  pub size_leaves : (to : ℕ) (e : Slots) (s : State) → Holds limit F e s → to < limit
+      → Leaves limit F (memory_size_ps 0 ++ (Piece.Do (shifting ShiftOp.Lsr true 0 0 16) ∷ keep_ps to)) s
+          (some (with e to (word_at e elf-ROOM / 65536)))
+  size_leaves to e s holds near =
+      let S = word_at e elf-ROOM in
+      let (s1, a1, h1, s1_0, _, _) = memory_size_acts 0 e s holds (inl omega) in
+      let q = S / 65536 in
+      let s2 = put s1 0 q in
+      let d2 : Does F.perm (shifting ShiftOp.Lsr true 0 0 16) s1 s2 =
+        shifting_does ShiftOp.Lsr true F.perm 0 0 16 s1
+        ∙ rw (read_64_fits s1 h1.formed 0, s1_0) refl in
+      let h2 = scratch limit F few room e s1 0 q h1 (inl omega) in
+      let q_lt : q < 2 ^ 64 = omega (size_there e s holds).0 in
+      let s2_0 : State.x s2 0 ≡ q = put_same s1 0 q omega ∙ mod64 q_lt in
+      let (t, ak, ht, _) = keeps limit F few room to e s2 h2 near in
+      (t, acts_then F.perm (memory_size_ps 0) (Piece.Do (shifting ShiftOp.Lsr true 0 0 16) ∷ keep_ps to) s s1 (some t) a1 (s2, d2, ak),
+        subst (λ w. Holds limit F (with e to w) t) s2_0 ht)
+
+  pub grow_leaves : (to from most : ℕ) (e : Slots) (s : State)
+      → Holds limit F e s → to < limit → from < limit → most ≤ 512
+      → let r = fetch_reg from 1 in
+        Leaves limit F
+          (fetch_ps from 1 ++ ([ Piece.Do (lowering 0 r), Piece.Do (shifting ShiftOp.Lsl true 0 0 16) ]
+            ++ (memory_size_ps 1 ++ ([ Piece.Do (Inst.Alu AluOp.Add true 0 0 1), Piece.Do (shifting ShiftOp.Lsr true 2 1 16) ]
+            ++ (const_ps X16 ((most + 1) * 65536) ++ ([ Piece.Do (comparing true 0 X16), Piece.Do (Inst.Csel true 0 1 0 Cond.Hs) ]
+            ++ (const_ps 3 4294967295 ++ ([ Piece.Do (Inst.Csel true 2 3 2 Cond.Hs), Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ] ++ keep_from_ps to 2))))))))
+          s (some (grown e to (e from % 4294967296) most))
+  grow_leaves to from most e s h_ near near_from few_pages =
+      let r = fetch_reg from 1 in
+      let P = e from % 4294967296 in
+      let S = word_at e elf-ROOM in
+      let N = P * 65536 + S in
+      let K = (most + 1) * 65536 in
+      let (S_low, S_whole) = size_there e s h_ in
+      let (s1, a1, h1, r_eq, _, _, _, _) = fetches limit F few room from 1 e s h_ (inl omega) near_from in
+      let s2 = put s1 0 P in
+      let d2 : Does F.perm (lowering 0 r) s1 s2 =
+        lowering_does F.perm 0 r s1 h1.formed ∙ ap (λ w. some (put s1 0 (w % 4294967296))) r_eq in
+      let h2 = scratch limit F few room e s1 0 P h1 (inl omega) in
+      let s2_0 : State.x s2 0 ≡ P = put_same s1 0 P omega ∙ omega in
+      let s3 = put s2 0 (P * 65536) in
+      let lsl_eq : P * 2 ^ (16 % 64) % 2 ^ 64 ≡ P * 65536 = omega in
+      let d3 : Does F.perm (shifting ShiftOp.Lsl true 0 0 16) s2 s3 =
+        shifting_does ShiftOp.Lsl true F.perm 0 0 16 s2
+        ∙ ap (λ w. some (put s2 0 (w * 2 ^ (16 % 64) % 2 ^ 64))) (read_64_fits s2 h2.formed 0 ∙ s2_0)
+        ∙ ap (λ w. some (put s2 0 w)) lsl_eq in
+      let h3 = scratch limit F few room e s2 0 (P * 65536) h2 (inl omega) in
+      let s3_0 : State.x s3 0 ≡ P * 65536 = put_same s2 0 (P * 65536) omega ∙ omega in
+      let (s4, a4, h4, s4_1, s4_17_fn, oth4) = memory_size_acts 1 e s3 h3 (inl omega) in
+      let s4_0 : State.x s4 0 ≡ P * 65536 = oth4 0 omega omega ∙ s3_0 in
+      let s4_17 : State.x s4 X17 ≡ elf-ROOM = s4_17_fn omega in
+      let N_mod = N % 2 ^ 64 in
+      let s5 = put s4 0 N_mod in
+      let d5 : Does F.perm (Inst.Alu AluOp.Add true 0 0 1) s4 s5 =
+        alu_add_does F.perm true 0 0 1 s4
+        ∙ rw (read_64_fits s4 h4.formed 0, read_64_fits s4 h4.formed 1, s4_0, s4_1) refl in
+      let h5 = scratch limit F few room e s4 0 N_mod h4 (inl omega) in
+      let s5_0 : State.x s5 0 ≡ N_mod = put_same s4 0 N_mod omega ∙ omega in
+      let s5_1 : State.x s5 1 ≡ S = put_other s4 0 1 N_mod omega ∙ s4_1 in
+      let s5_17 : State.x s5 X17 ≡ elf-ROOM = put_other s4 0 X17 N_mod omega ∙ s4_17 in
+      let Q = S / 65536 in
+      let s6 = put s5 2 Q in
+      let d6 : Does F.perm (shifting ShiftOp.Lsr true 2 1 16) s5 s6 =
+        shifting_does ShiftOp.Lsr true F.perm 2 1 16 s5
+        ∙ rw (read_64_fits s5 h5.formed 1, s5_1) refl in
+      let h6 = scratch limit F few room e s5 2 Q h5 (inl omega) in
+      let s6_0 : State.x s6 0 ≡ N_mod = put_other s5 2 0 Q omega ∙ s5_0 in
+      let s6_1 : State.x s6 1 ≡ S = put_other s5 2 1 Q omega ∙ s5_1 in
+      let s6_2 : State.x s6 2 ≡ Q = put_same s5 2 Q omega ∙ omega S_low in
+      let s6_17 : State.x s6 X17 ≡ elf-ROOM = put_other s5 2 X17 Q omega ∙ s5_17 in
+      let s7 = put s6 X16 K in
+      let a7 = acts_const F.perm X16 K s6 h6.formed omega omega in
+      let h7 = scratch limit F few room e s6 X16 K h6 (inr (inl refl)) in
+      let s7_0 : State.x s7 0 ≡ N_mod = put_other s6 X16 0 K omega ∙ s6_0 in
+      let s7_1 : State.x s7 1 ≡ S = put_other s6 X16 1 K omega ∙ s6_1 in
+      let s7_2 : State.x s7 2 ≡ Q = put_other s6 X16 2 K omega ∙ s6_2 in
+      let s7_16 : State.x s7 X16 ≡ K = put_same s6 X16 K omega ∙ omega in
+      let s7_17 : State.x s7 X17 ≡ elf-ROOM = put_other s6 X16 X17 K omega ∙ s6_17 in
+      let fl = difference_flags 64 N_mod K in
+      let s8 = Straight.flagged s7 fl in
+      let d8 : Does F.perm (comparing true 0 X16) s7 s8 =
+        comparing_does F.perm true 0 X16 s7
+        ∙ ap (λ w. some (Straight.flagged s7 (difference_flags 64 (Straight.read s7 0 64) w))) (read_64_fits s7 h7.formed X16 ∙ s7_16)
+        ∙ ap (λ v. some (Straight.flagged s7 (difference_flags 64 v K))) (read_64_fits s7 h7.formed 0 ∙ s7_0) in
+      let h8 = flagged limit F few room e s7 fl h7 in
+      let cmp : holds (cond_bits Cond.Hs) fl ≡ not (ltb N_mod K) =
+        compares true Cond.Hs N_mod K (not (ltb N_mod K)) omega omega refl in
+      let v = not (ltb N_mod K) in
+      let new_S = cond v S N_mod in
+      let s9 = put s8 0 new_S in
+      let d9 : Does F.perm (Inst.Csel true 0 1 0 Cond.Hs) s8 s9 =
+        csel_does F.perm true 0 1 0 Cond.Hs s8
+        ∙ rw (cmp, read_64_fits s8 h8.formed 1, read_64_fits s8 h8.formed 0, s7_1, s7_0) refl in
+      let h9 = scratch limit F few room e s8 0 new_S h8 (inl omega) in
+      let new_S_lt : new_S < 2 ^ 64 = either_lt v (omega S_low) omega in
+      let s9_0 : State.x s9 0 ≡ new_S = put_same s8 0 new_S omega ∙ mod64 new_S_lt in
+      let s9_2 : State.x s9 2 ≡ Q = put_other s8 0 2 new_S omega ∙ s7_2 in
+      let s9_17 : State.x s9 X17 ≡ elf-ROOM = put_other s8 0 X17 new_S omega ∙ s7_17 in
+      let s9_fl : State.flags s9 ≡ fl = Rattle.wasmc.crate.proofs.Machine.Places.put_flags s8 0 new_S in
+      let s10 = put s9 3 4294967295 in
+      let a10 = acts_const F.perm 3 4294967295 s9 h9.formed omega omega in
+      let h10 = scratch limit F few room e s9 3 4294967295 h9 (inl omega) in
+      let s10_0 : State.x s10 0 ≡ new_S = put_other s9 3 0 4294967295 omega ∙ s9_0 in
+      let s10_2 : State.x s10 2 ≡ Q = put_other s9 3 2 4294967295 omega ∙ s9_2 in
+      let s10_3 : State.x s10 3 ≡ 4294967295 = put_same s9 3 4294967295 omega ∙ omega in
+      let s10_17 : State.x s10 X17 ≡ elf-ROOM = put_other s9 3 X17 4294967295 omega ∙ s9_17 in
+      let s10_fl : State.flags s10 ≡ fl = Rattle.wasmc.crate.proofs.Machine.Places.put_flags s9 3 4294967295 ∙ s9_fl in
+      let res = cond v 4294967295 Q in
+      let s11 = put s10 2 res in
+      let d11 : Does F.perm (Inst.Csel true 2 3 2 Cond.Hs) s10 s11 =
+        csel_does F.perm true 2 3 2 Cond.Hs s10
+        ∙ rw (s10_fl, cmp, read_64_fits s10 h10.formed 3, read_64_fits s10 h10.formed 2, s10_3, s10_2) refl in
+      let h11 = scratch limit F few room e s10 2 res h10 (inl omega) in
+      let res_lt : res < 2 ^ 64 = either_lt v omega (omega S_low) in
+      let s11_0 : State.x s11 0 ≡ new_S = put_other s10 2 0 res omega ∙ s10_0 in
+      let s11_2 : State.x s11 2 ≡ res = put_same s10 2 res omega ∙ mod64 res_lt in
+      let s11_17 : State.x s11 X17 ≡ elf-ROOM = put_other s10 2 X17 res omega ∙ s10_17 in
+      let addr_eq : (State.x s11 BASE + State.x s11 X17) % 2 ^ 64 ≡ elf-STACK_TOP + elf-ROOM =
+        rw (h11.base, s11_17) omega in
+      let mem' = store_bytes (State.memory s11) 8 (elf-STACK_TOP + elf-ROOM) new_S in
+      let s12 : State = record s11 { memory = mem' } in
+      let d12 : Does F.perm (Inst.StoreReg Store.X 0 BASE X17) s11 s12 =
+        Mem.store_reg_does F.perm Store.X 0 BASE X17 s11 h11.formed
+          (rw addr_eq omega) (rw addr_eq (writable_above limit F few room elf-ROOM 8 omega))
+        ∙ rw (addr_eq, s11_0) refl in
+      let (new_low, new_whole) = by_v_bounds v refl in
+      let e' = with_word e elf-ROOM new_S in
+      let h12 : Holds limit F e' s12 =
+        writes limit F few room e s11 8 elf-ROOM new_S new_S h11 omega (λ _ _. refl)
+          (new_size limit F few room s11 new_S new_low new_whole) in
+      let (t, ak, ht, _) = keeps_from limit F few room to 2 e' s12 h12 near omega in
+      let eq_grown : with e' to res ≡ grown e to P most = by_grown v refl in
+      let tail_store = Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ∷ keep_from_ps to 2 in
+      let tail_10 = Piece.Do (Inst.Csel true 2 3 2 Cond.Hs) ∷ tail_store in
+      let tail_9 = const_ps 3 4294967295 ++ tail_10 in
+      let tail_7 = Piece.Do (comparing true 0 X16) ∷ (Piece.Do (Inst.Csel true 0 1 0 Cond.Hs) ∷ tail_9) in
+      let tail_4 = Piece.Do (Inst.Alu AluOp.Add true 0 0 1) ∷ (Piece.Do (shifting ShiftOp.Lsr true 2 1 16) ∷ (const_ps X16 K ++ tail_7)) in
+      (t, acts_then F.perm (fetch_ps from 1) (Piece.Do (lowering 0 r) ∷ (Piece.Do (shifting ShiftOp.Lsl true 0 0 16) ∷ (memory_size_ps 1 ++ tail_4))) s s1 (some t) a1
+          (s2, d2, (s3, d3, acts_then F.perm (memory_size_ps 1) tail_4 s3 s4 (some t) a4
+            (s5, d5, (s6, d6, acts_then F.perm (const_ps X16 K) tail_7 s6 s7 (some t) a7
+              (s8, d8, (s9, d9, acts_then F.perm (const_ps 3 4294967295) tail_10 s9 s10 (some t) a10
+                (s11, d11, (s12, d12, ak)))))))),
+        subst (λ g. Holds limit F g t) eq_grown (subst (λ w. Holds limit F (with e' to w) t) s11_2 ht))
+    where
+      by_v_bounds : (b : Bool) → not (ltb ((e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64) ((most + 1) * 65536)) ≡ b
+          → (cond b (word_at e elf-ROOM) ((e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64) ≤ elf-ROOM)
+            × (cond b (word_at e elf-ROOM) ((e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64) % 65536 ≡ 0)
+      by_v_bounds true _ = size_there e s h_
+      by_v_bounds false hb =
+          let lt_n : (e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64 < (most + 1) * 65536 = grind_qf only hb in
+          let (lo, wh) = size_there e s h_ in
+          (omega (lt_n, few_pages), omega (lt_n, lo, wh, few_pages))
+      by_grown : (b : Bool) → not (ltb ((e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64) ((most + 1) * 65536)) ≡ b
+          → with (with_word e elf-ROOM (cond b (word_at e elf-ROOM) ((e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64))) to
+              (cond b 4294967295 (word_at e elf-ROOM / 65536))
+            ≡ grown e to (e from % 4294967296) most
+      by_grown true hb =
+          let (lo, wh) = size_there e s h_ in
+          let ge_k : (most + 1) * 65536 ≤ (e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64 = grind_qf only hb in
+          let more : most < word_at e elf-ROOM / 65536 + e from % 4294967296 = omega (ge_k, lo, wh, few_pages) in
+          let failed : ltb most (word_at e elf-ROOM / 65536 + e from % 4294967296) ≡ true = grind_qf only more in
+          rw failed (ap (λ g. with g to 4294967295) (unchanged e 8 elf-ROOM (far_bytes limit F few room e s h_)))
+      by_grown false hb =
+          let (lo, wh) = size_there e s h_ in
+          let lt_k : (e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64 < (most + 1) * 65536 = grind_qf only hb in
+          let le_m : word_at e elf-ROOM / 65536 + e from % 4294967296 ≤ most = omega (lt_k, lo, wh, few_pages) in
+          let went : ltb most (word_at e elf-ROOM / 65536 + e from % 4294967296) ≡ false = grind_qf only le_m in
+          let sum_eq : (e from % 4294967296 * 65536 + word_at e elf-ROOM) % 2 ^ 64
+              ≡ word_at e elf-ROOM + e from % 4294967296 * 65536 = omega (lt_k, lo, few_pages) in
+          rw (went, sum_eq) refl
+
+  pub get_leaves : (to global : ℕ) (e : Slots) (s : State) → Holds limit F e s → to < limit → global < 8191
+      → Leaves limit F (const_ps X17 (global_at global) ++ (Piece.Do (Inst.LoadReg Load.X (target_reg to) BASE X17) ∷ keep_from_ps to (target_reg to))) s
+          (some (with e to (word_at e (global_at global))))
+  get_leaves to global e s holds near few_g =
+      let at_ = global_at global in
+      let v = word_at e at_ in
+      let s1 = put s X17 at_ in
+      let a1 = acts_const F.perm X17 at_ s holds.formed omega omega in
+      let h1 = scratch limit F few room e s X17 at_ holds (inr (inr (inl refl))) in
+      let addr_eq : (State.x s1 BASE + State.x s1 X17) % 2 ^ 64 ≡ elf-STACK_TOP + at_ =
+        rw (h1.base, put_same s X17 at_ omega) omega in
+      let v_eq : load_bytes (State.memory s1) 8 ((State.x s1 BASE + State.x s1 X17) % 2 ^ 64) ≡ v =
+        ap (load_bytes (State.memory s1) 8) addr_eq ∙ read_above limit F few room e s1 h1 8 at_ in
+      let v_lt : v < 2 ^ 64 = omega (load_bytes-lt (far e) (far_bytes limit F few room e s holds) 8 at_) in
+      let s2 = put s1 (target_reg to) v in
+      let d2 : Does F.perm (Inst.LoadReg Load.X (target_reg to) BASE X17) s1 s2 =
+        Mem.load_reg_does F.perm Load.X (target_reg to) BASE X17 s1 h1.formed
+          (rw addr_eq omega) (rw addr_eq (readable_above limit F few room at_ 8 omega))
+        ∙ ap (λ w. some (put s1 (target_reg to) w)) v_eq in
+      let (t, ak, ht) = keep_put_target to e s1 s2 v h1 near v_lt
+        (put_fits s1 h1.formed (target_reg to) v) (put_mem s1 (target_reg to) v)
+        (put_same s1 (target_reg to) v (target_reg_lt31 to) ∙ mod64 v_lt)
+        (λ r ne. put_other s1 (target_reg to) r v ne) in
+      (t, acts_then F.perm (const_ps X17 at_) (Piece.Do (Inst.LoadReg Load.X (target_reg to) BASE X17) ∷ keep_from_ps to (target_reg to)) s s1 (some t) a1 (s2, d2, ak), ht)
+
+  pub put_leaves : (global from : ℕ) (e : Slots) (s : State) → Holds limit F e s → from < limit → global < 8191
+      → Leaves limit F (fetch_ps from 0 ++ (const_ps X17 (global_at global) ++ [ Piece.Do (Inst.StoreReg Store.X (fetch_reg from 0) BASE X17) ])) s
+          (some (with_word e (global_at global) (e from)))
+  put_leaves global from e s holds near_from few_g =
+      let at_ = global_at global in
+      let (s1, a1, h1, rf_eq, _, _, _, _) = fetches limit F few room from 0 e s holds (inl omega) near_from in
+      let rf = fetch_reg from 0 in
+      let s2 = put s1 X17 at_ in
+      let a2 = acts_const F.perm X17 at_ s1 h1.formed omega omega in
+      let h2 = scratch limit F few room e s1 X17 at_ h1 (inr (inr (inl refl))) in
+      let rf2 : State.x s2 rf ≡ e from =
+        put_other s1 X17 rf at_ (fetch_reg_ne from 0 X17 (inr (inr (inl refl))) omega) ∙ rf_eq in
+      let addr_eq : (State.x s2 BASE + State.x s2 X17) % 2 ^ 64 ≡ elf-STACK_TOP + at_ =
+        rw (h2.base, put_same s1 X17 at_ omega) omega in
+      let mem' = store_bytes (State.memory s2) 8 (elf-STACK_TOP + at_) (e from) in
+      let t : State = record s2 { memory = mem' } in
+      let d3 : Does F.perm (Inst.StoreReg Store.X rf BASE X17) s2 t =
+        Mem.store_reg_does F.perm Store.X rf BASE X17 s2 h2.formed
+          (rw addr_eq omega) (rw addr_eq (writable_above limit F few room at_ 8 omega))
+        ∙ rw (addr_eq, rf2) refl in
+      let ht = writes limit F few room e s2 8 at_ (e from) (e from) h2 omega (λ _ _. refl)
+        (still_sized limit F few room e s2 8 at_ (e from) h2 (inr omega)) in
+      (t, acts_then F.perm (fetch_ps from 0) (const_ps X17 at_ ++ [ Piece.Do (Inst.StoreReg Store.X rf BASE X17) ]) s s1 (some t) a1
+          (acts_then F.perm (const_ps X17 at_) [ Piece.Do (Inst.StoreReg Store.X rf BASE X17) ] s1 s2 (some t) a2
+            (acts_one F.perm (Inst.StoreReg Store.X rf BASE X17) s2 t d3)), ht)
+
+  pub word_leaves : (at_ v : ℕ) (e : Slots) (s : State) → Holds limit F e s → v < 2 ^ 64 → Has_room at_ v
+      → Leaves limit F (const_ps 0 v ++ (const_ps X17 at_ ++ [ Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ])) s
+          (some (with_word e at_ v))
+  word_leaves at_ v e s holds small (inside, where_it_is) =
+      let s1 = put s 0 v in
+      let a1 = acts_const F.perm 0 v s holds.formed omega small in
+      let h1 = scratch limit F few room e s 0 v holds (inl omega) in
+      let s2 = put s1 X17 at_ in
+      let a2 = acts_const F.perm X17 at_ s1 h1.formed omega omega in
+      let h2 = scratch limit F few room e s1 X17 at_ h1 (inr (inr (inl refl))) in
+      let s2_0 : State.x s2 0 ≡ v = put_other s1 X17 0 at_ omega ∙ put_same s 0 v omega ∙ mod64 small in
+      let addr_eq : (State.x s2 BASE + State.x s2 X17) % 2 ^ 64 ≡ elf-STACK_TOP + at_ =
+        rw (h2.base, put_same s1 X17 at_ omega) omega in
+      let mem' = store_bytes (State.memory s2) 8 (elf-STACK_TOP + at_) v in
+      let t : State = record s2 { memory = mem' } in
+      let d3 : Does F.perm (Inst.StoreReg Store.X 0 BASE X17) s2 t =
+        Mem.store_reg_does F.perm Store.X 0 BASE X17 s2 h2.formed
+          (rw addr_eq omega) (rw addr_eq (writable_above limit F few room at_ 8 inside))
+        ∙ rw (addr_eq, s2_0) refl in
+      let ht = writes limit F few room e s2 8 at_ v v h2 inside (λ _ _. refl)
+        (elim where_it_is [
+          | inl low ↦ still_sized limit F few room e s2 8 at_ v h2 (inl low)
+          | inr (inl high) ↦ still_sized limit F few room e s2 8 at_ v h2 (inr high)
+          | inr (inr (is, fine, whole)) ↦ rw is (new_size limit F few room s2 v fine whole)
+        ]) in
+      (t, acts_then F.perm (const_ps 0 v) (const_ps X17 at_ ++ [ Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ]) s s1 (some t) a1
+          (acts_then F.perm (const_ps X17 at_) [ Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ] s1 s2 (some t) a2
+            (acts_one F.perm (Inst.StoreReg Store.X 0 BASE X17) s2 t d3)), ht)

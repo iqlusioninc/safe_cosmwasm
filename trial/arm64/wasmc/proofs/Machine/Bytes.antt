@@ -1,0 +1,529 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ARM64 code that copies or sets one byte of the memory after another.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use State, put, put_other, put_same, read_31_fits, read_64_fits
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use comparing, lowering, moving, testing
+from Rattle.arm64.specs.Lemmas.Forms use alu_add_does, alu_imm_add_does, alu_imm_sub_does, comparing_does, csel_does, lowering_does, moving_does, testing_does
+use Rattle.arm64.specs.Lemmas.Memory as Mem
+from Rattle.arm64.specs.Lemmas.Values use compares, difference_flags
+from Rattle.arm64.specs.Meaning use cond_bits
+from Rattle.arm64.types use AluOp, Cond, ImmOp, Inst, Load, Store
+from Rattle.wasmc.crate.proofs.Copies use
+    down, down_all, down_here, down_none, down_others, down_reads, fill, fill_all, fill_here,
+    fill_none, fill_others, one_more as adds_one, own, up_here, up_none, up_others, up_reads
+from Rattle.wasmc.crate.proofs.Far use far_is, near_with
+from Rattle.wasmc.crate.proofs.Machine.Above use Leaves, guard_acts, size_there
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, far_bytes, fetches, flagged, loads_insts, read_above, readable_above, scratch,
+    still_sized, writable_above, writes
+from Rattle.wasmc.crate.proofs.Machine.Running use
+    Acts, Does, Makes, Rounds, acts_append, acts_of_makes, acts_then, acts_trap, makes_then
+from Rattle.wasmc.specs.Pieces use
+    BASE, acts, asking, bounding_ps, byte_at_insts, copying_ps, fetch_ps, fetch_reg, filling_ps,
+    guard_ps, load_from_slot_insts, starting_ps, turning
+from Rattle.wasmc.specs.Slots use Slots, copied, far, filled, with_far, word_at
+from Rattle.wasmc.types use elf-ROOM, elf-STACK_TOP, elf-STACK_WORDS, pieces-Piece as Piece, pieces-Round as Round
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+load_byte_one : (m : ℕ → ℕ) (a : ℕ) → m a < 256 → load_bytes m 1 a ≡ m a
+unfolding load_bytes
+load_byte_one m a lt = omega lt
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  abbrev half : Slots → ℕ → ℕ
+  half e k = e k % 4294967296
+
+  abbrev At : Slots → State → ℕ → Type 0
+  At e s i = Holds limit F e s × (State.x s 1 ≡ i)
+
+  pub size_low : (e : Slots) (s : State) → Holds limit F e s → word_at e elf-ROOM ≤ elf-ROOM
+  size_low e s holds = (size_there limit F few room e s holds).0
+
+  kept : (e : Slots) (f : ℕ → ℕ) (k : ℕ) → k < limit → half (with_far e f) k ≡ half e k
+  kept e f k inside = ap (λ n. n % 4294967296) (near_with e f k omega)
+
+  byte_at_makes : (slot i : ℕ) (e : Slots) (s : State)
+      → At e s i → slot < limit → i ≤ 4294967296
+      → (t : State) × Makes F.perm (byte_at_insts slot) s t
+        × At e t i × (State.x t 0 ≡ half e slot + i) × (State.x t 2 ≡ State.x s 2)
+  unfolding byte_at_insts
+  byte_at_makes slot i e s (holds, s_1) near few_bytes =
+      let (s1, m1, h1, rf_eq, oth1, _, _, _) = loads_insts limit F few room 0 slot e s holds (inl omega) near in
+      let r = fetch_reg slot 0 in
+      let s1_1 : State.x s1 1 ≡ i = oth1 1 omega omega ∙ s_1 in
+      let s1_2 : State.x s1 2 ≡ State.x s 2 = oth1 2 omega omega in
+      let s2 = put s1 0 (half e slot) in
+      let d2 : Does F.perm (lowering 0 r) s1 s2 =
+        lowering_does F.perm 0 r s1 h1.formed ∙ ap (λ w. some (put s1 0 (w % 4294967296))) rf_eq in
+      let h2 = scratch limit F few room e s1 0 (half e slot) h1 (inl omega) in
+      let s2_0 : State.x s2 0 ≡ half e slot = put_same s1 0 (half e slot) omega ∙ omega in
+      let s2_1 : State.x s2 1 ≡ i = put_other s1 0 1 (half e slot) omega ∙ s1_1 in
+      let s2_2 : State.x s2 2 ≡ State.x s 2 = put_other s1 0 2 (half e slot) omega ∙ s1_2 in
+      let t = put s2 0 (half e slot + i) in
+      let add_eq : (half e slot + i) % 2 ^ 64 ≡ half e slot + i = omega few_bytes in
+      let d3 : Does F.perm (Inst.Alu AluOp.Add true 0 0 1) s2 t =
+        alu_add_does F.perm true 0 0 1 s2
+        ∙ ap (λ v. some (put s2 0 ((v + Straight.read s2 1 64) % 2 ^ 64))) (read_64_fits s2 h2.formed 0 ∙ s2_0)
+        ∙ ap (λ u. some (put s2 0 ((half e slot + u) % 2 ^ 64))) (read_64_fits s2 h2.formed 1 ∙ s2_1)
+        ∙ ap (λ w. some (put s2 0 w)) add_eq in
+      let ht = scratch limit F few room e s2 0 (half e slot + i) h2 (inl omega) in
+      (t, makes_then F.perm (load_from_slot_insts 0 slot) [ lowering 0 r, Inst.Alu AluOp.Add true 0 0 1 ] s s1 t m1 (s2, d2, (t, d3, refl)),
+        (ht, put_other s2 0 1 (half e slot + i) omega ∙ s2_1),
+        put_same s2 0 (half e slot + i) omega ∙ omega,
+        put_other s2 0 2 (half e slot + i) omega ∙ s2_2)
+
+  asks_zero : (i : ℕ) (e : Slots) (s : State) → At e s i
+      → (t : State) × Makes F.perm [ testing true 1 ] s t
+        × At e t i × (holds (cond_bits Cond.Eq) (State.flags t) ≡ eqb i 0)
+  asks_zero i e s (h_, s_1) =
+      let fl = ArmThread.Numbers.logic_flags 64 i in
+      let t = Straight.flagged s fl in
+      let d : Does F.perm (testing true 1) s t =
+        testing_does F.perm true 1 s ∙ rw (read_64_fits s h_.formed 1, s_1) refl in
+      (t, (t, d, refl), (flagged limit F few room e s fl h_, s_1), refl)
+
+  asks_count : (count i : ℕ) (e : Slots) (s : State) → At e s i → count < limit
+      → (t : State) × Makes F.perm (load_from_slot_insts 2 count ++ [ lowering 2 (fetch_reg count 2), comparing true 1 2 ]) s t
+        × At e t i × (holds (cond_bits Cond.Eq) (State.flags t) ≡ eqb i (half e count))
+  asks_count count i e s (h_, s_1) near =
+      let (s1, m1, h1, rf_eq, oth1, _, _, _) = loads_insts limit F few room 2 count e s h_ (inl omega) near in
+      let r = fetch_reg count 2 in
+      let s1_1 : State.x s1 1 ≡ i = oth1 1 omega omega ∙ s_1 in
+      let s2 = put s1 2 (half e count) in
+      let d2 : Does F.perm (lowering 2 r) s1 s2 =
+        lowering_does F.perm 2 r s1 h1.formed ∙ ap (λ w. some (put s1 2 (w % 4294967296))) rf_eq in
+      let h2 = scratch limit F few room e s1 2 (half e count) h1 (inl omega) in
+      let s2_1 : State.x s2 1 ≡ i = put_other s1 2 1 (half e count) omega ∙ s1_1 in
+      let s2_2 : State.x s2 2 ≡ half e count = put_same s1 2 (half e count) omega ∙ omega in
+      let fl = difference_flags 64 i (half e count) in
+      let t = Straight.flagged s2 fl in
+      let d3 : Does F.perm (comparing true 1 2) s2 t =
+        comparing_does F.perm true 1 2 s2
+        ∙ ap (λ w. some (Straight.flagged s2 (difference_flags 64 (Straight.read s2 1 64) w))) (read_64_fits s2 h2.formed 2 ∙ s2_2)
+        ∙ ap (λ v. some (Straight.flagged s2 (difference_flags 64 v (half e count)))) (read_64_fits s2 h2.formed 1 ∙ s2_1) in
+      let cmp : holds (cond_bits Cond.Eq) fl ≡ eqb i (half e count) =
+        compares true Cond.Eq i (half e count) (eqb i (half e count)) (subst (λ w. w < 2 ^ 64) s2_1 (h2.formed.registers 1)) omega refl in
+      (t, makes_then F.perm (load_from_slot_insts 2 count) [ lowering 2 r, comparing true 1 2 ] s s1 t m1 (s2, d2, (t, d3, refl)),
+        (flagged limit F few room e s2 fl h2, s2_1), cmp)
+
+  mod _ (e : Slots) (to from : ℕ) (near : to < limit) (near_from : from < limit) (n : ℕ) (few_bytes : n ≤ 4294967296)
+      (inside : half e to + n ≤ elf-ROOM) (inside_from : half e from + n ≤ elf-ROOM) where
+    abbrev D : ℕ
+    D = half e to
+    abbrev P : ℕ
+    P = half e from
+    abbrev f : ℕ → ℕ
+    f = far e
+
+    copies_one : (g g' : ℕ → ℕ) (i : ℕ) (s : State) → At (with_far e g) s i → i < n
+        → g (P + i) ≡ f (P + i) → g' (D + i) ≡ f (P + i) → ((a : ℕ) → (a ≡ D + i → ⊥) → g' a ≡ g a)
+        → (t : State) × Makes F.perm (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ]))) s t
+          × At (with_far e g') t i
+    copies_one g g' i s has below_n reads writes_it others =
+        let e1 = with_far e g in
+        let P_is : half e1 from ≡ P = kept e g from near_from in
+        let D_is : half e1 to ≡ D = kept e g to near in
+        let (s1, m1, (h1, s1_1), s1_0, _) = byte_at_makes from i e1 s has near_from omega in
+        let addr_f : (State.x s1 BASE + State.x s1 0) % 2 ^ 64 ≡ elf-STACK_TOP + (P + i) =
+          rw (h1.base, s1_0, P_is) omega in
+        let byte_f : far e1 (P + i) ≡ f (P + i) = ap (λ h. h (P + i)) (far_is e g) ∙ reads in
+        let byte_lt : f (P + i) < 256 = subst (λ w. w < 256) byte_f (far_bytes limit F few room e1 s1 h1 (P + i)) in
+        let L_eq : load_bytes (State.memory s1) 1 ((State.x s1 BASE + State.x s1 0) % 2 ^ 64) ≡ f (P + i) =
+          ap (load_bytes (State.memory s1) 1) addr_f
+          ∙ read_above limit F few room e1 s1 h1 1 (P + i)
+          ∙ load_byte_one (far e1) (P + i) (subst (λ w. w < 256) (sym byte_f) byte_lt)
+          ∙ byte_f in
+        let s2 = put s1 2 (f (P + i)) in
+        let d2 : Does F.perm (Inst.LoadReg Load.B 2 BASE 0) s1 s2 =
+          Mem.load_reg_does F.perm Load.B 2 BASE 0 s1 h1.formed
+            (rw addr_f omega) (rw addr_f (readable_above limit F few room (P + i) 1 omega))
+          ∙ ap (λ w. some (put s1 2 w)) L_eq in
+        let h2 = scratch limit F few room e1 s1 2 (f (P + i)) h1 (inl omega) in
+        let s2_1 : State.x s2 1 ≡ i = put_other s1 2 1 (f (P + i)) omega ∙ s1_1 in
+        let s2_2 : State.x s2 2 ≡ f (P + i) = put_same s1 2 (f (P + i)) omega ∙ omega byte_lt in
+        let (s3, m3, (h3, s3_1), s3_0, s3_2_eq) = byte_at_makes to i e1 s2 (h2, s2_1) near omega in
+        let s3_2 : State.x s3 2 ≡ f (P + i) = s3_2_eq ∙ s2_2 in
+        let addr_t : (State.x s3 BASE + State.x s3 0) % 2 ^ 64 ≡ elf-STACK_TOP + (D + i) =
+          rw (h3.base, s3_0, D_is) omega in
+        let mem' = store_bytes (State.memory s3) 1 (elf-STACK_TOP + (D + i)) (f (P + i)) in
+        let t : State = record s3 { memory = mem' } in
+        let d4 : Does F.perm (Inst.StoreReg Store.B 2 BASE 0) s3 t =
+          Mem.store_reg_does F.perm Store.B 2 BASE 0 s3 h3.formed
+            (rw addr_t omega) (rw addr_t (writable_above limit F few room (D + i) 1 omega))
+          ∙ rw (addr_t, s3_2) refl in
+        let h4 = writes limit F few room e1 s3 1 (D + i) (f (P + i)) (f (P + i)) h3 omega (λ _ _. refl)
+          (still_sized limit F few room e1 s3 1 (D + i) (f (P + i)) h3 (inl omega)) in
+        let same : with_far e1 (store_bytes (far e1) 1 (D + i) (f (P + i))) ≡ with_far e g' =
+          adds_one e g g' (D + i) (f (P + i)) (writes_it ∙ omega byte_lt) others in
+        (t, makes_then F.perm (byte_at_insts from) (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ])) s s1 t m1
+              (s2, d2, makes_then F.perm (byte_at_insts to) [ Inst.StoreReg Store.B 2 BASE 0 ] s2 s3 t m3 (t, d4, refl)),
+          (subst (λ sl. Holds limit F sl t) same h4, s3_1))
+
+    copies_down : P < D → (i : ℕ) → i ≤ n → (s : State) → At (with_far e (down f D P n i)) s i
+        → (t : State) × Rounds F.perm [ testing true 1 ]
+            (Inst.AluImm ImmOp.Sub true 1 1 1 false ∷ (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ]))))
+            i s t
+          × Holds limit F (with_far e (down f D P n 0)) t
+    copies_down low zero _ s has =
+        let (t, mk, (ht, _), fl) = asks_zero 0 (with_far e (down f D P n 0)) s has in
+        (t, (mk, fl), ht)
+    copies_down low (suc i) least s has =
+        let e1 = with_far e (down f D P n (suc i)) in
+        let (s1, mk1, (h1, s1_1), fl) = asks_zero (suc i) e1 s has in
+        let s2 = put s1 1 i in
+        let sub_eq : (2 ^ 64 + suc i - 1) % 2 ^ 64 ≡ i = omega least in
+        let d2 : Does F.perm (Inst.AluImm ImmOp.Sub true 1 1 1 false) s1 s2 =
+          alu_imm_sub_does F.perm true 1 1 1 s1 omega
+          ∙ rw (read_64_fits s1 h1.formed 1, s1_1) (ap (λ w. some (put s1 1 w)) sub_eq) in
+        let h2 = scratch limit F few room e1 s1 1 i h1 (inl omega) in
+        let s2_1 : State.x s2 1 ≡ i = put_same s1 1 i omega ∙ omega least in
+        let (s3, m3, has3) = copies_one (down f D P n (suc i)) (down f D P n i) i s2 (h2, s2_1) omega
+          (down_reads f D P n i low) (down_here f D P n i least) (down_others f D P n i least) in
+        let (t, rds, ht) = copies_down low i omega s3 has3 in
+        let on : eqb (suc i) 0 ≡ false = grind_qf in
+        (t, (s1, mk1, fl ∙ on, s3, (s2, d2, m3), rds), ht)
+
+    copies_up : (count : ℕ) → count < limit → half e count ≡ n → D ≤ P → (k i : ℕ) → i + k ≡ n → (s : State)
+        → At (with_far e (copied f D P i)) s i
+        → (t : State) × Rounds F.perm (load_from_slot_insts 2 count ++ [ lowering 2 (fetch_reg count 2), comparing true 1 2 ])
+            (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0, Inst.AluImm ImmOp.Add true 1 1 1 false ])))
+            k s t
+          × Holds limit F (with_far e (copied f D P n)) t
+    copies_up count near_count n_is low zero i left s has =
+        let i_is : i ≡ n = omega left in
+        let (t, mk, (ht, _), fl) = asks_count count i (with_far e (copied f D P i)) s has near_count in
+        let same : eqb i (half (with_far e (copied f D P i)) count) ≡ true =
+          rw (kept e (copied f D P i) count near_count, n_is, i_is) ((eqb-eq-true_iff n n).1 refl) in
+        (t, (mk, fl ∙ same), subst (λ j. Holds limit F (with_far e (copied f D P j)) t) i_is ht)
+    copies_up count near_count n_is low (suc k) i left s has =
+        let g = copied f D P i in
+        let e1 = with_far e g in
+        let e2 = with_far e (copied f D P (suc i)) in
+        let count_is : half e1 count ≡ n = kept e g count near_count ∙ n_is in
+        let (s1, mk1, has1, fl) = asks_count count i e1 s has near_count in
+        let (s2, m2, (h2, s2_1)) = copies_one g (copied f D P (suc i)) i s1 has1 omega
+          (up_reads f D P n i low) (up_here f D P n i) (up_others f D P n i) in
+        let s3 = put s2 1 (suc i) in
+        let add_eq : (i + 1) % 2 ^ 64 ≡ suc i = omega left in
+        let d3 : Does F.perm (Inst.AluImm ImmOp.Add true 1 1 1 false) s2 s3 =
+          alu_imm_add_does F.perm true 1 1 1 s2 omega
+          ∙ rw (read_64_fits s2 h2.formed 1, s2_1) (ap (λ w. some (put s2 1 w)) add_eq) in
+        let h3 = scratch limit F few room e2 s2 1 (suc i) h2 (inl omega) in
+        let s3_1 : State.x s3 1 ≡ suc i = put_same s2 1 (suc i) omega ∙ omega left in
+        let (t, rds, ht) = copies_up count near_count n_is low k (suc i) omega s3 (h3, s3_1) in
+        let on : eqb i (half e1 count) ≡ false = rw count_is ((eqb-eq-false_iff i n).1 omega) in
+        let turn_mk = makes_then F.perm
+          (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ byte_at_insts to))
+          [ Inst.StoreReg Store.B 2 BASE 0, Inst.AluImm ImmOp.Add true 1 1 1 false ]
+          s1 s2 s3 in
+        (t, (s1, mk1, fl ∙ on, s3, append_add_one s1 s2 s3 m2 d3, rds), ht)
+      where
+        append_add_one : (a b c : State)
+            → Makes F.perm (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ]))) a b
+            → Does F.perm (Inst.AluImm ImmOp.Add true 1 1 1 false) b c
+            → Makes F.perm (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0, Inst.AluImm ImmOp.Add true 1 1 1 false ]))) a c
+        append_add_one a b c mk d =
+            let eq1 : byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0, Inst.AluImm ImmOp.Add true 1 1 1 false ]))
+                ≡ (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ]))) ++ [ Inst.AluImm ImmOp.Add true 1 1 1 false ] =
+              simp std.List.append_assoc in
+            subst (λ is. Makes F.perm is a c) (sym eq1) (makes_then F.perm _ [ Inst.AluImm ImmOp.Add true 1 1 1 false ] a b c mk (c, d, refl))
+
+  mod _ (e : Slots) (to value : ℕ) (near : to < limit) (near_value : value < limit) (n : ℕ) (few_bytes : n ≤ 4294967296)
+      (inside : half e to + n ≤ elf-ROOM) where
+    fills_down : (i : ℕ) → i ≤ n → (s : State) → At (with_far e (fill (far e) (half e to) (e value) n i)) s i
+        → (t : State) × Rounds F.perm [ testing true 1 ]
+            (Inst.AluImm ImmOp.Sub true 1 1 1 false ∷ (load_from_slot_insts 2 value ++ (cond (eqb (fetch_reg value 2) 2) [] [ moving 2 (fetch_reg value 2) ] ++ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ]))))
+            i s t
+          × Holds limit F (with_far e (fill (far e) (half e to) (e value) n 0)) t
+    fills_down zero _ s has =
+        let (t, mk, (ht, _), fl) = asks_zero 0 (with_far e (fill (far e) (half e to) (e value) n 0)) s has in
+        (t, (mk, fl), ht)
+    fills_down (suc i) least s has =
+        let D = half e to in
+        let g = fill (far e) D (e value) n (suc i) in
+        let e1 = with_far e g in
+        let D_is : half e1 to ≡ D = kept e g to near in
+        let v_is : e1 value ≡ e value = near_with e g value omega in
+        let (s1, mk1, (h1, s1_1), fl) = asks_zero (suc i) e1 s has in
+        let s2 = put s1 1 i in
+        let sub_eq : (2 ^ 64 + suc i - 1) % 2 ^ 64 ≡ i = omega least in
+        let d2 : Does F.perm (Inst.AluImm ImmOp.Sub true 1 1 1 false) s1 s2 =
+          alu_imm_sub_does F.perm true 1 1 1 s1 omega
+          ∙ rw (read_64_fits s1 h1.formed 1, s1_1) (ap (λ w. some (put s1 1 w)) sub_eq) in
+        let h2 = scratch limit F few room e1 s1 1 i h1 (inl omega) in
+        let s2_1 : State.x s2 1 ≡ i = put_same s1 1 i omega ∙ omega least in
+        let (s3, m3, h3, rf_eq, oth3, _, _, _) = loads_insts limit F few room 2 value e1 s2 h2 (inl omega) near_value in
+        let s3_1 : State.x s3 1 ≡ i = oth3 1 omega omega ∙ s2_1 in
+        let (s4, m4, h4, s4_1, s4_2) = by_mv (fetch_reg value 2) e1 s3 h3 s3_1 (rf_eq ∙ v_is) in
+        let (s5, m5, (h5, s5_1), s5_0, s5_2_eq) = byte_at_makes to i e1 s4 (h4, s4_1) near omega in
+        let s5_2 : State.x s5 2 ≡ e value = s5_2_eq ∙ s4_2 in
+        let addr_t : (State.x s5 BASE + State.x s5 0) % 2 ^ 64 ≡ elf-STACK_TOP + (D + i) =
+          rw (h5.base, s5_0, D_is) omega in
+        let mem' = store_bytes (State.memory s5) 1 (elf-STACK_TOP + (D + i)) (e value) in
+        let s6 : State = record s5 { memory = mem' } in
+        let d6 : Does F.perm (Inst.StoreReg Store.B 2 BASE 0) s5 s6 =
+          Mem.store_reg_does F.perm Store.B 2 BASE 0 s5 h5.formed
+            (rw addr_t omega) (rw addr_t (writable_above limit F few room (D + i) 1 omega))
+          ∙ rw (addr_t, s5_2) refl in
+        let h6 = writes limit F few room e1 s5 1 (D + i) (e value) (e value) h5 omega (λ _ _. refl)
+          (still_sized limit F few room e1 s5 1 (D + i) (e value) h5 (inl omega)) in
+        let same : with_far e1 (store_bytes (far e1) 1 (D + i) (e value)) ≡ with_far e (fill (far e) D (e value) n i) =
+          adds_one e g (fill (far e) D (e value) n i) (D + i) (e value) (fill_here (far e) D (e value) n i least) (fill_others (far e) D (e value) n i least) in
+        let (t, rds, ht) = fills_down i omega s6 (subst (λ sl. Holds limit F sl s6) same h6, s5_1) in
+        let on : eqb (suc i) 0 ≡ false = grind_qf in
+        (t, (s1, mk1, fl ∙ on, s6,
+          (s2, d2, makes_then F.perm (load_from_slot_insts 2 value) _ s2 s3 s6 m3
+            (makes_then F.perm (cond (eqb (fetch_reg value 2) 2) [] [ moving 2 (fetch_reg value 2) ]) _ s3 s4 s6 m4
+              (makes_then F.perm (byte_at_insts to) [ Inst.StoreReg Store.B 2 BASE 0 ] s4 s5 s6 m5 (s6, d6, refl)))),
+          rds), ht)
+      where
+        by_mv : (r : ℕ) (sl : Slots) (st : State) → Holds limit F sl st → State.x st 1 ≡ i → State.x st r ≡ e value
+            → (t : State) × Makes F.perm (cond (eqb r 2) [] [ moving 2 r ]) st t
+              × Holds limit F sl t × (State.x t 1 ≡ i) × (State.x t 2 ≡ e value)
+        by_mv r sl st hst h1 hr = by_equality r 2
+          (λ eq. (st, rw ((eqb-eq-true_iff r 2).1 eq) refl, hst, h1, rw (sym eq) hr))
+          (λ ne.
+            let t = put st 2 (State.x st r) in
+            let d = moving_does F.perm 2 r st hst.formed in
+            (t, rw ((eqb-eq-false_iff r 2).1 ne) (t, d, refl),
+              scratch limit F few room sl st 2 (State.x st r) hst (inl omega),
+              put_other st 2 1 (State.x st r) omega ∙ h1,
+              put_same st 2 (State.x st r) omega ∙ mod64 (hst.formed.registers r) ∙ hr))
+
+  pub bounds : (at count : ℕ) (e : Slots) (s : State) → Holds limit F e s → at < limit → count < limit
+      → ((half e at + half e count ≤ word_at e elf-ROOM)
+          × ltb (word_at e elf-ROOM) (half e at + half e count) ≡ false
+          × (t : State) × Acts F.perm (bounding_ps at count) s (some t) × Holds limit F e t)
+        ⊎ ((ltb (word_at e elf-ROOM) (half e at + half e count) ≡ true) × Acts F.perm (bounding_ps at count) s none)
+  unfolding bounding_ps
+  bounds at count e s holds near near_count =
+      let N = half e at + half e count in
+      let (s1, a1, h1, ra_eq, _, _, _, _) = fetches limit F few room at 0 e s holds (inl omega) near in
+      let ra = fetch_reg at 0 in
+      let s2 = put s1 0 (half e at) in
+      let d2 : Does F.perm (lowering 0 ra) s1 s2 =
+        lowering_does F.perm 0 ra s1 h1.formed ∙ ap (λ w. some (put s1 0 (w % 4294967296))) ra_eq in
+      let h2 = scratch limit F few room e s1 0 (half e at) h1 (inl omega) in
+      let s2_0 : State.x s2 0 ≡ half e at = put_same s1 0 (half e at) omega ∙ omega in
+      let (s3, a3, h3, rc_eq, oth3, _, _, _) = fetches limit F few room count 1 e s2 h2 (inl omega) near_count in
+      let rc = fetch_reg count 1 in
+      let s3_0 : State.x s3 0 ≡ half e at = oth3 0 omega omega ∙ s2_0 in
+      let s4 = put s3 1 (half e count) in
+      let d4 : Does F.perm (lowering 1 rc) s3 s4 =
+        lowering_does F.perm 1 rc s3 h3.formed ∙ ap (λ w. some (put s3 1 (w % 4294967296))) rc_eq in
+      let h4 = scratch limit F few room e s3 1 (half e count) h3 (inl omega) in
+      let s4_0 : State.x s4 0 ≡ half e at = put_other s3 1 0 (half e count) omega ∙ s3_0 in
+      let s4_1 : State.x s4 1 ≡ half e count = put_same s3 1 (half e count) omega ∙ omega in
+      let s5 = put s4 1 N in
+      let add_eq : (half e at + half e count) % 2 ^ 64 ≡ N = omega in
+      let d5 : Does F.perm (Inst.Alu AluOp.Add true 1 0 1) s4 s5 =
+        alu_add_does F.perm true 1 0 1 s4
+        ∙ ap (λ v. some (put s4 1 ((v + Straight.read s4 1 64) % 2 ^ 64))) (read_64_fits s4 h4.formed 0 ∙ s4_0)
+        ∙ ap (λ u. some (put s4 1 ((half e at + u) % 2 ^ 64))) (read_64_fits s4 h4.formed 1 ∙ s4_1)
+        ∙ ap (λ w. some (put s4 1 w)) add_eq in
+      let h5 = scratch limit F few room e s4 1 N h4 (inl omega) in
+      let s5_1 : State.x s5 1 ≡ N = put_same s4 1 N omega ∙ omega in
+      elim (guard_acts limit F few room e s5 N h5 s5_1 omega) [
+        | inr (_, is, trap) ↦
+            inr (is, acts_then F.perm (fetch_ps at 0) _ s s1 none a1
+              (s2, d2, acts_then F.perm (fetch_ps count 1) _ s2 s3 none a3
+                (s4, d4, (s5, d5, trap))))
+        | inl (ok, is, t, ag, ht, _) ↦
+            inl (ok, is, t, acts_then F.perm (fetch_ps at 0) _ s s1 (some t) a1
+              (s2, d2, acts_then F.perm (fetch_ps count 1) _ s2 s3 (some t) a3
+                (s4, d4, (s5, d5, ag))), ht)
+      ]
+
+  starts : (to from count : ℕ) (e : Slots) (s : State) → Holds limit F e s → to < limit → from < limit → count < limit
+      → (t : State) × Acts F.perm (starting_ps to from count) s (some t)
+        × At e t (cond (ltb (half e from) (half e to)) (half e count) 0)
+  unfolding starting_ps
+  starts to from count e s h_ near near_from near_count =
+      let D = half e to in
+      let P = half e from in
+      let N = half e count in
+      let (s1, a1, h1, rc_eq, _, _, _, _) = fetches limit F few room count 1 e s h_ (inl omega) near_count in
+      let rc = fetch_reg count 1 in
+      let s2 = put s1 1 N in
+      let d2 : Does F.perm (lowering 1 rc) s1 s2 =
+        lowering_does F.perm 1 rc s1 h1.formed ∙ ap (λ w. some (put s1 1 (w % 4294967296))) rc_eq in
+      let h2 = scratch limit F few room e s1 1 N h1 (inl omega) in
+      let s2_1 : State.x s2 1 ≡ N = put_same s1 1 N omega ∙ omega in
+      let (s3, a3, h3, rt_eq, oth3, _, _, _) = fetches limit F few room to 0 e s2 h2 (inl omega) near in
+      let rt = fetch_reg to 0 in
+      let s3_1 : State.x s3 1 ≡ N = oth3 1 omega omega ∙ s2_1 in
+      let s4 = put s3 0 D in
+      let d4 : Does F.perm (lowering 0 rt) s3 s4 =
+        lowering_does F.perm 0 rt s3 h3.formed ∙ ap (λ w. some (put s3 0 (w % 4294967296))) rt_eq in
+      let h4 = scratch limit F few room e s3 0 D h3 (inl omega) in
+      let s4_0 : State.x s4 0 ≡ D = put_same s3 0 D omega ∙ omega in
+      let s4_1 : State.x s4 1 ≡ N = put_other s3 0 1 D omega ∙ s3_1 in
+      let (s5, a5, h5, rf_eq, oth5, _, _, _) = fetches limit F few room from 2 e s4 h4 (inl omega) near_from in
+      let rf = fetch_reg from 2 in
+      let s5_0 : State.x s5 0 ≡ D = oth5 0 omega omega ∙ s4_0 in
+      let s5_1 : State.x s5 1 ≡ N = oth5 1 omega omega ∙ s4_1 in
+      let s6 = put s5 2 P in
+      let d6 : Does F.perm (lowering 2 rf) s5 s6 =
+        lowering_does F.perm 2 rf s5 h5.formed ∙ ap (λ w. some (put s5 2 (w % 4294967296))) rf_eq in
+      let h6 = scratch limit F few room e s5 2 P h5 (inl omega) in
+      let s6_0 : State.x s6 0 ≡ D = put_other s5 2 0 P omega ∙ s5_0 in
+      let s6_1 : State.x s6 1 ≡ N = put_other s5 2 1 P omega ∙ s5_1 in
+      let s6_2 : State.x s6 2 ≡ P = put_same s5 2 P omega ∙ omega in
+      let fl = difference_flags 64 D P in
+      let s7 = Straight.flagged s6 fl in
+      let d7 : Does F.perm (comparing true 0 2) s6 s7 =
+        comparing_does F.perm true 0 2 s6
+        ∙ ap (λ w. some (Straight.flagged s6 (difference_flags 64 (Straight.read s6 0 64) w))) (read_64_fits s6 h6.formed 2 ∙ s6_2)
+        ∙ ap (λ v. some (Straight.flagged s6 (difference_flags 64 v P))) (read_64_fits s6 h6.formed 0 ∙ s6_0) in
+      let h7 = flagged limit F few room e s6 fl h6 in
+      let cmp : holds (cond_bits Cond.Ls) fl ≡ not (ltb P D) =
+        compares true Cond.Ls D P (not (ltb P D)) omega omega refl in
+      let res = cond (ltb P D) N 0 in
+      let t = put s7 1 res in
+      let d8 : Does F.perm (Inst.Csel true 1 31 1 Cond.Ls) s7 t =
+        csel_does F.perm true 1 31 1 Cond.Ls s7
+        ∙ rw (cmp, read_31_fits s7 h7.formed 64, read_64_fits s7 h7.formed 1, s6_1) (ap (λ w. some (put s7 1 w)) (swap (ltb P D) N)) in
+      let ht = scratch limit F few room e s7 1 res h7 (inl omega) in
+      let res_lt : res < 2 ^ 64 = by_res_lt (ltb P D) N omega in
+      (t, acts_then F.perm (fetch_ps count 1) _ s s1 (some t) a1
+          (s2, d2, acts_then F.perm (fetch_ps to 0) _ s2 s3 (some t) a3
+            (s4, d4, acts_then F.perm (fetch_ps from 2) _ s4 s5 (some t) a5
+              (s6, d6, (s7, d7, (t, d8, refl))))),
+        (ht, put_same s7 1 res omega ∙ mod64 res_lt))
+    where
+      swap : (b : Bool) (n : ℕ) → cond (not b) 0 n ≡ cond b n 0
+      swap true _ = refl
+      swap false _ = refl
+      by_res_lt : (b : Bool) (n : ℕ) → n < 2 ^ 64 → cond b n 0 < 2 ^ 64
+      by_res_lt true _ h = h
+      by_res_lt false _ _ = omega
+
+  after : (first rest : List Piece) (s s1 : State) (it : Option Slots)
+      → Acts F.perm first s (some s1) → Leaves limit F rest s1 it → Leaves limit F (first ++ rest) s it
+  after first rest s s1 none acts more = acts_then F.perm first rest s s1 none acts more
+  after first rest s s1 (some e) acts (t, more, held) = (t, acts_then F.perm first rest s s1 (some t) acts more, held)
+
+  pub fill_leaves : (to value count : ℕ) (e : Slots) (s : State)
+      → Holds limit F e s → to < limit → value < limit → count < limit
+      → Leaves limit F (filling_ps to value count) s
+          (cond (ltb (word_at e elf-ROOM) (half e to + half e count)) none
+            (some (with_far e (filled (far e) (half e to) (e value) (half e count)))))
+  unfolding filling_ps
+  fill_leaves to value count e s holds near near_value near_count =
+      elim (bounds to count e s holds near near_count) [
+        | inr (is, trap) ↦ rw is (acts_trap F.perm (bounding_ps to count) _ s trap)
+        | inl (ok, is, s1, a1, h1) ↦
+            let D = half e to in
+            let N = half e count in
+            let (s2, a2, h2, rc_eq, _, _, _, _) = fetches limit F few room count 1 e s1 h1 (inl omega) near_count in
+            let rc = fetch_reg count 1 in
+            let s3 = put s2 1 N in
+            let d3 : Does F.perm (lowering 1 rc) s2 s3 =
+              lowering_does F.perm 1 rc s2 h2.formed ∙ ap (λ w. some (put s2 1 (w % 4294967296))) rc_eq in
+            let h3 = scratch limit F few room e s2 1 N h2 (inl omega) in
+            let s3_1 : State.x s3 1 ≡ N = put_same s2 1 N omega ∙ omega in
+            let begins : with_far e (fill (far e) D (e value) N N) ≡ e = own e _ (fill_none (far e) D (e value) N) in
+            let ends : with_far e (fill (far e) D (e value) N 0) ≡ with_far e (filled (far e) D (e value) N) =
+              ap (with_far e) (fun_ext (fill_all (far e) D (e value) N)) in
+            let S_low = size_low e s holds in
+            let (t, rds, ht) = fills_down e to value near near_value N omega omega N omega s3
+              (subst (λ sl. Holds limit F sl s3) (sym begins) h3, s3_1) in
+            let lt_to : ltb to 1000000 ≡ true = grind_qf only (few, near) in
+            let lt_val : ltb value 1000000 ≡ true = grind_qf only (few, near_value) in
+            let r_v = fetch_reg value 2 in
+            let mv_v = cond (eqb r_v 2) [] [ moving 2 r_v ] in
+            let t_eq : turning (Round.Fill to value) ≡ some (Inst.AluImm ImmOp.Sub true 1 1 1 false ∷ (load_from_slot_insts 2 value ++ (mv_v ++ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ])))) =
+              rw (lt_to, lt_val) refl in
+            rw is (after (bounding_ps to count) _ s s1 (some _) a1
+              (after (fetch_ps count 1) _ s1 s2 (some _) a2
+                (t, (s3, d3, ([ testing true 1 ], _, refl, t_eq, N, t, rds, refl)),
+                  subst (λ sl. Holds limit F sl t) ends ht)))
+      ]
+
+  pub copy_leaves : (to from count : ℕ) (e : Slots) (s : State)
+      → Holds limit F e s → to < limit → from < limit → count < limit
+      → Leaves limit F (copying_ps to from count) s
+          (cond (ltb (word_at e elf-ROOM) (half e to + half e count)) none
+            (cond (ltb (word_at e elf-ROOM) (half e from + half e count)) none
+              (some (with_far e (copied (far e) (half e to) (half e from) (half e count))))))
+  unfolding copying_ps
+  copy_leaves to from count e s holds near near_from near_count =
+      let tail = bounding_ps from count ++ (starting_ps to from count ++ (Piece.Loop (Round.Back to from) ∷ (starting_ps to from count ++ [ Piece.Loop (Round.On to from count) ]))) in
+      elim (bounds to count e s holds near near_count) [
+        | inr (is, trap) ↦ rw is (acts_trap F.perm (bounding_ps to count) tail s trap)
+        | inl (ok, is, s1, a1, h1) ↦
+            elim (bounds from count e s1 h1 near_from near_count) [
+              | inr (is', trap) ↦
+                  rw (is, is') (after (bounding_ps to count) tail s s1 none a1
+                    (acts_trap F.perm (bounding_ps from count) _ s1 trap))
+              | inl (ok', is', s2, a2, h2) ↦
+                  let S_low = size_low e s holds in
+                  rw (is, is') (after (bounding_ps to count) tail s s1 (some _) a1
+                    (after (bounding_ps from count) _ s1 s2 (some _) a2
+                      (both s2 h2 omega omega)))
+            ]
+      ]
+    where
+      both : (s0 : State) → Holds limit F e s0 → half e to + half e count ≤ elf-ROOM → half e from + half e count ≤ elf-ROOM
+          → Leaves limit F (starting_ps to from count ++ (Piece.Loop (Round.Back to from) ∷ (starting_ps to from count ++ [ Piece.Loop (Round.On to from count) ]))) s0
+              (some (with_far e (copied (far e) (half e to) (half e from) (half e count))))
+      both s0 h0 inside inside_from =
+          let D = half e to in
+          let P = half e from in
+          let N = half e count in
+          let g = copied (far e) D P N in
+          let (s1, a1, has1) = starts to from count e s0 h0 near near_from near_count in
+          let lt_to : ltb to 1000000 ≡ true = grind_qf only (few, near) in
+          let lt_from : ltb from 1000000 ≡ true = grind_qf only (few, near_from) in
+          let lt_count : ltb count 1000000 ≡ true = grind_qf only (few, near_count) in
+          let a_on : asking (Round.On to from count) ≡ some (load_from_slot_insts 2 count ++ [ lowering 2 (fetch_reg count 2), comparing true 1 2 ]) =
+            rw lt_count refl in
+          let t_back : turning (Round.Back to from) ≡ some (Inst.AluImm ImmOp.Sub true 1 1 1 false ∷ (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ])))) =
+            rw (lt_to, lt_from) refl in
+          let t_on : turning (Round.On to from count) ≡ some (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0, Inst.AluImm ImmOp.Add true 1 1 1 false ]))) =
+            rw (lt_to, lt_from) refl in
+          by_order P D
+            (λ less.
+              let is : ltb P D ≡ true = grind_qf only less in
+              let begins : with_far e (down (far e) D P N N) ≡ e = own e _ (down_none (far e) D P N) in
+              let ends : with_far e (down (far e) D P N 0) ≡ with_far e g = ap (with_far e) (fun_ext (down_all (far e) D P N)) in
+              let (s2, rds, h2) = copies_down e to from near near_from N omega inside inside_from less N omega s1
+                (subst (λ sl. Holds limit F sl s1) (sym begins) (rw is at has1).0, (rw is at has1).1) in
+              let h2' : Holds limit F (with_far e g) s2 = subst (λ sl. Holds limit F sl s2) ends h2 in
+              let (s3, a3, has3) = starts to from count (with_far e g) s2 h2' near near_from near_count in
+              let b_eq : cond (ltb (half (with_far e g) from) (half (with_far e g) to)) (half (with_far e g) count) 0 ≡ N =
+                rw (kept e g from near_from, kept e g to near, kept e g count near_count, is) refl in
+              let has3' : At (with_far e g) s3 N = (has3.0, has3.1 ∙ b_eq) in
+              let (t, mk_end, ht, fl_end) = asks_count count N (with_far e g) s3 has3' near_count in
+              let eq_end : ArmThread.Numbers.holds (cond_bits Cond.Eq) (State.flags t) ≡ true =
+                fl_end ∙ rw (kept e g count near_count) ((eqb-eq-true_iff N N).1 refl) in
+              after (starting_ps to from count) _ s0 s1 (some _) a1
+                (after [ Piece.Loop (Round.Back to from) ] _ s1 s2 (some _) ([ testing true 1 ], _, refl, t_back, N, s2, rds, refl)
+                  (after (starting_ps to from count) _ s2 s3 (some _) a3
+                    (t, (_, _, a_on, t_on, 0, t, (mk_end, eq_end), refl), ht.0))))
+            (λ least.
+              let is : ltb P D ≡ false = grind_qf only least in
+              let begins : with_far e (copied (far e) D P 0) ≡ e = own e _ (up_none (far e) D P N) in
+              let (s2, mk_z, has2, fl_z) = asks_zero 0 e s1 (rw is at has1) in
+              let (s3, a3, has3) = starts to from count e s2 has2.0 near near_from near_count in
+              let (t, rds, ht) = copies_up e to from near near_from N omega inside inside_from count near_count refl least N 0 omega s3
+                (subst (λ sl. Holds limit F sl s3) (sym begins) (rw is at has3).0, (rw is at has3).1) in
+              after (starting_ps to from count) _ s0 s1 (some _) a1
+                (after [ Piece.Loop (Round.Back to from) ] _ s1 s2 (some _) ([ testing true 1 ], _, refl, t_back, 0, s2, (mk_z, fl_z), refl)
+                  (after (starting_ps to from count) _ s2 s3 (some _) a3
+                    (t, (_, _, a_on, t_on, N, t, rds, refl), ht))))

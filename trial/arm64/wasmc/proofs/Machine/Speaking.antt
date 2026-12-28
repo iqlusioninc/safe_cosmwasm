@@ -1,0 +1,621 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The slots and ARM64 `State` before and after a message to the host or from it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use can_read, can_write
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use Fits, State, put, put_fits, put_other, put_same
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use comparing
+from Rattle.arm64.specs.Lemmas.Forms use alu_add_does, comparing_does, lowering_does
+from Rattle.arm64.specs.Lemmas.Values use compares, difference_flags
+from Rattle.arm64.specs.Meaning use cond_bits
+from Rattle.arm64.types use AluOp, Cond, Inst
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.wasmc.crate.proofs.Far use far_with
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, Sized, add_number_sub, fetches, foot, held, kind, memory, put_mem, scratch, spot,
+    writable_frame
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, Makes, acts_const, acts_of_makes, acts_one, acts_then, makes_then
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Over
+from Rattle.wasmc.crate.proofs.Machine.Talking use IsFilled
+from Rattle.wasmc.specs.Conversation use Speaks_line, Spoken, numbers
+from Rattle.wasmc.specs.Messages use Line, Log, words
+from Rattle.wasmc.specs.Pieces use
+    BASE, GAS, HOST, MSG_WAITALL, RECVFROM, SP, WRITE, fetch_ps, fetch_reg, held_reg
+from Rattle.wasmc.specs.Process use Trace
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with_far
+from Rattle.wasmc.specs.Speech use
+    all_went_ps, bytes_from, hear_words_ps, heard, hushed, hushing_ps, placed_at, say_words_ps,
+    share_bytes_ps, too_much_ps, word_of
+from Rattle.wasmc.types use elf-ROOM, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, elf-TOP, pieces-Piece as Piece
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleLemmas.Proofs.Tests use by_order
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Std.BitVec
+use X86.Std.List as Lists
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+-- ---- What was said
+
+pub says_more : (log : Log) (trace : Trace) (line : Line) (more : Trace) → Spoken log trace → Speaks_line line more → Spoken (log ++ [ line ]) (trace ++ more)
+says_more [] trace line more none_yet said = (more, [], rw none_yet (sym (append-nil more)), said, refl)
+  where
+    append-nil : (t : Trace) → t ++ [] ≡ t
+    append-nil [] = refl
+    append-nil (e ∷ t) = ap (λ t. e ∷ t) (append-nil t)
+says_more (l ∷ log) trace line more (first, rest, is, spoken, others) said =
+    (first, rest ++ more, rw is (append_assoc first rest more), spoken, says_more log rest line more others said)
+
+-- ---- Bytes and words
+
+abbrev pub texts : (ℕ → ℕ) → (at n : ℕ) → List Byte
+texts mem at zero = []
+texts mem at (suc n) = Bits.ofNat 8 (mem at) ∷ texts mem (at + 1) n
+
+pub length_texts : (mem : ℕ → ℕ) (at n : ℕ) → length (texts mem at n) ≡ n
+length_texts mem at zero = refl
+length_texts mem at (suc n) = ap suc (length_texts mem (at + 1) n)
+
+pub numbers_texts : (mem : ℕ → ℕ) → ((a : ℕ) → mem a < 256) → (at n : ℕ) → numbers (texts mem at n) ≡ bytes_from mem at n
+unfolding bytes_from
+numbers_texts mem small at zero = refl
+numbers_texts mem small at (suc n) =
+    rw (BitVec.toNat_ofNat 8 (mem at) ∙ mod-eq_of_lt (small at), numbers_texts mem small (at + 1) n) refl
+
+pub inside_texts : (mem : ℕ → ℕ) → ((a : ℕ) → mem a < 256) → (at n index : ℕ) (b : Byte) → Lists.get? (texts mem at n) index ≡ some b
+    → (index < n) × (Bits.toNat b ≡ mem (at + index))
+inside_texts mem small at zero index b found = absurd cc
+inside_texts mem small at (suc n) zero b found =
+    let same : at + 0 ≡ at = omega in
+    (omega, rw same (ap Bits.toNat (one (sym found)) ∙ BitVec.toNat_ofNat 8 (mem at) ∙ mod-eq_of_lt (small at)))
+  where
+    one : {a b : Byte} → some a ≡ some b → a ≡ b
+    one e = cc
+inside_texts mem small at (suc n) (suc index) b found =
+    let (inside, is) = inside_texts mem small (at + 1) n index b found in
+    let same : at + 1 + index ≡ at + suc index = omega in
+    (omega inside, rw same at is)
+
+pub alike : (first second : ℕ → ℕ) (here there n : ℕ) → ((i : ℕ) → i < n → first (here + i) ≡ second (there + i)) → bytes_from first here n ≡ bytes_from second there n
+unfolding bytes_from
+alike first second here there zero same = refl
+alike first second here there (suc n) same =
+    let begin : first here ≡ second there =
+      let a : here + 0 ≡ here = omega in let b : there + 0 ≡ there = omega in rw (a, b) at (same 0 omega) in
+    let rest = alike first second (here + 1) (there + 1) n λ i inside.
+      let a : here + suc i ≡ here + 1 + i = omega in let b : there + suc i ≡ there + 1 + i = omega in rw (a, b) at (same (suc i) omega) in
+    rw (begin, rest) refl
+
+abbrev loaded_words : (ℕ → ℕ) → (at n : ℕ) → List ℕ
+loaded_words mem at zero = []
+loaded_words mem at (suc n) = load_bytes mem 8 at ∷ loaded_words mem (at + 8) n
+
+one_word : (mem : ℕ → ℕ) → ((a : ℕ) → mem a < 256) → (k at : ℕ) → little_endian k (load_bytes mem k at) ≡ bytes_from mem at k
+unfolding bytes_from load_bytes
+one_word mem small zero at = refl
+one_word mem small (suc k) at =
+    let next : suc at ≡ at + 1 = omega in
+    let first : (mem at + 256 * load_bytes mem k (suc at)) % 256 ≡ mem at = omega (small at) in
+    let rest : (mem at + 256 * load_bytes mem k (suc at)) / 256 ≡ load_bytes mem k (suc at) = omega (small at) in
+    rw (first, rest, next, one_word mem small k (at + 1)) refl
+
+join : (mem : ℕ → ℕ) (at a b : ℕ) → bytes_from mem at (a + b) ≡ bytes_from mem at a ++ bytes_from mem (at + a) b
+unfolding bytes_from
+join mem at zero b = let same : at + 0 ≡ at = omega in let same' : 0 + b ≡ b = omega in rw (same, same') refl
+join mem at (suc a) b =
+    let same : suc a + b ≡ suc (a + b) = omega in
+    let place : at + suc a ≡ at + 1 + a = omega in rw (same, place) (ap (λ l. mem at ∷ l) (join mem (at + 1) a b))
+
+pub words_are : (mem : ℕ → ℕ) → ((a : ℕ) → mem a < 256) → (n at : ℕ) → bytes_from mem at (8 * n) ≡ words (loaded_words mem at n)
+unfolding bytes_from
+words_are mem small zero at = refl
+words_are mem small (suc n) at =
+    let size : 8 * suc n ≡ 8 + 8 * n = omega in
+    ap (bytes_from mem at) size ∙ join mem at 8 (8 * n)
+    ∙ ap (λ l. l ++ bytes_from mem (at + 8) (8 * n)) (sym (one_word mem small 8 at))
+    ∙ ap (λ l. little_endian 8 (load_bytes mem 8 at) ++ l) (words_are mem small n (at + 8))
+
+pub received_at : (text : List Byte) (index : ℕ) → index < length text → (b : Byte) × (Lists.get? text index ≡ some b) × (get_or (numbers text) index 0 ≡ Bits.toNat b)
+received_at [] index never = absurd omega
+received_at (b ∷ text) zero inside = (b, refl, refl)
+received_at (b ∷ text) (suc index) inside = received_at text index omega
+
+pub length_numbers : (text : List Byte) → length (numbers text) ≡ length text
+length_numbers [] = refl
+length_numbers (b ∷ text) = ap suc (length_numbers text)
+
+-- ---- Slots
+
+unfoldable pub quiet : Slots → Slots
+quiet f k = cond (eqb k 0) (f 0) (cond (ltb k 11) 0 (f k))
+
+pub quiet_low : (f : Slots) (k : ℕ) → 1 ≤ k → k < 11 → quiet f k ≡ 0
+unfolding quiet
+quiet_low f k some_there below =
+    let a : eqb k 0 ≡ false = grind_qf only some_there in let b : ltb k 11 ≡ true = grind_qf only below in rw (a, b) refl
+
+pub quiet_high : (f : Slots) (k : ℕ) → 11 ≤ k → quiet f k ≡ f k
+unfolding quiet
+quiet_high f k high =
+    let a : eqb k 0 ≡ false = grind_qf only high in let b : ltb k 11 ≡ false = grind_qf only high in rw (a, b) refl
+
+pub far_quiet : (f : Slots) → far (quiet f) ≡ far f
+unfolding far
+far_quiet f = fun_ext λ a. quiet_high f (FAR + a) omega
+
+pub hushed_high : (e : Slots) (k : ℕ) → 10 ≤ k → hushed e k ≡ e k
+unfolding hushed
+hushed_high e k high = let a : ltb k 10 ≡ false = grind_qf only high in rw a refl
+
+pub far_hushed : (e : Slots) → far (hushed e) ≡ far e
+unfolding far
+far_hushed e = fun_ext λ a. hushed_high e (FAR + a) omega
+
+pub over_quiet : (f : Slots) (gas : ℕ) (e : Slots) → Over f gas e → Over (quiet f) gas (hushed e)
+unfolding quiet hushed
+over_quiet f gas e over = record {
+  first = over.first;
+  others = λ k below. by_order k 10
+    (λ low.
+      let a : ltb k 10 ≡ true = grind_qf only low in
+      rw a (quiet_low f (k + 1) omega omega))
+    λ high. quiet_high f (k + 1) omega ∙ over.others k below ∙ sym (hushed_high e k high);
+  beyond = far_quiet f ∙ over.beyond ∙ sym (far_hushed e);
+}
+
+heard_in : (e : Slots) (to : ℕ) (text : List ℕ) (k : ℕ) → to ≤ k → k < to + 6 → heard e to text k ≡ word_of text (to + 5 - k)
+unfolding heard
+heard_in e to text k low high =
+    let a : leb to k ≡ true = grind_qf only low in let b : ltb k (to + 6) ≡ true = grind_qf only high in rw (a, b) refl
+
+pub heard_out : (e : Slots) (to : ℕ) (text : List ℕ) (k : ℕ) → (k < to) ⊎ (to + 6 ≤ k) → heard e to text k ≡ e k
+unfolding heard
+heard_out e to text k (inl low) = let a : leb to k ≡ false = grind_qf only low in rw a refl
+heard_out e to text k (inr high) =
+    let a : leb to k ≡ true = grind_qf only high in let b : ltb k (to + 6) ≡ false = grind_qf only high in rw (a, b) refl
+
+pub far_heard : (e : Slots) (to : ℕ) (text : List ℕ) → to + 6 < FAR → far (heard e to text) ≡ far e
+unfolding far
+far_heard e to text near = fun_ext λ a. heard_out e to text (FAR + a) (inr omega)
+
+pub over_heard : (f : Slots) (gas : ℕ) (e : Slots) (to : ℕ) (text : List ℕ) → to + 7 < FAR → Over f gas e → Over (heard f (to + 1) text) gas (heard e to text)
+over_heard f gas e to text near over = record {
+  first = heard_out f (to + 1) text 0 (inl omega) ∙ over.first;
+  others = λ k below. by_order k to
+    (λ low. heard_out f (to + 1) text (k + 1) (inl omega) ∙ over.others k below ∙ sym (heard_out e to text k (inl low)))
+    λ from. by_order k (to + 6)
+      (λ low.
+        let same : to + 1 + 5 - (k + 1) ≡ to + 5 - k = omega in
+        heard_in f (to + 1) text (k + 1) omega omega ∙ ap (word_of text) same ∙ sym (heard_in e to text k from low))
+      λ high. heard_out f (to + 1) text (k + 1) (inr omega) ∙ over.others k below ∙ sym (heard_out e to text k (inr high));
+  beyond = far_heard f (to + 1) text omega ∙ over.beyond ∙ sym (far_heard e to text omega);
+}
+
+-- ---- Zeroing the 10 register slots
+
+abbrev pub wiped : List ℕ → State → State
+wiped [] s = s
+wiped (r ∷ rs) s = wiped rs (put s r 0)
+
+abbrev zero_insts : List ℕ → List Inst
+zero_insts [] = []
+zero_insts (r ∷ rs) = Inst.MovZ true r 0 0 ∷ zero_insts rs
+
+wipes_acts : (p : ArmThread.Execution.Permissions) (rs : List ℕ) (s : State)
+    → Acts p (Rattle.wasmc.specs.Pieces.acts (zero_insts rs)) s (some (wiped rs s))
+wipes_acts p [] s = refl
+wipes_acts p (r ∷ rs) s = (put s r 0, refl, wipes_acts p rs (put s r 0))
+
+abbrev pub TEN : List ℕ
+TEN = [ 9, 10, 11, 12, 13, 14, 15, 22, 23, 24 ]
+
+pub hushes : (p : ArmThread.Execution.Permissions) (s : State) → Acts p hushing_ps s (some (wiped TEN s))
+hushes p s =
+    (put s 9 0, refl,
+    (put (put s 9 0) 10 0, refl,
+    (put (put (put s 9 0) 10 0) 11 0, refl,
+    (put (put (put (put s 9 0) 10 0) 11 0) 12 0, refl,
+    (put (put (put (put (put s 9 0) 10 0) 11 0) 12 0) 13 0, refl,
+    (put (put (put (put (put (put s 9 0) 10 0) 11 0) 12 0) 13 0) 14 0, refl,
+    (put (put (put (put (put (put (put s 9 0) 10 0) 11 0) 12 0) 13 0) 14 0) 15 0, refl,
+    (put (put (put (put (put (put (put (put s 9 0) 10 0) 11 0) 12 0) 13 0) 14 0) 15 0) 22 0, refl,
+    (put (put (put (put (put (put (put (put (put s 9 0) 10 0) 11 0) 12 0) 13 0) 14 0) 15 0) 22 0) 23 0, refl,
+    (wiped TEN s, refl, refl))))))))))
+
+pub formed_wiped : (rs : List ℕ) (s : State) → Fits s → Fits (wiped rs s)
+formed_wiped [] s fits = fits
+formed_wiped (r ∷ rs) s fits = formed_wiped rs (put s r 0) (put_fits s fits r 0)
+
+pub wiped_mem : (rs : List ℕ) (s : State) → State.memory (wiped rs s) ≡ State.memory s
+wiped_mem [] s = refl
+wiped_mem (r ∷ rs) s = wiped_mem rs (put s r 0) ∙ put_mem s r 0
+
+pub wiped_gas : (s : State) → State.x (wiped TEN s) GAS ≡ State.x s GAS
+wiped_gas s = refl
+
+pub wiped_sp : (s : State) → State.x (wiped TEN s) SP ≡ State.x s SP
+wiped_sp s = refl
+
+pub wiped_base : (s : State) → State.x (wiped TEN s) BASE ≡ State.x s BASE
+wiped_base s = refl
+
+pub wiped_low : (s : State) (k r : ℕ) → 1 ≤ k → k < 11 → held_reg k ≡ some r → State.x (wiped TEN s) r ≡ 0
+wiped_low s zero r ge lt _ = absurd omega
+wiped_low s (suc zero) r _ _ hr = let eq : r ≡ 9 = cc hr in rw eq refl
+wiped_low s (suc (suc zero)) r _ _ hr = let eq : r ≡ 10 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc zero))) r _ _ hr = let eq : r ≡ 11 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc zero)))) r _ _ hr = let eq : r ≡ 12 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc zero))))) r _ _ hr = let eq : r ≡ 13 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc (suc zero)))))) r _ _ hr = let eq : r ≡ 14 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc (suc (suc zero))))))) r _ _ hr = let eq : r ≡ 15 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) r _ _ hr = let eq : r ≡ 22 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) r _ _ hr = let eq : r ≡ 23 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) r _ _ hr = let eq : r ≡ 24 = cc hr in rw eq refl
+wiped_low s (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))) r _ lt _ = absurd omega
+
+-- ---- Comparisons
+
+pub all_went_acts : (p : ArmThread.Execution.Permissions) (s : State) → Fits s
+    → let fl = difference_flags 64 (State.x s 0) (State.x s 2) in
+      let t = Straight.flagged s fl in
+      Acts p all_went_ps s (some t)
+      × (holds (cond_bits Cond.Ne) (State.flags t) ≡ not (eqb (State.x s 0) (State.x s 2)))
+all_went_acts p s fits =
+    let fl = difference_flags 64 (State.x s 0) (State.x s 2) in
+    let t = Straight.flagged s fl in
+    let d : Does p (comparing true 0 2) s t =
+      comparing_does p true 0 2 s
+      ∙ ap (λ w. some (Straight.flagged s (difference_flags 64 (Straight.read s 0 64) w))) (Straight.read_64_fits s fits 2)
+      ∙ ap (λ v. some (Straight.flagged s (difference_flags 64 v (State.x s 2)))) (Straight.read_64_fits s fits 0) in
+    (acts_one p (comparing true 0 2) s t d,
+      compares true Cond.Ne (State.x s 0) (State.x s 2) (not (eqb (State.x s 0) (State.x s 2)))
+        (fits.registers 0) (fits.registers 2) refl)
+
+pub too_much_acts : (p : ArmThread.Execution.Permissions) (s : State) → Fits s
+    → let fl = difference_flags 64 (State.x s GAS) (State.x s 1) in
+      let t = Straight.flagged s fl in
+      Acts p too_much_ps s (some t)
+      × (holds (cond_bits Cond.Lo) (State.flags t) ≡ ltb (State.x s GAS) (State.x s 1))
+too_much_acts p s fits =
+    let fl = difference_flags 64 (State.x s GAS) (State.x s 1) in
+    let t = Straight.flagged s fl in
+    let d : Does p (comparing true GAS 1) s t =
+      comparing_does p true GAS 1 s
+      ∙ ap (λ w. some (Straight.flagged s (difference_flags 64 (Straight.read s GAS 64) w))) (Straight.read_64_fits s fits 1)
+      ∙ ap (λ v. some (Straight.flagged s (difference_flags 64 v (State.x s 1)))) (Straight.read_64_fits s fits GAS) in
+    (acts_one p (comparing true GAS 1) s t d,
+      compares true Cond.Lo (State.x s GAS) (State.x s 1) (ltb (State.x s GAS) (State.x s 1))
+        (fits.registers GAS) (fits.registers 1) refl)
+
+-- ---- Frame-parameterized lemmas
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  pub record Still (f : Slots) (s : State) : Type 0 where
+    pub gas : State.x s GAS ≡ f 0
+    pub low : State.x s SP ≡ foot F
+    pub base : State.x s BASE ≡ elf-STACK_TOP
+    pub frozen : (a : ℕ) → foot F ≤ a → a < elf-STACK_TOP → State.memory s a ≡ F.kept a
+    pub above : (a : ℕ) → State.memory s (elf-STACK_TOP + a) ≡ far f a
+    pub sized : Sized (State.memory s)
+    pub values : (k : ℕ) → 11 ≤ k → k < limit → load_bytes (State.memory s) 8 (spot F k) ≡ f k
+
+  pub stills : (f : Slots) (s : State) → 1 ≤ limit → Holds limit F f s → Still (quiet f) s
+  unfolding held quiet
+  stills f s some_slots it = record {
+    gas = it.values 0 some_slots;
+    low = it.low; base = it.base; frozen = it.frozen;
+    above = λ a. it.above a ∙ sym (ap (λ g. g a) (far_quiet f));
+    sized = it.sized;
+    values = λ k high inside.
+      let a : eqb k 0 ≡ false = grind_qf only high in
+      let b : ltb k 8 ≡ false = grind_qf only high in
+      let c : ltb k 11 ≡ false = grind_qf only high in
+      rw (a, c) (rw (a, b, c) at (it.values k inside));
+  }
+
+  pub record Beside (s t : State) : Type 0 where
+    pub gas : State.x t GAS ≡ State.x s GAS
+    pub low : State.x t SP ≡ State.x s SP
+    pub base : State.x t BASE ≡ State.x s BASE
+
+  pub same_still : (f : Slots) (s t : State) → Beside s t → ((a : ℕ) → State.memory t a ≡ State.memory s a) → Still f s → Still f t
+  same_still f s t beside same it = record {
+    gas = beside.gas ∙ it.gas; low = beside.low ∙ it.low; base = beside.base ∙ it.base;
+    frozen = λ a from below. same a ∙ it.frozen a from below;
+    above = λ a. same (elf-STACK_TOP + a) ∙ it.above a;
+    sized = subst (λ m. Sized m) (sym (fun_ext same)) it.sized;
+    values = λ k high inside. subst (λ m. load_bytes m 8 (spot F k) ≡ f k) (sym (fun_ext same)) (it.values k high inside);
+  }
+
+  pub settled : (f : Slots) (s : State) → Fits s → ((k : ℕ) → 1 ≤ k → k < 11 → f k ≡ 0) → Still f s
+      → Holds limit F f (wiped TEN s)
+  unfolding held
+  settled f s formed zeros it =
+      let wm = wiped_mem TEN s in
+      record {
+        formed = formed_wiped TEN s formed;
+        low = wiped_sp s ∙ it.low;
+        frozen = λ a from below. ap (λ m. m a) wm ∙ it.frozen a from below;
+        base = wiped_base s ∙ it.base;
+        above = λ a. ap (λ m. m (elf-STACK_TOP + a)) wm ∙ it.above a;
+        sized = rw wm it.sized;
+        values = λ k inside. elim (kind k) [
+          | Rattle.wasmc.crate.proofs.Machine.Places.first is _ ↦ rw is (wiped_gas s ∙ it.gas)
+          | Rattle.wasmc.crate.proofs.Machine.Places.low_reg ge lt hr ↦ rw hr (wiped_low s k (k + 8) (omega ge) (omega lt) hr ∙ sym (zeros k (omega ge) (omega lt)))
+          | Rattle.wasmc.crate.proofs.Machine.Places.high_reg ge lt hr ↦ rw hr (wiped_low s k (k + 14) (omega ge) lt hr ∙ sym (zeros k (omega ge) lt))
+          | memory ge hr ↦ rw hr (ap (λ m. load_bytes m 8 (spot F k)) wm ∙ it.values k ge inside)
+        ];
+      }
+
+  pub can_read_there : (a : ℕ) → elf-STACK_TOP - elf-STACK ≤ a → a < elf-TOP → can_read (F.perm a) ≡ true
+  can_read_there a low high = ap can_read (writable_frame limit F few room a low high)
+
+  pub can_write_there : (a : ℕ) → elf-STACK_TOP - elf-STACK ≤ a → a < elf-TOP → can_write (F.perm a) ≡ true
+  can_write_there a low high = ap can_write (writable_frame limit F few room a low high)
+
+  pub words_came : (f : Slots) (s t : State) (to : ℕ) (text : List Byte) → 11 ≤ to → to + 5 < limit → length text ≡ 48
+      → Beside s t → IsFilled (State.memory s) (spot F (to + 5)) text (State.memory t) → Still f s → Still (heard f to (numbers text)) t
+  unfolding word_of
+  words_came f s t to text high inside long beside filled it =
+      let first = spot F (to + 5) in
+      let same : (a : ℕ) → (a < first) ⊎ (first + 48 ≤ a) → State.memory t a ≡ State.memory s a = λ a away. filled.outside a (rw long away) in
+      record {
+        gas = beside.gas ∙ it.gas ∙ sym (heard_out f to (numbers text) 0 (inl omega));
+        low = beside.low ∙ it.low; base = beside.base ∙ it.base;
+        frozen = λ a from below. same a (inr omega) ∙ it.frozen a from below;
+        above = λ a. same (elf-STACK_TOP + a) (inr omega) ∙ it.above a ∙ sym (ap (λ g. g a) (far_heard f to (numbers text) omega));
+        sized = rw (load_bytes_alike (State.memory t) (State.memory s) 8 (elf-STACK_TOP + elf-ROOM) (elf-STACK_TOP + elf-ROOM) λ i _. same (elf-STACK_TOP + elf-ROOM + i) (inr omega)) it.sized;
+        values = λ k from below. by_order k to
+          (λ low. load_bytes_alike (State.memory t) (State.memory s) 8 (spot F k) (spot F k) (λ i _. same (spot F k + i) (inr omega))
+            ∙ it.values k from below ∙ sym (heard_out f to (numbers text) k (inl low)))
+          λ past. by_order k (to + 6)
+            (λ low.
+              load_bytes_alike (State.memory t) (λ a. get_or (numbers text) a 0) 8 (spot F k) (8 * (to + 5 - k)) (λ i lt8.
+                let j = 8 * (to + 5 - k) + i in
+                let place : spot F k + i ≡ first + j = omega in
+                let (b, there, is) = received_at text j (rw long (omega (past, low, lt8))) in
+                ap (State.memory t) place ∙ filled.inside j b there ∙ sym is)
+              ∙ sym (heard_in f to (numbers text) k past low))
+            λ later. load_bytes_alike (State.memory t) (State.memory s) 8 (spot F k) (spot F k) (λ i lt8. same (spot F k + i) (inl (omega (later, lt8))))
+              ∙ it.values k from below ∙ sym (heard_out f to (numbers text) k (inr later));
+      }
+
+  pub bytes_came : (f : Slots) (s t : State) (at n : ℕ) (text : List Byte) → at + n ≤ elf-ROOM → length text ≡ n
+      → Beside s t → IsFilled (State.memory s) (elf-STACK_TOP + at) text (State.memory t) → Still f s → Still (with_far f (placed_at (far f) at (numbers text))) t
+  unfolding with_far placed_at
+  bytes_came f s t at n text inside long beside filled it =
+      let same : (a : ℕ) → (a < elf-STACK_TOP + at) ⊎ (elf-STACK_TOP + at + n ≤ a) → State.memory t a ≡ State.memory s a = λ a away. filled.outside a (rw long away) in
+      let size_is : length (numbers text) ≡ n = length_numbers text ∙ long in
+      record {
+        gas = beside.gas ∙ it.gas;
+        low = beside.low ∙ it.low; base = beside.base ∙ it.base;
+        frozen = λ a from below. same a (inl omega) ∙ it.frozen a from below;
+        above = λ a. by_order a at
+          (λ low.
+            let out : leb at a ≡ false = grind_qf only low in
+            same (elf-STACK_TOP + a) (inl omega) ∙ it.above a ∙ sym (far_with f (placed_at (far f) at (numbers text)) a ∙ rw out refl))
+          λ from. by_order a (at + n)
+            (λ low.
+              let j = a - at in
+              let place : elf-STACK_TOP + a ≡ elf-STACK_TOP + at + j = omega in
+              let one : leb at a ≡ true = grind_qf only from in
+              let two : ltb a (at + n) ≡ true = grind_qf only low in
+              let (b, there, is) = received_at text j (rw long omega) in
+              ap (State.memory t) place ∙ filled.inside j b there ∙ sym (far_with f (placed_at (far f) at (numbers text)) a ∙ rw (size_is, one, two) is))
+            λ high.
+              let one : leb at a ≡ true = grind_qf only from in
+              let two : ltb a (at + n) ≡ false = grind_qf only high in
+              same (elf-STACK_TOP + a) (inr omega) ∙ it.above a ∙ sym (far_with f (placed_at (far f) at (numbers text)) a ∙ rw (size_is, one, two) refl);
+        sized = rw (load_bytes_alike (State.memory t) (State.memory s) 8 (elf-STACK_TOP + elf-ROOM) (elf-STACK_TOP + elf-ROOM) λ i _. same (elf-STACK_TOP + elf-ROOM + i) (inr omega)) it.sized;
+        values = λ k from below.
+          let near : ltb k FAR ≡ true = grind_qf only (few, below) in
+          rw near (load_bytes_alike (State.memory t) (State.memory s) 8 (spot F k) (spot F k) (λ i lt8. same (spot F k + i) (inl (omega (few, room, from, below, lt8)))) ∙ it.values k from below);
+      }
+
+  -- ---- What the registers have before a call
+
+  pub record Asked (s t : State) (first count number : ℕ) : Type 0 where
+    pub beside : Beside s t
+    pub memory : State.memory t ≡ State.memory s
+    pub formed : Fits t
+    pub x8 : State.x t 8 ≡ number
+    pub x0 : State.x t 0 ≡ HOST
+    pub x1 : State.x t 1 ≡ first
+    pub x2 : State.x t 2 ≡ count
+
+  pub sends_words : (s : State) (from : ℕ) → Fits s → State.x s SP ≡ foot F → 10 ≤ from → from + 6 < limit
+      → (t : State) × Acts F.perm (say_words_ps from) s (some t) × Asked s t (spot F (from + 6)) 48 WRITE
+  sends_words s from fits sp high inside =
+      let d_val = Rattle.wasmc.specs.Pieces.depth (from + 6) in
+      let d_lt : d_val < 2 ^ 64 = omega (few, inside) in
+      let (s1, a1, x1_1, oth1, _, _, m1, f1) = add_number_sub F.perm 1 SP d_val s fits omega omega d_lt in
+      let s2 = put s1 2 48 in
+      let s3 = put s2 0 HOST in
+      let s4 = put s3 8 WRITE in
+      let a2 = acts_const F.perm 2 48 s1 f1 omega omega in
+      let a3 = acts_const F.perm 0 HOST s2 (put_fits s1 f1 2 48) omega omega in
+      let a4 = acts_const F.perm 8 WRITE s3 (put_fits s2 (put_fits s1 f1 2 48) 0 HOST) omega omega in
+      (s4, acts_then F.perm (Rattle.wasmc.specs.Speech.address_of_ps (from + 6)) (Rattle.wasmc.specs.Speech.number_ps 2 48 ++ (Rattle.wasmc.specs.Speech.number_ps 0 HOST ++ Rattle.wasmc.specs.Speech.number_ps 8 WRITE)) s s1 (some s4) a1
+            (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 2 48) (Rattle.wasmc.specs.Speech.number_ps 0 HOST ++ Rattle.wasmc.specs.Speech.number_ps 8 WRITE) s1 s2 (some s4) a2
+              (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 0 HOST) (Rattle.wasmc.specs.Speech.number_ps 8 WRITE) s2 s3 (some s4) a3 a4)),
+        record {
+          beside = record {
+            gas = oth1 GAS omega omega;
+            low = oth1 SP omega omega;
+            base = oth1 BASE omega omega;
+          };
+          memory = put_mem s3 8 WRITE ∙ put_mem s2 0 HOST ∙ put_mem s1 2 48 ∙ m1;
+          formed = put_fits s3 (put_fits s2 (put_fits s1 f1 2 48) 0 HOST) 8 WRITE;
+          x8 = put_same s3 8 WRITE omega ∙ omega;
+          x0 = put_other s3 8 0 WRITE omega ∙ put_same s2 0 HOST omega ∙ omega;
+          x1 = put_other s3 8 1 WRITE omega ∙ put_other s2 0 1 HOST omega ∙ put_other s1 2 1 48 omega ∙ x1_1 ∙ rw sp (omega (few, room, high, inside));
+          x2 = put_other s3 8 2 WRITE omega ∙ put_other s2 0 2 HOST omega ∙ put_same s1 2 48 omega ∙ omega;
+        })
+
+  pub hears_words : (s : State) (to : ℕ) → Fits s → State.x s SP ≡ foot F → 10 ≤ to → to + 6 < limit
+      → (t : State) × Acts F.perm (hear_words_ps to) s (some t) × Asked s t (spot F (to + 6)) 48 RECVFROM
+        × (State.x t 3 ≡ MSG_WAITALL) × (State.x t 4 ≡ 0)
+  hears_words s to fits sp high inside =
+      let d_val = Rattle.wasmc.specs.Pieces.depth (to + 6) in
+      let d_lt : d_val < 2 ^ 64 = omega (few, inside) in
+      let (s1, a1, x1_1, oth1, _, _, m1, f1) = add_number_sub F.perm 1 SP d_val s fits omega omega d_lt in
+      let s2 = put s1 2 48 in
+      let s3 = put s2 0 HOST in
+      let s4 = put s3 3 MSG_WAITALL in
+      let s5 = put s4 4 0 in
+      let s6 = put s5 8 RECVFROM in
+      let f2 = put_fits s1 f1 2 48 in
+      let f3 = put_fits s2 f2 0 HOST in
+      let f4 = put_fits s3 f3 3 MSG_WAITALL in
+      let f5 = put_fits s4 f4 4 0 in
+      let a2 = acts_const F.perm 2 48 s1 f1 omega omega in
+      let a3 = acts_const F.perm 0 HOST s2 f2 omega omega in
+      let a4 = acts_const F.perm 3 MSG_WAITALL s3 f3 omega omega in
+      let a5 = acts_const F.perm 4 0 s4 f4 omega omega in
+      let a6 = acts_const F.perm 8 RECVFROM s5 f5 omega omega in
+      (s6, acts_then F.perm (Rattle.wasmc.specs.Speech.address_of_ps (to + 6)) (Rattle.wasmc.specs.Speech.number_ps 2 48 ++ (Rattle.wasmc.specs.Speech.number_ps 0 HOST ++ (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL ++ (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM)))) s s1 (some s6) a1
+            (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 2 48) (Rattle.wasmc.specs.Speech.number_ps 0 HOST ++ (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL ++ (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM))) s1 s2 (some s6) a2
+              (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 0 HOST) (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL ++ (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM)) s2 s3 (some s6) a3
+                (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL) (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM) s3 s4 (some s6) a4
+                  (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 4 0) (Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM) s4 s5 (some s6) a5 a6)))),
+        record {
+          beside = record {
+            gas = oth1 GAS omega omega;
+            low = oth1 SP omega omega;
+            base = oth1 BASE omega omega;
+          };
+          memory = put_mem s5 8 RECVFROM ∙ put_mem s4 4 0 ∙ put_mem s3 3 MSG_WAITALL ∙ put_mem s2 0 HOST ∙ put_mem s1 2 48 ∙ m1;
+          formed = put_fits s5 f5 8 RECVFROM;
+          x8 = put_same s5 8 RECVFROM omega ∙ omega;
+          x0 = put_other s5 8 0 RECVFROM omega ∙ put_other s4 4 0 0 omega ∙ put_other s3 3 0 MSG_WAITALL omega ∙ put_same s2 0 HOST omega ∙ omega;
+          x1 = put_other s5 8 1 RECVFROM omega ∙ put_other s4 4 1 0 omega ∙ put_other s3 3 1 MSG_WAITALL omega ∙ put_other s2 0 1 HOST omega ∙ put_other s1 2 1 48 omega ∙ x1_1 ∙ rw sp (omega (few, room, high, inside));
+          x2 = put_other s5 8 2 RECVFROM omega ∙ put_other s4 4 2 0 omega ∙ put_other s3 3 2 MSG_WAITALL omega ∙ put_other s2 0 2 HOST omega ∙ put_same s1 2 48 omega ∙ omega;
+        },
+        put_other s5 8 3 RECVFROM omega ∙ put_other s4 4 3 0 omega ∙ put_same s3 3 MSG_WAITALL omega ∙ omega,
+        put_other s5 8 4 RECVFROM omega ∙ put_same s4 4 0 omega ∙ omega)
+
+  bytes_setup : (f : Slots) (s : State) (at count p n : ℕ) → Holds limit F f s → at + 1 < limit → count + 1 < limit
+      → f (at + 1) % 4294967296 ≡ p → f (count + 1) % 4294967296 ≡ n
+      → (t : State) × Acts F.perm
+          (fetch_ps (count + 1) 2 ++ ([ Piece.Do (Rattle.arm64.specs.Forms.lowering 2 (fetch_reg (count + 1) 2)) ]
+          ++ (fetch_ps (at + 1) 1 ++ [ Piece.Do (Rattle.arm64.specs.Forms.lowering 1 (fetch_reg (at + 1) 1)), Piece.Do (Inst.Alu AluOp.Add true 1 BASE 1) ])))
+          s (some t)
+        × Beside s t × (State.memory t ≡ State.memory s) × Fits t
+        × (State.x t 1 ≡ elf-STACK_TOP + p) × (State.x t 2 ≡ n) × (State.x t 0 ≡ HOST → State.x t 0 ≡ HOST)
+  unfolding held
+  bytes_setup f s at count p n h_ near_a near_c p_is n_is =
+      let (s1, a1, h1, rc_eq, oth1, _, _, m1) = fetches limit F few room (count + 1) 2 f s h_ (inl omega) near_c in
+      let rc = fetch_reg (count + 1) 2 in
+      let s2 = put s1 2 n in
+      let d2 : Does F.perm (Rattle.arm64.specs.Forms.lowering 2 rc) s1 s2 =
+        lowering_does F.perm 2 rc s1 h1.formed ∙ ap (λ w. some (put s1 2 (w % 4294967296))) (rc_eq) ∙ ap (λ w. some (put s1 2 w)) n_is in
+      let h2 = scratch limit F few room f s1 2 n h1 (inl omega) in
+      let s2_2 : State.x s2 2 ≡ n = put_same s1 2 n omega ∙ omega n_is in
+      let (s3, a3, h3, ra_eq, oth3, _, _, m3) = fetches limit F few room (at + 1) 1 f s2 h2 (inl omega) near_a in
+      let ra = fetch_reg (at + 1) 1 in
+      let s3_2 : State.x s3 2 ≡ n = oth3 2 omega omega ∙ s2_2 in
+      let s4 = put s3 1 p in
+      let d4 : Does F.perm (Rattle.arm64.specs.Forms.lowering 1 ra) s3 s4 =
+        lowering_does F.perm 1 ra s3 h3.formed ∙ ap (λ w. some (put s3 1 (w % 4294967296))) ra_eq ∙ ap (λ w. some (put s3 1 w)) p_is in
+      let h4 = scratch limit F few room f s3 1 p h3 (inl omega) in
+      let s4_1 : State.x s4 1 ≡ p = put_same s3 1 p omega ∙ omega p_is in
+      let s4_2 : State.x s4 2 ≡ n = put_other s3 1 2 p omega ∙ s3_2 in
+      let s5 = put s4 1 (elf-STACK_TOP + p) in
+      let d5 : Does F.perm (Inst.Alu AluOp.Add true 1 BASE 1) s4 s5 =
+        alu_add_does F.perm true 1 BASE 1 s4
+        ∙ ap (λ w. some (put s4 1 ((Straight.read s4 BASE 64 + w) % 2 ^ 64))) (Straight.read_64_fits s4 h4.formed 1 ∙ s4_1)
+        ∙ ap (λ v. some (put s4 1 ((v + p) % 2 ^ 64))) (Straight.read_64_fits s4 h4.formed BASE ∙ h4.base)
+        ∙ ap (λ w. some (put s4 1 w)) (omega p_is) in
+      let h5 = scratch limit F few room f s4 1 (elf-STACK_TOP + p) h4 (inl omega) in
+      (s5, acts_then F.perm (fetch_ps (count + 1) 2) _ s s1 (some s5) a1
+            (s2, d2, acts_then F.perm (fetch_ps (at + 1) 1) _ s2 s3 (some s5) a3 (s4, d4, (s5, d5, refl))),
+        record {
+          gas = h5.values 0 omega ∙ sym (h_.values 0 omega);
+          low = h5.low ∙ sym h_.low;
+          base = h5.base ∙ sym h_.base;
+        },
+        put_mem s4 1 (elf-STACK_TOP + p) ∙ put_mem s3 1 p ∙ m3 ∙ put_mem s1 2 n ∙ m1,
+        h5.formed,
+        put_same s4 1 (elf-STACK_TOP + p) omega ∙ omega p_is,
+        put_other s4 1 2 (elf-STACK_TOP + p) omega ∙ s4_2,
+        λ x. x)
+
+  pub sends_bytes : (f : Slots) (s : State) (at count p n : ℕ) → Holds limit F f s → at + 1 < limit → count + 1 < limit
+      → f (at + 1) % 4294967296 ≡ p → f (count + 1) % 4294967296 ≡ n
+      → (t : State) × Acts F.perm (share_bytes_ps at count false) s (some t) × Asked s t (elf-STACK_TOP + p) n WRITE
+  sends_bytes f s at count p n h_ near_a near_c p_is n_is =
+      let (s1, a1, beside1, m1, f1, x1_1, x2_1, _) = bytes_setup f s at count p n h_ near_a near_c p_is n_is in
+      let s2 = put s1 0 HOST in
+      let s3 = put s2 8 WRITE in
+      let f2 = put_fits s1 f1 0 HOST in
+      let a2 = acts_const F.perm 0 HOST s1 f1 omega omega in
+      let a3 = acts_const F.perm 8 WRITE s2 f2 omega omega in
+      (s3, subst (λ ps'. Acts F.perm ps' s (some s3)) (simp append_assoc)
+            (acts_then F.perm _ (Rattle.wasmc.specs.Speech.number_ps 0 HOST ++ Rattle.wasmc.specs.Speech.number_ps 8 WRITE) s s1 (some s3) a1
+              (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 0 HOST) (Rattle.wasmc.specs.Speech.number_ps 8 WRITE) s1 s2 (some s3) a2 a3)),
+        record {
+          beside = record {
+            gas = put_other s2 8 GAS WRITE omega ∙ put_other s1 0 GAS HOST omega ∙ beside1.gas;
+            low = put_other s2 8 SP WRITE omega ∙ put_other s1 0 SP HOST omega ∙ beside1.low;
+            base = put_other s2 8 BASE WRITE omega ∙ put_other s1 0 BASE HOST omega ∙ beside1.base;
+          };
+          memory = put_mem s2 8 WRITE ∙ put_mem s1 0 HOST ∙ m1;
+          formed = put_fits s2 f2 8 WRITE;
+          x8 = put_same s2 8 WRITE omega ∙ omega;
+          x0 = put_other s2 8 0 WRITE omega ∙ put_same s1 0 HOST omega ∙ omega;
+          x1 = put_other s2 8 1 WRITE omega ∙ put_other s1 0 1 HOST omega ∙ x1_1;
+          x2 = put_other s2 8 2 WRITE omega ∙ put_other s1 0 2 HOST omega ∙ x2_1;
+        })
+
+  pub hears_bytes : (f : Slots) (s : State) (at count p n : ℕ) → Holds limit F f s → at + 1 < limit → count + 1 < limit
+      → f (at + 1) % 4294967296 ≡ p → f (count + 1) % 4294967296 ≡ n
+      → (t : State) × Acts F.perm (share_bytes_ps at count true) s (some t) × Asked s t (elf-STACK_TOP + p) n RECVFROM
+        × (State.x t 3 ≡ MSG_WAITALL) × (State.x t 4 ≡ 0)
+  hears_bytes f s at count p n h_ near_a near_c p_is n_is =
+      let (s1, a1, beside1, m1, f1, x1_1, x2_1, _) = bytes_setup f s at count p n h_ near_a near_c p_is n_is in
+      let s2 = put s1 0 HOST in
+      let s3 = put s2 3 MSG_WAITALL in
+      let s4 = put s3 4 0 in
+      let s5 = put s4 8 RECVFROM in
+      let f2 = put_fits s1 f1 0 HOST in
+      let f3 = put_fits s2 f2 3 MSG_WAITALL in
+      let f4 = put_fits s3 f3 4 0 in
+      let a2 = acts_const F.perm 0 HOST s1 f1 omega omega in
+      let a3 = acts_const F.perm 3 MSG_WAITALL s2 f2 omega omega in
+      let a4 = acts_const F.perm 4 0 s3 f3 omega omega in
+      let a5 = acts_const F.perm 8 RECVFROM s4 f4 omega omega in
+      (s5, subst (λ ps'. Acts F.perm ps' s (some s5)) (simp append_assoc)
+            (acts_then F.perm _ (Rattle.wasmc.specs.Speech.number_ps 0 HOST ++ (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL ++ (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM))) s s1 (some s5) a1
+              (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 0 HOST) (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL ++ (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM)) s1 s2 (some s5) a2
+                (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 3 MSG_WAITALL) (Rattle.wasmc.specs.Speech.number_ps 4 0 ++ Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM) s2 s3 (some s5) a3
+                  (acts_then F.perm (Rattle.wasmc.specs.Speech.number_ps 4 0) (Rattle.wasmc.specs.Speech.number_ps 8 RECVFROM) s3 s4 (some s5) a4 a5)))),
+        record {
+          beside = record {
+            gas = put_other s4 8 GAS RECVFROM omega ∙ put_other s3 4 GAS 0 omega ∙ put_other s2 3 GAS MSG_WAITALL omega ∙ put_other s1 0 GAS HOST omega ∙ beside1.gas;
+            low = put_other s4 8 SP RECVFROM omega ∙ put_other s3 4 SP 0 omega ∙ put_other s2 3 SP MSG_WAITALL omega ∙ put_other s1 0 SP HOST omega ∙ beside1.low;
+            base = put_other s4 8 BASE RECVFROM omega ∙ put_other s3 4 BASE 0 omega ∙ put_other s2 3 BASE MSG_WAITALL omega ∙ put_other s1 0 BASE HOST omega ∙ beside1.base;
+          };
+          memory = put_mem s4 8 RECVFROM ∙ put_mem s3 4 0 ∙ put_mem s2 3 MSG_WAITALL ∙ put_mem s1 0 HOST ∙ m1;
+          formed = put_fits s4 f4 8 RECVFROM;
+          x8 = put_same s4 8 RECVFROM omega ∙ omega;
+          x0 = put_other s4 8 0 RECVFROM omega ∙ put_other s3 4 0 0 omega ∙ put_other s2 3 0 MSG_WAITALL omega ∙ put_same s1 0 HOST omega ∙ omega;
+          x1 = put_other s4 8 1 RECVFROM omega ∙ put_other s3 4 1 0 omega ∙ put_other s2 3 1 MSG_WAITALL omega ∙ put_other s1 0 1 HOST omega ∙ x1_1;
+          x2 = put_other s4 8 2 RECVFROM omega ∙ put_other s3 4 2 0 omega ∙ put_other s2 3 2 MSG_WAITALL omega ∙ put_other s1 0 2 HOST omega ∙ x2_1;
+        },
+        put_other s4 8 3 RECVFROM omega ∙ put_other s3 4 3 0 omega ∙ put_same s2 3 MSG_WAITALL omega ∙ omega,
+        put_other s4 8 4 RECVFROM omega ∙ put_same s3 4 0 omega ∙ omega)

@@ -1,0 +1,82 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bytes of machine code, for ARM64
+
+use arm64::{Cond, Inst, add, add_all};
+use arm64::exit;
+use crate::pieces::{Piece, asking, turning};
+
+ghost { from Rattle.arm64.specs.Constants use exiting };
+ghost { from Rattle.wasmc.specs.Assembled use Loops, Spelled, Spells, TrapStatus, check_insts, guard_insts };
+ghost { from native.List use length };
+
+/// What a program exits with when its code traps. It prints nothing then.
+pub const TRAPPED: u64 = 2;
+
+pub fn assemble(pieces: &[Piece]) -> Option<Vec<u8>>
+    ensures { (code : _) → result ≡ Option.some code → Spells code pieces.now }
+{
+    let mut code = Vec::new();
+    let mut next = 0;
+    while next < pieces.len() {
+        let fine = match pieces[next] {
+            Piece::Do { inst } => add(&mut code, inst),
+            Piece::Guard { cond } => add_guard(&mut code, cond),
+            Piece::NonZero { wide, reg } => add_check(&mut code, wide, reg),
+            Piece::Loop { round } => add_loop(&mut code, round),
+        };
+        if !fine {
+            return None;
+        }
+        next += 1;
+    }
+    Some(code)
+}
+
+/// A trap that the code jumps over if the condition holds
+fn add_guard(code: &mut Vec<u8>, cond: Cond) -> bool
+    ensures {
+        result ≡ true
+        → (part : List ℕ) × (code.new ≡ code.old ++ part)
+          × Spelled part (guard_insts cond (length (exiting TrapStatus)))
+    }
+{
+    let stop = exit(TRAPPED);
+    add(code, Inst::BCond { cond, by: (stop.len() + 1) as i32 }) && add_all(code, &stop)
+}
+
+/// And if the register isn't zero
+fn add_check(code: &mut Vec<u8>, wide: bool, reg: u32) -> bool
+    ensures {
+        result ≡ true
+        → (part : List ℕ) × (code.new ≡ code.old ++ part)
+          × Spelled part (check_insts wide reg (length (exiting TrapStatus)))
+    }
+{
+    let stop = exit(TRAPPED);
+    add(code, Inst::Cbnz { wide, rt: reg, by: (stop.len() + 1) as i32 }) && add_all(code, &stop)
+}
+
+/// The question, a jump out if `Eq`, the turn, and a jump back to the question
+fn add_loop(code: &mut Vec<u8>, round: crate::pieces::Round) -> bool
+    ensures {
+        result ≡ true → (part : List ℕ) × (code.new ≡ code.old ++ part) × Loops part round
+    }
+{
+    let Some(first) = asking(round) else {
+        return false
+    };
+    let Some(turn) = turning(round) else {
+        return false
+    };
+    if first.len() > 1000 || turn.len() > 1000 {
+        return false;
+    }
+    let out = (turn.len() + 2) as i32;
+    let back = (first.len() + turn.len() + 1) as i32;
+    add_all(code, &first)
+        && add(code, Inst::BCond { cond: Cond::Eq, by: out })
+        && add_all(code, &turn)
+        && add(code, Inst::B { by: -back })
+}

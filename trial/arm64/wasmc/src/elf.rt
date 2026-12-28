@@ -1,0 +1,102 @@
+// Copyright 2026 Anthropic PBC
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Rattle's examples/exprc (Copyright 2026 Anthropic PBC, Apache-2.0).
+
+//! The executable file, for ARM64.
+
+use std::alloc::out_of_memory;
+
+ghost { from Rattle.wasmc.specs.Elf use Fits, Parses, flat_le, le_bytes };
+
+/// The file has its own stack, and above that room for the WebAssembly's memory. It ends below where Linux places movable
+/// programs also with 39 bits of addresses.
+const TOP: u64 = 0x40_0000_0000;
+/// The room for memory: 512 pages of 64 KiB
+pub const ROOM: u64 = 0x200_0000;
+/// The memory's room, and after it the memory's size and the globals, with eight bytes each
+pub const SPACE: u64 = ROOM + 0x1_0000;
+pub const STACK_TOP: u64 = TOP - SPACE;
+/// The words that the frames of all active functions can have together, as in the interpreter's `stack.rt`
+pub const STACK_WORDS: u64 = wasm::stack::STACK_WORDS as u64;
+/// The stack's bytes. One word more is for the return address of the first function.
+pub const STACK: u64 = 8 * (STACK_WORDS + 1);
+
+const BASE: u64 = 0x40_0000;
+/// The largest page that Linux on ARM64 may have
+const PAGE: u64 = 0x1_0000;
+const FILE_HEADER: u64 = 64;
+const SEGMENT_HEADER: u64 = 56;
+const HEADERS: u64 = FILE_HEADER + 2 * SEGMENT_HEADER;
+const ET_EXEC: u64 = 2;
+const EM_AARCH64: u64 = 183;
+const PT_LOAD: u64 = 1;
+const READ_EXECUTE: u64 = 0b101;
+const READ_WRITE: u64 = 0b110;
+
+/// A file that doesn't end below its stack counts as running out of memory.
+pub fn elf(code: &[u8]) -> Vec<u8>
+    ensures {
+        (head : List ℕ) × (stack : ℕ) × (result ≡ head ++ code.now)
+        × (length head ≡ types.elf-HEADERS)
+        × Fits (length result) stack
+        × Parses result stack
+    }
+{
+    if code.len() as u64 > TOP {
+        out_of_memory();
+    }
+    let size = HEADERS + code.len() as u64;
+    // Whole pages, with room for the stack and for the memory
+    let stack = ((STACK + SPACE) / PAGE + 1) * PAGE;
+    if BASE + size + stack > TOP {
+        out_of_memory();
+    }
+    let mut file = header(size, stack);
+    file.extend_from_slice(code);
+    file
+}
+
+fn header(size: u64, stack: u64) -> Vec<u8>
+    requires { Fits size stack }
+    ensures size { length result ≡ types.elf-HEADERS }
+    ensures parses {
+        (code : List ℕ) → length (result ++ code) ≡ size → Parses (result ++ code) stack
+    }
+{
+    // 64-bit, little-endian, version 1
+    let mut out = vec![0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    fields(&mut out, 2, &[ET_EXEC, EM_AARCH64]);
+    // The version again
+    fields(&mut out, 4, &[1]);
+    // The entry point, where the segments are listed, no sections and no flags
+    fields(&mut out, 8, &[BASE + HEADERS, FILE_HEADER, 0]);
+    fields(&mut out, 4, &[0]);
+    // The headers' sizes, two segments and no sections
+    fields(&mut out, 2, &[FILE_HEADER, SEGMENT_HEADER, 2, 0, 0, 0]);
+    // Each segment's offset, two addresses, sizes in the file and in memory, and alignment
+    fields(&mut out, 4, &[PT_LOAD, READ_EXECUTE]);
+    fields(&mut out, 8, &[0, BASE, BASE, size, size, PAGE]);
+    fields(&mut out, 4, &[PT_LOAD, READ_WRITE]);
+    fields(&mut out, 8, &[0, TOP - stack, TOP - stack, 0, stack, PAGE]);
+    out
+}
+
+fn fields(out: &mut Vec<u8>, width: u8, mut values: &[u64])
+    ensures { out.new ≡ out.old ++ flat_le width values.now }
+{
+    while let [first, rest @ ..] = values {
+        little_endian(out, width, *first);
+        values = rest;
+    }
+}
+
+pub fn little_endian(out: &mut Vec<u8>, mut width: u8, mut value: u64)
+    ensures { out.new ≡ out.old ++ le_bytes width value }
+{
+    while width > 0 {
+        out.push((value % 256) as u8);
+        value /= 256;
+        width -= 1;
+    }
+}

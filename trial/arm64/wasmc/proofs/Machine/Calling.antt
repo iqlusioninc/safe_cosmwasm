@@ -1,0 +1,603 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call moves the stack pointer below the caller's frame, and the return moves it back. The caller's slots are where
+-- they were, and the callee's are where the caller has put them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, can_read, can_write
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Straight use Fits, State, memory_fits, put, put_fits, put_other, put_same, read_64_fits
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use comparing
+from Rattle.arm64.specs.Lemmas.Forms use comparing_does
+from Rattle.arm64.specs.Lemmas.Memory use Readable, Writable
+from Rattle.arm64.specs.Lemmas.Values use compares, difference_flags
+from Rattle.arm64.specs.Meaning use cond_bits
+from Rattle.arm64.types use Cond
+from Rattle.wasmc.crate.proofs.Far use far_is, far_kept, far_with, near_with
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.crate.proofs.Machine.Jumps use popped, pushed
+from Rattle.wasmc.crate.proofs.Machine.Operations use all
+from Rattle.wasmc.crate.proofs.Machine.Passing use Called, called, live_is, restoring, which
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Holds, Sized, add_number_add, add_number_sub, flagged, foot, held, keeps, put_mem,
+    scratch, spot, writable_frame
+from Rattle.wasmc.crate.proofs.Machine.Running use Acts, Does, acts_const, acts_one, acts_then
+from Rattle.wasmc.crate.proofs.Machine.Shifted use Has
+from Rattle.wasmc.specs.Elf use Fits as ElfFits
+from Rattle.wasmc.specs.Emitted use calling, checking, live, lowering, raising, restores, taking, target
+from Rattle.wasmc.specs.Machine use layout
+from Rattle.wasmc.specs.Pieces use BASE, CodesAll, GAS, SP, X16, X17, const_ps, held_reg
+from Rattle.wasmc.specs.Ran use Enters, Returns
+from Rattle.wasmc.specs.Slots use FAR, Slots, far, with, with_far
+from Rattle.wasmc.types use
+    elf-BASE, elf-ROOM, elf-STACK, elf-STACK_TOP, elf-STACK_WORDS, elf-TOP, flow-Body as Body,
+    pieces-Piece as Piece
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes, store_bytes-lt, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+-- ---- Any state whose stack is in order
+
+pub record Sound (perm : Permissions) (file stack : ℕ) (s : State) : Type 0 where
+  pub formed : Fits s
+  pub fits : ElfFits file stack
+  pub laid_out : (a : ℕ) → perm a ≡ layout file stack a
+  pub base : State.x s BASE ≡ elf-STACK_TOP
+  pub sized : Sized (State.memory s)
+
+pub load_same : (m m' : ℕ → ℕ) (n a : ℕ) → ((i : ℕ) → a ≤ i → i < a + n → m i ≡ m' i) → load_bytes m n a ≡ load_bytes m' n a
+unfolding load_bytes
+load_same m m' zero a same = refl
+load_same m m' (suc n) a same =
+    rw (same a omega omega, load_same m m' n (suc a) (λ i low high. same i omega omega)) refl
+
+held_gas : (F : Frame) (s : State) → held F s 0 ≡ State.x s GAS
+unfolding held
+held_gas F s = refl
+
+held_low_reg : (F : Frame) (s : State) (k : ℕ) → 1 ≤ k → k < 8 → held F s k ≡ State.x s (k + 8)
+unfolding held
+held_low_reg F s k ge lt =
+    let a : eqb k 0 ≡ false = grind_qf only ge in
+    let b : ltb k 8 ≡ true = grind_qf only lt in rw (a, b) refl
+
+held_high_reg : (F : Frame) (s : State) (k : ℕ) → 8 ≤ k → k < 11 → held F s k ≡ State.x s (k + 14)
+unfolding held
+held_high_reg F s k ge lt =
+    let a : eqb k 0 ≡ false = grind_qf only ge in
+    let b : ltb k 8 ≡ false = grind_qf only ge in
+    let c : ltb k 11 ≡ true = grind_qf only lt in rw (a, b, c) refl
+
+held_memory : (F : Frame) (s : State) (k : ℕ) → 11 ≤ k → held F s k ≡ load_bytes (State.memory s) 8 (spot F k)
+unfolding held
+held_memory F s k high =
+    let a : eqb k 0 ≡ false = grind_qf only high in
+    let b : ltb k 8 ≡ false = grind_qf only high in
+    let c : ltb k 11 ≡ false = grind_qf only high in rw (a, b, c) refl
+
+pub settled : (limit : ℕ) (F : Frame) (s : State) → Sound F.perm F.file F.stack s → State.x s SP ≡ foot F
+    → ((a : ℕ) → foot F ≤ a → a < elf-STACK_TOP → State.memory s a ≡ F.kept a)
+    → (bytes : ℕ → ℕ) → ((a : ℕ) → State.memory s (elf-STACK_TOP + a) ≡ bytes a)
+    → limit ≤ 1000000
+    → Holds limit F (with_far (held F s) bytes) s
+settled limit F s sound low frozen bytes above few = record {
+  formed = sound.formed;
+  low = low;
+  frozen = frozen;
+  base = sound.base;
+  above = λ a. above a ∙ sym (far_with (held F s) bytes a);
+  sized = sound.sized;
+  values = λ k inside. sym (near_with (held F s) bytes k omega);
+}
+
+pub sound_of : {limit : ℕ} {F : Frame} {e : Slots} {s : State} → Holds limit F e s → Sound F.perm F.file F.stack s
+sound_of {F = F} h_ = record { formed = h_.formed; fits = F.fits; laid_out = F.laid_out; base = h_.base; sized = h_.sized }
+
+-- ---- The stack pointer
+
+pub lowers : (p : Permissions) (words : ℕ) (s : State) → Fits s → 8 * words ≤ State.x s SP → words ≤ 400000
+    → (t : State) × Acts p (lowering words) s (some t)
+      × (State.x t SP ≡ State.x s SP - 8 * words)
+      × ((r : ℕ) → r ≢ SP → r ≢ X17 → State.x t r ≡ State.x s r)
+      × (State.memory t ≡ State.memory s) × Fits t
+lowers p words s fits le few =
+    let (t, a, sp_eq, oth, _, _, m_eq, ft) = add_number_sub p SP SP (8 * words) s fits omega omega omega in
+    (t, a, sp_eq ∙ omega (fits.registers SP, le, few), oth, m_eq, ft)
+
+pub raises : (p : Permissions) (words : ℕ) (s : State) → Fits s → State.x s SP + 8 * words < 2 ^ 64 → words ≤ 400000
+    → (t : State) × Acts p (raising words) s (some t)
+      × (State.x t SP ≡ State.x s SP + 8 * words)
+      × ((r : ℕ) → r ≢ SP → r ≢ X17 → State.x t r ≡ State.x s r)
+      × (State.memory t ≡ State.memory s) × Fits t
+raises p words s fits small few =
+    let (t, a, sp_eq, oth, _, _, m_eq, ft) = add_number_add p SP SP (8 * words) s fits omega omega omega in
+    (t, a, sp_eq ∙ mod64 small, oth, m_eq, ft)
+
+-- `Lo` says whether there is too little of the stack left.
+pub checks : (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (fit : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (words inner room gas : ℕ) (e : Slots) (s : State)
+    → words ≤ 400000 → inner ≤ 400000 → F.depth + room ≡ elf-STACK_WORDS + 1
+    → Has limit F few fit gas e s
+    → (t : State) × Acts F.perm (checking words inner) s (some t) × Has limit F few fit gas e t
+      × (holds (cond_bits Cond.Lo) (State.flags t) ≡ ltb room (words + 1 + inner))
+checks limit F few fit words inner room gas e s low1 low2 all_of_it has =
+    let v = elf-STACK_TOP - elf-STACK + 8 * (words + 1 + inner) in
+    let s1 = put s X16 v in
+    let h1 = scratch limit F few fit has.slots s X16 v has.holds (inr (inl refl)) in
+    let fl = difference_flags 64 (State.x s1 SP) (State.x s1 X16) in
+    let t = Straight.flagged s1 fl in
+    let d2 : Does F.perm (comparing true SP X16) s1 t =
+      comparing_does F.perm true SP X16 s1
+      ∙ ap (λ w. some (Straight.flagged s1 (difference_flags 64 (Straight.read s1 SP 64) w))) (read_64_fits s1 h1.formed X16)
+      ∙ ap (λ w. some (Straight.flagged s1 (difference_flags 64 w (State.x s1 X16)))) (read_64_fits s1 h1.formed SP) in
+    let v_is : State.x s1 X16 ≡ v = put_same s X16 v omega ∙ omega in
+    let top_is : State.x s1 SP ≡ elf-STACK_TOP - elf-STACK + 8 * room = h1.low ∙ omega all_of_it in
+    let lo_eq : holds (cond_bits Cond.Lo) fl ≡ ltb room (words + 1 + inner) =
+      compares true Cond.Lo (State.x s1 SP) (State.x s1 X16) (ltb (State.x s1 SP) (State.x s1 X16))
+        (h1.formed.registers SP) (h1.formed.registers X16) refl
+      ∙ rw (top_is, v_is) as_said in
+    (t, acts_then F.perm (const_ps X16 v) [ Piece.Do (comparing true SP X16) ] s s1 (some t)
+          (acts_const F.perm X16 v s has.holds.formed omega omega) (acts_one F.perm (comparing true SP X16) s1 t d2),
+      record { slots = has.slots; holds = flagged limit F few fit has.slots s1 fl h1; over = has.over },
+      lo_eq)
+  where
+    B : ℕ
+    B = elf-STACK_TOP - elf-STACK
+
+    as_said : ltb (B + 8 * room) (B + 8 * (words + 1 + inner)) ≡ ltb room (words + 1 + inner)
+    as_said = by_order room (words + 1 + inner)
+      (λ low.
+        let a : ltb room (words + 1 + inner) ≡ true = grind_qf only low in
+        let b : ltb (B + 8 * room) (B + 8 * (words + 1 + inner)) ≡ true = grind_qf only low in rw (a, b) refl)
+      (λ high.
+        let a : ltb room (words + 1 + inner) ≡ false = grind_qf only high in
+        let b : ltb (B + 8 * room) (B + 8 * (words + 1 + inner)) ≡ false = grind_qf only high in rw (a, b) refl)
+
+-- ---- Into a function
+
+pub record Back (F : Frame) (r : ℕ) (bytes : ℕ → ℕ) (gas : ℕ) (s : State) : Type 0 where
+  pub sound : Sound F.perm F.file F.stack s
+  pub top : State.x s SP ≡ foot F + 8
+  pub gas_is : State.x s GAS ≡ gas
+  pub value : State.x s 0 ≡ r
+  pub frozen : (a : ℕ) → foot F ≤ a → a < elf-STACK_TOP → State.memory s a ≡ F.kept a
+  pub above : (a : ℕ) → State.memory s (elf-STACK_TOP + a) ≡ bytes a
+
+abbrev pub under : Frame → (depth : ℕ) → State → Frame
+under F depth s = record {
+  perm = F.perm; file = F.file; stack = F.stack; depth = suc depth; kept = State.memory s; fits = F.fits; laid_out = F.laid_out;
+}
+
+mod _ (F₀ : Frame) (depth : ℕ) (d : State) (v : ℕ) (sound : Sound F₀.perm F₀.file F₀.stack d)
+    (low : State.x d SP ≡ elf-STACK_TOP - 8 * depth)
+    (deep : suc depth ≤ elf-STACK_WORDS + 1) (small : v < 2 ^ 64) where
+  abbrev c : State
+  c = pushed d v
+
+  abbrev F : Frame
+  F = under F₀ depth c
+
+  abbrev a₀ : ℕ
+  a₀ = elf-STACK_TOP - 8 * suc depth
+
+  pub top_is : State.x d SP - 8 ≡ a₀
+  top_is = rw low omega
+
+  pub may_push : Writable F₀.perm (State.x d SP - 8) 8
+  may_push =
+      let F_tmp : Frame = under F₀ depth d in
+      λ offset below.
+        let place : State.x d SP - 8 + offset ≡ a₀ + offset = rw top_is refl in
+        ap can_write (ap F₀.perm place ∙ writable_frame 0 F_tmp omega omega (a₀ + offset) omega omega)
+
+  pub outside : (a : ℕ) → a + 1 ≤ a₀ → State.memory c a ≡ State.memory d a
+  outside a away = rw top_is (store_bytes_outside (State.memory d) 8 a₀ v a (inl omega))
+
+  pub past : (a : ℕ) → a₀ + 8 ≤ a → State.memory c a ≡ State.memory d a
+  past a away = rw top_is (store_bytes_outside (State.memory d) 8 a₀ v a (inr omega))
+
+  pub the_word : load_bytes (State.memory c) 8 (foot F) ≡ v
+  the_word = rw top_is (load_bytes-store_bytes (State.memory d) 8 a₀ v small)
+
+  pub other : (n : ℕ) → n ≢ SP → n ≢ X16 → State.x c n ≡ State.x d n
+  other n ne_sp ne_16 =
+      put_other (record (put d X16 v) { memory = store_bytes (State.memory d) 8 (State.x d SP - 8) v }) SP n (State.x d SP - 8) ne_sp
+      ∙ put_other d X16 n v ne_16
+
+  pub pushed_top : State.x c SP ≡ foot F
+  pushed_top =
+      put_same (record (put d X16 v) { memory = store_bytes (State.memory d) 8 (State.x d SP - 8) v }) SP (State.x d SP - 8) omega
+      ∙ omega top_is
+
+  pub pushed_sound : Sound F₀.perm F₀.file F₀.stack c
+  pushed_sound = record {
+    formed = put_fits _ (memory_fits _ _ (put_fits d sound.formed X16 v) (store_bytes-lt (State.memory d) 8 _ v sound.formed.bytes)) SP _;
+    fits = sound.fits;
+    laid_out = sound.laid_out;
+    base = other BASE omega omega ∙ sound.base;
+    sized = rw (load_same (State.memory c) (State.memory d) 8 (elf-STACK_TOP + elf-ROOM) (λ i lo _. past i (omega lo))) sound.sized;
+  }
+
+  pub into : (limit : ℕ) → limit ≤ 1000000 → (bytes : ℕ → ℕ) → ((a : ℕ) → State.memory d (elf-STACK_TOP + a) ≡ bytes a)
+      → Holds limit F (with_far (held F c) bytes) c
+  into limit few bytes above =
+      settled limit F c pushed_sound pushed_top (λ a _ _. refl) bytes (λ a. past (elf-STACK_TOP + a) omega ∙ above a) few
+
+-- ---- Unshifted slots
+
+abbrev pub unshifted : Slots → Slots
+unshifted h = with_far (λ k. h (k + 1)) (far h)
+
+pub has_of : (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (fit : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (h : Slots) (s : State) → Holds limit F h s → Has limit F few fit (h 0) (unshifted h) s
+has_of limit F few fit h s h_ = record {
+  slots = h;
+  holds = h_;
+  over = record {
+    first = refl;
+    others = λ k below. sym (near_with (λ k. h (k + 1)) (far h) k omega);
+    beyond = sym (far_is (λ k. h (k + 1)) (far h));
+  };
+}
+
+pub fewer : {limit : ℕ} {F : Frame} {h : Slots} {s : State} (less : ℕ) → less ≤ limit → Holds limit F h s → Holds less F h s
+fewer less low h_ = record {
+  formed = h_.formed; low = h_.low; frozen = h_.frozen; base = h_.base;
+  above = h_.above; sized = h_.sized; values = λ k inside. h_.values k omega;
+}
+
+-- ---- A whole call
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (fit : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (words first : ℕ) (g : Body)
+    (some_words : 10 ≤ words) (few_words : words ≤ 400000) (few_inner : g.words ≤ 400000) (within : limit ≤ words + 1)
+    (args : first + g.params < limit) (result : g.gives ≡ true → first + 1 < limit) (slots : g.params + g.locals < g.limit)
+    (inside : g.limit ≤ g.words + 1) (enough : F.depth + words + 1 + g.words ≤ elf-STACK_WORDS + 1)
+    (before back : List Piece) (codes : CodesAll (words + 12 + g.words) (calling words first g.params g.locals) before)
+    (restored_by : CodesAll (words + 11) (restores words (live first)) back)
+    (gas : ℕ) (e : Slots) (s0 : State) (has : Has limit F few fit gas e s0) where
+  f : Slots
+  f = has.slots
+
+  f' : Slots
+  f' = with_far (held F s0) (far f)
+
+  near : (k : ℕ) → k < limit → f' k ≡ f k
+  unfolding f' f
+  near k low = near_with (held F s0) (far f) k omega ∙ has.holds.values k low
+
+  M : ℕ
+  M = words + 12 + g.words
+
+  record Prepared : Type 0 where
+    h : Slots
+    d : State
+    acts : Acts F.perm before s0 (some d)
+    holds : Holds M F h d
+    moved : Called words first g.params g.locals f' h
+
+  prepared : Prepared
+  unfolding f' M f
+  prepared =
+      let wide : Holds M F f' s0 = settled M F s0 (sound_of has.holds) has.holds.low has.holds.frozen (far f) has.holds.above omega in
+      let (h, is, moved) = called words first g.params g.locals some_words few_words omega omega f' in
+      let (d, acts, h_) = rw is at (all M F omega omega (calling words first g.params g.locals) before f' s0 codes wide) in
+      record { h = h; d = d; acts = acts; holds = h_; moved = moved }
+
+  h : Slots
+  h = prepared.h
+
+  d : State
+  d = prepared.d
+
+  all_held : Holds M F h d
+  unfolding h d
+  all_held = prepared.holds
+
+  moved : Called words first g.params g.locals f' h
+  unfolding h
+  moved = prepared.moved
+
+  lowered_pair : (t : State) × Acts F.perm (lowering words) d (some t)
+      × (State.x t SP ≡ State.x d SP - 8 * words)
+      × ((r : ℕ) → r ≢ SP → r ≢ X17 → State.x t r ≡ State.x d r)
+      × (State.memory t ≡ State.memory d) × Fits t
+  lowered_pair = lowers F.perm words d all_held.formed (omega all_held.low) few_words
+
+  pub lowered : State
+  lowered = lowered_pair.0
+
+  pub lowered_top : State.x lowered SP ≡ elf-STACK_TOP - 8 * (F.depth + words)
+  unfolding lowered lowered_pair
+  lowered_top = lowered_pair.2 ∙ rw all_held.low omega
+
+  lowered_sound : Sound F.perm F.file F.stack lowered
+  unfolding lowered lowered_pair
+  lowered_sound = record {
+    formed = lowered_pair.5;
+    fits = F.fits;
+    laid_out = F.laid_out;
+    base = lowered_pair.3 BASE omega omega ∙ all_held.base;
+    sized = rw lowered_pair.4 all_held.sized;
+  }
+
+  pub goes_down : Acts F.perm (before ++ lowering words) s0 (some lowered)
+  unfolding lowered lowered_pair d prepared
+  goes_down = acts_then F.perm before (lowering words) s0 d (some lowered) prepared.acts lowered_pair.1
+
+  pub may_call : Writable F.perm (State.x lowered SP - 8) 8
+  may_call = may_push F (F.depth + words) lowered 0 lowered_sound lowered_top omega omega
+
+  mod _ (v : ℕ) (small : v < 2 ^ 64) where
+    abbrev pub c2 : State
+    c2 = pushed lowered v
+
+    abbrev pub F' : Frame
+    F' = under F (F.depth + words) c2
+
+    pub way_back : load_bytes (State.memory c2) 8 (foot F') ≡ v
+    way_back = the_word F (F.depth + words) lowered v lowered_sound lowered_top omega small
+
+    seen : (t : ℕ) → 1 ≤ t → t < g.words + 11 → held F' c2 t ≡ h (target words t)
+    unfolding M lowered lowered_pair
+    seen t some_there low = elim (which words t) [
+      | inl (below_, is) ↦ by_order t 8
+          (λ lt8.
+            rw is (held_low_reg F' c2 t some_there lt8
+              ∙ other F (F.depth + words) lowered v lowered_sound lowered_top omega small (t + 8) (omega lt8) (omega lt8)
+              ∙ lowered_pair.3 (t + 8) (omega lt8) (omega lt8)
+              ∙ sym (held_low_reg F d t some_there lt8) ∙ all_held.values t omega))
+          (λ ge8.
+            rw is (held_high_reg F' c2 t ge8 below_
+              ∙ other F (F.depth + words) lowered v lowered_sound lowered_top omega small (t + 14) (omega (ge8, below_)) (omega (ge8, below_))
+              ∙ lowered_pair.3 (t + 14) (omega (ge8, below_)) (omega (ge8, below_))
+              ∙ sym (held_high_reg F d t ge8 below_) ∙ all_held.values t omega))
+      | inr (from, is) ↦
+          let same_spot : spot F' t ≡ spot F (words + 1 + t) = omega in
+          rw is (held_memory F' c2 t from
+            ∙ load_same (State.memory c2) (State.memory lowered) 8 (spot F' t) (λ i a b.
+                outside F (F.depth + words) lowered v lowered_sound lowered_top omega small i omega)
+            ∙ ap (λ m. load_bytes m 8 (spot F' t)) lowered_pair.4
+            ∙ ap (load_bytes (State.memory d) 8) same_spot ∙ sym (held_memory F d (words + 1 + t) omega) ∙ all_held.values (words + 1 + t) omega)
+    ]
+
+    h2 : Slots
+    h2 = with_far (held F' c2) (far h)
+
+    holds2 : Holds g.limit F' h2 c2
+    unfolding h2 lowered lowered_pair
+    holds2 = into F (F.depth + words) lowered v lowered_sound lowered_top omega small g.limit omega (far h)
+      (λ a. ap (λ m. m (elf-STACK_TOP + a)) lowered_pair.4 ∙ all_held.above a)
+
+    pub inner : Slots
+    inner = unshifted h2
+
+    inner_is : (k : ℕ) → k + 1 < g.limit → inner k ≡ h (target words (k + 1))
+    unfolding inner h2
+    inner_is k low = near_with (λ k. h2 (k + 1)) (far h2) k omega ∙ near_with (held F' c2) (far h) (k + 1) omega
+        ∙ seen (k + 1) omega omega
+
+    far_f' : far f' ≡ far e
+    unfolding f' f
+    far_f' = far_is (held F s0) (far f) ∙ has.over.beyond
+
+    pub begins : Enters g first e inner
+    unfolding f inner h2
+    begins = record {
+      taken = λ k low.
+        let a : first + 1 + k ≡ first + k + 1 = omega in
+        inner_is k omega ∙ moved.taken k low ∙ near (first + 1 + k) omega ∙ ap f a ∙ has.over.others (first + k) omega;
+      zeroed = λ k from low. inner_is k omega ∙ moved.zeroed k from low;
+      beyond = far_is (λ k. h2 (k + 1)) (far h2) ∙ far_is (held F' c2) (far h) ∙ moved.beyond ∙ far_f';
+    }
+
+    gas2 : h2 0 ≡ gas
+    unfolding h2 f M lowered lowered_pair
+    gas2 = near_with (held F' c2) (far h) 0 omega ∙ held_gas F' c2
+        ∙ other F (F.depth + words) lowered v lowered_sound lowered_top omega small GAS omega omega
+        ∙ lowered_pair.3 GAS omega omega ∙ sym (held_gas F d) ∙ all_held.values 0 omega
+        ∙ moved.gas ∙ near 0 omega ∙ has.over.first
+
+    pub has_inner : (few' : g.limit ≤ 1000000) (fit' : F'.depth + (g.limit - 11) ≤ elf-STACK_WORDS + 1)
+        → Has g.limit F' few' fit' gas inner c2
+    unfolding inner
+    has_inner few' fit' = subst (λ g_. Has g.limit F' few' fit' g_ inner c2) gas2 (has_of g.limit F' few' fit' h2 c2 holds2)
+
+    -- ---- And back
+
+    mod _ (r : ℕ) (bytes : ℕ → ℕ) (gas' : ℕ) (d3 : State) (from : Back F' r bytes gas' d3) where
+      top3 : State.x d3 SP + 8 * words ≡ foot F
+      top3 = rw from.top omega
+
+      raised_pair : (t : State) × Acts F.perm (raising words) d3 (some t)
+          × (State.x t SP ≡ State.x d3 SP + 8 * words)
+          × ((k : ℕ) → k ≢ SP → k ≢ X17 → State.x t k ≡ State.x d3 k)
+          × (State.memory t ≡ State.memory d3) × Fits t
+      raised_pair = raises F.perm words d3 from.sound.formed (rw top3 omega) few_words
+
+      d5 : State
+      d5 = raised_pair.0
+
+      stays : (a : ℕ) → foot F' + 8 ≤ a → a < elf-STACK_TOP → State.memory d3 a ≡ State.memory d a
+      unfolding lowered lowered_pair
+      stays a low high = from.frozen a omega high
+          ∙ past F (F.depth + words) lowered v lowered_sound lowered_top omega small a low
+          ∙ ap (λ m. m a) lowered_pair.4
+
+      R : ℕ
+      R = words + 11
+
+      h5 : Slots
+      h5 = with_far (held F d5) bytes
+
+      holds5 : Holds R F h5 d5
+      unfolding h5 R d5 raised_pair
+      holds5 = settled R F d5 (record {
+          formed = raised_pair.5;
+          fits = F.fits;
+          laid_out = F.laid_out;
+          base = raised_pair.3 BASE omega omega ∙ from.sound.base;
+          sized = rw raised_pair.4 from.sound.sized;
+        }) (raised_pair.2 ∙ top3)
+        (λ a low high. ap (λ m. m a) raised_pair.4 ∙ stays a omega high ∙ all_held.frozen a low high)
+        bytes (λ a. ap (λ m. m (elf-STACK_TOP + a)) raised_pair.4 ∙ from.above a) omega
+
+      still : (j : ℕ) → 11 ≤ j → j < words + 11 → h5 j ≡ h j
+      unfolding h5 M d5 raised_pair
+      still j low high = near_with (held F d5) bytes j omega ∙ held_memory F d5 j low
+          ∙ ap (λ m. load_bytes m 8 (spot F j)) raised_pair.4
+          ∙ load_same (State.memory d3) (State.memory d) 8 (spot F j) (λ i a b. stays i omega omega)
+          ∙ sym (held_memory F d j low) ∙ all_held.values j omega
+
+      record Taken (b : Bool) : Type 0 where
+        h6 : Slots
+        d6 : State
+        acts : Acts F.perm (taking b first) d5 (some d6)
+        holds : Holds R F h6 d6
+        given : b ≡ true → h6 (first + 1) ≡ r
+        others : (j : ℕ) → (b ≡ true → j ≢ first + 1) → h6 j ≡ h5 j
+        beyond : far h6 ≡ far h5
+
+      taken_by : (b : Bool) → g.gives ≡ b → Taken b
+      unfolding R d5 raised_pair
+      taken_by false is = record {
+        h6 = h5; d6 = d5; acts = refl; holds = holds5; given = λ never. absurd cc; others = λ j _. refl; beyond = refl;
+      }
+      taken_by true is =
+          let low = result is in
+          let (d6, acts_, h6_, _) = keeps R F omega omega (first + 1) h5 d5 holds5 omega in
+          let r_is : State.x d5 0 ≡ r = raised_pair.3 0 omega omega ∙ from.value in
+          record {
+            h6 = with h5 (first + 1) (State.x d5 0);
+            d6 = d6;
+            acts = acts_;
+            holds = h6_;
+            given = λ _. with_same h5 (first + 1) (State.x d5 0) ∙ r_is;
+            others = λ j differs. with_other h5 (first + 1) (State.x d5 0) j (differs refl);
+            beyond = far_kept h5 (first + 1) (State.x d5 0) omega;
+          }
+
+      pub comes_back : (d7 : State) × (after : Slots) × Acts F.perm (raising words ++ (taking g.gives first ++ back)) d3 (some d7)
+          × Returns g first r bytes e after × Has limit F few fit gas' after d7
+      unfolding h5 R f d5 raised_pair
+      comes_back =
+          let t = taken_by g.gives refl in
+          let (most, below_first, reaches) = live_is first in
+          let (h7, is, put_) = restoring words (live first) some_words few_words most t.h6 in
+          let (d7, acts, h7_) = rw is at (all R F omega omega (restores words (live first)) back t.h6 t.d6 restored_by t.holds) in
+          let gas7 : h7 0 ≡ gas' = put_.others 0 (inl refl) ∙ t.others 0 (λ _ same. omega) ∙ near_with (held F d5) bytes 0 omega
+            ∙ held_gas F d5 ∙ raised_pair.3 GAS omega omega ∙ from.gas_is in
+          let low_first : first < limit = omega args in
+          (d7, unshifted h7,
+            acts_then F.perm (raising words) (taking g.gives first ++ back) d3 d5 (some d7) raised_pair.1
+              (acts_then F.perm (taking g.gives first) back d5 t.d6 (some d7) t.acts acts),
+            record {
+              kept = λ k low. near_with (λ k. h7 (k + 1)) (far h7) k omega ∙ by_order k 10
+                  (λ small_k. put_.there k (reaches k low small_k)
+                    ∙ t.others (words + 10 - k) (λ yes same. let last = result yes in omega (last, same, small_k, within))
+                    ∙ still (words + 10 - k) omega omega ∙ moved.saved k (reaches k low small_k))
+                  (λ large. put_.others (k + 1) (inr (omega (most, large)))
+                    ∙ t.others (k + 1) (λ _ same. omega (same, low))
+                    ∙ still (k + 1) omega omega ∙ moved.kept (k + 1) omega omega)
+                ∙ near (k + 1) omega ∙ has.over.others k omega;
+              given = λ yes. near_with (λ k. h7 (k + 1)) (far h7) first omega ∙ put_.others (first + 1) (inr (omega below_first)) ∙ t.given yes;
+              beyond = far_is (λ k. h7 (k + 1)) (far h7) ∙ put_.beyond ∙ t.beyond ∙ far_is (held F d5) bytes;
+            },
+            subst (λ g_. Has limit F few fit g_ (unshifted h7) d7) gas7
+              (has_of limit F few fit h7 d7 (fewer limit omega h7_)))
+
+-- ---- A return
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (fit : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1)
+    (some_slots : 1 ≤ limit) (called_from : 1 ≤ F.depth)
+    (gas : ℕ) (e : Slots) (s : State) (has : Has limit F few fit gas e s) where
+  pub may_pop : Readable F.perm (State.x s SP) 8
+  may_pop offset inside =
+      let place : State.x s SP + offset ≡ foot F + offset = rw has.holds.low refl in
+      ap can_read (ap F.perm place ∙ writable_frame 0 F omega omega (foot F + offset) (omega fit) (omega fit))
+
+  pub the_way : load_bytes (State.memory s) 8 (State.x s SP) ≡ load_bytes F.kept 8 (foot F)
+  the_way = rw has.holds.low (load_same (State.memory s) F.kept 8 (foot F) λ i low high. has.holds.frozen i low (omega fit))
+
+  pub gives_back : (r : ℕ) → State.x s 0 ≡ r → Back F r (far e) gas (popped s)
+  gives_back r value =
+      let ret_addr = load_bytes (State.memory s) 8 (State.x s SP) in
+      let new_sp = State.x s SP + 8 in
+      let s1 = put s X16 ret_addr in
+      let s2 = popped s in
+      let mem_eq : State.memory s2 ≡ State.memory s =
+        put_mem s1 SP new_sp ∙ put_mem s X16 ret_addr in
+      record {
+        sound = record {
+          formed = put_fits s1 (put_fits s has.holds.formed X16 ret_addr) SP new_sp;
+          fits = F.fits;
+          laid_out = F.laid_out;
+          base = put_other s1 SP BASE new_sp omega ∙ put_other s X16 BASE ret_addr omega ∙ has.holds.base;
+          sized = rw mem_eq has.holds.sized;
+        };
+        top = put_same s1 SP new_sp omega ∙ rw has.holds.low omega;
+        gas_is = put_other s1 SP GAS new_sp omega ∙ put_other s X16 GAS ret_addr omega ∙ sym (held_gas F s) ∙ has.holds.values 0 some_slots ∙ has.over.first;
+        value = put_other s1 SP 0 new_sp omega ∙ put_other s X16 0 ret_addr omega ∙ value;
+        frozen = λ a low high. ap (λ m. m a) mem_eq ∙ has.holds.frozen a low high;
+        above = λ a. ap (λ m. m (elf-STACK_TOP + a)) mem_eq ∙ has.holds.above a ∙ ap (λ bytes. bytes a) has.over.beyond;
+      }
+
+-- The first function is called from no frame at all. Its slots are there already.
+pub again : (limit : ℕ) (F : Frame) (f : Slots) (d up : State) (v : ℕ) → F.depth ≡ 1 → limit ≤ 1000000 → v < 2 ^ 64
+    → Holds limit F f d
+    → State.x up SP ≡ State.x d SP + 8
+    → ((r : ℕ) → r ≢ SP → r ≢ X17 → State.x up r ≡ State.x d r)
+    → State.memory up ≡ State.memory d
+    → Fits up
+    → Holds limit (under F 0 (pushed up v)) f (pushed up v)
+again limit F f d up v first few small h_ up_sp up_oth up_mem up_fits =
+    let low : State.x up SP ≡ elf-STACK_TOP - 8 * 0 = up_sp ∙ rw (h_.low, first) omega in
+    let sound : Sound F.perm F.file F.stack up = record {
+      formed = up_fits;
+      fits = F.fits;
+      laid_out = F.laid_out;
+      base = up_oth BASE omega omega ∙ h_.base;
+      sized = rw up_mem h_.sized;
+    } in
+    let F' = under F 0 (pushed up v) in
+    let c2 = pushed up v in
+    record {
+      formed = (pushed_sound F 0 up v sound low omega small).formed;
+      low = pushed_top F 0 up v sound low omega small;
+      frozen = λ a _ _. refl;
+      base = (pushed_sound F 0 up v sound low omega small).base;
+      above = λ a. past F 0 up v sound low omega small (elf-STACK_TOP + a) omega ∙ ap (λ m. m (elf-STACK_TOP + a)) up_mem ∙ h_.above a;
+      sized = (pushed_sound F 0 up v sound low omega small).sized;
+      values = λ k inside. elim (Rattle.wasmc.crate.proofs.Machine.Places.kind k) [
+        | Rattle.wasmc.crate.proofs.Machine.Places.first is hr ↦
+            rw is (held_gas F' c2 ∙ other F 0 up v sound low omega small GAS omega omega
+              ∙ up_oth GAS omega omega ∙ sym (held_gas F d) ∙ h_.values 0 omega)
+        | Rattle.wasmc.crate.proofs.Machine.Places.low_reg ge lt hr ↦
+            held_low_reg F' c2 k (omega ge) lt
+            ∙ other F 0 up v sound low omega small (k + 8) (omega (ge, lt)) (omega (ge, lt))
+            ∙ up_oth (k + 8) (omega (ge, lt)) (omega (ge, lt))
+            ∙ sym (held_low_reg F d k (omega ge) lt) ∙ h_.values k inside
+        | Rattle.wasmc.crate.proofs.Machine.Places.high_reg ge lt hr ↦
+            held_high_reg F' c2 k ge lt
+            ∙ other F 0 up v sound low omega small (k + 14) (omega (ge, lt)) (omega (ge, lt))
+            ∙ up_oth (k + 14) (omega (ge, lt)) (omega (ge, lt))
+            ∙ sym (held_high_reg F d k ge lt) ∙ h_.values k inside
+        | Rattle.wasmc.crate.proofs.Machine.Places.memory high_k hr ↦
+            let same_spot : spot F' k ≡ spot F k = omega first in
+            held_memory F' c2 k high_k
+            ∙ load_same (State.memory c2) (State.memory up) 8 (spot F' k) (λ i a b. outside F 0 up v sound low omega small i omega)
+            ∙ ap (λ m. load_bytes m 8 (spot F' k)) up_mem
+            ∙ ap (load_bytes (State.memory d) 8) same_spot ∙ sym (held_memory F d k high_k) ∙ h_.values k inside
+      ];
+    }

@@ -1,0 +1,110 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a piece of code does to a process, on the model of ARM64 and Linux.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from ArmThread.Execution use Access, Machine
+from ArmThread.Linux use Ends, Runs, Trace
+pub from ArmThread.Linux use Process
+from ArmThread.Proofs.Running use Program
+use ArmThread.Proofs.Running as Running
+from ArmThread.Proofs.Straight use Stands, State
+from Rattle.wasmc.specs.Elf use Fits
+from Rattle.wasmc.specs.Process use ExitStatus, exited, writes_succeed
+from Rattle.wasmc.types use elf-BASE, elf-HEADERS, elf-SPACE, elf-STACK, elf-STACK_TOP, elf-TOP
+use X86.Base.Bits
+pub from X86User.Machine.Interface use U64
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], map, ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub Code : Type 0
+Code = List ℕ
+
+-- The file, the stack, and above it the room for memory.
+unfoldable pub layout : (file_size stack_size address : ℕ) → Access
+layout size stack address =
+    cond (leb elf-BASE address && ltb address (elf-BASE + size)) Access.read_execute (
+      cond (leb (elf-TOP - stack) address && ltb address elf-TOP) Access.read_write
+        Access.unmapped)
+
+-- What is fixed during a run.
+pub record Setting : Type 0 where
+  pub prog : Program
+  pub file : Code
+  pub stack : ℕ
+  pub fits : Fits (length file) stack
+  pub is_base : prog.base ≡ elf-BASE
+  pub is_code : prog.code ≡ file
+  pub laid_out : (a : ℕ) → prog.permissions a ≡ layout (length file) stack a
+
+abbrev pub unsigned : U64 → ℕ
+unsigned = Bits.toNat
+
+abbrev pub is_negative : U64 → Bool
+is_negative = Bits.msb
+
+abbrev pub slot : ℕ → U64
+slot = Bits.ofNat 64
+
+abbrev pub low_bytes : List U64 → List ℕ
+low_bytes = map λ x. unsigned x % 256
+
+abbrev pub slots : List ℕ → List U64
+slots = map slot
+
+-- Nothing is in the room for memory.
+abbrev pub Blank : (memory : ℕ → ℕ) → Type 0
+Blank memory = (a : ℕ) → a < elf-SPACE → memory (elf-STACK_TOP + a) ≡ 0
+
+-- The process's only thread is about to run `code`, which ends the file, with FPCR cleared.
+pub record IsAt (x : Setting) (proc : Process) (earlier code : Code) (s : State) (trace : Trace) : Type 0 where
+  pub at : Running.IsAt x.prog proc.machine earlier code
+  pub stands : Stands proc.machine s
+  pub is_file : x.file ≡ earlier ++ code
+  pub traced : proc.trace ≡ trace
+
+-- Linux has just started the program, before `WriteFpcr` clears FPCR.
+pub record Begins (x : Setting) (proc : Process) (head code : Code) : Type 0 where
+  pub at : Running.IsAt x.prog proc.machine head code
+  pub sized : length head ≡ elf-HEADERS
+  pub is_file : x.file ≡ head ++ code
+  pub traced : proc.trace ≡ []
+  pub blank : (a : ℕ) → a < elf-SPACE → Bits.toNat (proc.machine.memory (elf-STACK_TOP + a)) ≡ 0
+
+-- The code ends the process, and adds nothing to the trace.
+abbrev pub Exits : Code → (status : ℕ) → Type 0
+Exits code status =
+    (x : Setting) (earlier rest : Code) (before : State) (trace : Trace) (start : Process)
+    → IsAt x start earlier (code ++ rest) before trace
+    → Ends x.prog.permissions writes_succeed
+        (λ tr ended. (tr ≡ trace) × (ended ≡ exited status)) start
+
+-- From the program's start, the code leaves the value in `x0` and the stack pointer at `STACK_TOP`, and makes no system call.
+abbrev pub Computes : Code → U64 → Type 0
+Computes code value =
+    (x : Setting) (head rest : Code) (start : Process)
+    → Begins x start head (code ++ rest)
+    → length code ≤ length x.file
+    → Runs x.prog.permissions writes_succeed (λ _ _. ⊥)
+        (λ end. (after : State) × IsAt x end (head ++ code) rest after []
+          × (State.x after 0 ≡ unsigned value) × (State.x after 21 ≡ elf-STACK_TOP)) start
+
+-- From the program's start, the code ends the process instead, and prints nothing.
+abbrev pub Fails : Code → (status : ℕ) → Type 0
+Fails code status =
+    (x : Setting) (head rest : Code) (start : Process)
+    → Begins x start head (code ++ rest)
+    → length code ≤ length x.file
+    → Ends x.prog.permissions writes_succeed (λ tr ended. (tr ≡ []) × (ended ≡ exited status)) start
+
+-- From the start of a program that has a host, the code ends the process, and so that this holds.
+abbrev pub Concludes : Code → (Post : Trace → ExitStatus → Type 0) → Type 0
+Concludes code Post =
+    (x : Setting) (head rest : Code) (start : Process)
+    → Begins x start head (code ++ rest)
+    → length code ≤ length x.file
+    → Ends x.prog.permissions writes_succeed Post start

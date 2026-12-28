@@ -1,0 +1,1308 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for ARM64 integer, bit, and shift sequences bridging `Forms`/`Values` to `Rattle.wasm.specs.Numerics`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, size
+from ArmThread.Numbers use count_ones, holds, leading_zeros, logic_flags
+from ArmThread.Proofs.Straight use
+    Fits, State, flagged_fits, put, put_fits, put_other, put_same, read, read_64_fits, read_lt
+use ArmThread.Proofs.Straight as Straight
+from Rattle.arm64.specs.Forms use comparing, lowering, moving, setting, shifting, testing
+from Rattle.arm64.specs.Lemmas.Floats use fabs_bits, fcopysign_32, fcopysign_64, fneg_32, fneg_64
+from Rattle.arm64.specs.Lemmas.Forms use
+    alu_add_does, alu_and_does, alu_eor_does, alu_imm_add_does, alu_imm_sub_does, alu_imm_subs_does,
+    alu_orr_does, alu_sub_does, clz_does, comparing_does, ctz_all, lowering_does, moving_does,
+    mul_does, popcnt_32_all, popcnt_64_all, rotl_all, sdiv_does, setting_does, shift_reg_does,
+    shifted_value, shifting_does, srem_all, testing_does, udiv_does, urem_all
+from Rattle.arm64.specs.Lemmas.Values use
+    compares, difference_flags, extends_16_32, extends_16_64, extends_32_64, extends_8_32, extends_8_64,
+    rotates, rotates_left, signed, trailing_zeros
+from Rattle.arm64.specs.Meaning use cond_bits, one
+from Rattle.arm64.types use AluOp, Cond, ImmOp, Inst, ShiftOp
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasmc.crate.proofs.Machine.Floats use
+    demote_gives, float_bin_gives, float_cmp_gives, float_pick_gives, float_un_gives,
+    of_int_gives, promote_gives, cast_gives, size_eq
+from Rattle.wasmc.crate.proofs.Machine.Places use
+    Frame, Gives, Holds, flagged, put_flags, put_mem, put_v_eq, scratch, scratch_v
+from Rattle.wasmc.crate.proofs.Machine.Running use
+    Acts, Does, acts_const, acts_of_all, acts_one, acts_then, prog_of
+from Rattle.wasmc.specs.Pieces use
+    acts, alu_of, below_sign, bits_of, calc_ps, calculated, change_ps, changed, cond_of,
+    const_ps, cut, direct_insts, extended, extended_low, imm_direct, is_wide, least, shift_count,
+    tested, turn_of
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.types use
+    elf-STACK_WORDS, pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change,
+    pieces-Piece as Piece, pieces-Side as Side, pieces-Size as Size, pieces-Test as Test,
+    pieces-Turn as Turn
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌*ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and_step, bit_or_comm, bit_or_step, bit_xor_step, mul-two-pow-bit_or, two-pow-pos
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from native.Nat use div-div-eq-div-mul, div-eq_of_lt, div-le_self, div-lt_iff_lt-mul, div-one, mod-eq_of_lt, mod-lt, pow-suc
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Pure helpers
+
+mod64 : {n : ℕ} → n < 2 ^ 64 → n % 2 ^ 64 ≡ n
+mod64 h = omega h
+
+pub cut_eq_read : (s : Size) (st : State) → Fits st → (r : ℕ)
+    → cut s (State.x st r) ≡ read st r (size (one (is_wide s)))
+cut_eq_read Size.S32 st fits r = refl
+cut_eq_read Size.S64 st fits r = sym (read_64_fits st fits r)
+
+pub cut_lt_bits : (s : Size) (v : ℕ) → v < 2 ^ 64 → cut s v < 2 ^ bits_of s
+cut_lt_bits Size.S32 v _ = omega
+cut_lt_bits Size.S64 v h = h
+
+pub cut_lt64 : (s : Size) (v : ℕ) → v < 2 ^ 64 → cut s v < 2 ^ 64
+cut_lt64 Size.S32 v _ = omega
+cut_lt64 Size.S64 v h = h
+
+one_lt64 : (b : Bool) → one b < 2 ^ 64
+one_lt64 true = omega
+one_lt64 false = omega
+
+pow_bits_le_64 : (s : Size) → 2 ^ bits_of s ≤ 2 ^ 64
+pow_bits_le_64 Size.S32 = omega
+pow_bits_le_64 Size.S64 = omega
+
+bits_pos : (s : Size) → 0 < bits_of s
+bits_pos Size.S32 = omega
+bits_pos Size.S64 = omega
+
+leading_zeros_le : (n a : ℕ) → leading_zeros n a ≤ n
+leading_zeros_le zero _ = omega
+leading_zeros_le (suc n) a = by_b (eqb (a / 2 ^ n % 2) 1) (leading_zeros_le n a)
+  where
+    by_b : (b : Bool) → leading_zeros n a ≤ n → cond b 0 (1 + leading_zeros n a) ≤ suc n
+    by_b true _ = omega
+    by_b false ih = omega ih
+
+trailing_zeros_le : (n a : ℕ) → trailing_zeros n a ≤ n
+trailing_zeros_le zero _ = omega
+trailing_zeros_le (suc n) a = by_b (eqb (a % 2) 1) (trailing_zeros_le n (a / 2))
+  where
+    by_b : (b : Bool) → trailing_zeros n (a / 2) ≤ n → cond b 0 (1 + trailing_zeros n (a / 2)) ≤ suc n
+    by_b true _ = omega
+    by_b false ih = omega ih
+
+read_put_cut : (s : Size) (v : ℕ) → v < 2 ^ bits_of s → v % 2 ^ 64 % 2 ^ size (one (is_wide s)) ≡ v
+read_put_cut Size.S32 v h = omega h
+read_put_cut Size.S64 v h = omega h
+
+-- ---- Bit counts
+
+pub iclz_eq : (n a : ℕ) → leading_zeros n a ≡ N.iclz_ n a
+iclz_eq zero a = refl
+iclz_eq (suc n) a = ap (λ k. cond (eqb (a / 2 ^ n % 2) 1) 0 (1 + k)) (iclz_eq n a)
+
+pub ictz_eq : (n a : ℕ) → trailing_zeros n a ≡ N.ictz_ n a
+ictz_eq zero a = refl
+ictz_eq (suc n) a = ap (λ k. cond (eqb (a % 2) 1) 0 (1 + k)) (ictz_eq n (a / 2))
+
+pub ipopcnt_eq : (n a : ℕ) → count_ones n a ≡ N.ipopcnt_ n a
+ipopcnt_eq zero a = refl
+ipopcnt_eq (suc n) a = ap (λ k. a % 2 + k) (ipopcnt_eq n (a / 2))
+
+-- ---- Comparisons
+
+pub tested_eq : (t : Test) (s : Size) (a b : ℕ)
+    → a < 2 ^ bits_of s → b < 2 ^ bits_of s
+    → one (holds (cond_bits (cond_of t)) (difference_flags (size (one (is_wide s))) a b))
+      ≡ tested t (bits_of s) a b
+tested_eq Test.Eq Size.S32 a b al bl = ap one (compares false Cond.Eq a b (eqb a b) al bl refl)
+tested_eq Test.Eq Size.S64 a b al bl = ap one (compares true Cond.Eq a b (eqb a b) al bl refl)
+tested_eq Test.Ne Size.S32 a b al bl = ap one (compares false Cond.Ne a b (not (eqb a b)) al bl refl) ∙ grind_qf
+tested_eq Test.Ne Size.S64 a b al bl = ap one (compares true Cond.Ne a b (not (eqb a b)) al bl refl) ∙ grind_qf
+tested_eq Test.LtS Size.S32 a b al bl = ap one (compares false Cond.Lt a b (ltb_ℤ (signed 32 a) (signed 32 b)) al bl refl)
+tested_eq Test.LtS Size.S64 a b al bl = ap one (compares true Cond.Lt a b (ltb_ℤ (signed 64 a) (signed 64 b)) al bl refl)
+tested_eq Test.LtU Size.S32 a b al bl = ap one (compares false Cond.Lo a b (ltb a b) al bl refl)
+tested_eq Test.LtU Size.S64 a b al bl = ap one (compares true Cond.Lo a b (ltb a b) al bl refl)
+tested_eq Test.GtS Size.S32 a b al bl = ap one (compares false Cond.Gt a b (ltb_ℤ (signed 32 b) (signed 32 a)) al bl refl)
+tested_eq Test.GtS Size.S64 a b al bl = ap one (compares true Cond.Gt a b (ltb_ℤ (signed 64 b) (signed 64 a)) al bl refl)
+tested_eq Test.GtU Size.S32 a b al bl = ap one (compares false Cond.Hi a b (ltb b a) al bl refl)
+tested_eq Test.GtU Size.S64 a b al bl = ap one (compares true Cond.Hi a b (ltb b a) al bl refl)
+tested_eq Test.LeS Size.S32 a b al bl = ap one (compares false Cond.Le a b (not (ltb_ℤ (signed 32 b) (signed 32 a))) al bl refl) ∙ grind_qf
+tested_eq Test.LeS Size.S64 a b al bl = ap one (compares true Cond.Le a b (not (ltb_ℤ (signed 64 b) (signed 64 a))) al bl refl) ∙ grind_qf
+tested_eq Test.LeU Size.S32 a b al bl = ap one (compares false Cond.Ls a b (not (ltb b a)) al bl refl) ∙ grind_qf
+tested_eq Test.LeU Size.S64 a b al bl = ap one (compares true Cond.Ls a b (not (ltb b a)) al bl refl) ∙ grind_qf
+tested_eq Test.GeS Size.S32 a b al bl = ap one (compares false Cond.Ge a b (not (ltb_ℤ (signed 32 a) (signed 32 b))) al bl refl) ∙ grind_qf
+tested_eq Test.GeS Size.S64 a b al bl = ap one (compares true Cond.Ge a b (not (ltb_ℤ (signed 64 a) (signed 64 b))) al bl refl) ∙ grind_qf
+tested_eq Test.GeU Size.S32 a b al bl = ap one (compares false Cond.Hs a b (not (ltb a b)) al bl refl) ∙ grind_qf
+tested_eq Test.GeU Size.S64 a b al bl = ap one (compares true Cond.Hs a b (not (ltb a b)) al bl refl) ∙ grind_qf
+
+-- ---- Bit helpers for signed division overflow check and S32 copysign
+
+bit_xor_ones : (k b : ℕ) → b < 2 ^ k → bit_xor b (2 ^ k - 1) ≡ 2 ^ k - 1 - b
+bit_xor_ones zero zero _ = refl
+bit_xor_ones zero (suc b) lt = absurd omega
+bit_xor_ones (suc k) b lt =
+    let p_suc : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+    let step = bit_xor_step b (2 ^ suc k - 1) in
+    let h_div : (2 ^ suc k - 1) / 2 ≡ 2 ^ k - 1 = omega p_suc in
+    let h_mod : (2 ^ suc k - 1) % 2 ≡ 1 = omega p_suc in
+    let ih = bit_xor_ones k (b / 2) (omega (p_suc, lt)) in
+    step ∙ rw (h_div, h_mod, ih) (omega (p_suc, lt))
+
+bit_or_bit_zero : (a b : ℕ) → a < 2 → b < 2 → bit_or a b ≡ 0 → (a ≡ 0) × (b ≡ 0)
+bit_or_bit_zero zero zero _ _ _ = (refl, refl)
+bit_or_bit_zero zero (suc zero) _ _ h = absurd (cc h)
+bit_or_bit_zero (suc zero) zero _ _ h = absurd (cc h)
+bit_or_bit_zero (suc zero) (suc zero) _ _ h = absurd (cc h)
+bit_or_bit_zero (suc (suc _)) _ al _ _ = absurd (omega al)
+bit_or_bit_zero _ (suc (suc _)) _ bl _ = absurd (omega bl)
+
+bit_or_zero_below : (k u v : ℕ) → u < 2 ^ k → v < 2 ^ k → bit_or u v ≡ 0 → (u ≡ 0) × (v ≡ 0)
+bit_or_zero_below zero u v ul vl _ = (omega ul, omega vl)
+bit_or_zero_below (suc k) u v ul vl h =
+    let p_suc : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+    let step = bit_or_step u v in
+    let eq0 : bit_or (u / 2) (v / 2) * 2 + Prim.Native.Nat.max (u % 2) (v % 2) ≡ 0 = sym step ∙ h in
+    let (h1, h2) = bit_or_zero_below k (u / 2) (v / 2) (omega (p_suc, ul)) (omega (p_suc, vl)) (omega eq0) in
+    (omega (h1, eq0), omega (h2, eq0))
+
+bit_and_pow2_any : (k b : ℕ) → bit_and b (2 ^ k) ≡ b / 2 ^ k % 2 * 2 ^ k
+bit_and_pow2_any zero b = bit_and-two-pow-sub-one 1 b ∙ omega
+bit_and_pow2_any (suc k) b =
+    let p_step : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+    let step = bit_and_step b (2 ^ suc k) in
+    let rhs_div : 2 ^ suc k / 2 ≡ 2 ^ k = omega p_step in
+    let rhs_mod : 2 ^ suc k % 2 ≡ 0 = omega p_step in
+    let ih = bit_and_pow2_any k (b / 2) in
+    let d_eq : b / 2 / 2 ^ k ≡ b / 2 ^ suc k =
+      div-div-eq-div-mul b 2 (2 ^ k) ∙ ap (λ d. b / d) (omega p_step) in
+    step ∙ rw (rhs_div, rhs_mod, ih, d_eq) (omega p_step)
+
+bit_and_bit31 : (b : ℕ) → bit_and b (2 ^ 31) ≡ b % 2 ^ 32 / 2 ^ 31 * 2 ^ 31
+bit_and_bit31 b = bit_and_pow2_any 31 b ∙ omega
+
+idiv_s_overflow_64 : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → 0 < b
+    → ltb_ℤ (signed 64 a /ℤ signed 64 b) (pos (2 ^ 63))
+      ≡ not (eqb a (2 ^ 63) && eqb b (2 ^ 64 - 1))
+idiv_s_overflow_64 a b al bl bp =
+    RattleLemmas.Proofs.Tests.by_order a (2 ^ 63)
+      (λ la. RattleLemmas.Proofs.Tests.by_order b (2 ^ 63)
+        (λ lb.
+          let sa : signed 64 a ≡ pos a = grind_qf in
+          let sb : signed 64 b ≡ pos b = grind_qf in
+          let q_lt : a / b < 2 ^ 63 = omega (div-le_self a b, la) in
+          rw (sa, sb) (grind_qf only (q_lt, la)))
+        (λ hb.
+          let sa : signed 64 a ≡ pos a = grind_qf in
+          let sb : signed 64 b ≡ negsuc (2 ^ 64 - suc b) = grind_qf in
+          rw (sa, sb) (grind_qf only la)))
+      (λ ha. RattleLemmas.Proofs.Tests.by_order b (2 ^ 63)
+        (λ lb.
+          let sa : signed 64 a ≡ negsuc (2 ^ 64 - suc a) = grind_qf in
+          let sb : signed 64 b ≡ pos b = grind_qf in
+          rw (sa, sb) (grind_qf only (ha, lb)))
+        (λ hb.
+          let sa : signed 64 a ≡ negsuc (2 ^ 64 - suc a) = grind_qf in
+          let sb : signed 64 b ≡ negsuc (2 ^ 64 - suc b) = grind_qf in
+          let ma : suc (2 ^ 64 - suc a) ≡ 2 ^ 64 - a = omega al in
+          let mb : suc (2 ^ 64 - suc b) ≡ 2 ^ 64 - b = omega bl in
+          RattleLemmas.Proofs.Tests.by_equality a (2 ^ 63)
+            (λ ea. RattleLemmas.Proofs.Tests.by_equality b (2 ^ 64 - 1)
+              (λ eb. rw (ea, eb) refl)
+              (λ nb.
+                let den_ge2 : 2 ≤ 2 ^ 64 - b = omega (bl, nb) in
+                let q_lt : (2 ^ 64 - 2 ^ 63) / (2 ^ 64 - b) < 2 ^ 63 =
+                  (div-lt_iff_lt-mul (omega den_ge2)).1 (omega den_ge2) in
+                rw (sa, sb, ma, mb, ea) (grind_qf only (q_lt, nb))))
+            (λ na.
+              let num_lt : 2 ^ 64 - a < 2 ^ 63 = omega (ha, na) in
+              let q_lt : (2 ^ 64 - a) / (2 ^ 64 - b) < 2 ^ 63 = omega (div-le_self (2 ^ 64 - a) (2 ^ 64 - b), num_lt) in
+              rw (sa, sb, ma, mb) (grind_qf only (q_lt, na)))))
+
+idiv_s_overflow_32 : (a b : ℕ) → a < 2 ^ 32 → b < 2 ^ 32 → 0 < b
+    → ltb_ℤ (signed 32 a /ℤ signed 32 b) (pos (2 ^ 31))
+      ≡ not (eqb a (2 ^ 31) && eqb b (2 ^ 32 - 1))
+idiv_s_overflow_32 a b al bl bp =
+    RattleLemmas.Proofs.Tests.by_order a (2 ^ 31)
+      (λ la. RattleLemmas.Proofs.Tests.by_order b (2 ^ 31)
+        (λ lb.
+          let sa : signed 32 a ≡ pos a = grind_qf in
+          let sb : signed 32 b ≡ pos b = grind_qf in
+          let q_lt : a / b < 2 ^ 31 = omega (div-le_self a b, la) in
+          rw (sa, sb) (grind_qf only (q_lt, la)))
+        (λ hb.
+          let sa : signed 32 a ≡ pos a = grind_qf in
+          let sb : signed 32 b ≡ negsuc (2 ^ 32 - suc b) = grind_qf in
+          rw (sa, sb) (grind_qf only la)))
+      (λ ha. RattleLemmas.Proofs.Tests.by_order b (2 ^ 31)
+        (λ lb.
+          let sa : signed 32 a ≡ negsuc (2 ^ 32 - suc a) = grind_qf in
+          let sb : signed 32 b ≡ pos b = grind_qf in
+          rw (sa, sb) (grind_qf only (ha, lb)))
+        (λ hb.
+          let sa : signed 32 a ≡ negsuc (2 ^ 32 - suc a) = grind_qf in
+          let sb : signed 32 b ≡ negsuc (2 ^ 32 - suc b) = grind_qf in
+          let ma : suc (2 ^ 32 - suc a) ≡ 2 ^ 32 - a = omega al in
+          let mb : suc (2 ^ 32 - suc b) ≡ 2 ^ 32 - b = omega bl in
+          RattleLemmas.Proofs.Tests.by_equality a (2 ^ 31)
+            (λ ea. RattleLemmas.Proofs.Tests.by_equality b (2 ^ 32 - 1)
+              (λ eb. rw (ea, eb) refl)
+              (λ nb.
+                let den_ge2 : 2 ≤ 2 ^ 32 - b = omega (bl, nb) in
+                let q_lt : (2 ^ 32 - 2 ^ 31) / (2 ^ 32 - b) < 2 ^ 31 =
+                  (div-lt_iff_lt-mul (omega den_ge2)).1 (omega den_ge2) in
+                rw (sa, sb, ma, mb, ea) (grind_qf only (q_lt, nb))))
+            (λ na.
+              let num_lt : 2 ^ 32 - a < 2 ^ 31 = omega (ha, na) in
+              let q_lt : (2 ^ 32 - a) / (2 ^ 32 - b) < 2 ^ 31 = omega (div-le_self (2 ^ 32 - a) (2 ^ 32 - b), num_lt) in
+              rw (sa, sb, ma, mb) (grind_qf only (q_lt, na)))))
+
+-- ---- Direct and immediate binary instruction rules (only need `Fits st`)
+
+some_eq : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+some_eq e = cc
+
+shifted_lt : (op : ShiftOp) (s : Size) (a c : ℕ) → a < 2 ^ bits_of s → shifted_value op (bits_of s) a c < 2 ^ 64
+shifted_lt ShiftOp.Lsl Size.S32 a c _ = omega
+shifted_lt ShiftOp.Lsl Size.S64 a c _ = omega
+shifted_lt ShiftOp.Lsr Size.S32 a c al = omega (div-le_self a (2 ^ (c % 32)), al)
+shifted_lt ShiftOp.Lsr Size.S64 a c al = omega (div-le_self a (2 ^ (c % 64)), al)
+shifted_lt ShiftOp.Asr Size.S32 a c _ = omega (RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 32) (two-pow-pos 32) _)
+shifted_lt ShiftOp.Asr Size.S64 a c _ = RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 64) (two-pow-pos 64) _
+shifted_lt ShiftOp.Ror Size.S32 a c al =
+    omega (div-le_self a (2 ^ (c % 32)), al, mod-lt (a * 2 ^ (32 - c % 32)) (two-pow-pos 32))
+shifted_lt ShiftOp.Ror Size.S64 a c al =
+    rw (sym (rotates 64 a (c % 64) al (mod-lt c omega))) (mod-lt _ (two-pow-pos 64))
+
+pub direct_acts : (p : Permissions) (how : Calc) (s : Size) (rd ra rb : ℕ) (insts : List Inst) (st : State)
+    → direct_insts how s rd ra rb ≡ some insts
+    → Fits st → rd < 31
+    → (t : State) × Acts p (acts insts) st (some t)
+      × (res : ℕ) × (calculated how s (cut s (State.x st ra)) (cut s (State.x st rb)) ≡ some res)
+      × (res < 2 ^ 64)
+      × (State.x t rd ≡ res)
+      × ((r : ℕ) → r ≢ rd → State.x t r ≡ State.x st r)
+      × (State.v t ≡ State.v st) × (State.memory t ≡ State.memory st) × Fits t
+direct_acts p (Calc.Alu Arith.Add) Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.iadd_ 32 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.Add false rd ra rb) st t = alu_add_does p false rd ra rb st in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.Add false rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Alu Arith.Add) Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.iadd_ 64 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.Add true rd ra rb) st t =
+      alu_add_does p true rd ra rb st ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.Add true rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Alu Arith.Sub) Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.isub_ 32 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.Sub false rd ra rb) st t = alu_sub_does p false rd ra rb st in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.Sub false rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Alu Arith.Sub) Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.isub_ 64 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.Sub true rd ra rb) st t =
+      alu_sub_does p true rd ra rb st ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.Sub true rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Alu Arith.And) s rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = cut s (State.x st ra) in
+    let b = cut s (State.x st rb) in
+    let res = bit_and a b in
+    let r_lt : res < 2 ^ 64 = omega (native.Bits.bit_and-le_left a b, cut_lt64 s (State.x st ra) (fits.registers ra)) in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.And (is_wide s) rd ra rb) st t =
+      alu_and_does p (is_wide s) rd ra rb st ∙ rw (sym (cut_eq_read s st fits ra), sym (cut_eq_read s st fits rb)) refl in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.And (is_wide s) rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Alu Arith.Or) s rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = cut s (State.x st ra) in
+    let b = cut s (State.x st rb) in
+    let res = bit_or a b in
+    let r_lt : res < 2 ^ 64 = native.Bits.bit_or-lt-two-pow 64 a b (cut_lt64 s (State.x st ra) (fits.registers ra)) (cut_lt64 s (State.x st rb) (fits.registers rb)) in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.Orr (is_wide s) rd ra rb) st t =
+      alu_orr_does p (is_wide s) rd ra rb st ∙ rw (sym (cut_eq_read s st fits ra), sym (cut_eq_read s st fits rb)) refl in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.Orr (is_wide s) rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Alu Arith.Xor) s rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = cut s (State.x st ra) in
+    let b = cut s (State.x st rb) in
+    let res = bit_xor a b in
+    let r_lt : res < 2 ^ 64 = native.Bits.bit_xor-lt-two-pow 64 a b (cut_lt64 s (State.x st ra) (fits.registers ra)) (cut_lt64 s (State.x st rb) (fits.registers rb)) in
+    let t = put st rd res in
+    let d : Does p (Inst.Alu AluOp.Eor (is_wide s) rd ra rb) st t =
+      alu_eor_does p (is_wide s) rd ra rb st ∙ rw (sym (cut_eq_read s st fits ra), sym (cut_eq_read s st fits rb)) refl in
+    (t, rw (sym is) (acts_one p (Inst.Alu AluOp.Eor (is_wide s) rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p Calc.Mul Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.imul_ 32 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Madd false rd ra rb 31) st t = mul_does p false rd ra rb st fits in
+    (t, rw (sym is) (acts_one p (Inst.Madd false rd ra rb 31) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p Calc.Mul Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.imul_ 64 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Madd true rd ra rb 31) st t =
+      mul_does p true rd ra rb st fits ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Madd true rd ra rb 31) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.Shl) Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.ishl_ 32 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Lsl false rd ra rb) st t = shift_reg_does ShiftOp.Lsl false p rd ra rb st in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Lsl false rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.Shl) Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.ishl_ 64 a b in
+    let r_lt : res < 2 ^ 64 = omega in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Lsl true rd ra rb) st t =
+      shift_reg_does ShiftOp.Lsl true p rd ra rb st ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Lsl true rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.ShrS) Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.ishr_s 32 a b in
+    let r_lt : res < 2 ^ 64 = omega (RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 32) (two-pow-pos 32) _) in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Asr false rd ra rb) st t = shift_reg_does ShiftOp.Asr false p rd ra rb st in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Asr false rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.ShrS) Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.ishr_s 64 a b in
+    let r_lt : res < 2 ^ 64 = RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 64) (two-pow-pos 64) _ in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Asr true rd ra rb) st t =
+      shift_reg_does ShiftOp.Asr true p rd ra rb st ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Asr true rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.ShrU) Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.ishr_u 32 a b in
+    let r_lt : res < 2 ^ 64 = omega (div-le_self a (2 ^ (b % 32))) in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Lsr false rd ra rb) st t = shift_reg_does ShiftOp.Lsr false p rd ra rb st in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Lsr false rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.ShrU) Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.ishr_u 64 a b in
+    let r_lt : res < 2 ^ 64 = omega (div-le_self a (2 ^ (b % 64)), fits.registers ra) in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Lsr true rd ra rb) st t =
+      shift_reg_does ShiftOp.Lsr true p rd ra rb st ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Lsr true rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.Rotr) Size.S32 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra % 4294967296 in
+    let b = State.x st rb % 4294967296 in
+    let res = N.irotr_ 32 a b in
+    let r_lt : res < 2 ^ 64 = omega (div-le_self a (2 ^ (b % 32))) in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Ror false rd ra rb) st t = shift_reg_does ShiftOp.Ror false p rd ra rb st in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Ror false rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Shift Turn.Rotr) Size.S64 rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = State.x st ra in
+    let b = State.x st rb in
+    let res = N.irotr_ 64 a b in
+    let r_lt : res < 2 ^ 64 = shifted_lt ShiftOp.Ror Size.S64 a b (fits.registers ra) in
+    let t = put st rd res in
+    let d : Does p (Inst.Shift ShiftOp.Ror true rd ra rb) st t =
+      shift_reg_does ShiftOp.Ror true p rd ra rb st ∙ rw (read_64_fits st fits ra, read_64_fits st fits rb) refl in
+    (t, rw (sym is) (acts_one p (Inst.Shift ShiftOp.Ror true rd ra rb) st t d), res, refl, r_lt,
+      put_same st rd res rd_lt ∙ mod64 r_lt,
+      λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res)
+direct_acts p (Calc.Is tst) s rd ra rb insts st eq fits rd_lt =
+    let is = some_eq eq in
+    let a = cut s (State.x st ra) in
+    let b = cut s (State.x st rb) in
+    let fl = difference_flags (size (one (is_wide s))) a b in
+    let s1 = Straight.flagged st fl in
+    let res = one (holds (cond_bits (cond_of tst)) fl) in
+    let t = put s1 rd res in
+    let d1 : Does p (comparing (is_wide s) ra rb) st s1 =
+      comparing_does p (is_wide s) ra rb st ∙ rw (sym (cut_eq_read s st fits ra), sym (cut_eq_read s st fits rb)) refl in
+    let d2 : Does p (setting rd (cond_of tst)) s1 t = setting_does p rd (cond_of tst) s1 (flagged_fits st fits fl) in
+    let r_lt : res < 2 ^ 64 = one_lt64 _ in
+    let t_eq : res ≡ tested tst (bits_of s) a b =
+      tested_eq tst s a b (cut_lt_bits s _ (fits.registers ra)) (cut_lt_bits s _ (fits.registers rb)) in
+    (t, rw (sym is) (s1, d1, acts_one p (setting rd (cond_of tst)) s1 t d2), tested tst (bits_of s) a b, refl, rw (sym t_eq) r_lt,
+      put_same s1 rd res rd_lt ∙ mod64 r_lt ∙ t_eq,
+      λ r ne. put_other s1 rd r res ne, put_v_eq s1 rd res, put_mem s1 rd res, put_fits s1 (flagged_fits st fits fl) rd res)
+direct_acts p (Calc.Shift Turn.Rotl) s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p Calc.Div s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p Calc.Rem s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p Calc.DivSigned s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p Calc.RemSigned s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p Calc.CopySign s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p (Calc.Float _) s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p (Calc.Compare _) s rd ra rb insts st eq _ _ = absurd (cc eq)
+direct_acts p (Calc.Pick _) s rd ra rb insts st eq _ _ = absurd (cc eq)
+
+pub imm_direct_acts : (p : Permissions) (s : Size) (how : Calc) (rd ra v : ℕ) (ps : List Piece) (st : State)
+    → imm_direct s how rd ra v ≡ some ps
+    → Fits st → rd < 31 → v < 2 ^ 64
+    → (t : State) × Acts p ps st (some t)
+      × (res : ℕ) × (calculated how s (cut s (State.x st ra)) (cut s v) ≡ some res)
+      × (res < 2 ^ 64)
+      × (State.x t rd ≡ res)
+      × ((r : ℕ) → r ≢ rd → State.x t r ≡ State.x st r)
+      × (State.v t ≡ State.v st) × (State.memory t ≡ State.memory st) × Fits t
+imm_direct_acts p s (Calc.Alu Arith.Add) rd ra v ps st eq fits rd_lt v_lt =
+    RattleLemmas.Proofs.Tests.by_order v 4096
+      (λ lt.
+        let lb : ltb v 4096 ≡ true = grind_qf only lt in
+        let is : ps ≡ [ Piece.Do (Inst.AluImm ImmOp.Add (is_wide s) rd ra v false) ] = sym (some_eq (rw lb at eq)) in
+        let a = cut s (State.x st ra) in
+        let res = N.iadd_ (bits_of s) a (cut s v) in
+        let r_lt : res < 2 ^ 64 = by_s s in
+        let t = put st rd res in
+        let d : Does p (Inst.AluImm ImmOp.Add (is_wide s) rd ra v false) st t =
+          by_imm_add s p rd ra v st fits lt in
+        (t, rw is (acts_one p (Inst.AluImm ImmOp.Add (is_wide s) rd ra v false) st t d), res, refl, r_lt,
+          put_same st rd res rd_lt ∙ mod64 r_lt,
+          λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res))
+      (λ ge.
+        let lb : ltb v 4096 ≡ false = grind_qf only ge in
+        absurd (cc (rw lb at eq)))
+  where
+    by_imm_add : (s' : Size) (p' : Permissions) (rd' ra' v' : ℕ) (st' : State) → Fits st' → v' < 4096
+        → Does p' (Inst.AluImm ImmOp.Add (is_wide s') rd' ra' v' false) st'
+            (put st' rd' (N.iadd_ (bits_of s') (cut s' (State.x st' ra')) (cut s' v')))
+    by_imm_add Size.S32 p' rd' ra' v' st' _ lt' =
+        alu_imm_add_does p' false rd' ra' v' st' lt' ∙ ap (λ w. some (put st' rd' ((State.x st' ra' % 4294967296 + w) % 4294967296))) (omega lt')
+    by_imm_add Size.S64 p' rd' ra' v' st' fits' lt' =
+        alu_imm_add_does p' true rd' ra' v' st' lt' ∙ rw (read_64_fits st' fits' ra') refl
+    by_s : (s' : Size) → N.iadd_ (bits_of s') (cut s' (State.x st ra)) (cut s' v) < 2 ^ 64
+    by_s Size.S32 = omega
+    by_s Size.S64 = omega
+imm_direct_acts p s (Calc.Alu Arith.Sub) rd ra v ps st eq fits rd_lt v_lt =
+    RattleLemmas.Proofs.Tests.by_order v 4096
+      (λ lt.
+        let lb : ltb v 4096 ≡ true = grind_qf only lt in
+        let is : ps ≡ [ Piece.Do (Inst.AluImm ImmOp.Sub (is_wide s) rd ra v false) ] = sym (some_eq (rw lb at eq)) in
+        let a = cut s (State.x st ra) in
+        let res = N.isub_ (bits_of s) a (cut s v) in
+        let r_lt : res < 2 ^ 64 = by_s s in
+        let t = put st rd res in
+        let d : Does p (Inst.AluImm ImmOp.Sub (is_wide s) rd ra v false) st t =
+          by_imm_sub s p rd ra v st fits lt in
+        (t, rw is (acts_one p (Inst.AluImm ImmOp.Sub (is_wide s) rd ra v false) st t d), res, refl, r_lt,
+          put_same st rd res rd_lt ∙ mod64 r_lt,
+          λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res))
+      (λ ge.
+        let lb : ltb v 4096 ≡ false = grind_qf only ge in
+        absurd (cc (rw lb at eq)))
+  where
+    by_imm_sub : (s' : Size) (p' : Permissions) (rd' ra' v' : ℕ) (st' : State) → Fits st' → v' < 4096
+        → Does p' (Inst.AluImm ImmOp.Sub (is_wide s') rd' ra' v' false) st'
+            (put st' rd' (N.isub_ (bits_of s') (cut s' (State.x st' ra')) (cut s' v')))
+    by_imm_sub Size.S32 p' rd' ra' v' st' _ lt' =
+        alu_imm_sub_does p' false rd' ra' v' st' lt' ∙ ap (λ w. some (put st' rd' ((4294967296 + State.x st' ra' % 4294967296 - w) % 4294967296))) (omega lt')
+    by_imm_sub Size.S64 p' rd' ra' v' st' fits' lt' =
+        alu_imm_sub_does p' true rd' ra' v' st' lt' ∙ rw (read_64_fits st' fits' ra') refl
+    by_s : (s' : Size) → N.isub_ (bits_of s') (cut s' (State.x st ra)) (cut s' v) < 2 ^ 64
+    by_s Size.S32 = omega
+    by_s Size.S64 = omega
+imm_direct_acts p s (Calc.Is tst) rd ra v ps st eq fits rd_lt v_lt =
+    RattleLemmas.Proofs.Tests.by_order v 4096
+      (λ lt.
+        let lb : ltb v 4096 ≡ true = grind_qf only lt in
+        let is : ps ≡ [ Piece.Do (Inst.AluImm ImmOp.Subs (is_wide s) 31 ra v false), Piece.Do (setting rd (cond_of tst)) ] =
+          sym (some_eq (rw lb at eq)) in
+        let a = cut s (State.x st ra) in
+        let b = cut s v in
+        let fl = difference_flags (size (one (is_wide s))) a b in
+        let s1 = Straight.flagged st fl in
+        let res = one (holds (cond_bits (cond_of tst)) fl) in
+        let t = put s1 rd res in
+        let d1 : Does p (Inst.AluImm ImmOp.Subs (is_wide s) 31 ra v false) st s1 =
+          by_imm_subs s p ra v st fits lt in
+        let d2 : Does p (setting rd (cond_of tst)) s1 t = setting_does p rd (cond_of tst) s1 (flagged_fits st fits fl) in
+        let r_lt : res < 2 ^ 64 = one_lt64 _ in
+        let t_eq : res ≡ tested tst (bits_of s) a b =
+          tested_eq tst s a b (cut_lt_bits s _ (fits.registers ra)) (cut_lt_bits s _ v_lt) in
+        (t, rw is (s1, d1, acts_one p (setting rd (cond_of tst)) s1 t d2), tested tst (bits_of s) a b, refl, rw (sym t_eq) r_lt,
+          put_same s1 rd res rd_lt ∙ mod64 r_lt ∙ t_eq,
+          λ r ne. put_other s1 rd r res ne, put_v_eq s1 rd res, put_mem s1 rd res, put_fits s1 (flagged_fits st fits fl) rd res))
+      (λ ge.
+        let lb : ltb v 4096 ≡ false = grind_qf only ge in
+        absurd (cc (rw lb at eq)))
+  where
+    by_imm_subs : (s' : Size) (p' : Permissions) (ra' v' : ℕ) (st' : State) → Fits st' → v' < 4096
+        → Does p' (Inst.AluImm ImmOp.Subs (is_wide s') 31 ra' v' false) st'
+            (Straight.flagged st' (difference_flags (size (one (is_wide s'))) (cut s' (State.x st' ra')) (cut s' v')))
+    by_imm_subs Size.S32 p' ra' v' st' _ lt' =
+        alu_imm_subs_does p' false 31 ra' v' st' lt'
+        ∙ ap (λ w. some (Straight.flagged st' (difference_flags 32 (State.x st' ra' % 4294967296) w))) (omega lt')
+    by_imm_subs Size.S64 p' ra' v' st' fits' lt' =
+        alu_imm_subs_does p' true 31 ra' v' st' lt'
+        ∙ ap (λ a'. some (Straight.flagged st' (difference_flags 64 a' v'))) (read_64_fits st' fits' ra')
+imm_direct_acts p s (Calc.Shift op) rd ra v ps st eq fits rd_lt v_lt =
+    let bits = bits_of s in
+    let w = is_wide s in
+    let c = v % bits in
+    let by = shift_count op bits c in
+    let a = cut s (State.x st ra) in
+    let is : ps ≡ [ Piece.Do (cond (eqb by 0) (cond w (moving rd ra) (lowering rd ra)) (shifting (turn_of op) w rd ra by)) ] =
+      sym (some_eq eq) in
+    let res_lt : a < 2 ^ bits = cut_lt_bits s _ (fits.registers ra) in
+    let cut_mod : cut s v % bits ≡ c = by_cm s v in
+    RattleLemmas.Proofs.Tests.by_equality by 0
+      (λ z.
+        let ez : eqb by 0 ≡ true = (eqb-eq-true_iff by 0).1 z in
+        let t = put st rd a in
+        let d : Does p (cond w (moving rd ra) (lowering rd ra)) st t =
+          by_mv s st fits rd ra in
+        let ans_eq : calculated (Calc.Shift op) s a (cut s v) ≡ some a =
+          by_zero_ans op s a (cut s v) (rw cut_mod z) res_lt in
+        (t, rw (is, ez) (acts_one p (cond w (moving rd ra) (lowering rd ra)) st t d), a, ans_eq, cut_lt64 s _ (fits.registers ra),
+          put_same st rd a rd_lt ∙ mod64 (cut_lt64 s _ (fits.registers ra)),
+          λ r ne. put_other st rd r a ne, put_v_eq st rd a, put_mem st rd a, put_fits st fits rd a))
+      (λ nz.
+        let enz : eqb by 0 ≡ false = (eqb-eq-false_iff by 0).1 nz in
+        let res = shifted_value (turn_of op) bits a by in
+        let r_lt : res < 2 ^ 64 = shifted_lt (turn_of op) s a by res_lt in
+        let t = put st rd res in
+        let d0 = shifting_does (turn_of op) w p rd ra by st in
+        let d1 = rw (sym (cut_eq_read s st fits ra)) at d0 in
+        let d : Does p (shifting (turn_of op) w rd ra by) st t = rw (size_eq s) at d1 in
+        let ans_eq : calculated (Calc.Shift op) s a (cut s v) ≡ some res =
+          by_shift_ans op s a (cut s v) cut_mod res_lt in
+        (t, rw (is, enz) (acts_one p (shifting (turn_of op) w rd ra by) st t d), res, ans_eq, r_lt,
+          put_same st rd res rd_lt ∙ mod64 r_lt,
+          λ r ne. put_other st rd r res ne, put_v_eq st rd res, put_mem st rd res, put_fits st fits rd res))
+  where
+    by_cm : (s' : Size) (w : ℕ) → cut s' w % bits_of s' ≡ w % bits_of s'
+    by_cm Size.S32 w = omega
+    by_cm Size.S64 w = refl
+    by_mv : (s' : Size) (st' : State) → Fits st' → (rd' ra' : ℕ)
+        → Does p (cond (is_wide s') (moving rd' ra') (lowering rd' ra')) st' (put st' rd' (cut s' (State.x st' ra')))
+    by_mv Size.S64 st' f rd' ra' = moving_does p rd' ra' st' f
+    by_mv Size.S32 st' f rd' ra' = lowering_does p rd' ra' st' f
+    by_zero_ans : (op' : Turn) (s' : Size) (a' b' : ℕ) → shift_count op' (bits_of s') (b' % bits_of s') ≡ 0 → a' < 2 ^ bits_of s'
+        → calculated (Calc.Shift op') s' a' b' ≡ some a'
+    by_zero_ans Turn.Shl s' a' b' hz al = rw hz (ap some (ap (λ x. x % 2 ^ bits_of s') omega ∙ mod-eq_of_lt al))
+    by_zero_ans Turn.ShrU s' a' b' hz _ = rw hz (ap some (div-one a'))
+    by_zero_ans Turn.ShrS s' a' b' hz al = rw hz (ap some (grind_qf only al))
+    by_zero_ans Turn.Rotr s' a' b' hz al = by_rotr s' a' b' hz al
+      where
+        by_rotr : (s'' : Size) (a'' b'' : ℕ) → b'' % bits_of s'' ≡ 0 → a'' < 2 ^ bits_of s''
+            → calculated (Calc.Shift Turn.Rotr) s'' a'' b'' ≡ some a''
+        by_rotr Size.S32 a'' b'' hz' al' = rw hz' (ap some (omega al'))
+        by_rotr Size.S64 a'' b'' hz' al' = rw hz' (ap some (omega al'))
+    by_zero_ans Turn.Rotl s' a' b' hz al =
+        let c0 : b' % bits_of s' ≡ 0 = by_c0 s' b' hz in
+        let sub0 : bits_of s' - 0 ≡ bits_of s' = omega in
+        let m1 : a' * 2 ^ 0 ≡ a' = omega in
+        rw (c0, sub0) (ap some (ap (λ x. x % 2 ^ bits_of s' + a' / 2 ^ bits_of s') m1 ∙ rw (mod-eq_of_lt al, div-eq_of_lt al) omega))
+      where
+        by_c0 : (s'' : Size) (b'' : ℕ) → (bits_of s'' - b'' % bits_of s'') % bits_of s'' ≡ 0 → b'' % bits_of s'' ≡ 0
+        by_c0 Size.S32 b'' h = omega h
+        by_c0 Size.S64 b'' h = omega h
+    by_shift_ans : (op' : Turn) (s' : Size) (a' b' : ℕ) → b' % bits_of s' ≡ v % bits_of s' → a' < 2 ^ bits_of s'
+        → calculated (Calc.Shift op') s' a' b' ≡ some (shifted_value (turn_of op') (bits_of s') a' (shift_count op' (bits_of s') (v % bits_of s')))
+    by_shift_ans Turn.Shl s' a' b' cm _ =
+        ap (λ c. some (a' * 2 ^ c % 2 ^ bits_of s')) (cm ∙ sym (mod-eq_of_lt (mod-lt v (bits_pos s'))))
+    by_shift_ans Turn.ShrU s' a' b' cm _ =
+        ap (λ c. some (a' / 2 ^ c)) (cm ∙ sym (mod-eq_of_lt (mod-lt v (bits_pos s'))))
+    by_shift_ans Turn.ShrS s' a' b' cm _ =
+        ap (λ c. some (Rattle.arm64.specs.Lemmas.Values.unsigned (bits_of s') (RattleIntegers.Integer.floor_div (signed (bits_of s') a') (2 ^ c))))
+          (cm ∙ sym (mod-eq_of_lt (mod-lt v (bits_pos s'))))
+    by_shift_ans Turn.Rotr s' a' b' cm al =
+        ap (λ c. some (Rattle.arm64.specs.Lemmas.Values.turned_right (bits_of s') a' c))
+          (cm ∙ sym (mod-eq_of_lt (mod-lt v (bits_pos s'))))
+    by_shift_ans Turn.Rotl s' a' b' cm al =
+        let n = bits_of s' in
+        let c = v % n in
+        let k = (n - c) % n in
+        let k_lt : k < n = mod-lt (n - c) (bits_pos s') in
+        ap some
+          (ap (Rattle.arm64.specs.Lemmas.Values.turned_left n a') cm
+          ∙ sym (rotates_left n a' c (bits_pos s') al (mod-lt v (bits_pos s')))
+          ∙ rotates n a' k al k_lt
+          ∙ ap (Rattle.arm64.specs.Lemmas.Values.turned_right n a') (sym (mod-eq_of_lt k_lt)))
+imm_direct_acts p s (Calc.Alu Arith.And) rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s (Calc.Alu Arith.Or) rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s (Calc.Alu Arith.Xor) rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s Calc.Mul rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s Calc.Div rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s Calc.Rem rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s Calc.DivSigned rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s Calc.RemSigned rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s Calc.CopySign rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s (Calc.Float _) rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s (Calc.Compare _) rd ra v ps st eq _ _ _ = absurd (cc eq)
+imm_direct_acts p s (Calc.Pick _) rd ra v ps st eq _ _ _ = absurd (cc eq)
+
+-- ---- Frame-parameterized `calculates` and `changes`
+
+mod _ (limit : ℕ) (F : Frame) (few : limit ≤ 1000000) (room : F.depth + (limit - 11) ≤ elf-STACK_WORDS + 1) where
+  pub calculates : (how : Calc) (s : Size) (e : Slots) (st : State)
+      → Holds limit F e st
+      → Gives limit F e (calc_ps s how) st (calculated how s (cut s (State.x st 0)) (cut s (State.x st 1)))
+  calculates (Calc.Alu op) s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm (Calc.Alu op) s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s (Calc.Alu op)) st o) (sym eq)
+        (t, a, scratch_same e st t h_ ft m_eq (λ r ne. oth r ne), x0)
+    where
+      scratch_same : (e' : Slots) (s' t' : State) → Holds limit F e' s' → Fits t' → State.memory t' ≡ State.memory s'
+          → ((r : ℕ) → r ≢ 0 → State.x t' r ≡ State.x s' r) → Holds limit F e' t'
+      scratch_same e' s' t' h' ft' meq req =
+          Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e' s' t' h' ft' meq
+            (λ r k hr. req r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+            (req Rattle.wasmc.specs.Pieces.SP omega) (req Rattle.wasmc.specs.Pieces.BASE omega)
+  calculates Calc.Mul s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm Calc.Mul s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s Calc.Mul) st o) (sym eq)
+        (t, a, Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e st t h_ ft m_eq
+          (λ r k hr. oth r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+          (oth Rattle.wasmc.specs.Pieces.SP omega) (oth Rattle.wasmc.specs.Pieces.BASE omega), x0)
+  calculates (Calc.Shift Turn.Shl) s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm (Calc.Shift Turn.Shl) s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s (Calc.Shift Turn.Shl)) st o) (sym eq)
+        (t, a, Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e st t h_ ft m_eq
+          (λ r k hr. oth r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+          (oth Rattle.wasmc.specs.Pieces.SP omega) (oth Rattle.wasmc.specs.Pieces.BASE omega), x0)
+  calculates (Calc.Shift Turn.ShrS) s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm (Calc.Shift Turn.ShrS) s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s (Calc.Shift Turn.ShrS)) st o) (sym eq)
+        (t, a, Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e st t h_ ft m_eq
+          (λ r k hr. oth r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+          (oth Rattle.wasmc.specs.Pieces.SP omega) (oth Rattle.wasmc.specs.Pieces.BASE omega), x0)
+  calculates (Calc.Shift Turn.ShrU) s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm (Calc.Shift Turn.ShrU) s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s (Calc.Shift Turn.ShrU)) st o) (sym eq)
+        (t, a, Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e st t h_ ft m_eq
+          (λ r k hr. oth r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+          (oth Rattle.wasmc.specs.Pieces.SP omega) (oth Rattle.wasmc.specs.Pieces.BASE omega), x0)
+  calculates (Calc.Shift Turn.Rotr) s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm (Calc.Shift Turn.Rotr) s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s (Calc.Shift Turn.Rotr)) st o) (sym eq)
+        (t, a, Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e st t h_ ft m_eq
+          (λ r k hr. oth r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+          (oth Rattle.wasmc.specs.Pieces.SP omega) (oth Rattle.wasmc.specs.Pieces.BASE omega), x0)
+  calculates (Calc.Is tst) s e st h_ =
+      let (t, a, res, eq, r_lt, x0, oth, v_eq, m_eq, ft) = direct_acts F.perm (Calc.Is tst) s 0 0 1 _ st refl h_.formed omega in
+      subst (λ o. Gives limit F e (calc_ps s (Calc.Is tst)) st o) (sym eq)
+        (t, a, Rattle.wasmc.crate.proofs.Machine.Places.holds_same_nonscratch limit F few room e st t h_ ft m_eq
+          (λ r k hr. oth r (Rattle.wasmc.crate.proofs.Machine.Places.reg_not_scratch k r 0 hr (inl omega)))
+          (oth Rattle.wasmc.specs.Pieces.SP omega) (oth Rattle.wasmc.specs.Pieces.BASE omega), x0)
+  calculates (Calc.Shift Turn.Rotl) Size.S32 e st h_ =
+      let a = State.x st 0 % 4294967296 in
+      let b = State.x st 1 % 4294967296 in
+      let res = N.irotl_ 32 a b in
+      let s1 = put st 1 ((2 ^ 32 - b) % 2 ^ 32) in
+      let t = put s1 0 res in
+      let is_all = rotl_all (prog_of F.perm) false 0 0 1 st h_.formed omega omega in
+      let h_t : Holds limit F e t = scratch limit F few room e s1 0 res (scratch limit F few room e st 1 _ h_ (inl omega)) (inl omega) in
+      let r_lt : res < 2 ^ 64 =
+        rw (sym (rotates_left 32 a (b % 32) omega (mod-lt _ omega) (mod-lt b omega))) (omega (mod-lt _ (two-pow-pos 32))) in
+      (t, acts_of_all F.perm [ Inst.Alu AluOp.Sub false 1 31 1, Inst.Shift ShiftOp.Ror false 0 0 1 ] st t is_all,
+        h_t, put_same s1 0 res omega ∙ mod64 r_lt)
+  calculates (Calc.Shift Turn.Rotl) Size.S64 e st h_ =
+      let a = State.x st 0 in
+      let b = State.x st 1 in
+      let res = N.irotl_ 64 a b in
+      let s1 = put st 1 ((2 ^ 64 - b) % 2 ^ 64) in
+      let t = put s1 0 res in
+      let is_all = rotl_all (prog_of F.perm) true 0 0 1 st h_.formed omega omega in
+      let h_t : Holds limit F e t = scratch limit F few room e s1 0 res (scratch limit F few room e st 1 _ h_ (inl omega)) (inl omega) in
+      let r_lt : res < 2 ^ 64 =
+        rw (sym (rotates_left 64 a (b % 64) omega (h_.formed.registers 0) (mod-lt b omega))) (mod-lt _ (two-pow-pos 64)) in
+      (t, acts_of_all F.perm [ Inst.Alu AluOp.Sub true 1 31 1, Inst.Shift ShiftOp.Ror true 0 0 1 ] st t
+            (is_all ∙ ap (λ u. some (put (put st 1 ((2 ^ 64 - u) % 2 ^ 64)) 0 (N.irotl_ 64 (read st 0 64) u))) (read_64_fits st h_.formed 1)
+                    ∙ ap (λ v. some (put (put st 1 ((2 ^ 64 - b) % 2 ^ 64)) 0 (N.irotl_ 64 v b))) (read_64_fits st h_.formed 0)),
+        h_t, put_same s1 0 res omega ∙ mod64 r_lt)
+  calculates Calc.Div s e st h_ =
+      let w = is_wide s in
+      let a = cut s (State.x st 0) in
+      let b = cut s (State.x st 1) in
+      let rb = sym (cut_eq_read s st h_.formed 1) in
+      RattleLemmas.Proofs.Tests.by_equality b 0
+        (λ bz.
+          let eb : eqb b 0 ≡ true = (eqb-eq-true_iff b 0).1 bz in
+          rw eb (inl (ap (λ x. eqb x 0) rb ∙ eb, refl)))
+        (λ bnz.
+          let eb : eqb b 0 ≡ false = (eqb-eq-false_iff b 0).1 bnz in
+          let bp : 0 < read st 1 (size (one w)) = rw rb (omega bnz) in
+          let q = a / b in
+          let t = put st 0 q in
+          let d : Does F.perm (Inst.Udiv w 0 0 1) st t =
+            udiv_does F.perm w 0 0 1 st bp ∙ rw (sym (cut_eq_read s st h_.formed 0), rb) refl in
+          let q_lt : q < 2 ^ 64 = omega (div-le_self a b, cut_lt64 s _ (h_.formed.registers 0)) in
+          rw eb (t, inr (ap (λ x. eqb x 0) rb ∙ eb, acts_one F.perm (Inst.Udiv w 0 0 1) st t d),
+            scratch limit F few room e st 0 q h_ (inl omega),
+            put_same st 0 q omega ∙ mod64 q_lt))
+  calculates Calc.Rem s e st h_ =
+      let w = is_wide s in
+      let a = cut s (State.x st 0) in
+      let b = cut s (State.x st 1) in
+      let rb = sym (cut_eq_read s st h_.formed 1) in
+      RattleLemmas.Proofs.Tests.by_equality b 0
+        (λ bz.
+          let eb : eqb b 0 ≡ true = (eqb-eq-true_iff b 0).1 bz in
+          rw eb (inl (ap (λ x. eqb x 0) rb ∙ eb, refl)))
+        (λ bnz.
+          let eb : eqb b 0 ≡ false = (eqb-eq-false_iff b 0).1 bnz in
+          let bp : 0 < read st 1 (size (one w)) = rw rb (omega bnz) in
+          let r = a - b * (a / b) in
+          let s1 = put st 2 (a / b) in
+          let t = put s1 0 r in
+          let is_all = urem_all (prog_of F.perm) w 0 2 0 1 st omega omega omega bp in
+          let r_lt : r < 2 ^ 64 = omega (cut_lt64 s _ (h_.formed.registers 0)) in
+          rw eb (t, inr (ap (λ x. eqb x 0) rb ∙ eb, acts_of_all F.perm [ Inst.Udiv w 2 0 1, Inst.Msub w 0 2 1 0 ] st t
+              (is_all ∙ rw (sym (cut_eq_read s st h_.formed 0), rb) refl)),
+            scratch limit F few room e s1 0 r (scratch limit F few room e st 2 _ h_ (inl omega)) (inl omega),
+            put_same s1 0 r omega ∙ mod64 r_lt))
+  calculates Calc.RemSigned Size.S32 e st h_ =
+      let a = State.x st 0 % 4294967296 in
+      let b = State.x st 1 % 4294967296 in
+      RattleLemmas.Proofs.Tests.by_equality b 0
+        (λ bz.
+          let eb : eqb b 0 ≡ true = (eqb-eq-true_iff b 0).1 bz in
+          rw eb (inl (eb, refl)))
+        (λ bnz.
+          let eb : eqb b 0 ≡ false = (eqb-eq-false_iff b 0).1 bnz in
+          let bp : 0 < Straight.read st 1 32 = omega bnz in
+          let r = Rattle.arm64.specs.Lemmas.Values.unsigned 32
+              (signed 32 a -ℤ signed 32 b *ℤ (signed 32 a /ℤ signed 32 b)) in
+          let s1 = put st 2 (Rattle.arm64.specs.Lemmas.Values.unsigned 32 (signed 32 a /ℤ signed 32 b)) in
+          let t = put s1 0 r in
+          let is_all = srem_all (prog_of F.perm) false 0 2 0 1 st omega omega omega bp in
+          let r_lt : r < 2 ^ 64 = omega (RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 32) (two-pow-pos 32) _) in
+          rw eb (t, inr (eb, acts_of_all F.perm [ Inst.Sdiv false 2 0 1, Inst.Msub false 0 2 1 0 ] st t is_all),
+            scratch limit F few room e s1 0 r (scratch limit F few room e st 2 _ h_ (inl omega)) (inl omega),
+            put_same s1 0 r omega ∙ mod64 r_lt))
+  calculates Calc.RemSigned Size.S64 e st h_ =
+      let a = State.x st 0 in
+      let b = State.x st 1 in
+      let rb = read_64_fits st h_.formed 1 in
+      let ra = read_64_fits st h_.formed 0 in
+      let rb' = read_64_fits st h_.formed 1 in
+      RattleLemmas.Proofs.Tests.by_equality b 0
+        (λ bz.
+          let eb : eqb b 0 ≡ true = (eqb-eq-true_iff b 0).1 bz in
+          rw eb (inl (ap (λ x. eqb x 0) rb ∙ eb, refl)))
+        (λ bnz.
+          let eb : eqb b 0 ≡ false = (eqb-eq-false_iff b 0).1 bnz in
+          let bp : 0 < Straight.read st 1 64 = rw (sym rb) (omega bnz) in
+          let r = Rattle.arm64.specs.Lemmas.Values.unsigned 64
+              (signed 64 a -ℤ signed 64 b *ℤ (signed 64 a /ℤ signed 64 b)) in
+          let s1 = put st 2 (Rattle.arm64.specs.Lemmas.Values.unsigned 64 (signed 64 a /ℤ signed 64 b)) in
+          let t = put s1 0 r in
+          let is_all = srem_all (prog_of F.perm) true 0 2 0 1 st omega omega omega bp in
+          let r_lt : r < 2 ^ 64 = RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ 64) (two-pow-pos 64) _ in
+          rw eb (t, inr (ap (λ x. eqb x 0) rb ∙ eb, acts_of_all F.perm [ Inst.Sdiv true 2 0 1, Inst.Msub true 0 2 1 0 ] st t
+              (is_all
+                ∙ ap (λ u. some (put (put st 2 (Rattle.arm64.specs.Lemmas.Values.unsigned 64 (signed 64 (Straight.read st 0 64) /ℤ signed 64 u))) 0
+                    (Rattle.arm64.specs.Lemmas.Values.unsigned 64 (signed 64 (Straight.read st 0 64) -ℤ signed 64 u *ℤ (signed 64 (Straight.read st 0 64) /ℤ signed 64 u))))) rb'
+                ∙ ap (λ v. some (put (put st 2 (Rattle.arm64.specs.Lemmas.Values.unsigned 64 (signed 64 v /ℤ signed 64 b))) 0
+                    (Rattle.arm64.specs.Lemmas.Values.unsigned 64 (signed 64 v -ℤ signed 64 b *ℤ (signed 64 v /ℤ signed 64 b))))) ra)),
+            scratch limit F few room e s1 0 r (scratch limit F few room e st 2 _ h_ (inl omega)) (inl omega),
+            put_same s1 0 r omega ∙ mod64 r_lt))
+  calculates Calc.DivSigned s e st h_ =
+      let w = is_wide s in
+      let a = cut s (State.x st 0) in
+      let b = cut s (State.x st 1) in
+      let rb = sym (cut_eq_read s st h_.formed 1) in
+      let ra = sym (cut_eq_read s st h_.formed 0) in
+      let al = cut_lt_bits s _ (h_.formed.registers 0) in
+      let bl = cut_lt_bits s _ (h_.formed.registers 1) in
+      RattleLemmas.Proofs.Tests.by_equality b 0
+        (λ bz.
+          let eb : eqb b 0 ≡ true = (eqb-eq-true_iff b 0).1 bz in
+          rw eb (inl (ap (λ x. eqb x 0) rb ∙ eb, refl)))
+        (λ bnz.
+          let eb : eqb b 0 ≡ false = (eqb-eq-false_iff b 0).1 bnz in
+          let bp : 0 < b = omega bnz in
+          let least_v = least s in
+          let least_lt : least_v < 2 ^ 64 = by_least_lt s in
+          let s1 = put st 2 least_v in
+          let a1 = acts_const F.perm 2 least_v st h_.formed omega least_lt in
+          let d_eq : read s1 2 (size (one w)) ≡ least_v = by_least_r s s1 (put_same st 2 least_v omega ∙ mod64 least_lt) in
+          let d_a : read s1 0 (size (one w)) ≡ a = ap (λ x. x % 2 ^ size (one w)) (put_other st 2 0 least_v omega) ∙ ra in
+          let d_b : read s1 1 (size (one w)) ≡ b = ap (λ x. x % 2 ^ size (one w)) (put_other st 2 1 least_v omega) ∙ rb in
+          let v2 = (2 ^ bits_of s + least_v - a) % 2 ^ bits_of s in
+          let s2 = put s1 2 v2 in
+          let d2 : Does F.perm (Inst.Alu AluOp.Sub w 2 2 0) s1 s2 =
+            alu_sub_does F.perm w 2 2 0 s1
+            ∙ rw (d_eq, d_a) (ap (λ m. some (put s1 2 ((2 ^ m + least_v - a) % 2 ^ m))) (size_eq s)) in
+          let s3 = put s2 3 (2 ^ 64 - 1) in
+          let d3 : Does F.perm (Inst.MovN true 3 0 0) s2 s3 = refl in
+          let r3_val : read s3 3 (size (one w)) ≡ 2 ^ bits_of s - 1 = by_neg1 s s2 in
+          let r3_b : read s3 1 (size (one w)) ≡ b = ap (λ x. x % 2 ^ size (one w)) (put_other s2 3 1 (2 ^ 64 - 1) omega ∙ put_other s1 2 1 v2 omega) ∙ d_b in
+          let v3 = bit_xor b (2 ^ bits_of s - 1) in
+          let s4 = put s3 3 v3 in
+          let d4 : Does F.perm (Inst.Alu AluOp.Eor w 3 1 3) s3 s4 =
+            alu_eor_does F.perm w 3 1 3 s3 ∙ rw (r3_b, r3_val) refl in
+          let v2_lt : v2 < 2 ^ bits_of s = mod-lt _ (two-pow-pos (bits_of s)) in
+          let v3_lt : v3 < 2 ^ bits_of s = native.Bits.bit_xor-lt-two-pow (bits_of s) b (2 ^ bits_of s - 1) bl (omega (two-pow-pos (bits_of s))) in
+          let r4_2 : read s4 2 (size (one w)) ≡ v2 = ap (λ x. x % 2 ^ size (one w)) (put_other s3 3 2 v3 omega ∙ put_other s2 3 2 (2 ^ 64 - 1) omega ∙ put_same s1 2 v2 omega) ∙ read_put_cut s v2 v2_lt in
+          let r4_3 : read s4 3 (size (one w)) ≡ v3 = ap (λ x. x % 2 ^ size (one w)) (put_same s3 3 v3 omega) ∙ read_put_cut s v3 v3_lt in
+          let v4 = bit_or v2 v3 in
+          let v4_lt : v4 < 2 ^ bits_of s = native.Bits.bit_or-lt-two-pow (bits_of s) v2 v3 v2_lt v3_lt in
+          let s5 = put s4 2 v4 in
+          let d5 : Does F.perm (Inst.Alu AluOp.Orr w 2 2 3) s4 s5 =
+            alu_orr_does F.perm w 2 2 3 s4 ∙ rw (r4_2, r4_3) refl in
+          let h5 : Holds limit F e s5 =
+            scratch limit F few room e s4 2 v4
+              (scratch limit F few room e s3 3 v3
+                (scratch limit F few room e s2 3 (2 ^ 64 - 1)
+                  (scratch limit F few room e s1 2 v2
+                    (scratch limit F few room e st 2 least_v h_ (inl omega)) (inl omega)) (inl omega)) (inl omega)) (inl omega) in
+          let r5_2 : read s5 2 (size (one w)) ≡ v4 = ap (λ x. x % 2 ^ size (one w)) (put_same s4 2 v4 omega) ∙ read_put_cut s v4 v4_lt in
+          let s5_0 : State.x s5 0 ≡ State.x st 0 =
+            put_other s4 2 0 v4 omega ∙ put_other s3 3 0 v3 omega ∙ put_other s2 3 0 (2 ^ 64 - 1) omega
+            ∙ put_other s1 2 0 v2 omega ∙ put_other st 2 0 least_v omega in
+          let s5_1 : State.x s5 1 ≡ State.x st 1 =
+            put_other s4 2 1 v4 omega ∙ put_other s3 3 1 v3 omega ∙ put_other s2 3 1 (2 ^ 64 - 1) omega
+            ∙ put_other s1 2 1 v2 omega ∙ put_other st 2 1 least_v omega in
+          let ov_eq = by_ov s a b al bl bp in
+          let v4_zero : eqb v4 0 ≡ (eqb a least_v && eqb b (2 ^ bits_of s - 1)) = by_v4_zero s a b al bl in
+          by_ov_case s e st h_ eb rb ra bp al bl s1 a1 s2 d2 s3 d3 s4 d4 s5 d5 h5 s5_0 s5_1 r5_2 ov_eq v4_zero (eqb v4 0) refl)
+    where
+      by_least_lt : (s' : Size) → least s' < 2 ^ 64
+      by_least_lt Size.S32 = omega
+      by_least_lt Size.S64 = omega
+      by_least_r : (s' : Size) (st' : State) → State.x st' 2 ≡ least s' → read st' 2 (size (one (is_wide s'))) ≡ least s'
+      by_least_r Size.S32 st' hx = rw hx omega
+      by_least_r Size.S64 st' hx = rw hx omega
+      by_neg1 : (s' : Size) (st' : State) → read (put st' 3 (2 ^ 64 - 1)) 3 (size (one (is_wide s'))) ≡ 2 ^ bits_of s' - 1
+      by_neg1 Size.S32 st' = ap (λ x. x % 2 ^ 32) (put_same st' 3 (2 ^ 64 - 1) omega) ∙ omega
+      by_neg1 Size.S64 st' = ap (λ x. x % 2 ^ 64) (put_same st' 3 (2 ^ 64 - 1) omega) ∙ omega
+      by_ov : (s' : Size) (a' b' : ℕ) → a' < 2 ^ bits_of s' → b' < 2 ^ bits_of s' → 0 < b'
+          → ltb_ℤ (signed (bits_of s') a' /ℤ signed (bits_of s') b') (pos (2 ^ (bits_of s' - 1)))
+            ≡ not (eqb a' (least s') && eqb b' (2 ^ bits_of s' - 1))
+      by_ov Size.S32 = idiv_s_overflow_32
+      by_ov Size.S64 = idiv_s_overflow_64
+      by_diff_zero : (s' : Size) (a' : ℕ) → a' < 2 ^ bits_of s' → (2 ^ bits_of s' + least s' - a') % 2 ^ bits_of s' ≡ 0 → a' ≡ least s'
+      by_diff_zero Size.S32 a' al' h = omega (al', h)
+      by_diff_zero Size.S64 a' al' h = omega (al', h)
+      by_v4_zero : (s' : Size) (a' b' : ℕ) → a' < 2 ^ bits_of s' → b' < 2 ^ bits_of s'
+          → eqb (bit_or ((2 ^ bits_of s' + least s' - a') % 2 ^ bits_of s') (bit_xor b' (2 ^ bits_of s' - 1))) 0
+            ≡ (eqb a' (least s') && eqb b' (2 ^ bits_of s' - 1))
+      by_v4_zero s' a' b' al' bl' =
+          let bx = bit_xor_ones (bits_of s') b' bl' in
+          let p_pos = two-pow-pos (bits_of s') in
+          let u_lt : (2 ^ bits_of s' + least s' - a') % 2 ^ bits_of s' < 2 ^ bits_of s' = mod-lt _ p_pos in
+          let w_lt : 2 ^ bits_of s' - 1 - b' < 2 ^ bits_of s' = omega p_pos in
+          rw bx
+            (RattleLemmas.Proofs.Tests.by_equality a' (least s')
+              (λ ea. RattleLemmas.Proofs.Tests.by_equality b' (2 ^ bits_of s' - 1)
+                (λ eb. rw (ea, eb) (by_refl s'))
+                (λ nb.
+                  let enz : eqb b' (2 ^ bits_of s' - 1) ≡ false = (eqb-eq-false_iff _ _).1 nb in
+                  let hz : eqb (bit_or ((2 ^ bits_of s' + least s' - a') % 2 ^ bits_of s') (2 ^ bits_of s' - 1 - b')) 0 ≡ false =
+                    (eqb-eq-false_iff _ 0).1 (λ h0.
+                      let (_, z2) = bit_or_zero_below (bits_of s') _ _ u_lt w_lt h0 in
+                      nb (omega (bl', z2))) in
+                  rw (enz, hz) (by_and_f (eqb a' (least s')))))
+              (λ na.
+                let ena : eqb a' (least s') ≡ false = (eqb-eq-false_iff _ _).1 na in
+                let hz : eqb (bit_or ((2 ^ bits_of s' + least s' - a') % 2 ^ bits_of s') (2 ^ bits_of s' - 1 - b')) 0 ≡ false =
+                  (eqb-eq-false_iff _ 0).1 (λ h0.
+                    let (z1, _) = bit_or_zero_below (bits_of s') _ _ u_lt w_lt h0 in
+                    na (by_diff_zero s' a' al' z1)) in
+                rw (ena, hz) refl))
+        where
+          by_refl : (s'' : Size)
+              → eqb (bit_or ((2 ^ bits_of s'' + least s'' - least s'') % 2 ^ bits_of s'') (2 ^ bits_of s'' - 1 - (2 ^ bits_of s'' - 1))) 0
+                ≡ (eqb (least s'') (least s'') && eqb (2 ^ bits_of s'' - 1) (2 ^ bits_of s'' - 1))
+          by_refl Size.S32 = refl
+          by_refl Size.S64 = refl
+          by_and_f : (c : Bool) → false ≡ (c && false)
+          by_and_f true = refl
+          by_and_f false = refl
+      by_ov_case : (s' : Size) (e' : Slots) (st' : State) → Holds limit F e' st'
+          → eqb (cut s' (State.x st' 1)) 0 ≡ false
+          → read st' 1 (size (one (is_wide s'))) ≡ cut s' (State.x st' 1)
+          → read st' 0 (size (one (is_wide s'))) ≡ cut s' (State.x st' 0)
+          → 0 < cut s' (State.x st' 1)
+          → cut s' (State.x st' 0) < 2 ^ bits_of s'
+          → cut s' (State.x st' 1) < 2 ^ bits_of s'
+          → (s1 : State) → Acts F.perm (const_ps 2 (least s')) st' (some s1)
+          → (s2 : State) → Does F.perm (Inst.Alu AluOp.Sub (is_wide s') 2 2 0) s1 s2
+          → (s3 : State) → Does F.perm (Inst.MovN true 3 0 0) s2 s3
+          → (s4 : State) → Does F.perm (Inst.Alu AluOp.Eor (is_wide s') 3 1 3) s3 s4
+          → (s5 : State) → Does F.perm (Inst.Alu AluOp.Orr (is_wide s') 2 2 3) s4 s5
+          → Holds limit F e' s5
+          → State.x s5 0 ≡ State.x st' 0
+          → State.x s5 1 ≡ State.x st' 1
+          → read s5 2 (size (one (is_wide s'))) ≡ bit_or ((2 ^ bits_of s' + least s' - cut s' (State.x st' 0)) % 2 ^ bits_of s') (bit_xor (cut s' (State.x st' 1)) (2 ^ bits_of s' - 1))
+          → ltb_ℤ (signed (bits_of s') (cut s' (State.x st' 0)) /ℤ signed (bits_of s') (cut s' (State.x st' 1))) (pos (2 ^ (bits_of s' - 1)))
+            ≡ not (eqb (cut s' (State.x st' 0)) (least s') && eqb (cut s' (State.x st' 1)) (2 ^ bits_of s' - 1))
+          → eqb (bit_or ((2 ^ bits_of s' + least s' - cut s' (State.x st' 0)) % 2 ^ bits_of s') (bit_xor (cut s' (State.x st' 1)) (2 ^ bits_of s' - 1))) 0
+            ≡ (eqb (cut s' (State.x st' 0)) (least s') && eqb (cut s' (State.x st' 1)) (2 ^ bits_of s' - 1))
+          → (z : Bool) → eqb (bit_or ((2 ^ bits_of s' + least s' - cut s' (State.x st' 0)) % 2 ^ bits_of s') (bit_xor (cut s' (State.x st' 1)) (2 ^ bits_of s' - 1))) 0 ≡ z
+          → Gives limit F e' (calc_ps s' Calc.DivSigned) st'
+              (cond (eqb (cut s' (State.x st' 1)) 0) none
+                (cond (ltb_ℤ (signed (bits_of s') (cut s' (State.x st' 0)) /ℤ signed (bits_of s') (cut s' (State.x st' 1))) (pos (2 ^ (bits_of s' - 1))))
+                  (some (Rattle.arm64.specs.Lemmas.Values.unsigned (bits_of s') (signed (bits_of s') (cut s' (State.x st' 0)) /ℤ signed (bits_of s') (cut s' (State.x st' 1)))))
+                  none))
+      by_ov_case s' e' st' h' eb rb ra bp al bl s1 a1 s2 d2 s3 d3 s4 d4 s5 d5 h5 s5_0 s5_1 r5_2 ov_eq v4_z true hz =
+          let lt_f : ltb_ℤ (signed (bits_of s') (cut s' (State.x st' 0)) /ℤ signed (bits_of s') (cut s' (State.x st' 1))) (pos (2 ^ (bits_of s' - 1))) ≡ false =
+            ov_eq ∙ ap not (sym v4_z ∙ hz) in
+          rw (eb, lt_f) (inr (ap (λ x. eqb x 0) rb ∙ eb, acts_then F.perm (const_ps 2 (least s')) _ st' s1 none a1
+            (s2, d2, (s3, d3, (s4, d4, (s5, d5, inl (ap (λ x. eqb x 0) r5_2 ∙ hz, refl)))))))
+      by_ov_case s' e' st' h' eb rb ra bp al bl s1 a1 s2 d2 s3 d3 s4 d4 s5 d5 h5 s5_0 s5_1 r5_2 ov_eq v4_z false hz =
+          let lt_t : ltb_ℤ (signed (bits_of s') (cut s' (State.x st' 0)) /ℤ signed (bits_of s') (cut s' (State.x st' 1))) (pos (2 ^ (bits_of s' - 1))) ≡ true =
+            ov_eq ∙ ap not (sym v4_z ∙ hz) in
+          let q = Rattle.arm64.specs.Lemmas.Values.unsigned (bits_of s') (signed (bits_of s') (cut s' (State.x st' 0)) /ℤ signed (bits_of s') (cut s' (State.x st' 1))) in
+          let t = put s5 0 q in
+          let r5_0 : read s5 0 (size (one (is_wide s'))) ≡ cut s' (State.x st' 0) =
+            ap (λ x. x % 2 ^ size (one (is_wide s'))) s5_0 ∙ ra in
+          let r5_1 : read s5 1 (size (one (is_wide s'))) ≡ cut s' (State.x st' 1) =
+            ap (λ x. x % 2 ^ size (one (is_wide s'))) s5_1 ∙ rb in
+          let d6 : Does F.perm (Inst.Sdiv (is_wide s') 0 0 1) s5 t =
+            sdiv_does F.perm (is_wide s') 0 0 1 s5 (rw r5_1 bp)
+            ∙ rw (r5_0, r5_1) (ap (λ m. some (put s5 0 (Rattle.arm64.specs.Lemmas.Values.unsigned m (signed m (cut s' (State.x st' 0)) /ℤ signed m (cut s' (State.x st' 1)))))) (size_eq s')) in
+          let q_lt : q < 2 ^ 64 = omega (RattleIntegers.Proofs.Modulo.modulo-lt (2 ^ bits_of s') (two-pow-pos (bits_of s')) _, pow_bits_le_64 s') in
+          rw (eb, lt_t) (t, inr (ap (λ x. eqb x 0) rb ∙ eb, acts_then F.perm (const_ps 2 (least s')) _ st' s1 (some t) a1
+            (s2, d2, (s3, d3, (s4, d4, (s5, d5, inr (ap (λ x. eqb x 0) r5_2 ∙ hz, acts_one F.perm (Inst.Sdiv (is_wide s') 0 0 1) s5 t d6)))))),
+            scratch limit F few room e' s5 0 q h5 (inl omega), put_same s5 0 q omega ∙ mod64 q_lt)
+  calculates Calc.CopySign Size.S64 e st h_ =
+      let a = State.x st 0 in
+      let b = State.x st 1 in
+      let s1 = put st 2 (below_sign Size.S64) in
+      let a1 = acts_const F.perm 2 (below_sign Size.S64) st h_.formed omega omega in
+      let v1 = bit_and a (below_sign Size.S64) in
+      let v1_lt : v1 < 2 ^ 64 = omega (native.Bits.bit_and-le_left a (below_sign Size.S64), h_.formed.registers 0) in
+      let s2 = put s1 0 v1 in
+      let d2 : Does F.perm (Inst.Alu AluOp.And true 0 0 2) s1 s2 =
+        alu_and_does F.perm true 0 0 2 s1 ∙ rw (read_64_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 0, read_64_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 2, put_other st 2 0 (below_sign Size.S64) omega, put_same st 2 (below_sign Size.S64) omega) refl in
+      let s3 = put s2 2 (least Size.S64) in
+      let a3 = acts_const F.perm 2 (least Size.S64) s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 0 v1) omega omega in
+      let v2 = bit_and b (least Size.S64) in
+      let v2_lt : v2 < 2 ^ 64 = omega (native.Bits.bit_and-le_left b (least Size.S64), h_.formed.registers 1) in
+      let s4 = put s3 1 v2 in
+      let d4 : Does F.perm (Inst.Alu AluOp.And true 1 1 2) s3 s4 =
+        alu_and_does F.perm true 1 1 2 s3 ∙ rw (read_64_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 0 v1) 2 (least Size.S64)) 1, read_64_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 0 v1) 2 (least Size.S64)) 2, put_other s2 2 1 (least Size.S64) omega, put_other s1 0 1 v1 omega, put_other st 2 1 (below_sign Size.S64) omega, put_same s2 2 (least Size.S64) omega) refl in
+      let v3 = bit_or v1 v2 in
+      let t = put s4 0 v3 in
+      let d5 : Does F.perm (Inst.Alu AluOp.Orr true 0 0 1) s4 t =
+        alu_orr_does F.perm true 0 0 1 s4 ∙ rw (read_64_fits s4 (put_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 0 v1) 2 (least Size.S64)) 1 v2) 0, read_64_fits s4 (put_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S64)) 0 v1) 2 (least Size.S64)) 1 v2) 1, put_other s3 1 0 v2 omega, put_other s2 2 0 (least Size.S64) omega, put_same s1 0 v1 omega ∙ mod64 v1_lt, put_same s3 1 v2 omega ∙ mod64 v2_lt) refl in
+      let h_t = scratch limit F few room e s4 0 v3
+        (scratch limit F few room e s3 1 v2
+          (scratch limit F few room e s2 2 (least Size.S64)
+            (scratch limit F few room e s1 0 v1
+              (scratch limit F few room e st 2 (below_sign Size.S64) h_ (inl omega)) (inl omega)) (inl omega)) (inl omega)) (inl omega) in
+      let eq_cs : v3 ≡ N.fcopysign_ 64 a b = fcopysign_64 a b (h_.formed.registers 1) in
+      let v3_lt : v3 < 2 ^ 64 = rw eq_cs (omega (mod-lt a (two-pow-pos 63), div-le_self b (2 ^ 63), h_.formed.registers 1)) in
+      (t, acts_then F.perm (const_ps 2 (below_sign Size.S64))
+            (Piece.Do (Inst.Alu AluOp.And true 0 0 2) ∷ (const_ps 2 (least Size.S64) ++ [ Piece.Do (Inst.Alu AluOp.And true 1 1 2), Piece.Do (Inst.Alu AluOp.Orr true 0 0 1) ]))
+            st s1 (some t) a1
+          (s2, d2, acts_then F.perm (const_ps 2 (least Size.S64))
+            [ Piece.Do (Inst.Alu AluOp.And true 1 1 2), Piece.Do (Inst.Alu AluOp.Orr true 0 0 1) ]
+            s2 s3 (some t) a3
+            (s4, d4, acts_one F.perm (Inst.Alu AluOp.Orr true 0 0 1) s4 t d5)),
+        h_t, put_same s4 0 v3 omega ∙ mod64 v3_lt ∙ eq_cs)
+  calculates Calc.CopySign Size.S32 e st h_ =
+      let a = State.x st 0 in
+      let b = State.x st 1 in
+      let s1 = put st 2 (below_sign Size.S32) in
+      let a1 = acts_const F.perm 2 (below_sign Size.S32) st h_.formed omega omega in
+      let v1 = bit_and a (below_sign Size.S32) in
+      let v1_lt : v1 < 2 ^ 64 = omega (native.Bits.bit_and-le_left a (below_sign Size.S32), h_.formed.registers 0) in
+      let s2 = put s1 0 v1 in
+      let d2 : Does F.perm (Inst.Alu AluOp.And true 0 0 2) s1 s2 =
+        alu_and_does F.perm true 0 0 2 s1 ∙ rw (read_64_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 0, read_64_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 2, put_other st 2 0 (below_sign Size.S32) omega, put_same st 2 (below_sign Size.S32) omega) refl in
+      let s3 = put s2 2 (least Size.S32) in
+      let a3 = acts_const F.perm 2 (least Size.S32) s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 0 v1) omega omega in
+      let v2 = bit_and b (least Size.S32) in
+      let v2_lt : v2 < 2 ^ 64 = omega (native.Bits.bit_and-le_left b (least Size.S32), h_.formed.registers 1) in
+      let s4 = put s3 1 v2 in
+      let d4 : Does F.perm (Inst.Alu AluOp.And true 1 1 2) s3 s4 =
+        alu_and_does F.perm true 1 1 2 s3 ∙ rw (read_64_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 0 v1) 2 (least Size.S32)) 1, read_64_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 0 v1) 2 (least Size.S32)) 2, put_other s2 2 1 (least Size.S32) omega, put_other s1 0 1 v1 omega, put_other st 2 1 (below_sign Size.S32) omega, put_same s2 2 (least Size.S32) omega) refl in
+      let v3 = bit_or v1 v2 in
+      let t = put s4 0 v3 in
+      let d5 : Does F.perm (Inst.Alu AluOp.Orr true 0 0 1) s4 t =
+        alu_orr_does F.perm true 0 0 1 s4 ∙ rw (read_64_fits s4 (put_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 0 v1) 2 (least Size.S32)) 1 v2) 0, read_64_fits s4 (put_fits s3 (put_fits s2 (put_fits s1 (put_fits st h_.formed 2 (below_sign Size.S32)) 0 v1) 2 (least Size.S32)) 1 v2) 1, put_other s3 1 0 v2 omega, put_other s2 2 0 (least Size.S32) omega, put_same s1 0 v1 omega ∙ mod64 v1_lt, put_same s3 1 v2 omega ∙ mod64 v2_lt) refl in
+      let h_t = scratch limit F few room e s4 0 v3
+        (scratch limit F few room e s3 1 v2
+          (scratch limit F few room e s2 2 (least Size.S32)
+            (scratch limit F few room e s1 0 v1
+              (scratch limit F few room e st 2 (below_sign Size.S32) h_ (inl omega)) (inl omega)) (inl omega)) (inl omega)) (inl omega) in
+      let v1_eq : v1 ≡ a % 4294967296 % 2 ^ 31 = fabs_bits 32 a ∙ omega in
+      let v2_eq : v2 ≡ b % 4294967296 / 2 ^ 31 * 2 ^ 31 = bit_and_bit31 b in
+      let eq_cs : v3 ≡ N.fcopysign_ 32 (a % 4294967296) (b % 4294967296) =
+        rw (v1_eq, v2_eq)
+          (bit_or_comm (a % 4294967296 % 2 ^ 31) (b % 4294967296 / 2 ^ 31 * 2 ^ 31)
+          ∙ mul-two-pow-bit_or 31 (b % 4294967296 / 2 ^ 31) (a % 4294967296 % 2 ^ 31) (mod-lt (a % 4294967296) (two-pow-pos 31))
+          ∙ omega) in
+      let v3_lt : v3 < 2 ^ 64 = rw eq_cs omega in
+      (t, acts_then F.perm (const_ps 2 (below_sign Size.S32))
+            (Piece.Do (Inst.Alu AluOp.And true 0 0 2) ∷ (const_ps 2 (least Size.S32) ++ [ Piece.Do (Inst.Alu AluOp.And true 1 1 2), Piece.Do (Inst.Alu AluOp.Orr true 0 0 1) ]))
+            st s1 (some t) a1
+          (s2, d2, acts_then F.perm (const_ps 2 (least Size.S32))
+            [ Piece.Do (Inst.Alu AluOp.And true 1 1 2), Piece.Do (Inst.Alu AluOp.Orr true 0 0 1) ]
+            s2 s3 (some t) a3
+            (s4, d4, acts_one F.perm (Inst.Alu AluOp.Orr true 0 0 1) s4 t d5)),
+        h_t, put_same s4 0 v3 omega ∙ mod64 v3_lt ∙ eq_cs)
+  calculates (Calc.Float op) s e st h_ = float_bin_gives limit F few room op s e st h_
+  calculates (Calc.Pick least_) s e st h_ = float_pick_gives limit F few room least_ s e st h_
+  calculates (Calc.Compare how) s e st h_ = float_cmp_gives limit F few room how s e st h_
+
+  pub changes : (how : Change)
+      → ((bits : ℕ) (s : Size) → how ≡ Change.Sign bits s → (bits ≡ 8) ⊎ (bits ≡ 16))
+      → (e : Slots) (st : State) → Holds limit F e st
+      → Gives limit F e (change_ps how) st (changed how (State.x st 0))
+  changes (Change.IsZero s) _ e st h_ =
+      let w = is_wide s in
+      let a = cut s (State.x st 0) in
+      let fl = logic_flags (size (one w)) a in
+      let s1 = Straight.flagged st fl in
+      let res = one (holds (cond_bits Cond.Eq) fl) in
+      let t = put s1 0 res in
+      let d1 : Does F.perm (testing w 0) st s1 =
+        testing_does F.perm w 0 st ∙ rw (sym (cut_eq_read s st h_.formed 0)) refl in
+      let d2 : Does F.perm (setting 0 Cond.Eq) s1 t = setting_does F.perm 0 Cond.Eq s1 (flagged_fits st h_.formed fl) in
+      let h_t = scratch limit F few room e s1 0 res (flagged limit F few room e st fl h_) (inl omega) in
+      (t, (s1, d1, acts_one F.perm (setting 0 Cond.Eq) s1 t d2), h_t, put_same s1 0 res omega ∙ mod64 (one_lt64 _))
+  changes Change.Low _ e st h_ =
+      let t = put st 0 (State.x st 0 % 4294967296) in
+      let d = lowering_does F.perm 0 0 st h_.formed in
+      (t, acts_one F.perm (lowering 0 0) st t d, scratch limit F few room e st 0 _ h_ (inl omega), put_same st 0 _ omega ∙ omega)
+  changes (Change.Sign bits s) valid e st h_ =
+      elim (valid bits s refl) [
+        | inl b8 ↦ rw b8 (by_8 s)
+        | inr b16 ↦ rw b16 (by_16 s)
+      ]
+    where
+      by_8 : (s' : Size) → Gives limit F e [ Piece.Do (Inst.Sbfm (is_wide s') 0 0 0 7) ] st (some (extended 8 s' (State.x st 0)))
+      by_8 Size.S32 =
+          let a = State.x st 0 % 2 ^ 32 in
+          let res = extended 8 Size.S32 (State.x st 0) in
+          let t = put st 0 res in
+          let d : Does F.perm (Inst.Sbfm false 0 0 0 7) st t =
+            ap (λ v. some (put st 0 v)) (extends_8_32 a (mod-lt _ (two-pow-pos 32))) in
+          let r_lt : res < 2 ^ 64 = omega (RattleIntegers.Proofs.Modulo.modulo-lt _ (two-pow-pos 32) _) in
+          (t, acts_one F.perm (Inst.Sbfm false 0 0 0 7) st t d, scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+      by_8 Size.S64 =
+          let a = State.x st 0 in
+          let res = extended 8 Size.S64 a in
+          let t = put st 0 res in
+          let d : Does F.perm (Inst.Sbfm true 0 0 0 7) st t =
+            rw (read_64_fits st h_.formed 0) (ap (λ v. some (put st 0 v)) (extends_8_64 a (h_.formed.registers 0))) in
+          let r_lt : res < 2 ^ 64 = RattleIntegers.Proofs.Modulo.modulo-lt _ (two-pow-pos 64) _ in
+          (t, acts_one F.perm (Inst.Sbfm true 0 0 0 7) st t d, scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+      by_16 : (s' : Size) → Gives limit F e [ Piece.Do (Inst.Sbfm (is_wide s') 0 0 0 15) ] st (some (extended 16 s' (State.x st 0)))
+      by_16 Size.S32 =
+          let a = State.x st 0 % 2 ^ 32 in
+          let res = extended 16 Size.S32 (State.x st 0) in
+          let t = put st 0 res in
+          let d : Does F.perm (Inst.Sbfm false 0 0 0 15) st t =
+            ap (λ v. some (put st 0 v)) (extends_16_32 a (mod-lt _ (two-pow-pos 32))) in
+          let r_lt : res < 2 ^ 64 = omega (RattleIntegers.Proofs.Modulo.modulo-lt _ (two-pow-pos 32) _) in
+          (t, acts_one F.perm (Inst.Sbfm false 0 0 0 15) st t d, scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+      by_16 Size.S64 =
+          let a = State.x st 0 in
+          let res = extended 16 Size.S64 a in
+          let t = put st 0 res in
+          let d : Does F.perm (Inst.Sbfm true 0 0 0 15) st t =
+            rw (read_64_fits st h_.formed 0) (ap (λ v. some (put st 0 v)) (extends_16_64 a (h_.formed.registers 0))) in
+          let r_lt : res < 2 ^ 64 = RattleIntegers.Proofs.Modulo.modulo-lt _ (two-pow-pos 64) _ in
+          (t, acts_one F.perm (Inst.Sbfm true 0 0 0 15) st t d, scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+  changes Change.SignLow _ e st h_ =
+      let a = State.x st 0 in
+      let res = extended_low a in
+      let t = put st 0 res in
+      let d : Does F.perm (Inst.Sbfm true 0 0 0 31) st t =
+        rw (read_64_fits st h_.formed 0) (ap (λ v. some (put st 0 v)) (extends_32_64 a (h_.formed.registers 0))) in
+      let r_lt : res < 2 ^ 64 = RattleIntegers.Proofs.Modulo.modulo-lt _ (two-pow-pos 64) _ in
+      (t, acts_one F.perm (Inst.Sbfm true 0 0 0 31) st t d, scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+  changes (Change.Zeros Side.High s) _ e st h_ =
+      let w = is_wide s in
+      let a = cut s (State.x st 0) in
+      let res = N.iclz_ (bits_of s) a in
+      let t = put st 0 res in
+      let d : Does F.perm (Inst.Clz w 0 0) st t =
+        by_clz s st h_.formed in
+      let r_lt : res < 2 ^ 64 = rw (sym (iclz_eq (bits_of s) a)) (by_lz_lt s) in
+      (t, acts_one F.perm (Inst.Clz w 0 0) st t d, scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+    where
+      by_clz : (s' : Size) (st' : State) → Fits st'
+          → Does F.perm (Inst.Clz (is_wide s') 0 0) st' (put st' 0 (N.iclz_ (bits_of s') (cut s' (State.x st' 0))))
+      by_clz Size.S32 st' _ = clz_does F.perm false 0 0 st' ∙ ap (λ u. some (put st' 0 u)) (iclz_eq 32 (State.x st' 0 % 4294967296))
+      by_clz Size.S64 st' f' = clz_does F.perm true 0 0 st' ∙ rw (read_64_fits st' f' 0) (ap (λ u. some (put st' 0 u)) (iclz_eq 64 (State.x st' 0)))
+      by_lz_lt : (s' : Size) → leading_zeros (bits_of s') (cut s' (State.x st 0)) < 2 ^ 64
+      by_lz_lt Size.S32 = omega (leading_zeros_le 32 (State.x st 0 % 4294967296))
+      by_lz_lt Size.S64 = omega (leading_zeros_le 64 (State.x st 0))
+  changes (Change.Zeros Side.Low Size.S32) _ e st h_ =
+      let a = State.x st 0 % 4294967296 in
+      let res = N.ictz_ 32 a in
+      let t = put st 0 res in
+      let is_all = ctz_all (prog_of F.perm) false 0 0 st omega in
+      let r_lt : res < 2 ^ 64 = rw (sym (ictz_eq 32 a)) (omega (trailing_zeros_le 32 a)) in
+      (t, acts_of_all F.perm [ Inst.Rbit false 0 0, Inst.Clz false 0 0 ] st t (rw (ictz_eq 32 a) at is_all),
+        scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+  changes (Change.Zeros Side.Low Size.S64) _ e st h_ =
+      let a = State.x st 0 in
+      let res = N.ictz_ 64 a in
+      let t = put st 0 res in
+      let is_all = ctz_all (prog_of F.perm) true 0 0 st omega in
+      let r_lt : res < 2 ^ 64 = rw (sym (ictz_eq 64 a)) (omega (trailing_zeros_le 64 a)) in
+      (t, acts_of_all F.perm [ Inst.Rbit true 0 0, Inst.Clz true 0 0 ] st t
+            (is_all ∙ ap (λ v. some (put st 0 v)) (ap (trailing_zeros 64) (read_64_fits st h_.formed 0) ∙ ictz_eq 64 a)),
+        scratch limit F few room e st 0 res h_ (inl omega), put_same st 0 res omega ∙ mod64 r_lt)
+  changes (Change.Ones Size.S64) _ e st h_ =
+      let a = State.x st 0 in
+      let res = N.ipopcnt_ 64 a in
+      let s1 = Straight.put_v st 0 res in
+      let t = put s1 0 res in
+      let is_all = popcnt_64_all (prog_of F.perm) 0 0 0 st h_.formed in
+      let le : res ≤ 64 = rw (sym (ipopcnt_eq 64 a)) (Rattle.arm64.specs.Lemmas.Values.count_ones_le 64 a) in
+      let r_lt : res < 2 ^ 64 = omega le in
+      (t, acts_of_all F.perm [ Inst.ToFloat true 0 0, Inst.Cnt 0 0, Inst.Addv 0 0, Inst.FromFloat false 0 0 ] st t
+            (rw (ipopcnt_eq 64 a) at is_all),
+        scratch limit F few room e s1 0 res (scratch_v limit F few room e st 0 res h_) (inl omega),
+        put_same s1 0 res omega ∙ mod64 r_lt)
+  changes (Change.Ones Size.S32) _ e st h_ =
+      let a = State.x st 0 % 4294967296 in
+      let res = N.ipopcnt_ 32 a in
+      let s1 = put st 0 a in
+      let s2 = Straight.put_v s1 0 res in
+      let t = put s2 0 res in
+      let is_all = popcnt_32_all (prog_of F.perm) 0 0 0 st h_.formed omega in
+      let le : res ≤ 32 = rw (sym (ipopcnt_eq 32 a)) (Rattle.arm64.specs.Lemmas.Values.count_ones_le 32 a) in
+      let r_lt : res < 2 ^ 64 = omega le in
+      (t, acts_of_all F.perm [ lowering 0 0, Inst.ToFloat true 0 0, Inst.Cnt 0 0, Inst.Addv 0 0, Inst.FromFloat false 0 0 ] st t
+            (rw (ipopcnt_eq 32 a) at is_all),
+        scratch limit F few room e s2 0 res (scratch_v limit F few room e s1 0 res (scratch limit F few room e st 0 a h_ (inl omega))) (inl omega),
+        put_same s2 0 res omega ∙ mod64 r_lt)
+  changes Change.Same _ e st h_ = (st, refl, h_, refl)
+  changes (Change.Abs s) _ e st h_ =
+      let a = State.x st 0 in
+      let s1 = put st 1 (below_sign s) in
+      let a1 = acts_const F.perm 1 (below_sign s) st h_.formed omega (by_bs_lt s) in
+      let res = bit_and a (below_sign s) in
+      let t = put s1 0 res in
+      let d2 : Does F.perm (Inst.Alu AluOp.And true 0 0 1) s1 t =
+        alu_and_does F.perm true 0 0 1 s1
+        ∙ rw (read_64_fits s1 (put_fits st h_.formed 1 _) 0, read_64_fits s1 (put_fits st h_.formed 1 _) 1,
+              put_other st 1 0 _ omega, put_same st 1 _ omega ∙ mod64 (by_bs_lt s)) refl in
+      let eq_abs : res ≡ N.fabs_ (bits_of s) (cut s a) = by_abs s in
+      let r_lt : res < 2 ^ 64 = rw eq_abs (by_abs_lt s) in
+      (t, acts_then F.perm (const_ps 1 (below_sign s)) [ Piece.Do (Inst.Alu AluOp.And true 0 0 1) ] st s1 (some t) a1 (acts_one F.perm (Inst.Alu AluOp.And true 0 0 1) s1 t d2),
+        scratch limit F few room e s1 0 res (scratch limit F few room e st 1 _ h_ (inl omega)) (inl omega),
+        put_same s1 0 res omega ∙ mod64 r_lt ∙ eq_abs)
+    where
+      by_bs_lt : (s' : Size) → below_sign s' < 2 ^ 64
+      by_bs_lt Size.S32 = omega
+      by_bs_lt Size.S64 = omega
+      by_abs : (s' : Size) → bit_and (State.x st 0) (below_sign s') ≡ N.fabs_ (bits_of s') (cut s' (State.x st 0))
+      by_abs Size.S32 = fabs_bits 32 (State.x st 0) ∙ omega
+      by_abs Size.S64 = fabs_bits 64 (State.x st 0)
+      by_abs_lt : (s' : Size) → N.fabs_ (bits_of s') (cut s' (State.x st 0)) < 2 ^ 64
+      by_abs_lt Size.S32 = omega
+      by_abs_lt Size.S64 = omega
+  changes (Change.Neg s) _ e st h_ =
+      let w = is_wide s in
+      let a = cut s (State.x st 0) in
+      let s1 = put st 1 (least s) in
+      let a1 = acts_const F.perm 1 (least s) st h_.formed omega (by_l_lt s) in
+      let res = bit_xor a (least s) in
+      let t = put s1 0 res in
+      let d2 : Does F.perm (Inst.Alu AluOp.Eor w 0 0 1) s1 t =
+        alu_eor_does F.perm w 0 0 1 s1
+        ∙ rw (ap (λ x. x % 2 ^ size (one w)) (put_other st 1 0 _ omega) ∙ sym (cut_eq_read s st h_.formed 0),
+              ap (λ x. x % 2 ^ size (one w)) (put_same st 1 _ omega ∙ mod64 (by_l_lt s)) ∙ by_l_mod s) refl in
+      let eq_neg : res ≡ N.fneg_ (bits_of s) a = by_neg s in
+      let r_lt : res < 2 ^ 64 = rw eq_neg (by_neg_lt s) in
+      (t, acts_then F.perm (const_ps 1 (least s)) [ Piece.Do (Inst.Alu AluOp.Eor w 0 0 1) ] st s1 (some t) a1 (acts_one F.perm (Inst.Alu AluOp.Eor w 0 0 1) s1 t d2),
+        scratch limit F few room e s1 0 res (scratch limit F few room e st 1 _ h_ (inl omega)) (inl omega),
+        put_same s1 0 res omega ∙ mod64 r_lt ∙ eq_neg)
+    where
+      by_l_lt : (s' : Size) → least s' < 2 ^ 64
+      by_l_lt Size.S32 = omega
+      by_l_lt Size.S64 = omega
+      by_l_mod : (s' : Size) → least s' % 2 ^ size (one (is_wide s')) ≡ least s'
+      by_l_mod Size.S32 = omega
+      by_l_mod Size.S64 = omega
+      by_neg : (s' : Size) → bit_xor (cut s' (State.x st 0)) (least s') ≡ N.fneg_ (bits_of s') (cut s' (State.x st 0))
+      by_neg Size.S32 = fneg_32 (State.x st 0 % 4294967296) omega
+      by_neg Size.S64 = fneg_64 (State.x st 0) (h_.formed.registers 0)
+      by_neg_lt : (s' : Size) → N.fneg_ (bits_of s') (cut s' (State.x st 0)) < 2 ^ 64
+      by_neg_lt Size.S32 = omega
+      by_neg_lt Size.S64 = omega
+  changes (Change.One Rattle.arm64.types.FloatUn.Sqrt s) _ e st h_ = float_un_gives limit F few room Rattle.arm64.types.FloatUn.Sqrt s e st h_
+  changes (Change.One Rattle.arm64.types.FloatUn.Up s) _ e st h_ = float_un_gives limit F few room Rattle.arm64.types.FloatUn.Up s e st h_
+  changes (Change.One Rattle.arm64.types.FloatUn.Down s) _ e st h_ = float_un_gives limit F few room Rattle.arm64.types.FloatUn.Down s e st h_
+  changes (Change.One Rattle.arm64.types.FloatUn.Cut s) _ e st h_ = float_un_gives limit F few room Rattle.arm64.types.FloatUn.Cut s e st h_
+  changes (Change.One Rattle.arm64.types.FloatUn.Near s) _ e st h_ = float_un_gives limit F few room Rattle.arm64.types.FloatUn.Near s e st h_
+  changes (Change.OfInt to from_ true) _ e st h_ = of_int_gives limit F few room to from_ true e st h_
+  changes (Change.OfInt to from_ false) _ e st h_ = of_int_gives limit F few room to from_ false e st h_
+  changes Change.Promote _ e st h_ = promote_gives limit F few room e st h_
+  changes Change.Demote _ e st h_ = demote_gives limit F few room e st h_
+  changes (Change.Cast from_ sg to sat) _ e st h_ = cast_gives limit F few room from_ sg to sat e st h_

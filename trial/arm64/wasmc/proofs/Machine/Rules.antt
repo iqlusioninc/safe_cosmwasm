@@ -1,0 +1,125 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Combinators for `ArmThread.Linux.Runs`, `Exits`, code lengths, and stack permissions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Access, can_read, can_write, next_address
+from ArmThread.Linux use Ends, Outside, Process, Runs, Trace, can_write_all, is_error
+from ArmThread.Proofs.Running use IsAt as RawIsAt
+from ArmThread.Proofs.Straight use State
+from Rattle.arm64.specs.Constants use exiting
+from Rattle.arm64.specs.Lemmas.Ending use exits
+from Rattle.arm64.specs.Lemmas.Memory use Readable, Writable
+from Rattle.arm64.specs.Meaning use Codes, word_bytes
+from Rattle.arm64.types use Inst
+from Rattle.wasmc.specs.Machine use Code, Exits, IsAt, Setting, layout
+from Rattle.wasmc.specs.Process use ExitStatus, exited
+from Rattle.wasmc.types use elf-BASE, elf-SPACE, elf-STACK, elf-STACK_TOP, elf-TOP
+use X86.Base.Bits
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use U64
+from native.Bool use leb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Combinators on `Runs`
+
+pub runs_then : {p : ArmThread.Execution.Permissions} {world : Outside}
+    {E₁ E₂ : Trace → ExitStatus → Type 0} {G₁ G₂ : Process → Type 0} {s : Process}
+    → Runs p world E₁ G₁ s
+    → ((tr : Trace) (st : ExitStatus) → E₁ tr st → E₂ tr st)
+    → ((s' : Process) → G₁ s' → Runs p world E₂ G₂ s')
+    → Runs p world E₂ G₂ s
+runs_then (Runs.done g) on_e on_g = on_g _ g
+runs_then (Runs.go step rest) on_e on_g = Runs.go step (runs_then rest on_e on_g)
+runs_then (Runs.ask step call desc will some_ no_sig cont) on_e on_g =
+    Runs.ask step call desc will some_ no_sig (λ rep nxt adm r is_. runs_then (cont rep nxt adm r is_) on_e on_g)
+runs_then (Runs.exit step call ended) on_e on_g = Runs.exit step call (on_e _ _ ended)
+
+pub runs_weaken : {p : ArmThread.Execution.Permissions} {world : Outside}
+    {E₁ E₂ : Trace → ExitStatus → Type 0} {G₁ G₂ : Process → Type 0} {s : Process}
+    → Runs p world E₁ G₁ s
+    → ((tr : Trace) (st : ExitStatus) → E₁ tr st → E₂ tr st)
+    → ((s' : Process) → G₁ s' → G₂ s')
+    → Runs p world E₂ G₂ s
+runs_weaken r on_e on_g = runs_then r on_e (λ s' g. Runs.done (on_g s' g))
+
+pub runs_end : {p : ArmThread.Execution.Permissions} {world : Outside}
+    {E : Trace → ExitStatus → Type 0} {s : Process}
+    → Runs p world E (λ s'. Ends p world E s') s
+    → Ends p world E s
+runs_end r = runs_then r (λ _ _ e. e) (λ _ e. e)
+
+-- ## Code length
+
+pub codes_len : (bs : Code) (is : List Inst) → Codes bs is → length bs ≡ 4 * length is
+codes_len bs [] h = rw h refl
+codes_len bs (i ∷ is) (w, rest, eq, ok, hrest) =
+    ap length eq ∙ length-append (word_bytes w) rest ∙ omega (codes_len rest is hrest)
+
+pub codes_len_mod4 : (bs : Code) (is : List Inst) → Codes bs is → length bs % 4 ≡ 0
+codes_len_mod4 bs is codes = omega (codes_len bs is codes)
+
+-- ## `exiting` ends the process
+
+pub exits_of_codes : (bs : Code) (status : ℕ) → status < 256 → Codes bs (exiting status) → Exits bs status
+exits_of_codes bs status small codes x earlier rest before trace start at_ =
+    let raw : RawIsAt x.prog start.machine earlier (bs ++ rest) = at_.at in
+    let ended = exits x.prog _ (λ tr st. (tr ≡ trace) × (st ≡ exited status))
+      trace status start.machine earlier bs rest small codes raw (refl, refl) in
+    let p₀ : Process = record { machine = start.machine; trace = trace } in
+    let eq : p₀ ≡ start =
+      ap (λ tr. record { machine = start.machine; trace = tr }) (sym at_.traced) in
+    subst (λ p. Ends x.prog.permissions _ (λ tr st. (tr ≡ trace) × (st ≡ exited status)) p) eq ended
+
+-- ## Stack permissions
+
+pub writable_stack : (x : Setting) (a : ℕ)
+    → elf-STACK_TOP - elf-STACK ≤ a → a < elf-TOP
+    → x.prog.permissions a ≡ Access.read_write
+unfolding layout
+writable_stack x a low high =
+    let (_, room, below_top) = x.fits in
+    let past : elf-BASE + length x.file ≤ a = omega (room, below_top, low) in
+    let in_code : (leb elf-BASE a && ltb a (elf-BASE + length x.file)) ≡ false = grind_qf only past in
+    let in_stack : (leb (elf-TOP - x.stack) a && ltb a elf-TOP) ≡ true = grind_qf only (room, low, high) in
+    x.laid_out a ∙ rw (in_code, in_stack) refl
+
+pub can_write_stack : (x : Setting) (a : ℕ)
+    → elf-STACK_TOP - elf-STACK ≤ a → a < elf-TOP
+    → can_write (x.prog.permissions a) ≡ true
+can_write_stack x a low high = ap can_write (writable_stack x a low high)
+
+pub can_read_stack : (x : Setting) (a : ℕ)
+    → elf-STACK_TOP - elf-STACK ≤ a → a < elf-TOP
+    → can_read (x.prog.permissions a) ≡ true
+can_read_stack x a low high = ap can_read (writable_stack x a low high)
+
+pub writable_range : (x : Setting) (a n : ℕ)
+    → elf-STACK_TOP - elf-STACK ≤ a → a + n ≤ elf-TOP
+    → Writable x.prog.permissions a n
+writable_range x a n low high k lt = can_write_stack x (a + k) omega omega
+
+pub readable_range : (x : Setting) (a n : ℕ)
+    → elf-STACK_TOP - elf-STACK ≤ a → a + n ≤ elf-TOP
+    → Readable x.prog.permissions a n
+readable_range x a n low high k lt = can_read_stack x (a + k) omega omega
+
+pub can_write_all_stack : (x : Setting) (a n : ℕ)
+    → elf-STACK_TOP - elf-STACK ≤ a → a + n ≤ elf-TOP
+    → can_write_all x.prog.permissions a n ≡ true
+can_write_all_stack x a zero low high = refl
+can_write_all_stack x a (suc k) low high =
+    let head = can_write_stack x a low omega in
+    let nxt : next_address a ≡ suc a = omega in
+    let tail = can_write_all_stack x (suc a) k omega omega in
+    rw (head, nxt, tail) refl
+
+-- ## Error check equivalence
+
+pub is_error_eq_isErrno : (w : U64) → is_error w ≡ isErrno w
+unfolding is_error isErrno
+is_error_eq_isErrno w = grind_qf

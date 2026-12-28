@@ -1,0 +1,79 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine code that sends a message to the host and receives one on ARM64, and what slots have afterwards.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.arm64.specs.Constants use loading
+from Rattle.arm64.specs.Forms use comparing, lowering
+from Rattle.arm64.types use AluOp, Inst
+from Rattle.wasmc.specs.Pieces use BASE, GAS, HOST, MSG_WAITALL, RECVFROM, SP, WRITE, acts, add_number_ps, depth, fetch_ps, fetch_reg
+from Rattle.wasmc.specs.Slots use Slots
+from Rattle.wasmc.types use pieces-Piece as Piece
+from RattleLemmas.Memory use load_bytes
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- ---- The code
+
+abbrev pub number_ps : (rd value : ℕ) → List Piece
+number_ps rd value = acts (loading rd value)
+
+abbrev pub address_of_ps : (slot : ℕ) → List Piece
+address_of_ps slot = add_number_ps 1 SP (depth slot) true false
+
+-- Sends the six words in the slots from this one on.
+abbrev pub say_words_ps : (from : ℕ) → List Piece
+say_words_ps from =
+    address_of_ps (from + 6) ++ (number_ps 2 48 ++ (number_ps 0 HOST ++ number_ps 8 WRITE))
+
+-- Asks for six words, which go to the slots from this one on.
+abbrev pub hear_words_ps : (to : ℕ) → List Piece
+hear_words_ps to =
+    address_of_ps (to + 6) ++ (number_ps 2 48 ++ (number_ps 0 HOST ++ (number_ps 3 MSG_WAITALL ++ (number_ps 4 0 ++ number_ps 8 RECVFROM))))
+
+-- Sends or asks for so many bytes of the memory.
+abbrev pub share_bytes_ps : (at count : ℕ) (ask : Bool) → List Piece
+share_bytes_ps at count ask =
+    fetch_ps (count + 1) 2 ++ ([ Piece.Do (lowering 2 (fetch_reg (count + 1) 2)) ]
+    ++ (fetch_ps (at + 1) 1 ++ ([ Piece.Do (lowering 1 (fetch_reg (at + 1) 1)), Piece.Do (Inst.Alu AluOp.Add true 1 BASE 1) ]
+    ++ (number_ps 0 HOST ++ cond ask (number_ps 3 MSG_WAITALL ++ (number_ps 4 0 ++ number_ps 8 RECVFROM)) (number_ps 8 WRITE)))))
+
+-- The flags say `Eq` if all bytes went.
+abbrev pub all_went_ps : List Piece
+all_went_ps = [ Piece.Do (comparing true 0 2) ]
+
+-- The slots in registers get 0.
+abbrev pub hushing_ps : List Piece
+hushing_ps =
+    acts [ Inst.MovZ true 9 0 0, Inst.MovZ true 10 0 0, Inst.MovZ true 11 0 0,
+           Inst.MovZ true 12 0 0, Inst.MovZ true 13 0 0, Inst.MovZ true 14 0 0,
+           Inst.MovZ true 15 0 0, Inst.MovZ true 22 0 0, Inst.MovZ true 23 0 0,
+           Inst.MovZ true 24 0 0 ]
+
+-- The flags say `Lo` if the gas is less than what is in `x1`.
+abbrev pub too_much_ps : List Piece
+too_much_ps = [ Piece.Do (comparing true GAS 1) ]
+
+-- ---- The slots (architecture-independent, matching x86-64)
+
+unfoldable pub hushed : Slots → Slots
+hushed e k = cond (ltb k 10) 0 (e k)
+
+-- These bytes, one after another
+unfoldable pub bytes_from : (ℕ → ℕ) → (at n : ℕ) → List ℕ
+bytes_from bytes at zero = []
+bytes_from bytes at (suc n) = bytes at ∷ bytes_from bytes (at + 1) n
+
+unfoldable pub placed_at : (ℕ → ℕ) → (at : ℕ) → List ℕ → ℕ → ℕ
+placed_at bytes at text a = cond (leb at a && ltb a (at + length text)) (get_or text (a - at) 0) (bytes a)
+
+-- Word i of a message
+unfoldable pub word_of : List ℕ → (i : ℕ) → ℕ
+word_of text i = load_bytes (λ a. get_or text a 0) 8 (8 * i)
+
+-- The six words of a message come to the slots from `to` on, the last one first.
+unfoldable pub heard : Slots → (to : ℕ) → List ℕ → Slots
+heard e to text k = cond (leb to k && ltb k (to + 6)) (word_of text (to + 5 - k)) (e k)

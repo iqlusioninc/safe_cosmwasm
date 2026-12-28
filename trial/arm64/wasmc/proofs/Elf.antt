@@ -1,0 +1,112 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Proofs for `elf.rt`: little-endian encoding, header layout, and `ArmThread.Loading`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Elf {𝓁} ⦃this_target : ThisTarget⦄ where
+mod Header
+from Header use length_header, parses
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Lists use appended
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Elf use Fits, Parses, flat_le, header_bytes, le_bytes
+from native.List use drop, length, length-append
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- little_endian
+
+pub elf-little_endian-loop-width-init : needs.elf-little_endian-loop-width-init-goal
+elf-little_endian-loop-width-init it = refl
+
+pub elf-little_endian-cast-value : needs.elf-little_endian-cast-value-goal
+elf-little_endian-cast-value it = omega
+
+pub elf-little_endian-overflow_sub-width : needs.elf-little_endian-overflow_sub-width-goal
+elf-little_endian-overflow_sub-width it = omega (it.loop-width-test.is)
+
+pub elf-little_endian-loop-width-preserved : needs.elf-little_endian-loop-width-preserved-goal
+elf-little_endian-loop-width-preserved it =
+    let w_pos : 0 < it.loop-width.width = it.loop-width-test.is in
+    let step : le_bytes it.loop-width.width it.loop-width.value
+        ≡ (it.loop-width.value % 256) ∷ le_bytes (it.loop-width.width - 1) (it.loop-width.value / 256) =
+      by_pos it.loop-width.width it.loop-width.value w_pos in
+    let push_is : it.borrow-push.new ≡ it.loop-width.out ++ [ it.loop-width.value % 256 ] =
+      it.push.ensures.value in
+    rw (it.width.is, it.value.is, push_is)
+      (append_assoc it.loop-width.out [ it.loop-width.value % 256 ] (le_bytes (it.loop-width.width - 1) (it.loop-width.value / 256))
+      ∙ ap (it.loop-width.out ++◌) (sym step)
+      ∙ it.loop-width.invariant)
+  where
+    by_pos : (w v : ℕ) → 0 < w → le_bytes w v ≡ (v % 256) ∷ le_bytes (w - 1) (v / 256)
+    by_pos zero v h = absurd omega
+    by_pos (suc w) v _ =
+        let e : w ≡ suc w - 1 = omega in
+        ap (λ k. (v % 256) ∷ le_bytes k (v / 256)) e
+
+pub elf-little_endian-loop-width-smaller : needs.elf-little_endian-loop-width-smaller-goal
+elf-little_endian-loop-width-smaller it = omega (it.width.is, it.loop-width-test.is)
+
+pub elf-little_endian-returns : needs.elf-little_endian-returns-goal
+elf-little_endian-returns it =
+    let done : it.loop-width.width ≡ 0 = omega (it.loop-width-test.is) in
+    let inv : it.loop-width.out ++ [] ≡ it.args.out.old ++ le_bytes it.args.width it.args.value =
+      rw done at it.loop-width.invariant in
+    it.end-out ∙ sym (append-nil it.loop-width.out) ∙ inv
+
+-- ---- fields
+
+pub elf-fields-loop-values-init : needs.elf-fields-loop-values-init-goal
+elf-fields-loop-values-init it = refl
+
+pub elf-fields-loop-values-preserved : needs.elf-fields-loop-values-preserved-goal
+elf-fields-loop-values-preserved it =
+    let first = it.element-values in
+    let split : it.loop-values.values.now ≡ first.value ∷ it.middle-rest.result.now =
+      first.starts ∙ ap (first.value ∷◌) it.middle-rest.ensures.rest in
+    let added : it.borrow-little_endian.new ≡ it.loop-values.out ++ le_bytes it.args.width first.value =
+      it.little_endian.ensures.value in
+    rw added
+      (append_assoc it.loop-values.out (le_bytes it.args.width first.value) (flat_le it.args.width it.middle-rest.result.now)
+      ∙ ap (it.loop-values.out ++◌) (sym (rw split refl))
+      ∙ it.loop-values.invariant)
+
+pub elf-fields-loop-values-smaller : needs.elf-fields-loop-values-smaller-goal
+elf-fields-loop-values-smaller it =
+    omega (it.if-len-ge1.is, it.middle-rest.ensures.count)
+
+pub elf-fields-returns : needs.elf-fields-returns-goal
+elf-fields-returns it =
+    let empty : it.loop-values.values.now ≡ [] = grind it.if-len-ge1.is in
+    let inv : it.loop-values.out ++ [] ≡ it.args.out.old ++ flat_le it.args.width it.args.values.now =
+      rw empty at it.loop-values.invariant in
+    it.end-out ∙ sym (append-nil it.loop-values.out) ∙ inv
+
+-- ---- header
+
+laid_out : (it : needs.elf-header-at-returns-clause-size)
+    → it.borrow-fields-9.new ≡ header_bytes it.args.size it.args.stack
+laid_out it =
+    rw (it.fields-9.ensures.value, it.fields-8.ensures.value, it.fields-7.ensures.value,
+        it.fields-6.ensures.value, it.fields-5.ensures.value, it.fields-4.ensures.value,
+        it.fields-3.ensures.value, it.fields-2.ensures.value, it.fields.ensures.value,
+        it.vec!from_array-out.ensures.value)
+      (simp append_assoc)
+
+pub elf-header-overflow_sub-stack : needs.elf-header-overflow_sub-stack-goal
+elf-header-overflow_sub-stack it = omega it.requires
+
+pub elf-header-overflow_sub-stack-2 : needs.elf-header-overflow_sub-stack-2-goal
+elf-header-overflow_sub-stack-2 it = omega it.requires
+
+pub elf-header-returns-clause-size : needs.elf-header-returns-clause-size-goal
+elf-header-returns-clause-size it =
+    ap length (laid_out it) ∙ length_header it.args.size it.args.stack
+
+pub elf-header-returns-clause-parses : needs.elf-header-returns-clause-parses-goal
+elf-header-returns-clause-parses it code whole =
+    let laid = laid_out it in
+    subst (λ h. Parses (h ++ code) it.args.stack) (sym laid)
+      (parses it.args.size it.args.stack code (ap (λ h. length (h ++ code)) (sym laid) ∙ whole) it.requires)

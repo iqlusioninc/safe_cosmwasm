@@ -1,0 +1,655 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ARM64 machine code of each operation on slots, and what this compiler's calculations give.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.arm64.specs.Constants use loading as loading_const
+from Rattle.arm64.specs.Forms use comparing, lowering, moving, setting, shifting, testing
+from Rattle.arm64.types use AluOp, Cond, FloatOp, FloatUn, ImmOp, Inst, Load, ShiftOp, Store
+from RattleIeee.Arithmetic use Rounding, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Format, binary32, binary64
+use Rattle.wasm.specs.Numerics as N
+from Rattle.wasm.specs.Access use loaded, size
+from Rattle.wasmc.specs.Slots use global_at
+from Rattle.wasmc.types use
+    elf-ROOM, elf-SPACE, elf-STACK, elf-STACK_TOP,
+    pieces-Arith as Arith, pieces-Calc as Calc, pieces-Change as Change,
+    pieces-Piece as Piece, pieces-Relation as Relation, pieces-Round as Round,
+    pieces-Side as Side, pieces-Size as Size, pieces-Test as Test, pieces-Turn as Turn,
+    slots-Op as Op
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Registers and constants
+
+abbrev pub GAS : ℕ
+GAS = 19
+
+abbrev pub BASE : ℕ
+BASE = 20
+
+abbrev pub SP : ℕ
+SP = 21
+
+abbrev pub X16 : ℕ
+X16 = 16
+
+abbrev pub X17 : ℕ
+X17 = 17
+
+abbrev pub ZR : ℕ
+ZR = 31
+
+abbrev pub WRITE : ℕ
+WRITE = 64
+
+abbrev pub RECVFROM : ℕ
+RECVFROM = 207
+
+abbrev pub MSG_WAITALL : ℕ
+MSG_WAITALL = 256
+
+abbrev pub HOST : ℕ
+HOST = 3
+
+abbrev pub acts : List Inst → List Piece
+acts [] = []
+acts (i ∷ rest) = Piece.Do i ∷ acts rest
+
+abbrev pub just_insts : List Piece → List Inst
+just_insts [] = []
+just_insts (Piece.Do i ∷ rest) = i ∷ just_insts rest
+just_insts (_ ∷ rest) = just_insts rest
+
+abbrev pub const_ps : (rd value : ℕ) → List Piece
+const_ps rd value = acts (loading_const rd value)
+
+abbrev pub held_reg : ℕ → Option ℕ
+held_reg slot =
+    cond (eqb slot 0) (some GAS)
+      (cond (ltb slot 8) (some (slot + 8))
+        (cond (ltb slot 11) (some (slot + 14)) none))
+
+abbrev pub depth : ℕ → ℕ
+depth slot = 8 * (slot - 10)
+
+abbrev pub load_ps : (rd slot : ℕ) → List Piece
+load_ps rd slot = elim (held_reg slot) [
+  | some r ↦ cond (eqb r rd) [] [ Piece.Do (moving rd r) ]
+  | none ↦
+      let by = depth slot in
+      cond (ltb by 257) [ Piece.Do (Inst.LoadDown rd SP by) ]
+        (const_ps X16 (2 ^ 64 - by % 2 ^ 64) ++ [ Piece.Do (Inst.LoadReg Load.X rd SP X16) ])
+]
+
+abbrev pub keep_from_ps : (slot rs : ℕ) → List Piece
+keep_from_ps slot rs = elim (held_reg slot) [
+  | some r ↦ cond (eqb r rs) [] [ Piece.Do (moving r rs) ]
+  | none ↦
+      let by = depth slot in
+      cond (ltb by 257) [ Piece.Do (Inst.StoreDown rs SP by) ]
+        (const_ps X16 (2 ^ 64 - by % 2 ^ 64) ++ [ Piece.Do (Inst.StoreReg Store.X rs SP X16) ])
+]
+
+abbrev pub keep_ps : (slot : ℕ) → List Piece
+keep_ps slot = keep_from_ps slot 0
+
+abbrev pub fetch_reg : (slot scratch : ℕ) → ℕ
+fetch_reg slot scratch = elim (held_reg slot) [ | some r ↦ r | none ↦ scratch ]
+
+abbrev pub fetch_ps : (slot scratch : ℕ) → List Piece
+fetch_ps slot scratch = elim (held_reg slot) [ | some _ ↦ [] | none ↦ load_ps scratch slot ]
+
+abbrev pub target_reg : (slot : ℕ) → ℕ
+target_reg slot = elim (held_reg slot) [ | some r ↦ r | none ↦ 0 ]
+
+-- Clears FPCR, puts the stack pointer a word below where the stack ends, and the base of the memory where it ends.
+abbrev pub start : List Piece
+start = Piece.Do (Inst.WriteFpcr ZR) ∷ (const_ps SP (elf-STACK_TOP - 8) ++ const_ps BASE elf-STACK_TOP)
+
+abbrev pub add_number_ps : (rd rn value : ℕ) (minus flags : Bool) → List Piece
+add_number_ps rd rn value minus flags =
+    cond (ltb value 4096)
+      [ Piece.Do (Inst.AluImm (cond minus (cond flags ImmOp.Subs ImmOp.Sub) (cond flags ImmOp.Adds ImmOp.Add)) true rd rn value false) ]
+      (const_ps X17 value ++ [ Piece.Do (Inst.Alu (cond minus (cond flags AluOp.Subs AluOp.Sub) (cond flags AluOp.Adds AluOp.Add)) true rd rn X17) ])
+
+abbrev pub pay_ps : (cost : ℕ) → List Piece
+pay_ps cost = add_number_ps GAS GAS cost true true
+
+abbrev pub check_room_ps : (words inner : ℕ) → List Piece
+check_room_ps words inner =
+    const_ps X16 (elf-STACK_TOP - elf-STACK + 8 * (words + 1 + inner))
+    ++ [ Piece.Do (comparing true SP X16) ]
+
+abbrev pub lower_ps : (words : ℕ) → List Piece
+lower_ps words = add_number_ps SP SP (8 * words) true false
+
+abbrev pub raise_ps : (words : ℕ) → List Piece
+raise_ps words = add_number_ps SP SP (8 * words) false false
+
+abbrev pub show_gas_ps : List Piece
+show_gas_ps = [ Piece.Do (moving 0 GAS) ]
+
+abbrev pub test_slot_ps : (slot : ℕ) → List Piece
+test_slot_ps slot = fetch_ps slot 1 ++ [ Piece.Do (testing false (fetch_reg slot 1)) ]
+
+abbrev pub compare_ps : (k : ℕ) → List Piece
+compare_ps k =
+    cond (ltb k 4096)
+      [ Piece.Do (Inst.AluImm ImmOp.Subs false ZR 1 k false) ]
+      (const_ps X16 k ++ [ Piece.Do (comparing false 1 X16) ])
+
+-- ---- What is calculated (architecture-independent semantics)
+
+abbrev pub is_wide : Size → Bool
+is_wide Size.S32 = false
+is_wide Size.S64 = true
+
+abbrev pub bits_of : Size → ℕ
+bits_of Size.S32 = 32
+bits_of Size.S64 = 64
+
+abbrev pub cut : Size → ℕ → ℕ
+cut Size.S32 a = a % 4294967296
+cut Size.S64 a = a
+
+abbrev pub tested : Test → (n a b : ℕ) → ℕ
+tested Test.Eq = N.ieq_
+tested Test.Ne = N.ine_
+tested Test.LtS = N.ilt_s
+tested Test.LtU = N.ilt_u
+tested Test.GtS = N.igt_s
+tested Test.GtU = N.igt_u
+tested Test.LeS = N.ile_s
+tested Test.LeU = N.ile_u
+tested Test.GeS = N.ige_s
+tested Test.GeU = N.ige_u
+
+abbrev pub format_of : Size → Format
+format_of Size.S32 = binary32
+format_of Size.S64 = binary64
+
+abbrev pub float_calc : FloatOp → Format → (a b : ℕ) → ℕ
+float_calc FloatOp.Add = N.fadd_
+float_calc FloatOp.Sub = N.fsub_
+float_calc FloatOp.Mul = N.fmul_
+float_calc FloatOp.Div = N.fdiv_
+float_calc FloatOp.Max = N.fmax_
+float_calc FloatOp.Min = N.fmin_
+
+abbrev pub related : Relation → Format → (a b : ℕ) → ℕ
+related Relation.Eq = N.feq_
+related Relation.Ne = N.fne_
+related Relation.Lt = N.flt_
+related Relation.Gt = N.fgt_
+related Relation.Le = N.fle_
+related Relation.Ge = N.fge_
+
+abbrev pub picked : (least : Bool) → Format → (a b : ℕ) → ℕ
+picked true = N.fmin_
+picked false = N.fmax_
+
+abbrev pub calculated : Calc → Size → (a b : ℕ) → Option ℕ
+calculated (Calc.Alu Arith.Add) s a b = some (N.iadd_ (bits_of s) a b)
+calculated (Calc.Alu Arith.Sub) s a b = some (N.isub_ (bits_of s) a b)
+calculated (Calc.Alu Arith.And) s a b = some (N.iand_ (bits_of s) a b)
+calculated (Calc.Alu Arith.Or) s a b = some (N.ior_ (bits_of s) a b)
+calculated (Calc.Alu Arith.Xor) s a b = some (N.ixor_ (bits_of s) a b)
+calculated Calc.Mul s a b = some (N.imul_ (bits_of s) a b)
+calculated (Calc.Shift Turn.Shl) s a b = some (N.ishl_ (bits_of s) a b)
+calculated (Calc.Shift Turn.ShrU) s a b = some (N.ishr_u (bits_of s) a b)
+calculated (Calc.Shift Turn.ShrS) s a b = some (N.ishr_s (bits_of s) a b)
+calculated (Calc.Shift Turn.Rotl) s a b = some (N.irotl_ (bits_of s) a b)
+calculated (Calc.Shift Turn.Rotr) s a b = some (N.irotr_ (bits_of s) a b)
+calculated (Calc.Is t) s a b = some (tested t (bits_of s) a b)
+calculated Calc.Div s a b = N.idiv_u (bits_of s) a b
+calculated Calc.Rem s a b = N.irem_u (bits_of s) a b
+calculated Calc.DivSigned s a b = N.idiv_s (bits_of s) a b
+calculated Calc.RemSigned s a b = N.irem_s (bits_of s) a b
+calculated Calc.CopySign s a b = some (N.fcopysign_ (bits_of s) a b)
+calculated (Calc.Float op) s a b = some (float_calc op (format_of s) a b)
+calculated (Calc.Compare how) s a b = some (related how (format_of s) a b)
+calculated (Calc.Pick least) s a b = some (picked least (format_of s) a b)
+
+abbrev pub way_of : FloatUn → Rounding
+way_of FloatUn.Up = toward_positive
+way_of FloatUn.Down = toward_negative
+way_of FloatUn.Cut = toward_zero
+way_of FloatUn.Near = ties_even
+way_of FloatUn.Sqrt = ties_even
+
+abbrev pub extended : (bits : ℕ) → Size → ℕ → ℕ
+extended bits s a = N.extend_s bits (bits_of s) (N.wrap__ (bits_of s) bits (cut s a))
+
+abbrev pub extended_low : ℕ → ℕ
+extended_low a = N.extend_s 32 64 (a % 4294967296)
+
+abbrev pub changed : Change → ℕ → Option ℕ
+changed (Change.IsZero s) a = some (N.ieqz_ (bits_of s) (cut s a))
+changed Change.Low a = some (a % 4294967296)
+changed (Change.Sign bits s) a = some (extended bits s a)
+changed Change.SignLow a = some (extended_low a)
+changed (Change.Zeros Side.High s) a = some (N.iclz_ (bits_of s) (cut s a))
+changed (Change.Zeros Side.Low s) a = some (N.ictz_ (bits_of s) (cut s a))
+changed (Change.Ones s) a = some (N.ipopcnt_ (bits_of s) (cut s a))
+changed Change.Same a = some a
+changed (Change.Abs s) a = some (N.fabs_ (bits_of s) (cut s a))
+changed (Change.Neg s) a = some (N.fneg_ (bits_of s) (cut s a))
+changed (Change.One FloatUn.Sqrt s) a = some (N.fsqrt_ (format_of s) (cut s a))
+changed (Change.One op s) a = some (N.fwhole_ (way_of op) (format_of s) (cut s a))
+changed (Change.OfInt to from_ true) a = some (N.fconvert_ (format_of to) (N.signed_ (bits_of from_) (cut from_ a)))
+changed (Change.OfInt to from_ false) a = some (N.fconvert_ (format_of to) (RattleIntegers.Integer.pos (cut from_ a)))
+changed Change.Promote a = some (N.fpromote_ (a % 4294967296))
+changed Change.Demote a = some (N.fdemote_ a)
+changed (Change.Cast from_ signed to sat) a = N.itrunc sat signed (bits_of to) (of_bits (format_of from_) (cut from_ a))
+
+-- ---- Memory helpers
+
+abbrev pub memory_size_ps : (rd : ℕ) → List Piece
+memory_size_ps rd = const_ps X17 elf-ROOM ++ [ Piece.Do (Inst.LoadReg Load.X rd BASE X17) ]
+
+abbrev pub guard_ps : List Piece
+guard_ps = memory_size_ps X17 ++ [ Piece.Do (comparing true 1 X17), Piece.Guard Cond.Ls ]
+
+abbrev pub reach_ps : (slot offset n : ℕ) → List Piece
+reach_ps slot offset n =
+    fetch_ps slot 1
+    ++ ([ Piece.Do (lowering 0 (fetch_reg slot 1)) ]
+    ++ (add_number_ps 1 0 (offset + n) false false
+    ++ (guard_ps ++ cond (ltb 0 offset) (add_number_ps 0 0 offset false false) [])))
+
+abbrev pub bounding_ps : (at count : ℕ) → List Piece
+bounding_ps at count =
+    fetch_ps at 0 ++ ([ Piece.Do (lowering 0 (fetch_reg at 0)) ]
+    ++ (fetch_ps count 1 ++ ([ Piece.Do (lowering 1 (fetch_reg count 1)), Piece.Do (Inst.Alu AluOp.Add true 1 0 1) ] ++ guard_ps)))
+
+-- ---- Loops
+
+abbrev pub load_from_slot_insts : (rd slot : ℕ) → List Inst
+load_from_slot_insts rd slot =
+    elim (held_reg slot) [
+      | some _ ↦ []
+      | none ↦
+          let by = depth slot in
+          cond (ltb by 257) [ Inst.LoadDown rd SP by ]
+            (loading_const X16 (2 ^ 64 - by % 2 ^ 64) ++ [ Inst.LoadReg Load.X rd SP X16 ])
+    ]
+
+abbrev pub byte_at_insts : (slot : ℕ) → List Inst
+byte_at_insts slot =
+    let r = fetch_reg slot 0 in
+    load_from_slot_insts 0 slot ++ [ lowering 0 r, Inst.Alu AluOp.Add true 0 0 1 ]
+
+abbrev pub asking : Round → Option (List Inst)
+asking (Round.Back to from) = some [ testing true 1 ]
+asking (Round.On to from count) =
+    cond (ltb count 1000000)
+      (some (load_from_slot_insts 2 count ++ [ lowering 2 (fetch_reg count 2), comparing true 1 2 ]))
+      none
+asking (Round.Fill to value) = some [ testing true 1 ]
+
+abbrev pub turning : Round → Option (List Inst)
+turning (Round.Back to from) =
+    cond (ltb to 1000000)
+      (cond (ltb from 1000000)
+        (some (Inst.AluImm ImmOp.Sub true 1 1 1 false ∷ (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ])))))
+        none)
+      none
+turning (Round.On to from count) =
+    cond (ltb to 1000000)
+      (cond (ltb from 1000000)
+        (some (byte_at_insts from ++ (Inst.LoadReg Load.B 2 BASE 0 ∷ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0, Inst.AluImm ImmOp.Add true 1 1 1 false ]))))
+        none)
+      none
+turning (Round.Fill to value) =
+    cond (ltb to 1000000)
+      (cond (ltb value 1000000)
+        (let r = fetch_reg value 2 in
+         let mv = cond (eqb r 2) [] [ moving 2 r ] in
+         some (Inst.AluImm ImmOp.Sub true 1 1 1 false ∷ (load_from_slot_insts 2 value ++ (mv ++ (byte_at_insts to ++ [ Inst.StoreReg Store.B 2 BASE 0 ])))))
+        none)
+      none
+
+abbrev pub starting_ps : (to from count : ℕ) → List Piece
+starting_ps to from count =
+    fetch_ps count 1 ++ ([ Piece.Do (lowering 1 (fetch_reg count 1)) ]
+    ++ (fetch_ps to 0 ++ ([ Piece.Do (lowering 0 (fetch_reg to 0)) ]
+    ++ (fetch_ps from 2 ++ [ Piece.Do (lowering 2 (fetch_reg from 2)), Piece.Do (comparing true 0 2), Piece.Do (Inst.Csel true 1 ZR 1 Cond.Ls) ]))))
+
+abbrev pub copying_ps : (to from count : ℕ) → List Piece
+copying_ps to from count =
+    bounding_ps to count ++ (bounding_ps from count
+    ++ (starting_ps to from count ++ (Piece.Loop (Round.Back to from)
+    ∷ (starting_ps to from count ++ [ Piece.Loop (Round.On to from count) ]))))
+
+abbrev pub filling_ps : (to value count : ℕ) → List Piece
+filling_ps to value count =
+    bounding_ps to count ++ (fetch_ps count 1 ++ [ Piece.Do (lowering 1 (fetch_reg count 1)), Piece.Loop (Round.Fill to value) ])
+
+-- ---- Exact instruction sequences for arithmetic, float, and change operations
+
+abbrev pub alu_of : Arith → AluOp
+alu_of Arith.Add = AluOp.Add
+alu_of Arith.Sub = AluOp.Sub
+alu_of Arith.And = AluOp.And
+alu_of Arith.Or = AluOp.Orr
+alu_of Arith.Xor = AluOp.Eor
+
+abbrev pub cond_of : Test → Cond
+cond_of Test.Eq = Cond.Eq
+cond_of Test.Ne = Cond.Ne
+cond_of Test.LtS = Cond.Lt
+cond_of Test.LtU = Cond.Lo
+cond_of Test.GtS = Cond.Gt
+cond_of Test.GtU = Cond.Hi
+cond_of Test.LeS = Cond.Le
+cond_of Test.LeU = Cond.Ls
+cond_of Test.GeS = Cond.Ge
+cond_of Test.GeU = Cond.Hs
+
+abbrev pub rel_cond : Relation → Cond
+rel_cond Relation.Eq = Cond.Eq
+rel_cond Relation.Ne = Cond.Ne
+rel_cond Relation.Lt = Cond.Mi
+rel_cond Relation.Gt = Cond.Gt
+rel_cond Relation.Le = Cond.Ls
+rel_cond Relation.Ge = Cond.Ge
+
+abbrev pub least : Size → ℕ
+least Size.S32 = 2147483648
+least Size.S64 = 9223372036854775808
+
+abbrev pub below_sign : Size → ℕ
+below_sign Size.S32 = 2147483647
+below_sign Size.S64 = 9223372036854775807
+
+abbrev pub one_nan : Size → ℕ
+one_nan Size.S32 = 2143289344
+one_nan Size.S64 = 9221120237041090560
+
+abbrev pub direct_insts : Calc → Size → (rd rn rm : ℕ) → Option (List Inst)
+direct_insts (Calc.Alu op) s rd rn rm = some [ Inst.Alu (alu_of op) (is_wide s) rd rn rm ]
+direct_insts Calc.Mul s rd rn rm = some [ Inst.Madd (is_wide s) rd rn rm ZR ]
+direct_insts (Calc.Shift Turn.Shl) s rd rn rm = some [ Inst.Shift ShiftOp.Lsl (is_wide s) rd rn rm ]
+direct_insts (Calc.Shift Turn.ShrS) s rd rn rm = some [ Inst.Shift ShiftOp.Asr (is_wide s) rd rn rm ]
+direct_insts (Calc.Shift Turn.ShrU) s rd rn rm = some [ Inst.Shift ShiftOp.Lsr (is_wide s) rd rn rm ]
+direct_insts (Calc.Shift Turn.Rotr) s rd rn rm = some [ Inst.Shift ShiftOp.Ror (is_wide s) rd rn rm ]
+direct_insts (Calc.Is t) s rd rn rm = some [ comparing (is_wide s) rn rm, setting rd (cond_of t) ]
+direct_insts _ _ _ _ _ = none
+
+abbrev pub settled_ps : Size → List Piece
+settled_ps s =
+    let wide = is_wide s in
+    [ Piece.Do (Inst.Fcmp wide 0 0), Piece.Do (Inst.FromFloat wide 0 0) ]
+    ++ (const_ps 1 (one_nan s) ++ [ Piece.Do (Inst.Csel true 0 1 0 Cond.Vs) ])
+
+abbrev pub calc_ps : Size → Calc → List Piece
+calc_ps s (Calc.Shift Turn.Rotl) =
+    let wide = is_wide s in
+    [ Piece.Do (Inst.Alu AluOp.Sub wide 1 ZR 1), Piece.Do (Inst.Shift ShiftOp.Ror wide 0 0 1) ]
+calc_ps s Calc.Div =
+    let wide = is_wide s in
+    [ Piece.NonZero wide 1, Piece.Do (Inst.Udiv wide 0 0 1) ]
+calc_ps s Calc.Rem =
+    let wide = is_wide s in
+    [ Piece.NonZero wide 1, Piece.Do (Inst.Udiv wide 2 0 1), Piece.Do (Inst.Msub wide 0 2 1 0) ]
+calc_ps s Calc.DivSigned =
+    let wide = is_wide s in
+    Piece.NonZero wide 1
+    ∷ (const_ps 2 (least s)
+    ++ [ Piece.Do (Inst.Alu AluOp.Sub wide 2 2 0), Piece.Do (Inst.MovN true 3 0 0),
+         Piece.Do (Inst.Alu AluOp.Eor wide 3 1 3), Piece.Do (Inst.Alu AluOp.Orr wide 2 2 3),
+         Piece.NonZero wide 2, Piece.Do (Inst.Sdiv wide 0 0 1) ])
+calc_ps s Calc.RemSigned =
+    let wide = is_wide s in
+    [ Piece.NonZero wide 1, Piece.Do (Inst.Sdiv wide 2 0 1), Piece.Do (Inst.Msub wide 0 2 1 0) ]
+calc_ps s Calc.CopySign =
+    const_ps 2 (below_sign s)
+    ++ (Piece.Do (Inst.Alu AluOp.And true 0 0 2)
+    ∷ (const_ps 2 (least s)
+    ++ [ Piece.Do (Inst.Alu AluOp.And true 1 1 2), Piece.Do (Inst.Alu AluOp.Orr true 0 0 1) ]))
+calc_ps s (Calc.Float op) =
+    let wide = is_wide s in
+    [ Piece.Do (Inst.ToFloat wide 0 0), Piece.Do (Inst.ToFloat wide 1 1), Piece.Do (Inst.Float op wide 0 0 1) ]
+    ++ settled_ps s
+calc_ps s (Calc.Pick least_) =
+    let wide = is_wide s in
+    [ Piece.Do (Inst.ToFloat wide 0 0), Piece.Do (Inst.ToFloat wide 1 1),
+      Piece.Do (Inst.Float (cond least_ FloatOp.Min FloatOp.Max) wide 0 0 1) ]
+    ++ settled_ps s
+calc_ps s (Calc.Compare how) =
+    let wide = is_wide s in
+    [ Piece.Do (Inst.ToFloat wide 0 0), Piece.Do (Inst.ToFloat wide 1 1),
+      Piece.Do (Inst.Fcmp wide 0 1), Piece.Do (setting 0 (rel_cond how)) ]
+calc_ps s how =
+    elim (direct_insts how s 0 0 1) [
+      | some all ↦ acts all
+      | none ↦ []
+    ]
+
+abbrev pub binary_ps : Size → Calc → (to a b : ℕ) → List Piece
+binary_ps s how to a b =
+    let ra = fetch_reg a 0 in
+    let rb = fetch_reg b 1 in
+    let rd = target_reg to in
+    fetch_ps a 0 ++ (fetch_ps b 1 ++ elim (direct_insts how s rd ra rb) [
+      | some all ↦ acts all ++ keep_from_ps to rd
+      | none ↦
+          let m0 = cond (eqb ra 0) [] [ Piece.Do (moving 0 ra) ] in
+          let m1 = cond (eqb rb 1) [] [ Piece.Do (moving 1 rb) ] in
+          m0 ++ (m1 ++ (calc_ps s how ++ keep_ps to))
+    ])
+
+abbrev pub turn_of : Turn → ShiftOp
+turn_of Turn.Shl = ShiftOp.Lsl
+turn_of Turn.ShrS = ShiftOp.Asr
+turn_of Turn.ShrU = ShiftOp.Lsr
+turn_of Turn.Rotl = ShiftOp.Ror
+turn_of Turn.Rotr = ShiftOp.Ror
+
+abbrev pub shift_count : Turn → (bits count : ℕ) → ℕ
+shift_count Turn.Rotl bits count = (bits - count) % bits
+shift_count _ _ count = count
+
+abbrev pub imm_direct : Size → Calc → (rd rn v : ℕ) → Option (List Piece)
+imm_direct s (Calc.Alu Arith.Add) rd rn v =
+    cond (ltb v 4096) (some [ Piece.Do (Inst.AluImm ImmOp.Add (is_wide s) rd rn v false) ]) none
+imm_direct s (Calc.Alu Arith.Sub) rd rn v =
+    cond (ltb v 4096) (some [ Piece.Do (Inst.AluImm ImmOp.Sub (is_wide s) rd rn v false) ]) none
+imm_direct s (Calc.Shift op) rd rn v =
+    let wide = is_wide s in
+    let bits = bits_of s in
+    let by = shift_count op bits (v % bits) in
+    some [ Piece.Do (cond (eqb by 0) (cond wide (moving rd rn) (lowering rd rn)) (shifting (turn_of op) wide rd rn by)) ]
+imm_direct s (Calc.Is t) rd rn v =
+    cond (ltb v 4096)
+      (some [ Piece.Do (Inst.AluImm ImmOp.Subs (is_wide s) ZR rn v false), Piece.Do (setting rd (cond_of t)) ])
+      none
+imm_direct _ _ _ _ _ = none
+
+abbrev pub binary_with_ps : Size → Calc → (to a v : ℕ) → List Piece
+binary_with_ps s how to a v =
+    let ra = fetch_reg a 0 in
+    let rd = target_reg to in
+    fetch_ps a 0 ++ elim (imm_direct s how rd ra v) [
+      | some ps ↦ ps ++ keep_from_ps to rd
+      | none ↦
+          const_ps 1 v ++ elim (direct_insts how s rd ra 1) [
+            | some all ↦ acts all ++ keep_from_ps to rd
+            | none ↦
+                let m0 = cond (eqb ra 0) [] [ Piece.Do (moving 0 ra) ] in
+                m0 ++ (calc_ps s how ++ keep_ps to)
+          ]
+    ]
+
+abbrev pub cast_low_of : Size → Bool → Size → ℕ
+cast_low_of Size.S32 false Size.S32 = 3212836864
+cast_low_of Size.S64 false Size.S32 = 13830554455654793216
+cast_low_of Size.S32 true Size.S32 = 3472883712
+cast_low_of Size.S64 true Size.S32 = 13970166044105375744
+cast_low_of Size.S32 false Size.S64 = 3212836864
+cast_low_of Size.S64 false Size.S64 = 13830554455654793216
+cast_low_of Size.S32 true Size.S64 = 3741319168
+cast_low_of Size.S64 true Size.S64 = 14114281232179134464
+
+abbrev pub cast_strict_of : Size → Bool → Size → Bool
+cast_strict_of Size.S32 false Size.S32 = true
+cast_strict_of Size.S64 false Size.S32 = true
+cast_strict_of Size.S32 true Size.S32 = false
+cast_strict_of Size.S64 true Size.S32 = true
+cast_strict_of Size.S32 false Size.S64 = true
+cast_strict_of Size.S64 false Size.S64 = true
+cast_strict_of Size.S32 true Size.S64 = false
+cast_strict_of Size.S64 true Size.S64 = false
+
+abbrev pub cast_high_of : Size → Bool → Size → ℕ
+cast_high_of Size.S32 false Size.S32 = 1333788672
+cast_high_of Size.S64 false Size.S32 = 4751297606875873280
+cast_high_of Size.S32 true Size.S32 = 1325400064
+cast_high_of Size.S64 true Size.S32 = 4746794007248502784
+cast_high_of Size.S32 false Size.S64 = 1602224128
+cast_high_of Size.S64 false Size.S64 = 4895412794951729152
+cast_high_of Size.S32 true Size.S64 = 1593835520
+cast_high_of Size.S64 true Size.S64 = 4890909195324358656
+
+abbrev pub cast_ps : Size → Bool → Size → Bool → List Piece
+cast_ps from_ signed to sat =
+    let double = is_wide from_ in
+    let guard_ = cond sat [] (
+      const_ps 1 (cast_low_of from_ signed to)
+      ++ ([ Piece.Do (Inst.ToFloat double 1 1), Piece.Do (Inst.Fcmp double 0 1), Piece.Guard (cond (cast_strict_of from_ signed to) Cond.Gt Cond.Ge) ]
+      ++ (const_ps 1 (cast_high_of from_ signed to)
+      ++ [ Piece.Do (Inst.ToFloat double 1 1), Piece.Do (Inst.Fcmp double 0 1), Piece.Guard Cond.Mi ]))) in
+    Piece.Do (Inst.ToFloat double 0 0) ∷ (guard_ ++ [ Piece.Do (Inst.ToInt signed (is_wide to) double 0 0) ])
+
+abbrev pub change_ps : Change → List Piece
+change_ps (Change.IsZero s) = [ Piece.Do (testing (is_wide s) 0), Piece.Do (setting 0 Cond.Eq) ]
+change_ps Change.Low = [ Piece.Do (lowering 0 0) ]
+change_ps (Change.Sign bits s) = [ Piece.Do (Inst.Sbfm (is_wide s) 0 0 0 (bits - 1)) ]
+change_ps Change.SignLow = [ Piece.Do (Inst.Sbfm true 0 0 0 31) ]
+change_ps (Change.Zeros Side.High s) = [ Piece.Do (Inst.Clz (is_wide s) 0 0) ]
+change_ps (Change.Zeros Side.Low s) = [ Piece.Do (Inst.Rbit (is_wide s) 0 0), Piece.Do (Inst.Clz (is_wide s) 0 0) ]
+change_ps (Change.Ones s) =
+    cond (is_wide s) [] [ Piece.Do (lowering 0 0) ]
+    ++ [ Piece.Do (Inst.ToFloat true 0 0), Piece.Do (Inst.Cnt 0 0), Piece.Do (Inst.Addv 0 0), Piece.Do (Inst.FromFloat false 0 0) ]
+change_ps Change.Same = []
+change_ps (Change.Abs s) = const_ps 1 (below_sign s) ++ [ Piece.Do (Inst.Alu AluOp.And true 0 0 1) ]
+change_ps (Change.Neg s) = const_ps 1 (least s) ++ [ Piece.Do (Inst.Alu AluOp.Eor (is_wide s) 0 0 1) ]
+change_ps (Change.One op s) =
+    let wide = is_wide s in
+    [ Piece.Do (Inst.ToFloat wide 0 0), Piece.Do (Inst.FloatOne op wide 0 0) ] ++ settled_ps s
+change_ps (Change.OfInt to from_ signed) =
+    let double = is_wide to in
+    [ Piece.Do (Inst.OfInt signed (is_wide from_) double 0 0), Piece.Do (Inst.FromFloat double 0 0) ]
+change_ps Change.Promote = [ Piece.Do (Inst.ToFloat false 0 0), Piece.Do (Inst.Widen 0 0), Piece.Do (Inst.FromFloat true 0 0) ]
+change_ps Change.Demote = [ Piece.Do (Inst.ToFloat true 0 0), Piece.Do (Inst.Narrow 0 0), Piece.Do (Inst.FromFloat false 0 0) ]
+change_ps (Change.Cast from_ signed to sat) = cast_ps from_ signed to sat
+
+abbrev pub load_bytes_of : Load → ℕ
+load_bytes_of Load.W = 4
+load_bytes_of Load.X = 8
+load_bytes_of Load.SbW = 1
+load_bytes_of Load.B = 1
+load_bytes_of Load.ShW = 2
+load_bytes_of Load.H = 2
+load_bytes_of Load.SbX = 1
+load_bytes_of Load.ShX = 2
+load_bytes_of Load.Sw = 4
+
+abbrev pub store_bytes_of : Store → ℕ
+store_bytes_of Store.W = 4
+store_bytes_of Store.X = 8
+store_bytes_of Store.B = 1
+store_bytes_of Store.H = 2
+
+abbrev pub fetched : Load → ℕ → ℕ
+fetched Load.W a = a
+fetched Load.X a = a
+fetched Load.B a = a
+fetched Load.H a = a
+fetched Load.SbW a = extended 8 Size.S32 a
+fetched Load.ShW a = extended 16 Size.S32 a
+fetched Load.SbX a = extended 8 Size.S64 a
+fetched Load.ShX a = extended 16 Size.S64 a
+fetched Load.Sw a = extended_low a
+
+-- ---- Has_room for Word
+
+abbrev pub Has_room : (at v : ℕ) → Type 0
+Has_room at v =
+    (at + 8 ≤ elf-SPACE)
+    × ((at + 8 ≤ elf-ROOM) ⊎ (elf-ROOM + 8 ≤ at) ⊎ ((at ≡ elf-ROOM) × (v ≤ elf-ROOM) × (v % 65536 ≡ 0)))
+
+-- ---- Code specifications for `Op`
+
+abbrev pub Codes : (limit : ℕ) → Op → List Piece → Type 0
+Codes limit Op.Keep ps = ps ≡ []
+Codes limit (Op.Const to v) ps =
+    (to < limit) × (v < 2 ^ 64) × (ps ≡ const_ps (target_reg to) v ++ keep_from_ps to (target_reg to))
+Codes limit (Op.Move to from) ps =
+    (to < limit) × (from < limit)
+    × (ps ≡ elim (held_reg to) [
+        | some r ↦ load_ps r from
+        | none ↦ fetch_ps from 0 ++ keep_from_ps to (fetch_reg from 0)
+      ])
+Codes limit (Op.Un op to from) ps =
+    (to < limit) × (from < limit) × (how : Change) × ((a : ℕ) → N.unop op a ≡ changed how a)
+    × ((bits : ℕ) (s : Size) → how ≡ Change.Sign bits s → (bits ≡ 8) ⊎ (bits ≡ 16))
+    × (ps ≡ load_ps 0 from ++ (change_ps how ++ keep_ps to))
+Codes limit (Op.Bin op to a b) ps =
+    (to < limit) × (a < limit) × (b < limit) × (s : Size) × (how : Calc)
+    × ((x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y))
+    × (ps ≡ binary_ps s how to a b)
+Codes limit (Op.Imm op to a v) ps =
+    (to < limit) × (a < limit) × (v < 2 ^ 64) × (s : Size) × (how : Calc)
+    × ((x y : ℕ) → N.binop op x y ≡ calculated how s (cut s x) (cut s y))
+    × (ps ≡ binary_with_ps s how to a v)
+Codes limit (Op.Select to a b c) ps =
+    (to < limit) × (a < limit) × (b < limit) × (c < limit)
+    × (let ra = fetch_reg a 0 in
+       let rb = fetch_reg b 2 in
+       let rc = fetch_reg c 1 in
+       let rd = target_reg to in
+       ps ≡ fetch_ps a 0 ++ (fetch_ps b 2 ++ (fetch_ps c 1 ++ ([ Piece.Do (testing false rc), Piece.Do (Inst.Csel true rd ra rb Cond.Ne) ] ++ keep_from_ps to rd))))
+Codes limit (Op.Load op to from offset) ps =
+    (to < limit) × (from < limit) × (offset < 2147483584) × (how : Load)
+    × (size op ≡ load_bytes_of how)
+    × ((a : ℕ) → a < 256 ^ load_bytes_of how → loaded op a ≡ fetched how a)
+    × (ps ≡ reach_ps from offset (load_bytes_of how) ++ (Piece.Do (Inst.LoadReg how (target_reg to) BASE 0) ∷ keep_from_ps to (target_reg to)))
+Codes limit (Op.Store op at from offset) ps =
+    (at < limit) × (from < limit) × (offset < 2147483584) × (how : Store)
+    × (size op ≡ store_bytes_of how)
+    × (ps ≡ reach_ps at offset (store_bytes_of how) ++ (fetch_ps from 1 ++ [ Piece.Do (Inst.StoreReg how (fetch_reg from 1) BASE 0) ]))
+Codes limit (Op.Size to) ps =
+    (to < limit) × (ps ≡ memory_size_ps 0 ++ (Piece.Do (shifting ShiftOp.Lsr true 0 0 16) ∷ keep_ps to))
+Codes limit (Op.Grow to from most) ps =
+    (to < limit) × (from < limit) × (most ≤ 512)
+    × (let r = fetch_reg from 1 in
+       ps ≡ fetch_ps from 1 ++ ([ Piece.Do (lowering 0 r), Piece.Do (shifting ShiftOp.Lsl true 0 0 16) ]
+            ++ (memory_size_ps 1 ++ ([ Piece.Do (Inst.Alu AluOp.Add true 0 0 1), Piece.Do (shifting ShiftOp.Lsr true 2 1 16) ]
+            ++ (const_ps X16 ((most + 1) * 65536) ++ ([ Piece.Do (comparing true 0 X16), Piece.Do (Inst.Csel true 0 1 0 Cond.Hs) ]
+            ++ (const_ps 3 4294967295 ++ ([ Piece.Do (Inst.Csel true 2 3 2 Cond.Hs), Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ] ++ keep_from_ps to 2))))))))
+Codes limit (Op.Get to global) ps =
+    (to < limit) × (global < 8191)
+    × (ps ≡ const_ps X17 (global_at global) ++ (Piece.Do (Inst.LoadReg Load.X (target_reg to) BASE X17) ∷ keep_from_ps to (target_reg to)))
+Codes limit (Op.Put global from) ps =
+    (from < limit) × (global < 8191)
+    × (ps ≡ fetch_ps from 0 ++ (const_ps X17 (global_at global) ++ [ Piece.Do (Inst.StoreReg Store.X (fetch_reg from 0) BASE X17) ]))
+Codes limit (Op.Copy to from count) ps =
+    (to < limit) × (from < limit) × (count < limit) × (ps ≡ copying_ps to from count)
+Codes limit (Op.Fill to value count) ps =
+    (to < limit) × (value < limit) × (count < limit) × (ps ≡ filling_ps to value count)
+Codes limit (Op.Word at v) ps =
+    (v < 2 ^ 64) × Has_room at v × (ps ≡ const_ps 0 v ++ (const_ps X17 at ++ [ Piece.Do (Inst.StoreReg Store.X 0 BASE X17) ]))
+
+-- Code for one operation after another.
+abbrev pub CodesAll : (limit : ℕ) → List Op → List Piece → Type 0
+CodesAll limit [] ps = ps ≡ []
+CodesAll limit (op ∷ rest) ps =
+    (first after : List Piece) × (ps ≡ first ++ after) × Codes limit op first × CodesAll limit rest after

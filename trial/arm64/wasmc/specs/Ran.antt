@@ -1,0 +1,78 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the lines of a function run that calls others, on slots. After a call the slots of the callee's operands, and those above what
+-- a call gives back, may have anything, so what follows has to hold for all of it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.specs.Messages use Line, Log
+from Rattle.wasmc.specs.Lines use Now, Then, follow
+from Rattle.wasmc.specs.Flow use End
+from Rattle.wasmc.specs.Slots use Slots, far
+from Rattle.wasmc.types use flow-Body as Body
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, ltb, true, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from native.List use get_elem?, length
+
+-- `bytes` is what the memory and the globals are then, as `far` has them.
+pub data Out : Type 0 where
+  Gives : (r : ℕ) (bytes : ℕ → ℕ) (gas : ℕ) → Out
+  Trapped : Out
+  Spent : Out
+  Deep : Out
+  Outside : Out
+  -- The host is gone, or asked for what it may not.
+  Broken : Out
+
+abbrev pub out : Slots → End → Out
+out e (End.Gives r gas) = Out.Gives r (far e) gas
+out e End.Trapped = Out.Trapped
+out e End.Spent = Out.Spent
+
+-- What the callee's slots begin with, when the arguments are in the caller's slots from `first` on.
+pub record Enters (g : Body) (first : ℕ) (e inner : Slots) : Type 0 where
+  pub taken : (k : ℕ) → k < g.params → inner k ≡ e (first + k)
+  pub zeroed : (k : ℕ) → g.params ≤ k → k < g.params + g.locals → inner k ≡ 0
+  pub beyond : far inner ≡ far e
+
+-- What the caller's slots have afterwards.
+pub record Returns (g : Body) (first r : ℕ) (bytes : ℕ → ℕ) (e after : Slots) : Type 0 where
+  pub kept : (k : ℕ) → k < first → after k ≡ e k
+  pub given : g.gives ≡ true → after first ≡ r
+  pub beyond : far after ≡ bytes
+
+-- All of these are bytes.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
+-- `log` has what was said to the host and by it until here, and `Goal` gets what was said until the end.
+-- From here, n steps and those of the functions that are called come to an end, and to one for which `Goal` holds. This is so whatever
+-- the host sends, and also if it is gone at any message.
+abbrev pub Ran : (bodies : List (Option Body)) (n : ℕ) → Body → (room : ℕ) → Now → (log : Log) (Goal : Log → Out → Type 0) → Type 0
+Ran bodies zero b room m log Goal = ⊥
+Ran bodies (suc n) b room m log Goal = elim (follow b.lines m) [
+  | Then.Goes after ↦ Ran bodies n b room after log Goal
+  | Then.Ends e ↦ Goal log (out m.e e)
+  | Then.Leaves ↦ Goal log Out.Outside
+  -- It may not go, or go in part. Then the rules say that it was still to be said.
+  | Then.Says bytes after ↦ Goal log Out.Broken × Goal (log ++ [ Line.Said bytes ]) Out.Broken × Ran bodies n b room after (log ++ [ Line.Said bytes ]) Goal
+  | Then.Hears size after ↦
+      Goal log Out.Broken
+      × ((text : List ℕ) → length text ≡ size → Bytes text → Ran bodies n b room (after text) (log ++ [ Line.Told text ]) Goal)
+  | Then.Breaks ↦ Goal log Out.Broken
+  | Then.Calls f first gas ↦ elim (get_elem? bodies f) [
+      | None ↦ ⊥
+      | Some None ↦ ⊥
+      | Some (Some g) ↦ cond (ltb room (b.words + 1 + g.words)) (Goal log Out.Deep) (
+          (inner : Slots) → Enters g first m.e inner
+          → Ran bodies n g (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) log (λ log mid. elim mid [
+              | Out.Gives r bytes gas ↦
+                  (after : Slots) → Returns g first r bytes m.e after → Ran bodies n b room (record { pc = m.pc + 1; e = after; gas = gas }) log Goal
+              | Out.Trapped ↦ Goal log Out.Trapped
+              | Out.Spent ↦ Goal log Out.Spent
+              | Out.Deep ↦ Goal log Out.Deep
+              | Out.Outside ↦ Goal log Out.Outside
+              | Out.Broken ↦ Goal log Out.Broken
+            ]))
+    ]
+]

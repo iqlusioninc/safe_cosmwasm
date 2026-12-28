@@ -1,0 +1,947 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ARM64 emitter's bytes are what `specs/Emitted.antt` describes.
+from RattleGenerated.Prelude use ThisTarget
+mod Emit {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.arm64.specs.Constants use exiting
+from Rattle.arm64.specs.Forms use opposite
+from Rattle.arm64.specs.Meaning use Codes as Spells_insts, word_bytes
+from Rattle.arm64.types use Cond, Inst
+from Rattle.core.specs.clone use AreClones, Equal
+from Rattle.wasmc.crate.proofs.Lists use appended, drop_at
+use Rattle.wasmc.crate.needs {𝓁} as needs
+from Rattle.wasmc.specs.Assembled use Spells, TrapStatus
+from Rattle.wasmc.specs.Emitted use
+    Aimed, Aims, BrokenStatus, DeepStatus, Emitted, LineIn, Next, OutsideStatus, Part, Pays,
+    Placed, SpentStatus, Steps, Tabled, Way, Way_out, Within, Written,
+    call_insts, calling, carrying, checking, clears, entering, giving,
+    live, lowering, passes, pay, raising, restores, ret_insts, saves,
+    sharing, speaking, taking, testing
+from Rattle.wasmc.specs.Pieces use
+    Codes, CodesAll, bounding_ps, check_room_ps, compare_ps, load_ps, lower_ps, pay_ps,
+    raise_ps, show_gas_ps, test_slot_ps
+from Rattle.wasmc.specs.Speech use
+    all_went_ps, hear_words_ps, hushing_ps, say_words_ps, share_bytes_ps, too_much_ps
+from Rattle.wasmc.types use flow-Body as Body, flow-Exit as Exit, flow-Line as Line, flow-Step as Step, pieces-Piece as Piece, slots-Op as Op
+from RattleIntegers.Integer use pos, ◌+ℤ◌, ◌-ℤ◌
+from RattleLemmas.Proofs.Integers use +ℤ_comm, -ℤ_cancel
+from RattleLemmas.Proofs.Tests use by_equality
+from native.Bool use ltb
+from native.List use drop, drop_of_length-le, get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from RattleGenerated.Prelude use ⊤
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Small helpers
+
+not_both : {A : Type 0} → true ≡ false → A
+not_both e = absurd (subst (λ b. cond b ⊤ ⊥) e tt)
+
+one : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+one e = cc
+
+spelled_append : (a b : List ℕ) (is js : List Inst)
+    → Spells_insts a is → Spells_insts b js → Spells_insts (a ++ b) (is ++ js)
+spelled_append a b [] js ha hb = rw ha hb
+spelled_append a b (i ∷ is) js (w, rest, eq, ok, hrest) hb =
+    (w, rest ++ b, ap (◌++ b) eq ∙ append_assoc (word_bytes w) rest b, ok, spelled_append rest b is js hrest hb)
+
+spelled_len : (bs : List ℕ) (is : List Inst) → Spells_insts bs is → length bs ≡ 4 * length is
+spelled_len bs [] h = rw h refl
+spelled_len bs (i ∷ is) (w, rest, eq, ok, hrest) =
+    ap length eq ∙ length-append (word_bytes w) rest ∙ omega (spelled_len rest is hrest)
+
+all_then : (limit : ℕ) (first second : List Op) (ps qs : List Piece) → CodesAll limit first ps → CodesAll limit second qs
+    → CodesAll limit (first ++ second) (ps ++ qs)
+all_then limit [] second ps qs is more = rw is more
+all_then limit (op ∷ first) second ps qs (one_, after, is, codes, rest) more =
+    (one_, after ++ qs, ap (◌++ qs) is ∙ append_assoc one_ after qs, codes, all_then limit first second after qs rest more)
+
+-- ---- One part after another
+
+record Adding (offsets starts old new : List ℕ) (parts : List Part) : Type 0 where
+  bytes : List ℕ
+  is : new ≡ old ++ bytes
+  written : Written offsets starts (length old) bytes parts
+
+join : (offsets starts : List ℕ) (at : ℕ) (a b : List ℕ) (first second : List Part)
+    → Written offsets starts at a first → Written offsets starts (at + length a) b second → Written offsets starts at (a ++ b) (first ++ second)
+join offsets starts at a b [] second is more =
+    let same : at + length a ≡ at = rw is omega in rw is (rw same at more)
+join offsets starts at a b (Part.Straight ps ∷ rest) second (x, y, is, spells, then) more =
+    let far : at + length a ≡ at + length x + length y = omega (ap length is, length-append x y) in
+    (x, y ++ b, rw is (append_assoc x y b), spells, join offsets starts (at + length x) y b rest second then (rw far at more))
+join offsets starts at a b (Part.Jump how to ∷ rest) second (x, y, is, aimed, then) more =
+    let far : at + length a ≡ at + length x + length y = omega (ap length is, length-append x y) in
+    (x, y ++ b, rw is (append_assoc x y b), aimed, join offsets starts (at + length x) y b rest second then (rw far at more))
+join offsets starts at a b (Part.Call f ∷ rest) second (x, y, is, aimed, then) more =
+    let far : at + length a ≡ at + length x + length y = omega (ap length is, length-append x y) in
+    (x, y ++ b, rw is (append_assoc x y b), aimed, join offsets starts (at + length x) y b rest second then (rw far at more))
+join offsets starts at a b (Part.Syscall ∷ rest) second (x, y, is, sp, then) more =
+    let far : at + length a ≡ at + length x + length y = omega (ap length is, length-append x y) in
+    (x, y ++ b, rw is (append_assoc x y b), sp, join offsets starts (at + length x) y b rest second then (rw far at more))
+join offsets starts at a b (Part.Skip ps to ∷ rest) second (x, y, z, w, is, over_sp, spells, aimed', then) more =
+    let far : at + length a ≡ at + length x + length y + length z + length w =
+      omega (ap length is, length-append x (y ++ (z ++ w)), length-append y (z ++ w), length-append z w) in
+    (x, y, z, w ++ b, rw is (simp append_assoc), over_sp, spells, aimed',
+      join offsets starts (at + length x + length y + length z) w b rest second then (rw far at more))
+
+abbrev chain : {offsets starts old mid new : List ℕ} {first second : List Part}
+    → Adding offsets starts old mid first → Adding offsets starts mid new second → Adding offsets starts old new (first ++ second)
+chain {offsets} {starts} {old} {mid} {new} {first} {second} one_ two =
+    let far : length mid ≡ length old + length one_.bytes = ap length one_.is ∙ length-append old one_.bytes in
+    record {
+      bytes = one_.bytes ++ two.bytes;
+      is = two.is ∙ ap (λ l. l ++ two.bytes) one_.is ∙ append_assoc old one_.bytes two.bytes;
+      written = join offsets starts (length old) one_.bytes two.bytes first second one_.written (rw far at two.written);
+    }
+
+abbrev pieces : (offsets starts : List ℕ) (ps : List Piece) {old new : List ℕ} (bytes : List ℕ)
+    → new ≡ old ++ bytes → Spells bytes ps → Adding offsets starts old new [ Part.Straight ps ]
+pieces offsets starts ps bytes is spells =
+    record { bytes = bytes; is = is; written = (bytes, [], sym (append-nil bytes), spells, refl) }
+
+abbrev leap : (offsets starts : List ℕ) (how : Option Cond) (to : ℕ) {old new : List ℕ}
+    → (bytes : List ℕ) × (new ≡ old ++ bytes) × Aimed offsets (length old) how to bytes
+    → Adding offsets starts old new [ Part.Jump how to ]
+leap offsets starts how to (bytes, is, aimed) =
+    record { bytes = bytes; is = is; written = (bytes, [], sym (append-nil bytes), aimed, refl) }
+
+abbrev syscall : (offsets starts : List ℕ) {old new : List ℕ} (bytes : List ℕ)
+    → new ≡ old ++ bytes → Spells_insts bytes [ Inst.Svc ] → Adding offsets starts old new [ Part.Syscall ]
+syscall offsets starts bytes is sp =
+    record { bytes = bytes; is = is; written = (bytes, [], sym (append-nil bytes), sp, refl) }
+
+abbrev calls : (offsets starts : List ℕ) (f : ℕ) {old new : List ℕ}
+    → (bytes : List ℕ) × (new ≡ old ++ bytes) × Aims starts (length old) call_insts f bytes
+    → Adding offsets starts old new [ Part.Call f ]
+calls offsets starts f (bytes, is, aimed) =
+    record { bytes = bytes; is = is; written = (bytes, [], sym (append-nil bytes), aimed, refl) }
+
+regroup : {offsets starts old new : List ℕ} {parts : List Part} (Kind : List Part → Type 0) → Kind parts
+    → Adding offsets starts old new parts
+    → (bytes : List ℕ) × (new ≡ old ++ bytes) × (parts : List Part) × Written offsets starts (length old) bytes parts × Kind parts
+regroup {parts} Kind kind it = (it.bytes, it.is, parts, it.written, kind)
+
+-- ---- Jumps, calls, returns
+
+pub emit-jump-returns : needs.emit-jump-returns-goal
+emit-jump-returns it good =
+    let aim = it.element-offsets.value in
+    let at_ = it.len-else-aim-gt67108864.result in
+    let at_is : at_ ≡ length it.args.code.old = it.len-else-aim-gt67108864.ensures.value in
+    let at_div : length it.args.code.old % 4 ≡ 0 = rw it.len-else-aim-ne0.ensures.value at it.if-len-ne0.is in
+    let aim_div : aim % 4 ≡ 0 = it.if-aim-ne0.is in
+    elim it.after-match-how.branch [
+      | inl w ↦
+          let (p1, h1, sp1) = w.add.ensures.value w.if-not-add.is in
+          let (p2, h2, sp2) = it.add-2.ensures.value good in
+          let sp1' : Spells_insts p1 [ Inst.BCond (opposite w.in-Some.field-0) (pos 2) ] =
+            rw w.invert.ensures.value at sp1 in
+          let sp_all : Spells_insts (p1 ++ p2) [ Inst.BCond (opposite w.in-Some.field-0) (pos 2), Inst.B it.distance-by.result ] =
+            spelled_append p1 p2 [ Inst.BCond (opposite w.in-Some.field-0) (pos 2) ] [ Inst.B it.distance-by.result ] sp1' sp2 in
+          let len1 : length p1 ≡ 4 = spelled_len p1 [ Inst.BCond (opposite w.in-Some.field-0) (pos 2) ] sp1' in
+          let len2 : length p2 ≡ 4 = spelled_len p2 [ Inst.B it.distance-by.result ] sp2 in
+          let len_all : length (p1 ++ p2) ≡ 8 = length-append p1 p2 ∙ omega (len1, len2) in
+          let mid_len : length w.borrow-add.new ≡ at_ + 4 =
+            ap length h1 ∙ length-append it.args.code.old p1 ∙ omega (at_is, len1) in
+          let by_is : it.distance-by.result ≡ pos (aim / 4) -ℤ pos ((at_ + 4) / 4) =
+            it.distance-by.ensures.value ∙ ap (λ n. pos (aim / 4) -ℤ pos (n / 4)) (ap length w.code-is ∙ mid_len) in
+          let step_div : at_ / 4 + (length (p1 ++ p2) / 4 - 1) ≡ (at_ + 4) / 4 = omega (len_all, at_is, at_div) in
+          (p1 ++ p2, h2 ∙ ap (◌++ p2) (w.code-is ∙ h1) ∙ append_assoc it.args.code.old p1 p2,
+            (it.distance-by.result, aim, rw w.in-Some.is sp_all, it.element-offsets.is,
+              at_div, aim_div,
+              rw (sym at_is, step_div, by_is) (+ℤ_comm (pos ((at_ + 4) / 4)) (pos (aim / 4) -ℤ pos ((at_ + 4) / 4)) ∙ -ℤ_cancel (pos (aim / 4)) (pos ((at_ + 4) / 4)))))
+      | inr w ↦
+          let (p2, h2, sp2) = it.add-2.ensures.value good in
+          let len2 : length p2 ≡ 4 = spelled_len p2 [ Inst.B it.distance-by.result ] sp2 in
+          let mid_len : length it.after-match-how.code ≡ at_ = ap length w.code-is ∙ sym at_is in
+          let by_is : it.distance-by.result ≡ pos (aim / 4) -ℤ pos (at_ / 4) =
+            it.distance-by.ensures.value ∙ ap (λ n. pos (aim / 4) -ℤ pos (n / 4)) mid_len in
+          let step_div : at_ / 4 + (length p2 / 4 - 1) ≡ at_ / 4 = omega len2 in
+          (p2, h2 ∙ ap (◌++ p2) w.code-is,
+            (it.distance-by.result, aim, rw w.in-None.is sp2, it.element-offsets.is,
+              at_div, aim_div,
+              rw (sym at_is, step_div, by_is) (+ℤ_comm (pos (at_ / 4)) (pos (aim / 4) -ℤ pos (at_ / 4)) ∙ -ℤ_cancel (pos (aim / 4)) (pos (at_ / 4)))))
+    ]
+
+pub emit-call-returns : needs.emit-call-returns-goal
+emit-call-returns it good =
+    let aim = it.element-starts.value in
+    let at_is : length it.args.code.old ≡ it.len-else-aim-gt67108864.result = sym it.len-else-aim-gt67108864.ensures.value in
+    let at_mod : length it.args.code.old % 4 ≡ 0 = rw it.len-else-aim-ne0.ensures.value at it.if-len-ne0.is in
+    let aim_mod : aim % 4 ≡ 0 = it.if-aim-ne0.is in
+    let (p1, h1, sp1) = it.add.ensures.value it.if-not-add.is in
+    let (p2, h2, sp2) = it.add-else-not-add.ensures.value it.if-not-add-else-not-add.is in
+    let (p3, h3, sp3) = it.add-2.ensures.value good in
+    let sp_all : Spells_insts (p1 ++ (p2 ++ p3)) (call_insts it.distance-by.result) =
+      spelled_append p1 (p2 ++ p3) [ Inst.Adr 16 (pos 3) ] [ Inst.Push 16 21, Inst.B it.distance-by.result ] sp1
+        (spelled_append p2 p3 [ Inst.Push 16 21 ] [ Inst.B it.distance-by.result ] sp2 sp3) in
+    let len1 : length p1 ≡ 4 = spelled_len p1 [ Inst.Adr 16 (pos 3) ] sp1 in
+    let len2 : length p2 ≡ 4 = spelled_len p2 [ Inst.Push 16 21 ] sp2 in
+    let len3 : length p3 ≡ 4 = spelled_len p3 [ Inst.B it.distance-by.result ] sp3 in
+    let len_all : length (p1 ++ (p2 ++ p3)) ≡ 12 =
+      length-append p1 (p2 ++ p3) ∙ ap (length p1 +◌) (length-append p2 p3) ∙ omega (len1, len2, len3) in
+    let mid_len : length it.borrow-add-else-not-add.new ≡ length it.args.code.old + 8 =
+      ap length (h2 ∙ ap (◌++ p2) h1 ∙ append_assoc it.args.code.old p1 p2)
+      ∙ length-append it.args.code.old (p1 ++ p2) ∙ ap (length it.args.code.old +◌) (length-append p1 p2) ∙ omega (len1, len2) in
+    let step_div : length it.args.code.old / 4 + (length (p1 ++ (p2 ++ p3)) / 4 - 1) ≡ (length it.args.code.old + 8) / 4 =
+      omega (len_all, at_is, at_mod) in
+    let by_is : it.distance-by.result ≡ pos (aim / 4) -ℤ pos ((length it.args.code.old + 8) / 4) =
+      it.distance-by.ensures.value ∙ ap (λ n. pos (aim / 4) -ℤ pos (n / 4)) mid_len in
+    (p1 ++ (p2 ++ p3), h3 ∙ ap (◌++ p3) h2 ∙ ap (λ l. (l ++ p2) ++ p3) h1 ∙ simp append_assoc,
+      (it.distance-by.result, aim, sp_all, it.element-starts.is,
+        at_mod, aim_mod,
+        rw (step_div, by_is) (+ℤ_comm (pos ((length it.args.code.old + 8) / 4)) (pos (aim / 4) -ℤ pos ((length it.args.code.old + 8) / 4)) ∙ -ℤ_cancel (pos (aim / 4)) (pos ((length it.args.code.old + 8) / 4)))))
+
+pub emit-back-returns : needs.emit-back-returns-goal
+emit-back-returns it ok = elim it.after-if-add.branch [
+  | inl w ↦
+      let (p1, h1, sp1) = it.add.ensures.value w.if-add.is in
+      let (p2, h2, sp2) = w.add-then-add.ensures.value w.if-add-then-add.is in
+      (p1 ++ p2, h2 ∙ ap (◌++ p2) h1 ∙ append_assoc it.args.code.old p1 p2,
+        spelled_append p1 p2 [ Inst.Pop 16 21 ] [ Inst.Ret 16 ] sp1 sp2)
+  | inr w ↦ not_both (sym ok ∙ w.value-is)
+]
+
+-- ---- Simple helpers
+
+pub emit-operate-returns : needs.emit-operate-returns-goal
+emit-operate-returns it good =
+    let (ps, made, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let (bytes, is, spells) = it.straight.ensures.value good in
+    let ps_is : it.deref.result.now ≡ ps = it.deref.ensures.value ∙ made ∙ rw it.new-pieces.ensures.value refl in
+    (bytes, is, ps, rw ps_is at spells, rw (it.up-op.ensures.value _ it.in-Some.is) at codes)
+
+pub emit-charge-returns-then-cost-eq0 : needs.emit-charge-returns-then-cost-eq0-goal
+emit-charge-returns-then-cost-eq0 it good =
+    ([], it.end-code ∙ sym (append-nil _), [], (λ starts. refl), inl (it.if-cost-eq0.is, refl))
+
+pub emit-charge-returns : needs.emit-charge-returns-goal
+emit-charge-returns it good =
+    let O = it.args.offsets.now in
+    let (bytes, is, spells) = rw (it.deref.ensures.value ∙ it.pay.ensures.value, it.new-pieces.ensures.value) at (it.straight.ensures.value it.if-not-straight.is) in
+    let parts : List Part = [ Part.Straight (pay it.args.cost), Part.Jump (some Cond.Lo) (it.args.count + 1) ] in
+    let both : (starts : List ℕ) → Adding O starts it.args.code.old it.args.code.new parts = λ starts.
+      chain (pieces O starts (pay it.args.cost) bytes is spells)
+        (leap O starts (some Cond.Lo) (it.args.count + 1) (it.jump.ensures.value good)) in
+    ((both []).bytes, (both []).is, parts, (λ starts. (both starts).written), inr (it.if-cost.is, refl))
+
+pub emit-leave-returns : needs.emit-leave-returns-goal
+emit-leave-returns it to is =
+    let Kind : Exit → Type 0 = λ way. (bytes : List ℕ) × (it.args.code.new ≡ it.args.code.old ++ bytes) × (ps : List Piece) × Spells bytes ps
+      × Way it.args.limit it.args.count it.args.from way ps to in
+    elim it.match-way.branch [
+      | inl way ↦
+          let (bytes, new_is, spells, near) = way.give.ensures.value way.if-not-give.is in
+          subst Kind (sym way.in-Home.is) (bytes, new_is, _, spells, (near, refl, one (sym is ∙ way.value-is)))
+      | inr way ↦
+          let (bytes, new_is, ps, spells, codes) = way.operate.ensures.value way.if-not-operate.is in
+          subst Kind (sym way.in-To.is)
+            (bytes, new_is, ps, spells, (rw way.carrying.ensures.value at codes, way.if-to-count.is, one (sym is ∙ way.value-is)))
+    ]
+
+abbrev skips : (offsets starts : List ℕ) (ps : List Piece) (to : ℕ) {old mid mid' new : List ℕ} (over inner leaps : List ℕ)
+    → mid ≡ old ++ over → mid' ≡ mid ++ inner → new ≡ mid' ++ leaps
+    → Spells_insts over [ Inst.BCond Cond.Ne (pos (length inner / 4 + 2)) ]
+    → Spells inner ps → Aimed offsets (length mid') none to leaps
+    → Adding offsets starts old new [ Part.Skip ps to ]
+skips offsets starts ps to {old} {mid} {mid'} {new} over inner leaps mid_is mid'_is new_is over_sp spells aimed' =
+    let far : length mid' ≡ length old + length over + length inner =
+      omega (ap length mid_is, ap length mid'_is, length-append old over, length-append mid inner) in
+    record {
+      bytes = over ++ (inner ++ leaps);
+      is = rw (new_is, mid'_is, mid_is) (simp append_assoc);
+      written = (over, inner, leaps, [], ap (λ l. over ++ (inner ++ l)) (sym (append-nil leaps)),
+        over_sp, spells, rw far at aimed', refl);
+    }
+
+pub emit-branch-returns : needs.emit-branch-returns-goal
+emit-branch-returns it good =
+    let O = it.args.offsets.now in
+    let k = it.args.k in
+    let (bytes, is, spells) = rw (it.deref.ensures.value ∙ it.compare.ensures.value, it.new-pieces.ensures.value) at (it.straight.ensures.value it.if-not-straight.is) in
+    let (inner, inner_is, ps, spells', way) = it.leave-to.ensures.value _ it.in-Some.is in
+    let (over, over_is, over_sp) = it.add.ensures.value it.if-not-add.is in
+    let (leaps, leaps_is, aimed') = it.jump.ensures.value good in
+    let alone : it.borrow-leave.new ≡ inner = inner_is ∙ rw it.new-inner.ensures.value refl in
+    let copied = appended it.extend_from_slice.ensures.value ∙ rw (it.deref-2.ensures.value, alone) refl in
+    let inner_len : length inner ≡ it.len-2.result = sym (it.len-2.ensures.value ∙ ap length alone) in
+    let to = it.in-Some.field-0 in
+    let both : (starts : List ℕ) → Adding O starts it.args.code.old it.args.code.new [ Part.Straight (compare_ps k), Part.Skip ps to ] = λ starts.
+      chain (pieces O starts (compare_ps k) bytes is spells)
+        (skips O starts ps to over inner leaps over_is copied leaps_is (rw (sym inner_len) at over_sp) spells' aimed') in
+    ((both []).bytes, (both []).is, ps, to, way, λ starts. (both starts).written)
+
+pub emit-table-loop-k-init : needs.emit-table-loop-k-init-goal
+emit-table-loop-k-init it = (omega, [], sym (append-nil _), [], (λ starts. refl), λ more rest. rest)
+
+pub emit-table-loop-k-preserved : needs.emit-table-loop-k-preserved-goal
+emit-table-loop-k-preserved it =
+    let (inside, bytes, is, parts, written, later) = it.loop-k.invariant in
+    let O = it.args.offsets.now in
+    let k = it.loop-k.k in
+    let (more, more_is, ps, to, way, written') = it.branch.ensures.value it.if-not-branch.is in
+    let two : List Part = [ Part.Straight (compare_ps k), Part.Skip ps to ] in
+    let both : (starts : List ℕ) → Adding O starts it.args.code.old it.borrow-branch.new (parts ++ two) = λ starts.
+      chain (record { bytes = bytes; is = is; written = written starts }) (record { bytes = more; is = more_is; written = written' starts }) in
+    let next = drop_at _ _ _ _ it.element-ways.is it.k.is in
+    let small : k < 4294967296 = omega (it.loop-k-test.is, it.len-2.ensures.value, it.if-len-gt67108864.is, it.len.ensures.value) in
+    let after : it.k.result ≡ k + 1 = it.k.is in
+    (omega (it.k.is, it.loop-k-test.is, it.len-2.ensures.value), (both []).bytes, (both []).is, parts ++ two, (λ starts. (both starts).written), λ rest tabled.
+      rw append_assoc (later (two ++ rest) (rw next (ps, to, rest, small, way, refl,
+        subst (λ n. Tabled it.args.limit it.args.count it.args.from it.args.other n (drop it.k.result it.args.ways.now) rest) after tabled))))
+
+pub emit-table-returns : needs.emit-table-returns-goal
+emit-table-returns it good =
+    let (inside, bytes, is, parts, written, later) = it.loop-k.invariant in
+    let O = it.args.offsets.now in
+    let (last, last_is, ps, spells, way) = it.leave-to.ensures.value _ it.in-Some.is in
+    let over : drop it.loop-k.k it.args.ways.now ≡ [] =
+      drop_of_length-le it.args.ways.now (omega (it.loop-k-test.is, it.len-2.ensures.value)) in
+    let end : List Part = [ Part.Straight ps, Part.Jump none it.in-Some.field-0 ] in
+    let whole : (starts : List ℕ) → Adding O starts it.args.code.old it.args.code.new (parts ++ end) = λ starts.
+      chain (record { bytes = bytes; is = is; written = written starts })
+        (chain (pieces O starts ps last last_is spells) (leap O starts none it.in-Some.field-0 (it.jump.ensures.value good))) in
+    ((whole []).bytes, (whole []).is, parts ++ end, (λ starts. (whole starts).written), later end (rw over (ps, it.in-Some.field-0, way, refl)))
+
+-- ---- Messages
+
+pub emit-speak-returns : needs.emit-speak-returns-goal
+emit-speak-returns it good =
+    let O = it.args.offsets.now in
+    let (b₁, is₁, s₁) = it.straight.ensures.value it.if-not-straight.is in
+    let (sv, sv_is, sv_sp) = it.add.ensures.value it.if-not-add.is in
+    let (b₂, is₂, s₂) = rw (it.deref.ensures.value ∙ it.all_went.ensures.value, it.new-went.ensures.value) at (it.straight-2.ensures.value it.if-not-straight-2.is) in
+    let (b₃, is₃, s₃) = rw (it.deref-2.ensures.value ∙ it.hush.ensures.value, it.new-quiet.ensures.value) at (it.straight-3.ensures.value good) in
+    let whole : (starts : List ℕ) → Adding O starts it.args.code.old it.args.code.new (speaking it.args.count it.args.pieces.now) = λ starts.
+      chain (pieces O starts it.args.pieces.now b₁ is₁ s₁)
+        (chain (syscall O starts sv sv_is sv_sp)
+          (chain (pieces O starts all_went_ps b₂ is₂ s₂)
+            (chain (leap O starts (some Cond.Ne) (it.args.count + 5) (it.jump.ensures.value it.if-not-jump.is))
+              (pieces O starts hushing_ps b₃ is₃ s₃)))) in
+    ((whole []).bytes, (whole []).is, λ starts. (whole starts).written)
+
+pub emit-say-returns : needs.emit-say-returns-goal
+emit-say-returns it good =
+    let (ps, made, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let (bytes, is, written) = it.speak.ensures.value good in
+    let ps_are : it.deref.result.now ≡ ps ++ say_words_ps it.args.from =
+      it.deref.ensures.value ∙ rw (it.say_words.ensures.value, made, it.new-pieces.ensures.value) refl in
+    (bytes, is, speaking it.args.count it.deref.result.now, written,
+      (it.if-not-host.is, it.if-from-lt10.is, it.if-from-limit-else-from-limit.is, ps, codes, rw ps_are refl))
+
+pub emit-hear-returns : needs.emit-hear-returns-goal
+emit-hear-returns it good =
+    let (bytes, is, written) = it.speak.ensures.value good in
+    (bytes, is, speaking it.args.count it.deref.result.now, written,
+      (it.if-not-host.is, it.if-to-lt10.is, it.if-to-limit-else-to-limit.is, rw (it.deref.ensures.value, it.hear_words.ensures.value, it.new-pieces.ensures.value) refl))
+
+pub emit-share-returns : needs.emit-share-returns-goal
+emit-share-returns it good =
+    let O = it.args.offsets.now in
+    let at_ = it.args.at in
+    let size = it.args.size in
+    let ps : List Piece = bounding_ps (at_ + 1) (size + 1) ++ test_slot_ps (size + 1) in
+    let ps_are : it.deref.result.now ≡ ps =
+      it.deref.ensures.value ∙ rw (it.test_slot.ensures.value, it.check_range.ensures.value, it.new-pieces.ensures.value) refl in
+    let (b₁, is₁, s₁) = rw ps_are at (it.straight.ensures.value it.if-not-straight.is) in
+    let (b₂, is₂, written) = rw (it.deref-2.ensures.value ∙ it.share_bytes.ensures.value, it.new-message.ensures.value) at (it.speak.ensures.value good) in
+    let whole : (starts : List ℕ) → Adding O starts it.args.code.old it.args.code.new
+        (sharing it.args.count it.args.pc at_ size it.args.ask) = λ starts.
+      chain (pieces O starts ps b₁ is₁ s₁)
+        (chain (leap O starts (some Cond.Eq) (it.args.pc + 1) (it.jump.ensures.value it.if-not-jump.is))
+          (record { bytes = b₂; is = is₂; written = written starts })) in
+    ((whole []).bytes, (whole []).is, (λ starts. (whole starts).written),
+      it.if-not-host.is, it.if-at-lt10.is, it.if-at-limit-else-at-limit.is, it.if-size-lt10.is, it.if-size-limit-else-size-limit.is)
+
+pub emit-settle-returns : needs.emit-settle-returns-goal
+emit-settle-returns it good =
+    let O = it.args.offsets.now in
+    let from = it.args.from in
+    let (ps, made, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let (b₁, is₁, s₁) = rw (it.deref.ensures.value ∙ it.too_much.ensures.value, it.load.ensures.value, it.new-ask.ensures.value) at (it.straight.ensures.value it.if-not-straight.is) in
+    let (b₂, is₂, s₂) = rw (it.deref-2.ensures.value ∙ made, it.new-pieces.ensures.value) at (it.straight-2.ensures.value good) in
+    let whole : (starts : List ℕ) → Adding O starts it.args.code.old it.args.code.new
+        [ Part.Straight (load_ps 1 (from + 1) ++ too_much_ps), Part.Jump (some Cond.Lo) (it.args.count + 5), Part.Straight ps ] = λ starts.
+      chain (pieces O starts (load_ps 1 (from + 1) ++ too_much_ps) b₁ is₁ s₁)
+        (chain (leap O starts (some Cond.Lo) (it.args.count + 5) (it.jump.ensures.value it.if-not-jump.is)) (pieces O starts ps b₂ is₂ s₂)) in
+    ((whole []).bytes, (whole []).is, _, (λ starts. (whole starts).written), (it.if-from-limit-else-from-limit.is, ps, codes, refl))
+
+-- ---- Calls
+
+pub emit-save-loop-k-init : needs.emit-save-loop-k-init-goal
+emit-save-loop-k-init it = (omega, λ later codes. (later, refl, codes))
+
+pub emit-save-loop-k-preserved : needs.emit-save-loop-k-preserved-goal
+emit-save-loop-k-preserved it =
+    let (inside, all) = it.loop-k.invariant in
+    let (ps, added, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let from : it.loop-k.k ≡ suc it.k.result = omega (it.k.is, it.loop-k-test.is) in
+    let to : it.args.words + 11 - it.loop-k.k ≡ it.args.words + 10 - it.k.result = omega (from) in
+    let codes = subst (λ k. Codes it.args.limit (Op.Move (it.args.words + 10 - it.k.result) k) ps) from
+      (subst (λ a. Codes it.args.limit (Op.Move a it.loop-k.k) ps) to codes) in
+    (omega (it.k.is, inside), λ later rest.
+      rw (added, append_assoc) (all _ (rw from (ps, later, refl, codes, rest))))
+
+pub emit-save-returns : needs.emit-save-returns-goal
+emit-save-returns it is =
+    let (_, all) = it.loop-k.invariant in
+    let over : it.loop-k.k ≡ 0 = omega (it.loop-k-test.is) in
+    let (ps, added, codes) = all [] (rw over refl) in
+    (ps, it.end-pieces ∙ sym (append-nil _) ∙ added, codes)
+
+pub emit-restore-loop-k-init : needs.emit-restore-loop-k-init-goal
+emit-restore-loop-k-init it = (omega, λ later codes. (later, refl, codes))
+
+pub emit-restore-loop-k-preserved : needs.emit-restore-loop-k-preserved-goal
+emit-restore-loop-k-preserved it =
+    let (inside, all) = it.loop-k.invariant in
+    let (ps, added, codes) = it.generate.ensures.value it.if-not-generate.is in
+    let from : it.loop-k.k ≡ suc it.k.result = omega (it.k.is, it.loop-k-test.is) in
+    let to : it.args.words + 11 - it.loop-k.k ≡ it.args.words + 10 - it.k.result = omega (from) in
+    let codes = subst (λ k. Codes it.args.limit (Op.Move k (it.args.words + 10 - it.k.result)) ps) from
+      (subst (λ a. Codes it.args.limit (Op.Move it.loop-k.k a) ps) to codes) in
+    (omega (it.k.is, inside), λ later rest.
+      rw (added, append_assoc) (all _ (rw from (ps, later, refl, codes, rest))))
+
+pub emit-restore-returns : needs.emit-restore-returns-goal
+emit-restore-returns it is =
+    let (_, all) = it.loop-k.invariant in
+    let over : it.loop-k.k ≡ 0 = omega (it.loop-k-test.is) in
+    let (ps, added, codes) = all [] (rw over refl) in
+    (ps, it.end-pieces ∙ sym (append-nil _) ∙ added, codes)
+
+pub emit-hand_over-loop-i-init : needs.emit-hand_over-loop-i-init-goal
+emit-hand_over-loop-i-init it =
+    let all_left : it.args.params - 0 ≡ it.args.params = omega in
+    (omega, λ later codes. (later, refl, rw all_left at codes))
+
+pub emit-hand_over-loop-i-preserved : needs.emit-hand_over-loop-i-preserved-goal
+emit-hand_over-loop-i-preserved it =
+    let (inside, all) = it.loop-i.invariant in
+    let (ps, added, codes) = rw it.callee_slot.ensures.value at (it.generate.ensures.value it.if-not-generate.is) in
+    let left : it.args.params - it.loop-i.i ≡ suc (it.args.params - it.i.result) = omega (it.i.is, it.loop-i-test.is) in
+    (omega (it.i.is, it.loop-i-test.is), λ later rest.
+      rw (added, append_assoc) (all _ (rw left (ps, later, refl, codes, subst (λ k. CodesAll it.args.limit (passes it.args.words it.args.first k (it.args.params - it.i.result)) later) it.i.is rest))))
+
+pub emit-hand_over-returns : needs.emit-hand_over-returns-goal
+emit-hand_over-returns it is =
+    let (_, all) = it.loop-i.invariant in
+    let over : it.args.params - it.loop-i.i ≡ 0 = omega (it.loop-i-test.is) in
+    let (ps, added, codes) = all [] (rw over refl) in
+    (ps, it.end-pieces ∙ sym (append-nil _) ∙ added, codes)
+
+pub emit-clear-loop-i-init : needs.emit-clear-loop-i-init-goal
+emit-clear-loop-i-init it =
+    let none_yet : it.args.params + 0 ≡ it.args.params = omega in
+    let all_left : it.args.locals - 0 ≡ it.args.locals = omega in
+    (omega, λ later codes. (later, refl, rw (none_yet, all_left) at codes))
+
+pub emit-clear-loop-i-preserved : needs.emit-clear-loop-i-preserved-goal
+emit-clear-loop-i-preserved it =
+    let (inside, all) = it.loop-i.invariant in
+    let (ps, added, codes) = rw it.callee_slot.ensures.value at (it.generate.ensures.value it.if-not-generate.is) in
+    let left : it.args.locals - it.loop-i.i ≡ suc (it.args.locals - it.i.result) = omega (it.i.is, it.loop-i-test.is) in
+    let next : it.args.params + it.i.result ≡ it.args.params + it.loop-i.i + 1 = omega (it.i.is) in
+    (omega (it.i.is, it.loop-i-test.is), λ later rest.
+      rw (added, append_assoc) (all _ (rw left (ps, later, refl, codes, rw next at rest))))
+
+pub emit-clear-returns : needs.emit-clear-returns-goal
+emit-clear-returns it is =
+    let (_, all) = it.loop-i.invariant in
+    let over : it.args.locals - it.loop-i.i ≡ 0 = omega (it.loop-i-test.is) in
+    let (ps, added, codes) = all [] (rw over refl) in
+    (ps, it.end-pieces ∙ sym (append-nil _) ∙ added, codes)
+
+-- ---- Staying put under appending
+
+stays : (offsets code : List ℕ) (k : ℕ) (bytes : List ℕ) (Stop Then : ℕ → Type 0) (more : List ℕ)
+    → ((at : ℕ) → Stop at → Then at)
+    → Within offsets code k bytes Stop → Within offsets (code ++ more) k bytes Then
+stays offsets code k bytes Stop Then more on (before, after, is, at, stop) =
+    (before, after ++ more, rw is (simp append_assoc), at, on _ stop)
+
+way_stays : {offsets code : List ℕ} {k status : ℕ} (more : List ℕ) → Way_out offsets code k status → Way_out offsets (code ++ more) k status
+way_stays {offsets} {code} {k} more (out, inside, exits) =
+    (out, stays offsets code k out (λ _. ⊤) (λ _. ⊤) more (λ _ _. tt) inside, exits)
+
+ret_stays : {offsets code : List ℕ} {k : ℕ} (more : List ℕ)
+    → ((out : List ℕ) × Within offsets code k out (λ _. ⊤) × Spells_insts out ret_insts)
+    → ((out : List ℕ) × Within offsets (code ++ more) k out (λ _. ⊤) × Spells_insts out ret_insts)
+ret_stays {offsets} {code} {k} more (out, inside, sp) =
+    (out, stays offsets code k out (λ _. ⊤) (λ _. ⊤) more (λ _ _. tt) inside, sp)
+
+line_stays : {host : Bool} {bodies : List (Option Body)} {words limit count : ℕ} {offsets starts code : List ℕ} {k : ℕ} {l : Line} {Stop Then : ℕ → Type 0}
+    (more : List ℕ) → ((at : ℕ) → Stop at → Then at)
+    → LineIn host bodies words limit count offsets starts code k l Stop → LineIn host bodies words limit count offsets starts (code ++ more) k l Then
+line_stays {offsets} {code} {k} {Stop} {Then} more on (at, is, paying, doing, inside, first, then, written₁, pays, written₂, steps) =
+    (at, is, paying, doing, stays offsets code k (paying ++ doing) Stop Then more on inside, first, then, written₁, pays, written₂, steps)
+
+emitted_stays : {host : Bool} {bodies : List (Option Body)} {words limit : ℕ} {lines : List Line} {offsets starts code : List ℕ} (more : List ℕ)
+    → Emitted host bodies words limit lines offsets starts code → Emitted host bodies words limit lines offsets starts (code ++ more)
+emitted_stays {lines} {offsets} {code} more (each, trap, spent, out_, back_, sp, deep, outside, lost) =
+    ((λ k l found. line_stays {Stop = Next offsets k} {Then = Next offsets k} more (λ _ is. is) (each k l found)),
+      way_stays {offsets = offsets} {code = code} {k = length lines} {status = TrapStatus} more trap,
+      way_stays {offsets = offsets} {code = code} {k = length lines + 1} {status = SpentStatus} more spent,
+      out_, stays offsets code (length lines + 2) out_ (λ _. ⊤) (λ _. ⊤) more (λ _ _. tt) back_, sp,
+      way_stays {offsets = offsets} {code = code} {k = length lines + 3} {status = DeepStatus} more deep,
+      way_stays {offsets = offsets} {code = code} {k = length lines + 4} {status = OutsideStatus} more outside,
+      way_stays {offsets = offsets} {code = code} {k = length lines + 5} {status = BrokenStatus} more lost)
+
+placed_stays : {host : Bool} {bodies : List (Option Body)} {starts code : List ℕ} {f : ℕ} {b : Body} (more : List ℕ)
+    → Placed host bodies starts code f b → Placed host bodies starts (code ++ more) f b
+placed_stays more (fair, offsets, emitted, first) = (fair, offsets, emitted_stays more emitted, first)
+
+below : (k pc : ℕ) → k < pc + 1 → (k ≡ pc) ⊎ (k < pc)
+below k pc low = by_equality k pc inl λ differs. inr (omega (low, differs))
+
+-- ---- Ends
+
+pub emit-ends-loop-k-init : needs.emit-ends-loop-k-init-goal
+emit-ends-loop-k-init it =
+    (omega, λ _. (refl, [], sym (append-nil _), λ _. refl,
+      λ h. absurd omega, λ h. absurd omega, λ h. absurd omega,
+      λ h. absurd omega, λ h. absurd omega, λ h. absurd omega))
+
+pub emit-ends-loop-k-preserved : needs.emit-ends-loop-k-preserved-goal
+emit-ends-loop-k-preserved it =
+    let (inside, rest) = it.loop-k.invariant in
+    (omega (it.k.is, it.loop-k-test.is), λ chk.
+      let (offs_eq, so_far, so_far_is, at_zero, w0, w1, w2, w3, w4, w5) = rest chk in
+      elim it.if-check.branch [
+        | inl c1 ↦
+            let here : get_elem? it.args.offsets.old (it.args.count + it.loop-k.k) ≡ some (length it.loop-k.code) =
+              rw (c1.deref.ensures.value, offs_eq) at (c1.element-value.is ∙ ap some (c1.if-deref-len.is ∙ c1.len-else-count-len.ensures.value)) in
+            let k_eq : it.loop-k.k ≡ 0 ⊎ it.loop-k.k ≡ 1 ⊎ it.loop-k.k ≡ 2 ⊎ it.loop-k.k ≡ 3 ⊎ it.loop-k.k ≡ 4 ⊎ it.loop-k.k ≡ 5 =
+              omega (it.loop-k-test.is) in
+            let (s_f, s_is, w0', w1', w2', w3', w4', w5') :
+              (bytes : List ℕ) × (it.match-k.code ≡ it.args.code.old ++ bytes)
+              × (0 < it.k.result → (get_elem? it.args.offsets.old it.args.count ≡ some (length it.args.code.old)) × Way_out it.args.offsets.old it.match-k.code it.args.count TrapStatus)
+              × (1 < it.k.result → Way_out it.args.offsets.old it.match-k.code (it.args.count + 1) SpentStatus)
+              × (2 < it.k.result → (out : List ℕ) × Within it.args.offsets.old it.match-k.code (it.args.count + 2) out (λ _. ⊤) × Spells_insts out ret_insts)
+              × (3 < it.k.result → Way_out it.args.offsets.old it.match-k.code (it.args.count + 3) DeepStatus)
+              × (4 < it.k.result → Way_out it.args.offsets.old it.match-k.code (it.args.count + 4) OutsideStatus)
+              × (5 < it.k.result → Way_out it.args.offsets.old it.match-k.code (it.args.count + 5) BrokenStatus) =
+              elim k_eq [
+                | inl e ↦
+                    elim it.match-k.branch [
+                      | inl m0 ↦
+                          let (bs, h_bs, sp_bs) = m0.add_all-fine.ensures.value (sym m0.fine-is ∙ it.if-not-fine.is) in
+                          let add_z : it.args.count + 0 ≡ it.args.count = omega in
+                          let here0 : get_elem? it.args.offsets.old it.args.count ≡ some (length it.loop-k.code) = rw add_z at (rw e at here) in
+                          (so_far ++ bs, m0.code-is ∙ h_bs ∙ ap (◌++ bs) so_far_is ∙ append_assoc it.args.code.old so_far bs,
+                            λ _. (rw (at_zero e) at here0, (bs, (it.loop-k.code, [], m0.code-is ∙ h_bs ∙ ap (it.loop-k.code ++◌) (sym (append-nil bs)), here0, tt), rw (m0.deref-in_0.ensures.value, m0.exit.ensures.value) at sp_bs)),
+                            λ h. absurd omega, λ h. absurd omega, λ h. absurd omega, λ h. absurd omega, λ h. absurd omega)
+                      | inr rest_ ↦ elim rest_ [
+                          | inl m ↦ absurd (omega (e, m.in_1.is))
+                          | inr (inl m) ↦ absurd (omega (e, m.in_2.is))
+                          | inr (inr (inl m)) ↦ absurd (omega (e, m.in_3.is))
+                          | inr (inr (inr (inl m))) ↦ absurd (omega (e, m.in_4.is))
+                          | inr (inr (inr (inr m))) ↦ absurd (grind only (e, m.in_default.is))
+                        ]
+                    ]
+                | inr (inl e) ↦
+                    elim it.match-k.branch [
+                      | inl m ↦ absurd (omega (e, m.in_0.is))
+                      | inr (inl m1) ↦
+                          let (bs, h_bs, sp_bs) = m1.add_all-fine-in_1.ensures.value (sym m1.fine-is ∙ it.if-not-fine.is) in
+                          let (at0, t0) = w0 omega in
+                          (so_far ++ bs, m1.code-is ∙ h_bs ∙ ap (◌++ bs) so_far_is ∙ append_assoc it.args.code.old so_far bs,
+                            λ _. (at0, rw (m1.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count} {status = TrapStatus} bs t0)),
+                            λ _. (bs, (it.loop-k.code, [], m1.code-is ∙ h_bs ∙ ap (it.loop-k.code ++◌) (sym (append-nil bs)), rw e at here, tt), rw (m1.deref-in_1.ensures.value, m1.exit-in_1.ensures.value) at sp_bs),
+                            λ h. absurd omega, λ h. absurd omega, λ h. absurd omega, λ h. absurd omega)
+                      | inr (inr (inl m)) ↦ absurd (omega (e, m.in_2.is))
+                      | inr (inr (inr (inl m))) ↦ absurd (omega (e, m.in_3.is))
+                      | inr (inr (inr (inr (inl m)))) ↦ absurd (omega (e, m.in_4.is))
+                      | inr (inr (inr (inr (inr m)))) ↦ absurd (grind only (e, m.in_default.is))
+                    ]
+                | inr (inr (inl e)) ↦
+                    elim it.match-k.branch [
+                      | inl m ↦ absurd (omega (e, m.in_0.is))
+                      | inr (inl m) ↦ absurd (omega (e, m.in_1.is))
+                      | inr (inr (inl m2)) ↦
+                          let (bs, h_bs, sp_bs) = m2.back-fine.ensures.value (sym m2.fine-is ∙ it.if-not-fine.is) in
+                          let (at0, t0) = w0 omega in
+                          (so_far ++ bs, m2.code-is ∙ h_bs ∙ ap (◌++ bs) so_far_is ∙ append_assoc it.args.code.old so_far bs,
+                            λ _. (at0, rw (m2.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count} {status = TrapStatus} bs t0)),
+                            λ _. rw (m2.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 1} {status = SpentStatus} bs (w1 omega)),
+                            λ _. (bs, (it.loop-k.code, [], m2.code-is ∙ h_bs ∙ ap (it.loop-k.code ++◌) (sym (append-nil bs)), rw e at here, tt), sp_bs),
+                            λ h. absurd omega, λ h. absurd omega, λ h. absurd omega)
+                      | inr (inr (inr (inl m))) ↦ absurd (omega (e, m.in_3.is))
+                      | inr (inr (inr (inr (inl m)))) ↦ absurd (omega (e, m.in_4.is))
+                      | inr (inr (inr (inr (inr m)))) ↦ absurd (grind only (e, m.in_default.is))
+                    ]
+                | inr (inr (inr (inl e))) ↦
+                    elim it.match-k.branch [
+                      | inl m ↦ absurd (omega (e, m.in_0.is))
+                      | inr (inl m) ↦ absurd (omega (e, m.in_1.is))
+                      | inr (inr (inl m)) ↦ absurd (omega (e, m.in_2.is))
+                      | inr (inr (inr (inl m3))) ↦
+                          let (bs, h_bs, sp_bs) = m3.add_all-fine-in_3.ensures.value (sym m3.fine-is ∙ it.if-not-fine.is) in
+                          let (at0, t0) = w0 omega in
+                          (so_far ++ bs, m3.code-is ∙ h_bs ∙ ap (◌++ bs) so_far_is ∙ append_assoc it.args.code.old so_far bs,
+                            λ _. (at0, rw (m3.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count} {status = TrapStatus} bs t0)),
+                            λ _. rw (m3.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 1} {status = SpentStatus} bs (w1 omega)),
+                            λ _. rw (m3.code-is ∙ h_bs) (ret_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 2} bs (w2 omega)),
+                            λ _. (bs, (it.loop-k.code, [], m3.code-is ∙ h_bs ∙ ap (it.loop-k.code ++◌) (sym (append-nil bs)), rw e at here, tt), rw (m3.deref-in_3.ensures.value, m3.exit-in_3.ensures.value) at sp_bs),
+                            λ h. absurd omega, λ h. absurd omega)
+                      | inr (inr (inr (inr (inl m)))) ↦ absurd (omega (e, m.in_4.is))
+                      | inr (inr (inr (inr (inr m)))) ↦ absurd (grind only (e, m.in_default.is))
+                    ]
+                | inr (inr (inr (inr (inl e)))) ↦
+                    elim it.match-k.branch [
+                      | inl m ↦ absurd (omega (e, m.in_0.is))
+                      | inr (inl m) ↦ absurd (omega (e, m.in_1.is))
+                      | inr (inr (inl m)) ↦ absurd (omega (e, m.in_2.is))
+                      | inr (inr (inr (inl m))) ↦ absurd (omega (e, m.in_3.is))
+                      | inr (inr (inr (inr (inl m4)))) ↦
+                          let (bs, h_bs, sp_bs) = m4.add_all-fine-in_4.ensures.value (sym m4.fine-is ∙ it.if-not-fine.is) in
+                          let (at0, t0) = w0 omega in
+                          (so_far ++ bs, m4.code-is ∙ h_bs ∙ ap (◌++ bs) so_far_is ∙ append_assoc it.args.code.old so_far bs,
+                            λ _. (at0, rw (m4.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count} {status = TrapStatus} bs t0)),
+                            λ _. rw (m4.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 1} {status = SpentStatus} bs (w1 omega)),
+                            λ _. rw (m4.code-is ∙ h_bs) (ret_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 2} bs (w2 omega)),
+                            λ _. rw (m4.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 3} {status = DeepStatus} bs (w3 omega)),
+                            λ _. (bs, (it.loop-k.code, [], m4.code-is ∙ h_bs ∙ ap (it.loop-k.code ++◌) (sym (append-nil bs)), rw e at here, tt), rw (m4.deref-in_4.ensures.value, m4.exit-in_4.ensures.value) at sp_bs),
+                            λ h. absurd omega)
+                      | inr (inr (inr (inr (inr m)))) ↦ absurd (grind only (e, m.in_default.is))
+                    ]
+                | inr (inr (inr (inr (inr e)))) ↦
+                    elim it.match-k.branch [
+                      | inl m ↦ absurd (omega (e, m.in_0.is))
+                      | inr (inl m) ↦ absurd (omega (e, m.in_1.is))
+                      | inr (inr (inl m)) ↦ absurd (omega (e, m.in_2.is))
+                      | inr (inr (inr (inl m))) ↦ absurd (omega (e, m.in_3.is))
+                      | inr (inr (inr (inr (inl m)))) ↦ absurd (omega (e, m.in_4.is))
+                      | inr (inr (inr (inr (inr m5)))) ↦
+                          let (bs, h_bs, sp_bs) = m5.add_all-fine-in_default.ensures.value (sym m5.fine-is ∙ it.if-not-fine.is) in
+                          let (at0, t0) = w0 omega in
+                          (so_far ++ bs, m5.code-is ∙ h_bs ∙ ap (◌++ bs) so_far_is ∙ append_assoc it.args.code.old so_far bs,
+                            λ _. (at0, rw (m5.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count} {status = TrapStatus} bs t0)),
+                            λ _. rw (m5.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 1} {status = SpentStatus} bs (w1 omega)),
+                            λ _. rw (m5.code-is ∙ h_bs) (ret_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 2} bs (w2 omega)),
+                            λ _. rw (m5.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 3} {status = DeepStatus} bs (w3 omega)),
+                            λ _. rw (m5.code-is ∙ h_bs) (way_stays {offsets = it.args.offsets.old} {code = it.loop-k.code} {k = it.args.count + 4} {status = OutsideStatus} bs (w4 omega)),
+                            λ _. (bs, (it.loop-k.code, [], m5.code-is ∙ h_bs ∙ ap (it.loop-k.code ++◌) (sym (append-nil bs)), rw e at here, tt), rw (m5.deref-in_default.ensures.value, m5.exit-in_default.ensures.value) at sp_bs))
+                    ]
+              ] in
+            (c1.offsets-is ∙ offs_eq, s_f, s_is, λ z. absurd omega, w0', w1', w2', w3', w4', w5')
+        | inr c2 ↦ not_both (sym chk ∙ c2.if-check.is)
+      ])
+
+pub emit-ends-returns : needs.emit-ends-returns-goal
+emit-ends-returns it ok chk =
+    let (inside, rest) = it.loop-k.invariant in
+    let done : it.loop-k.k ≡ 6 = omega (inside, it.loop-k-test.is) in
+    let (offs_eq, bs, h_bs, _, w0, w1, w2, w3, w4, w5) = rest chk in
+    let (at0, t0) = w0 omega in
+    (bs, it.end-code ∙ h_bs, it.end-offsets ∙ offs_eq, at0,
+      rw it.end-code t0, rw it.end-code (w1 omega),
+      rw it.end-code (w2 omega), rw it.end-code (w3 omega),
+      rw it.end-code (w4 omega), rw it.end-code (w5 omega))
+
+-- ---- Passes, Emit, Head, Program
+
+pub emit-pass-returns : needs.emit-pass-returns-goal
+emit-pass-returns it good =
+    let O = it.args.offsets.now in
+    let S = it.args.starts.now in
+    let g = it.args.g.now in
+    let words = it.args.words in
+    let first = it.args.first in
+    let live_is : it.if-first-lt10.live ≡ live first = elim it.if-first-lt10.branch [
+      | inl way ↦ let low : ltb first 10 ≡ true = grind_qf only way.if-first-lt10.is in way.live-is ∙ rw low refl
+      | inr way ↦ let high : ltb first 10 ≡ false = grind_qf only way.if-first-lt10.is in way.live-is ∙ rw high refl
+    ] in
+    let (one_, one_is, saved) = it.save.ensures.value it.if-not-save.is in
+    let (two, two_is, passed) = it.hand_over.ensures.value it.if-not-hand_over.is in
+    let (three, three_is, cleared) = it.clear.ensures.value it.if-not-clear.is in
+    let before = one_ ++ (two ++ three) in
+    let all = all_then _ (saves words (live first)) (passes words first 0 g.params ++ clears words g.params g.locals) one_ (two ++ three)
+      (rw live_is at saved) (all_then _ (passes words first 0 g.params) (clears words g.params g.locals) two three passed cleared) in
+    let before_is : it.deref-2.result.now ≡ before ++ lower_ps words =
+      it.deref-2.ensures.value ∙ rw (it.lower.ensures.value, three_is, two_is, one_is, it.new-before.ensures.value) (simp append_assoc) in
+    let (back_, back_is, restored) = it.restore.ensures.value it.if-not-restore.is in
+    let taken : it.if-gives-2.after ≡ raise_ps words ++ taking g.gives first = elim it.if-gives-2.branch [
+      | inl way ↦ way.after-is ∙ rw (way.keep.ensures.value, it.raise.ensures.value, it.new-after.ensures.value, way.if-gives-2.is) (simp append_assoc)
+      | inr way ↦ way.after-is ∙ rw (it.raise.ensures.value, it.new-after.ensures.value, way.if-gives-2.is) (sym (append-nil _))
+    ] in
+    let after_is : it.deref-3.result.now ≡ raise_ps words ++ (taking g.gives first ++ back_) =
+      it.deref-3.ensures.value ∙ back_is ∙ rw taken (simp append_assoc) in
+    let (b₁, is₁, s₁) = rw (it.deref.ensures.value ∙ it.check_room.ensures.value, it.new-room.ensures.value) at (it.straight.ensures.value it.if-not-straight.is) in
+    let (b₂, is₂, s₂) = rw before_is at (it.straight-2.ensures.value it.if-not-straight-2.is) in
+    let (b₃, is₃, s₃) = rw after_is at (it.straight-3.ensures.value good) in
+    let whole = chain (pieces O S (checking words g.words) b₁ is₁ s₁)
+      (chain (leap O S (some Cond.Lo) (it.args.count + 3) (it.jump.ensures.value it.if-not-jump.is))
+        (chain (pieces O S (before ++ lower_ps words) b₂ is₂ s₂)
+          (chain (calls O S it.args.f (it.call.ensures.value it.if-not-call.is))
+            (pieces O S (raise_ps words ++ (taking g.gives first ++ back_)) b₃ is₃ s₃)))) in
+    (whole.bytes, whole.is, _, whole.written,
+      (omega (it.if-params-limit.is, it.if-first-limit.is), (λ yes. elim it.not-then-gives.branch [
+          | inl way ↦ absurd (grind_qf only (yes, way.if-gives.is))
+          | inr way ↦ way.if-first-limit-then-gives.is
+        ]), omega (it.if-params-limit-2.is, it.if-locals-limit.is),
+        before, subst (λ n. CodesAll n (calling words first g.params g.locals) before) (it.both.is) all, back_, rw live_is at restored, refl))
+
+pub emit-emit-loop-pc-init : needs.emit-emit-loop-pc-init-goal
+emit-emit-loop-pc-init it = (omega, [], sym (append-nil _), (λ k l never. absurd omega), inl (refl, refl))
+
+pub emit-emit-loop-pc-preserved : needs.emit-emit-loop-pc-preserved-goal
+emit-emit-loop-pc-preserved it =
+    let (inside, so_far, so_far_is, all, front) = it.loop-pc.invariant in
+    let S = it.args.starts.now in
+    let (paying, is₁, first, written₁, pays) = it.charge.ensures.value it.if-not-charge.is in
+    let (doing, is₂, then, written₂, steps) = it.step.ensures.value it.if-not-step.is in
+    let old = it.loop-pc.code in
+    let new_is : it.borrow-step.new ≡ old ++ (paying ++ doing) = is₂ ∙ ap (λ l. l ++ doing) is₁ ∙ append_assoc old paying doing in
+    let here : get_elem? it.args.offsets.now it.loop-pc.pc ≡ some (length old) =
+      it.element-offsets.is ∙ ap some (it.if-offsets-len.is ∙ it.len-2.ensures.value) in
+    let far : length it.borrow-charge.new ≡ length old + length paying = ap length is₁ ∙ length-append old paying in
+    (omega (it.pc.is, it.loop-pc-test.is), so_far ++ (paying ++ doing),
+      new_is ∙ ap (λ l. l ++ (paying ++ doing)) so_far_is ∙ append_assoc it.args.code.old so_far (paying ++ doing), (λ k l low found.
+      elim (below k it.loop-pc.pc (omega (low, it.pc.is))) [
+        | inl same ↦
+            let l_is : it.element-value.value ≡ l = one (sym it.element-value.is ∙ rw (same, ← it.deref-l.ensures.value) at found) in
+            rw (← l_is, same) (length old, here, paying, doing,
+              (old, [], new_is ∙ ap (λ l. old ++ l) (sym (append-nil _)), here,
+                inr (sym it.pc.is, sym (ap length new_is ∙ length-append old _))),
+              first, then, written₁ S, pays, rw far at written₂, steps)
+        | inr less ↦
+            rw new_is (line_stays
+              {Stop = λ at. Next it.args.offsets.now k at ⊎ ((k + 1 ≡ it.loop-pc.pc) × (at ≡ length old))}
+              {Then = λ at. Next it.args.offsets.now k at ⊎ ((k + 1 ≡ it.pc.result) × (at ≡ length (old ++ (paying ++ doing))))}
+              (paying ++ doing)
+              (λ at stop. inl (elim stop [ | inl next ↦ next | inr (last, at_is) ↦ rw (last, at_is) here ]))
+              (all k l less found))
+      ]), inr (elim front [
+        | inl (none_yet, empty) ↦ rw (none_yet, so_far_is, empty, append-nil it.args.code.old) at here
+        | inr is ↦ is ]))
+
+pub emit-emit-returns : needs.emit-emit-returns-goal
+emit-emit-returns it good =
+    let (inside, so_far, so_far_is, all, front) = it.loop-pc.invariant in
+    let b = it.args.b.now in
+    let count_is : length b.lines ≡ it.len-count.result = sym it.len-count.ensures.value in
+    let over : it.loop-pc.pc ≡ it.len-count.result = omega (inside, it.loop-pc-test.is) in
+    let offsets = it.args.offsets.now in
+    let c0 = it.loop-pc.code in
+    let (tail, tail_is, known_eq, at0, trap, spent, (out_, within_, sp_), deep, outside, lost) =
+      it.ends.ensures.value good refl in
+    let known_is : it.to_vec-known.result ≡ offsets = clones_eq offsets it.to_vec-known.result it.to_vec-known.ensures.value in
+    let at0' : get_elem? offsets it.len-count.result ≡ some (length c0) = rw known_is at at0 in
+    rw count_is (
+      so_far ++ tail,
+      tail_is ∙ ap (λ l. l ++ tail) so_far_is ∙ append_assoc it.args.code.old so_far tail,
+      (omega (it.if-words-lt10.is), omega (it.if-words-gt65556.is), omega (it.if-limit-words.is)),
+      ((λ k l found.
+        let low : k < it.loop-pc.pc = omega (there k l b.lines found, count_is, over) in
+        rw tail_is (line_stays
+          {Stop = λ at. Next offsets k at ⊎ ((k + 1 ≡ it.loop-pc.pc) × (at ≡ length c0))} {Then = Next offsets k}
+          tail
+          (λ at stop. elim stop [
+            | inl next ↦ next
+            | inr (last, at_is) ↦ rw (last ∙ over, at_is) at0'
+          ])
+          (all k l low found))),
+        rw known_is at trap,
+        rw known_is at spent,
+        out_,
+        rw known_is at within_,
+        sp_,
+        rw known_is at deep,
+        rw known_is at outside,
+        rw known_is at lost),
+      elim front [
+        | inl (none_yet, empty) ↦ rw (← over, none_yet, so_far_is, empty, append-nil it.args.code.old) at at0'
+        | inr is ↦ is
+      ])
+  where
+    clones_eq : {A : Type 0} (l r : List A) → AreClones (Equal {A = A}) l r → r ≡ l
+    clones_eq [] [] _ = refl
+    clones_eq [] (_ ∷ _) h = absurd h
+    clones_eq (_ ∷ _) [] h = absurd h
+    clones_eq (x ∷ xs) (y ∷ ys) (hd, tl) = ap (λ z. z ∷ ys) hd ∙ ap (x ∷◌) (clones_eq xs ys tl)
+    there : (k : ℕ) (l : Line) (lines : List Line) → get_elem? lines k ≡ some l → k < length lines
+    there k l [] found = absurd cc
+    there zero l (x ∷ lines) found = omega
+    there (suc k) l (x ∷ lines) found = omega (there k l lines found)
+
+pub emit-head-returns : needs.emit-head-returns-goal
+emit-head-returns it good =
+    let O : List ℕ = [ it.args.end ] in
+    let S = it.args.starts.now in
+    let last : List Piece = cond it.args.left show_gas_ps [] in
+    let shown : it.if-left.shown ≡ last = elim it.if-left.branch [
+      | inl way ↦ way.shown-is ∙ rw (way.show_gas.ensures.value, it.new-shown.ensures.value, way.if-left.is) refl
+      | inr way ↦ way.shown-is ∙ it.new-shown.ensures.value ∙ rw way.if-left.is refl
+    ] in
+    let (b₁, is₁, s₁) = rw (it.deref.ensures.value ∙ it.raise.ensures.value, it.new-up.ensures.value) at (it.straight.ensures.value it.if-not-straight.is) in
+    let (b₂, is₂, s₂) = rw (it.deref-2.ensures.value ∙ shown) at (it.straight-2.ensures.value it.if-not-straight-2.is) in
+    let whole = chain (pieces O S (raising 1) b₁ is₁ s₁)
+      (chain (calls O S it.args.main (it.call.ensures.value it.if-not-call.is))
+        (chain (pieces O S last b₂ is₂ s₂) (leap O S none 0 (it.jump.ensures.value good)))) in
+    (whole.bytes, whole.is, whole.written)
+
+pub emit-program-loop-f-2-init : needs.emit-program-loop-f-2-init-goal
+emit-program-loop-f-2-init it =
+    let (bytes, is, written) = it.head-2.ensures.value it.if-not-head-2.is in
+    (omega, bytes, [], is ∙ rw it.new-text.ensures.value (sym (append-nil bytes)),
+      rw (it.new-text.ensures.value, it.deref-2.ensures.value) at written, λ k b never. absurd omega)
+
+pub emit-program-loop-f-2-preserved : needs.emit-program-loop-f-2-preserved-goal
+emit-program-loop-f-2-preserved it =
+    let (inside, first, after, text_is, written, placed) = it.loop-f-2.invariant in
+    let inside' : it.f.result ≤ it.len-many.result = omega (it.f.is, it.loop-f-2-test.is) in
+    elim it.after-match-bodies.branch [
+      | inl way ↦
+          let (bytes, is, fair, emitted, at_) = way.emit.ensures.value way.if-not-emit.is in
+          let starts_are = way.deref-in-Some-4.ensures.value in
+          let here : get_elem? it.loop-f.starts it.loop-f-2.f ≡ some (length it.loop-f-2.text) =
+            rw it.deref-else-f-len.ensures.value at it.element-value.is ∙ ap some (it.if-deref-len.is ∙ it.len-else-f-len-2.ensures.value) in
+          (inside', first, after ++ bytes, way.text-is ∙ is ∙ ap (◌++ bytes) text_is ∙ append_assoc first after bytes, written, λ k b low found.
+            elim (below k it.loop-f-2.f (omega (low, it.f.is))) [
+              | inl same ↦
+                  let b_is : way.in-Some-bodies.field-0 ≡ b =
+                    twice (ap some (sym way.in-Some-bodies.is) ∙ sym it.element-bodies.is ∙ rw same at found) in
+                  rw (← b_is, same, way.text-is) (fair, way.deref-in-Some-3.result.now, rw starts_are at emitted, at_ ∙ sym here)
+              | inr less ↦ rw (way.text-is ∙ is) (placed_stays {b = b} bytes (placed k b less found))
+            ])
+      | inr way ↦
+          (inside', first, after, way.text-is ∙ text_is, written, λ k b low found.
+            elim (below k it.loop-f-2.f (omega (low, it.f.is))) [
+              | inl same ↦ absurd (nothing (ap some (sym way.in-None-bodies.is) ∙ sym it.element-bodies.is ∙ rw same at found))
+              | inr less ↦ rw way.text-is (placed k b less found)
+            ])
+    ]
+  where
+    twice : {a b : Body} → some (some a) ≡ some (some b) → a ≡ b
+    twice e = cc
+
+    nothing : {b : Body} → some none ≡ some (some b) → ⊥
+    nothing e = cc
+
+pub emit-program-returns : needs.emit-program-returns-goal
+emit-program-returns it text is =
+    let (inside, first, after, text_is, written, placed) = it.loop-f-2.invariant in
+    let over : length it.args.bodies.now ≤ it.loop-f-2.f = omega (it.loop-f-2-test.is, it.len-many.ensures.value) in
+    let ends : it.len-end.result ≡ length it.loop-f-2.text = sym it.if-len-end.is ∙ it.len-4.ensures.value in
+    rw (← text_of is)
+      (it.loop-f.starts, (λ f b found. placed f b (omega (inside_of f it.args.bodies.now found, over)) found),
+        first, after, text_is, rw ends at written)
+  where
+    text_of : {a b : List ℕ} → some a ≡ some b → a ≡ b
+    text_of e = cc
+
+    inside_of : {A : Type 0} {v : A} (k : ℕ) (list : List A) → get_elem? list k ≡ some v → k < length list
+    inside_of k [] found = absurd cc
+    inside_of zero (x ∷ list) found = omega
+    inside_of (suc k) (x ∷ list) found = omega (inside_of k list found)
+
+-- ---- Step
+
+pub emit-step-returns : needs.emit-step-returns-goal
+emit-step-returns it good =
+    let O = it.args.offsets.now in
+    let count = it.args.count in
+    let next = it.args.pc + 1 in
+    let S = it.args.starts.now in
+    let Kind = Steps it.args.host it.args.bodies.now it.args.words it.args.limit count it.args.pc in
+    elim it.match-it.branch [
+      | inl way ↦
+          let gone = leap O S none count (way.jump.ensures.value (sym way.value-is ∙ good)) in
+          elim way.in-Dead.is [
+            | inl is ↦ rw is.is (regroup (Kind Step.Dead) refl gone)
+            | inr is ↦ rw is.is (regroup (Kind Step.Trap) refl gone)
+          ]
+      | inr (inl way) ↦
+          rw way.in-Outside.is (regroup (Kind Step.Outside) refl (leap O S none (count + 4) (way.jump-in-Outside.ensures.value (sym way.value-is ∙ good))))
+      | inr (inr (inl way)) ↦ rw way.in-Call.is (elim way.match-bodies.branch [
+          | inl some_there ↦
+              let (bytes, is, parts, written, passes_it) = some_there.pass.ensures.value (sym some_there.value-is ∙ sym way.value-is ∙ good) in
+              (bytes, is, parts, written, (some_there.in-Some.field-0, way.element-bodies.is ∙ ap some some_there.in-Some.is, passes_it))
+          | inr none_there ↦ absurd (grind_qf only (none_there.value-is, way.value-is, good))
+        ])
+      | inr (inr (inr (inl way))) ↦
+          let (bytes, is, ps, spells, codes) = way.operate.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Plain.is
+            (regroup (Kind (Step.Plain way.in-Plain.op)) (ps, codes, refl) (pieces O S ps bytes is spells))
+      | inr (inr (inr (inr (inl way)))) ↦
+          let to = way.in-Goto.to in
+          let (bytes, is, ps, spells, codes) = way.operate-else-to-count.ensures.value way.if-not-operate.is in
+          rw way.in-Goto.is
+            (regroup (Kind (Step.Goto to way.in-Goto.carry))
+              (ps, rw way.carrying.ensures.value at codes, way.if-to-count.is, refl)
+              (chain (pieces O S ps bytes is spells)
+                (leap O S none to (way.jump-in-Goto.ensures.value (sym way.value-is ∙ good)))))
+      | inr (inr (inr (inr (inr (inl way))))) ↦
+          let c = way.in-Unless.c in
+          let to = way.in-Unless.to in
+          let (bytes, is, spells, near) = way.test.ensures.value way.if-not-test.is in
+          rw way.in-Unless.is
+            (regroup (Kind (Step.Unless c to)) (near, way.if-to-count-in-Unless.is, refl)
+              (chain (pieces O S (testing c) bytes is spells)
+                (leap O S (some Cond.Eq) to (way.jump-in-Unless.ensures.value (sym way.value-is ∙ good)))))
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+          let c = way.in-When.c in
+          let to = way.in-When.to in
+          let (bytes, is, spells, near) = way.test-else-to-count.ensures.value way.if-not-test-else-to-count.is in
+          let (bytes', is', ps, spells', codes) = way.operate-in-When.ensures.value way.if-not-operate-in-When.is in
+          rw way.in-When.is
+            (regroup (Kind (Step.When c to way.in-When.carry))
+              (ps, rw way.carrying-in-When.ensures.value at codes, near, way.if-to-count-in-When.is, refl)
+              (chain (pieces O S (testing c) bytes is spells)
+                (chain (leap O S (some Cond.Eq) next (way.jump-else-not-test.ensures.value way.if-not-jump.is))
+                  (chain (pieces O S ps bytes' is' spells')
+                    (leap O S none to (way.jump-in-When.ensures.value (sym way.value-is ∙ good)))))))
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+          let c = way.in-Table.c in
+          let from = way.in-Table.from in
+          let (bytes, is, spells, near) = way.read.ensures.value way.if-not-read.is in
+          let (bytes', is', parts, written, tabled) = way.table.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Table.is
+            (regroup (Kind (Step.Table c from way.in-Table.ways way.in-Table.other)) (parts, near, refl, rw way.deref.ensures.value at tabled)
+              (chain (pieces O S (load_ps 1 (c + 1)) bytes is spells) (record { bytes = bytes'; is = is'; written = written S })))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦
+          let from = way.in-Return.from in
+          let (bytes, is, spells, near) = way.give.ensures.value way.if-not-give.is in
+          rw way.in-Return.is
+            (regroup (Kind (Step.Return from)) (near, refl)
+              (chain (pieces O S (giving from) bytes is spells)
+                (leap O S none (count + 2) (way.jump-in-Return.ensures.value (sym way.value-is ∙ good)))))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
+          let c = way.in-ReturnWhen.c in
+          let from = way.in-ReturnWhen.from in
+          let (bytes, is, spells, near) = way.test-in-ReturnWhen.ensures.value way.if-not-test-in-ReturnWhen.is in
+          let (bytes', is', spells', near') = way.give-in-ReturnWhen.ensures.value way.if-not-give-in-ReturnWhen.is in
+          rw way.in-ReturnWhen.is
+            (regroup (Kind (Step.ReturnWhen c from)) (near, near', refl)
+              (chain (pieces O S (testing c) bytes is spells)
+                (chain (leap O S (some Cond.Eq) next (way.jump-else-not-test-2.ensures.value way.if-not-jump-else-not-test.is))
+                  (chain (pieces O S (giving from) bytes' is' spells')
+                    (leap O S none (count + 2) (way.jump-in-ReturnWhen.ensures.value (sym way.value-is ∙ good)))))))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
+          let (bytes, is, parts, written, kind) = way.say.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Say.is (bytes, is, parts, written S, kind)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))) ↦
+          let (bytes, is, parts, written, kind) = way.hear.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Hear.is (bytes, is, parts, written S, kind)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))) ↦
+          let (bytes, is, written, host_is, high, near, high', near') = way.share.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Send.is (bytes, is, _, written S, (host_is, high, near, high', near', refl))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦
+          let (bytes, is, written, host_is, high, near, high', near') = way.share-in-Fetch.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Fetch.is (bytes, is, _, written S, (host_is, high, near, high', near', refl))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))) ↦
+          let (bytes, is, parts, written, kind) = way.settle.ensures.value (sym way.value-is ∙ good) in
+          rw way.in-Settle.is (bytes, is, parts, written S, kind)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))))) ↦
+          rw way.in-Spent.is (regroup (Kind Step.Spent) refl (leap O S none (count + 1) (way.jump-in-Spent.ensures.value (sym way.value-is ∙ good))))
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way))))))))))))))) ↦
+          rw way.in-Lost.is (regroup (Kind Step.Lost) refl (leap O S none (count + 5) (way.jump-in-Lost.ensures.value (sym way.value-is ∙ good))))
+    ]

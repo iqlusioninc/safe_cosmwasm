@@ -1,0 +1,114 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Once Linux has loaded the ARM64 ELF file, the thread is at its code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Access, Memory, Permissions, can_read, pc_of
+from ArmThread.Linux use Ends, Process
+from ArmThread.Loading use Starts
+from ArmThread.Proofs.Running use HasCode, Program
+from Rattle.wasmc.specs.Elf use Fits, Parses
+from Rattle.wasmc.specs.Machine use Begins, Code, Setting, layout
+from Rattle.wasmc.specs.Process use ExitStatus, Runs_to, Trace, as_bytes, writes_succeed
+from Rattle.wasmc.types use elf-BASE, elf-HEADERS, elf-SPACE, elf-STACK, elf-STACK_TOP, elf-TOP
+use X86.Base.Bits
+from native.Bool use leb, ltb
+from native.List use get_or, length, length-append, length-map
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- From `get_or` on a suffix `rest` of `file`, matching offset `length prefix`.
+get_or_suffix : (prefix rest : List ℕ) (k x : ℕ) → get_or (prefix ++ (x ∷ rest)) (length prefix) 0 ≡ x
+get_or_suffix [] rest k x = refl
+get_or_suffix (y ∷ prefix) rest k x = get_or_suffix prefix rest k x
+
+has_code_suffix : (p : Permissions) (mem : Memory) (prefix rest : List ℕ)
+    → ((a : ℕ) → leb elf-BASE a && ltb a (elf-BASE + length (prefix ++ rest)) ≡ true
+        → (p a ≡ Access.read_execute) × (Bits.toNat (mem a) ≡ get_or (prefix ++ rest) (a - elf-BASE) 0 % 256))
+    → HasCode p mem (elf-BASE + length prefix) rest
+has_code_suffix p mem prefix [] all = tt
+has_code_suffix p mem prefix (x ∷ rest) all =
+    let a = elf-BASE + length prefix in
+    let inside : (leb elf-BASE a && ltb a (elf-BASE + length (prefix ++ (x ∷ rest)))) ≡ true =
+      grind_qf only (length-append prefix (x ∷ rest)) in
+    let (perm, byte_) = all a inside in
+    let sub_eq : a - elf-BASE ≡ length prefix = omega in
+    let byte_x : Bits.toNat (mem a) ≡ x % 256 =
+      byte_ ∙ ap (λ i. get_or (prefix ++ (x ∷ rest)) i 0 % 256) sub_eq
+        ∙ ap (λ n. n % 256) (get_or_suffix prefix rest 0 x) in
+    let eq_list : (prefix ++ [ x ]) ++ rest ≡ prefix ++ (x ∷ rest) =
+      std.List.append_assoc prefix [ x ] rest in
+    let next_len : elf-BASE + length (prefix ++ [ x ]) ≡ a + 1 =
+      omega (length-append prefix [ x ]) in
+    let tail = has_code_suffix p mem (prefix ++ [ x ]) rest λ b hb.
+      let (p', b') = all b (subst (λ l. leb elf-BASE b && ltb b (elf-BASE + length l) ≡ true) eq_list hb) in
+      (p', b' ∙ ap (λ l. get_or l (b - elf-BASE) 0 % 256) (sym eq_list)) in
+    (perm, byte_x, rw next_len at tail)
+
+pub starts_at_code : (head code : Code) (stack : ℕ) (p : Permissions) (start : Process)
+    → length head ≡ elf-HEADERS
+    → Fits (length (head ++ code)) stack
+    → Parses (head ++ code) stack
+    → Starts (as_bytes (head ++ code)) p start
+    → (x : Setting) × (x.file ≡ head ++ code) × (x.prog.permissions ≡ p) × Begins x start head code
+unfolding layout
+starts_at_code head code stack p start sized fits parses started =
+    let file = head ++ code in
+    let (_, room, below_top) = fits in
+    let (_, entry_is, perm_is, code_is, zero_is) = parses in
+    let prog : Program = record {
+      permissions = p;
+      base = elf-BASE;
+      code = file;
+      aligned = refl;
+      low = omega (room, below_top);
+    } in
+    let x : Setting = record {
+      prog = prog;
+      file = file;
+      stack = stack;
+      fits = fits;
+      is_base = refl;
+      is_code = refl;
+      laid_out = λ a. started.permitted a ∙ perm_is a;
+    } in
+    let has : HasCode p start.machine.memory elf-BASE file =
+      has_code_suffix p start.machine.memory [] file λ a inside.
+        let perm_rx : p a ≡ Access.read_execute = started.permitted a ∙ perm_is a ∙ rw inside refl in
+        let content : Bits.toNat (start.machine.memory a) ≡ get_or file (a - elf-BASE) 0 % 256 =
+          started.has_contents a (ap can_read perm_rx) ∙ code_is a inside in
+        (perm_rx, content) in
+    let begins : Begins x start head code = record {
+      at = record {
+        whole = refl;
+        in_step = omega sized;
+        at = started.at_entry ∙ entry_is ∙ sym (ap (elf-BASE +◌) sized);
+        has = has;
+      };
+      sized = sized;
+      is_file = refl;
+      traced = started.no_trace;
+      blank = λ a inside.
+        let addr = elf-STACK_TOP + a in
+        let not_code : (leb elf-BASE addr && ltb addr (elf-BASE + length file)) ≡ false =
+          grind_qf only (room, below_top) in
+        let in_stack : (leb (elf-TOP - stack) addr && ltb addr elf-TOP) ≡ true =
+          grind_qf only (room, inside) in
+        let perm_rw : p addr ≡ Access.read_write =
+          started.permitted addr ∙ perm_is addr ∙ rw (not_code, in_stack) refl in
+        started.has_contents addr (ap can_read perm_rw) ∙ zero_is addr in_stack;
+    } in
+    (x, refl, refl, begins)
+
+pub file_ends : (head code : Code) (stack : ℕ) (post : Trace → ExitStatus → Type 0)
+    → length head ≡ elf-HEADERS
+    → Fits (length (head ++ code)) stack
+    → Parses (head ++ code) stack
+    → ((x : Setting) → x.file ≡ head ++ code → (start : Process) → Begins x start head code
+        → Ends x.prog.permissions writes_succeed post start)
+    → Runs_to (head ++ code) post
+file_ends head code stack post sized fits parses ends p start started =
+    let (x, file_is, perm_is, begins) = starts_at_code head code stack p start sized fits parses started in
+    rw perm_is at (ends x file_is start begins)

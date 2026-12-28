@@ -1,0 +1,104 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The compiler and the interpreter find the same function for an indirect call, or both find none: `Indirect` is what the interpreter's
+-- theorems say, and `aims_of` is what the compiler's say. How the call then begins and returns is in `Entries`.
+from RattleGenerated.Prelude use ThisTarget
+mod Indirects {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌≤◌
+from Rattle.wasm.specs.Machine use Calls, Indirect, type_of, with_stack
+from Rattle.wasm.types use exec-Machine, module-FuncType, module-Ins, module-Module
+from Rattle.wasmc.crate.proofs.Functions {𝓁} use aims_at, past_all, same_only
+from Rattle.wasmc.specs.Module use aim, aims_of, same_values
+from RattleGenerated.Prelude use Err, Result, ⊤
+from RattleLemmas.Proofs.Tests use by_equality
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+aims_long : (m : module-Module) (ty : module-FuncType) (table : List ℕ) → length (aims_of m ty table) ≡ length table
+aims_long m ty [] = refl
+aims_long m ty (f ∷ table) = ap suc (aims_long m ty table)
+
+-- What the interpreter does, by what the compiler found
+abbrev Agreed : module-Module → (table : List ℕ) (before after : exec-Machine) (result : Result ⊤ ℕ) (s : List ℕ) (v : ℕ) → Option (Option ℕ) → Type 0
+Agreed m table before after result s v it = elim it [
+  -- Past the table's end
+  | none ↦ (result ≡ Err 5) ⊎ (result ≡ Err 8)
+  -- An empty place, or a function of another type. The interpreter may have run out of its own fuel, which is error 11, or of its stack, which is 8.
+  | some none ↦ (result ≡ Err 6) ⊎ (result ≡ Err 7) ⊎ (result ≡ Err 11) ⊎ (result ≡ Err 8)
+  | some (some k) ↦ length m.imports ≤ k → Calls m (k - length m.imports) (with_stack before s) after result
+]
+
+pub indirect_agrees : (i : module-Ins) (m : module-Module) (table : List ℕ) (before after : exec-Machine) (result : Result ⊤ ℕ)
+    → Indirect i m table before after result
+    → (ty : module-FuncType) → get_elem? m.types i.a ≡ some ty
+    -- Every function in the table has a type.
+    → ((k f : ℕ) → get_elem? table k ≡ some f → f ≢ 18446744073709551615
+        → (t : ℕ) × (its : module-FuncType) × (type_of m f ≡ some t) × (get_elem? m.types t ≡ some its))
+    → (s : List ℕ) (c : ℕ) → before.stack ≡ s ++ [ c ]
+    → Agreed m table before after result s (c % 4294967296) (get_elem? (aims_of m ty table) (c % 4294967296))
+indirect_agrees i m table before after result rule ty wanted typed s c stack = which (get_elem? (aims_of m ty table) v) refl
+  where
+    v : ℕ
+    v = c % 4294967296
+
+    which : (it : Option (Option ℕ)) → get_elem? (aims_of m ty table) v ≡ it → Agreed m table before after result s v it
+    which none is = rule.outside s c stack (omega (past_all (aims_of m ty table) v is, aims_long m ty table))
+    which (some to) is =
+        let (f, there, to_is) = aims_at m ty table v to is in
+        by_equality f 18446744073709551615
+          (λ empty.
+            let to_none : to ≡ none = to_is ∙ rw empty refl in
+            subst (λ to. Agreed m table before after result s v (some to)) (sym to_none)
+              (elim (rule.empty s c stack (there ∙ ap some empty)) [ | inl six ↦ inl six | inr fuel ↦ inr (inr fuel) ]))
+          λ full.
+            let (t, its, of_it, its_there) = typed v f there full in
+            let not_empty : eqb f 18446744073709551615 ≡ false = grind_qf only full in
+            let to_is' : to ≡ cond (same_values its.params ty.params) (cond (same_values its.results ty.results) (some f) none) none =
+              to_is ∙ rw (not_empty, of_it, its_there) refl in
+            subst (λ to. Agreed m table before after result s v (some to)) (sym to_is')
+              (params f t its there full of_it its_there (same_values its.params ty.params) refl)
+      where
+        self : (a : List ℕ) → same_values a a ≡ true
+        self [] = refl
+        self (x ∷ a) = let one : eqb x x ≡ true = grind_qf in rw one (self a)
+
+        params : (f t : ℕ) (its : module-FuncType) → get_elem? table v ≡ some f → f ≢ 18446744073709551615 → type_of m f ≡ some t
+            → get_elem? m.types t ≡ some its → (p : Bool) → same_values its.params ty.params ≡ p
+            → Agreed m table before after result s v (some (cond p (cond (same_values its.results ty.results) (some f) none) none))
+        params f t its there full of_it its_there false p_is =
+            elim (rule.other_type s c f t its ty stack there full of_it its_there wanted
+              λ is. never (sym (ap (λ y. same_values its.params y.params) is) ∙ self its.params) p_is) [
+              | inl seven ↦ inr (inl seven)
+              | inr fuel ↦ inr (inr fuel)
+            ]
+          where
+            never : {P : Type 0} → same_values its.params ty.params ≡ true → same_values its.params ty.params ≡ false → P
+            never yes_ no_ = absurd (differ (sym yes_ ∙ no_))
+              where
+                differ : true ≡ false → ⊥
+                differ e = cc
+        params f t its there full of_it its_there true p_is = results (same_values its.results ty.results) refl
+          where
+            results : (r : Bool) → same_values its.results ty.results ≡ r → Agreed m table before after result s v (some (cond r (some f) none))
+            results true r_is = λ defined.
+                let its_ty : its ≡ ty =
+                  ap (λ p. record { params = p; results = its.results }) (same_only _ _ p_is) ∙ ap (λ r. record { params = ty.params; results = r }) (same_only _ _ r_is) in
+                rule.calls s c f t ty stack there full defined of_it (its_there ∙ ap some its_ty) wanted
+            results false r_is =
+                elim (rule.other_type s c f t its ty stack there full of_it its_there wanted
+                  λ is. differ (sym (sym (ap (λ y. same_values its.results y.results) is) ∙ self its.results) ∙ r_is)) [
+                  | inl seven ↦ inr (inl seven)
+                  | inr fuel ↦ inr (inr fuel)
+                ]
+              where
+                differ : true ≡ false → ⊥
+                differ e = cc

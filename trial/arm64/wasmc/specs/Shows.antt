@@ -1,0 +1,35 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a compiled program does, by how its WebAssembly ends.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.wasm.types use module-Module
+from Rattle.wasmc.specs.Emitted use BrokenStatus, DeepStatus, OutsideStatus, SpentStatus
+from Rattle.wasmc.specs.Machine use slot
+from Rattle.wasmc.specs.Module use Comes_to, Finish, Func, Part, Parts, funcs_of, hands_of
+from Rattle.wasmc.specs.Numbers use line
+from Rattle.wasmc.specs.Process use Fails_with, Prints, Traps
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-STACK_WORDS
+from RattleGenerated.Prelude use Bool, List, Option, Some, [], cond, false, true, ◌++◌, ◌≡◌
+from native.List use get_elem?, length, replicate
+
+-- It prints the result, or the gas that is left, as was asked. Otherwise it prints nothing and exits with 2 after a trap, with 3 when the
+-- gas ran out, with 4 when the stack had no room for one more frame, and with 5 when the code called a function that isn't compiled. A program without a host doesn't end with 6.
+abbrev pub Shows : (executable : List ℕ) (left : Bool) → Finish → Type 0
+Shows executable left (Finish.Gives r w gas) = Prints executable (line (slot (cond left gas r)))
+Shows executable left Finish.Trapped = Traps executable
+Shows executable left Finish.Spent = Fails_with executable SpentStatus
+Shows executable left Finish.Deep = Fails_with executable DeepStatus
+Shows executable left Finish.Outside = Fails_with executable OutsideStatus
+Shows executable left Finish.Broken = Fails_with executable BrokenStatus
+
+-- The program does what function `main` does with these arguments. `made` says of each function whether it is compiled, and
+-- `hands_made` the same of the types of indirect calls.
+abbrev pub Compiled : module-Module → (table : List ℕ) (main : ℕ) (args : List ℕ) (w : World) (gas : ℕ) (left : Bool) (executable : List ℕ) → Type 0
+Compiled m table main args w gas left executable =
+    (made hands_made : List Bool) × (f : Func) × (get_elem? (funcs_of m 0 made) main ≡ Some (Some (Part.Code f)))
+    × (length args ≡ f.params) × (left ≡ false → f.gives ≡ true)
+    × (end : Finish) × Comes_to (record { funcs = funcs_of m 0 made; hands = hands_of m table 0 hands_made; offers = [] }) f elf-STACK_WORDS (args ++ replicate f.locals 0) w gas [] end []
+    × Shows executable left end

@@ -1,0 +1,286 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bodies that `tidy.rt` made again do the same as the ones they were made from: whatever holds at each end of a run still does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Answering use After, Inner, Into, Onto
+from Rattle.wasmc.crate.proofs.Far use far_is, near_with
+from Rattle.wasmc.crate.proofs.Held use inside, missing
+from Rattle.wasmc.specs.Flow use End
+from Rattle.wasmc.specs.Lines use Now, Then, follow, steps
+from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Ran use Enters, Out, Ran, Returns, out
+from Rattle.wasmc.specs.Slots use Slots, far, with_far
+from Rattle.wasmc.crate.proofs.Machine.Whole use Starts
+from Rattle.wasmc.specs.Tidy use Agree, All_remade, Comes_back, Known, Level, Marked, On, Remade, Remade_as, Tidied_to, depth_at
+from Rattle.wasmc.types use elf-STACK_WORDS, slots-Op as Op_on, flow-Body as Body, flow-Line as Line, tidy-Where as Where
+from RattleLemmas.Proofs.Tests use by_order
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same : {A : Type 0} {a b : A} → some a ≡ some b → a ≡ b
+same e = cc
+
+there_is : {A : Type 0} (l : List A) (k : ℕ) → k < length l → (x : A) × (get_elem? l k ≡ some x)
+there_is [] k low = absurd omega
+there_is (x ∷ l) zero low = (x, refl)
+there_is (x ∷ l) (suc k) low = there_is l k omega
+
+mod _ (bodies others : List (Option Body)) where
+  -- Where a line of b goes on, and the same line of c
+  abbrev Place : (marks : List Bool) (depths : List ℕ) (lines : List Line) (known : List Known) (pc : ℕ) (e f : Slots) → Type 0
+  Place marks depths lines known pc e f = ((it : Known) × (get_elem? known pc ≡ some it) × On it.before e f) ⊎ (length lines ≤ pc)
+
+  abbrev Tidy_at : (b c : Body) → Now → Now → Type 0
+  Tidy_at b c m t = (marks : List Bool) × (depths : List ℕ) × (known : List Known)
+      × Tidied_to bodies marks depths b.lines c.lines (length b.lines) known × (m.pc ≡ t.pc) × (m.gas ≡ t.gas) × Place marks depths b.lines known m.pc m.e t.e
+
+  -- The lines are the same and so is all else, or they are the other forms.
+  abbrev pub Stand : (b c : Body) → Now → Now → Type 0
+  Stand b c m t = ((c.lines ≡ b.lines) × (t ≡ m)) ⊎ Tidy_at b c m t
+
+  -- The callee begins the same, and what it leaves lets both go on.
+  abbrev Called : (b c : Body) → Now → Now → (g first gas : ℕ) → Type 0
+  Called b c m t g first gas =
+      ((h h' : Body) → get_elem? bodies g ≡ some (some h) → Remade bodies h h' → (inner : Slots) → Enters h' first t.e inner → Enters h first m.e inner)
+      × ((h h' : Body) → Remade bodies h h' → (r : ℕ) (bytes : ℕ → ℕ) (gas : ℕ) (after' : Slots) → Returns h' first r bytes t.e after'
+          → (after : Slots) × Returns h first r bytes m.e after
+            × Stand b c (record { pc = m.pc + 1; e = after; gas = gas }) (record { pc = t.pc + 1; e = after'; gas = gas }))
+
+  abbrev Pair : (b c : Body) → Now → Now → Then → Then → Type 0
+  Pair b c m t one other = elim one [
+    | Then.Goes m' ↦ (t' : Now) × (other ≡ Then.Goes t') × Stand b c m' t'
+    | Then.Ends x ↦ (other ≡ Then.Ends x) × (out m.e x ≡ out t.e x)
+    | Then.Leaves ↦ other ≡ Then.Leaves
+    | Then.Says bytes m' ↦ (t' : Now) × (other ≡ Then.Says bytes t') × Stand b c m' t'
+    | Then.Hears size m' ↦ (t' : List ℕ → Now) × (other ≡ Then.Hears size t') × ((text : List ℕ) → Stand b c (m' text) (t' text))
+    | Then.Breaks ↦ other ≡ Then.Breaks
+    | Then.Calls g first gas ↦ (other ≡ Then.Calls g first gas) × Called b c m t g first gas
+  ]
+
+  -- ---- Each line
+
+  -- With the same lines
+  pair_same : (b c : Body) → c.lines ≡ b.lines → (m : Now) (one : Then) → Pair b c m m one one
+  pair_same b c lines m (Then.Goes m') = (m', refl, inl (lines, refl))
+  pair_same b c lines m (Then.Ends x) = (refl, refl)
+  pair_same b c lines m Then.Leaves = refl
+  pair_same b c lines m (Then.Says bytes m') = (m', refl, inl (lines, refl))
+  pair_same b c lines m (Then.Hears size m') = (m', refl, λ text. inl (lines, refl))
+  pair_same b c lines m Then.Breaks = refl
+  pair_same b c lines m (Then.Calls g first gas) =
+      (refl, ((λ h h' _ alike inner enters. record {
+          taken = λ k low. enters.taken k (omega (low, alike.params));
+          zeroed = λ k from low. enters.zeroed k (omega (from, alike.params)) (omega (low, alike.params, alike.locals));
+          beyond = enters.beyond;
+        }),
+        λ h h' alike r bytes gas after back. (after, record { kept = back.kept; given = λ gives. back.given (alike.gives ∙ gives); beyond = back.beyond }, inl (lines, refl))))
+
+  mod _ (b c : Body) (marks : List Bool) (depths : List ℕ) (known : List Known)
+      (all : Tidied_to bodies marks depths b.lines c.lines (length b.lines) known) (pc : ℕ) (it : Known) (here : get_elem? known pc ≡ some it) where
+    -- On to the next line
+    next : (e f : Slots) → On it.after e f → Place marks depths b.lines known (pc + 1) e f
+    next e f on = which (get_elem? known (pc + 1)) refl
+      where
+        which : (one : Option Known) → get_elem? known (pc + 1) ≡ one → Place marks depths b.lines known (pc + 1) e f
+        which none none_ = inr (elim (order (pc + 1) (length known)) [
+          | inl low ↦ absurd (gone none_ (there_is known (pc + 1) low))
+          | inr past ↦ omega (past, all.many)
+        ])
+          where
+            gone : get_elem? known (pc + 1) ≡ none → (x : Known) × (get_elem? known (pc + 1) ≡ some x) → ⊥
+            gone a (x, b) = absurd (cc (sym a ∙ b))
+            order : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+            order a b = grind_qf
+        which (some one) is = inl (one, is, all.linked pc it one here is e f on)
+
+    -- To a line that is jumped to
+    jump : (to : ℕ) (e f : Slots) → Marked marks to → Level (depth_at depths to) e f → Place marks depths b.lines known to e f
+    jump to e f marked level = by_order to (length b.lines) inside_ inr
+      where
+        inside_ : to < length b.lines → Place marks depths b.lines known to e f
+        inside_ low =
+            let (one, is) = there_is known to (omega (low, all.many)) in
+            let (mark, mark_is) = there_is marks to (omega (low, all.marked)) in
+            inl (one, is, all.jumped to one is (yes mark mark_is) e f level)
+          where
+            yes : (mark : Bool) → get_elem? marks to ≡ some mark → get_elem? marks to ≡ some true
+            yes true is = is
+            yes false is = absurd (marked is)
+
+    mod _ (gas : ℕ) (m t : Now) (at_m : m.pc ≡ pc) (at_t : t.pc ≡ pc) (bytes : far m.e ≡ far t.e) where
+      pair_ends : (x : End) → out m.e x ≡ out t.e x
+      pair_ends (End.Gives r g) = ap (λ bytes. Out.Gives r bytes g) bytes
+      pair_ends End.Trapped = refl
+      pair_ends End.Spent = refl
+
+      called : (g first gas : ℕ) → Comes_back bodies it.after m.e t.e g first → Called b c m t g first gas
+      called g first gas (low, _, args, comes) =
+          ((λ h h' there alike inner enters. record {
+              taken = λ k below. enters.taken k (omega (below, alike.params)) ∙ sym (args h there k below);
+              zeroed = λ k from below. enters.zeroed k (omega (from, alike.params)) (omega (below, alike.params, alike.locals));
+              beyond = enters.beyond ∙ sym bytes;
+            }),
+            λ h h' alike r bytes gas after' back.
+              let mixed : Slots = λ k. cond (ltb k first) (m.e k) (after' k) in
+              let after : Slots = with_far mixed (far after') in
+              let same_far : far after ≡ far after' = far_is mixed (far after') in
+              let below : (k : ℕ) → k < first → after k ≡ m.e k = λ k less.
+                let is : ltb k first ≡ true = grind_qf only less in near_with mixed (far after') k (omega (less, low)) ∙ rw is refl in
+              let own : after first ≡ after' first =
+                let is : ltb first first ≡ false = grind_qf in near_with mixed (far after') first (omega low) ∙ rw is refl in
+              (after, record { kept = below; given = λ gives. own ∙ back.given (alike.gives ∙ gives); beyond = same_far ∙ back.beyond },
+                inr (marks, depths, known, all, ap (λ p. p + 1) (at_m ∙ sym at_t), refl,
+                  rw at_m (next after after' (comes after after' below back.kept own same_far)))))
+
+      pair_of : (one other : Then) → Agree bodies marks depths (pc + 1) it.after m.e t.e one other → Pair b c m t one other
+      pair_of (Then.Goes m') (Then.Goes t') (pcs, gases, inl (is, on)) =
+          (t', refl, inr (marks, depths, known, all, pcs, gases, rw is (next m'.e t'.e on)))
+      pair_of (Then.Goes m') (Then.Goes t') (pcs, gases, inr (marked, level)) =
+          (t', refl, inr (marks, depths, known, all, pcs, gases, jump m'.pc m'.e t'.e marked level))
+      pair_of (Then.Goes m') (Then.Ends x) is = absurd is
+      pair_of (Then.Goes m') (Then.Calls g first gas) is = absurd is
+      pair_of (Then.Goes m') Then.Leaves is = absurd is
+      pair_of (Then.Goes m') (Then.Says bytes after) is = absurd is
+      pair_of (Then.Goes m') (Then.Hears size after) is = absurd is
+      pair_of (Then.Goes m') Then.Breaks is = absurd is
+      pair_of (Then.Ends x) other is = (is, pair_ends x)
+      pair_of (Then.Calls g first gas) other (is, comes) = (is, called g first gas comes)
+      pair_of Then.Leaves other is = is
+      pair_of (Then.Says bytes after) other is = absurd is
+      pair_of (Then.Hears size after) other is = absurd is
+      pair_of Then.Breaks other is = is
+
+  held_far : (known : Option (List Where)) (e f : Slots) → On known e f → far e ≡ far f
+  held_far none e f on = absurd on
+  held_far (some now) e f on = on.2
+
+  pair_tidied : (b c : Body) (m t : Now) → Tidy_at b c m t → Pair b c m t (follow b.lines m) (follow c.lines t)
+  pair_tidied b c m t (marks, depths, known, all, pcs, gases, inr past) =
+      let one : get_elem? b.lines m.pc ≡ none = missing b.lines m.pc past in
+      let other : get_elem? c.lines t.pc ≡ none = missing c.lines t.pc (omega (past, all.size, pcs)) in
+      rw (one, other) (refl, refl)
+  pair_tidied b c m t (marks, depths, known, all, pcs, gases, inl (it, here, on)) =
+      let low : m.pc < length b.lines = omega (inside known m.pc it here, all.many) in
+      let (l, l_is) = there_is b.lines m.pc low in
+      let (l', l'_is, (cost, agree)) = all.each m.pc it l here l_is in
+      let l'_is : get_elem? c.lines t.pc ≡ some l' = rw pcs at l'_is in
+      rw (l_is, l'_is, ← cost, ← gases) (paid it here on l l' agree (ltb m.gas l.cost))
+    where
+      paid : (it : Known) → get_elem? known m.pc ≡ some it → On it.before m.e t.e → (l l' : Line)
+          → ((e f : Slots) (gas : ℕ) → On it.before e f → Agree bodies marks depths (m.pc + 1) it.after e f (steps l.step m.pc e gas) (steps l'.step m.pc f gas))
+          → (poor : Bool) → Pair b c m t (cond poor (Then.Ends End.Spent) (steps l.step m.pc m.e (m.gas - l.cost))) (cond poor (Then.Ends End.Spent) (steps l'.step t.pc t.e (m.gas - l.cost)))
+      paid it here on l l' agree true = (refl, refl)
+      paid it here on l l' agree false =
+          pair_of b c marks depths known all m.pc it here (m.gas - l.cost) m t refl (sym pcs) (held_far it.before m.e t.e on) _ _
+            (subst (λ pc. Agree bodies marks depths (m.pc + 1) it.after m.e t.e (steps l.step m.pc m.e (m.gas - l.cost)) (steps l'.step pc t.e (m.gas - l.cost))) pcs
+              (agree m.e t.e (m.gas - l.cost) on))
+
+  pair : (b c : Body) (m t : Now) → Stand b c m t → Pair b c m t (follow b.lines m) (follow c.lines t)
+  pair b c m t (inl (lines, is)) = 
+      subst (λ t. Pair b c m t (follow b.lines m) (follow c.lines t)) (sym is)
+        (subst (λ those. Pair b c m m (follow b.lines m) (follow those m)) (sym lines) (pair_same b c lines m (follow b.lines m)))
+  pair b c m t (inr tidied) = pair_tidied b c m t tidied
+
+  -- A body begins where its other form does.
+  pub begins : (b c : Body) → Remade bodies b c → (e : Slots) (gas : ℕ) → Stand b c (record { pc = 0; e = e; gas = gas }) (record { pc = 0; e = e; gas = gas })
+  begins b c alike e gas = elim alike.lines [
+    | inl lines ↦ inl (lines, refl)
+    | inr (marks, depths, known, all) ↦ inr (marks, depths, known, all, refl, refl,
+        by_order 0 (length b.lines)
+          (λ low. let (it, is) = there_is known 0 (omega (low, all.many)) in inl (it, is, all.starts it is e))
+          inr)
+  ]
+
+  -- ---- A whole run
+
+  mod _ (made : All_remade (length bodies) bodies others) where
+    abbrev Lasts : ℕ → Type 1
+    Lasts n = (b c : Body) → c.words ≡ b.words → (room : ℕ) (m t : Now) (log : Log) (Goal Goal' : Log → Out → Type 0) → ((log : Log) (o : Out) → Goal log o → Goal' log o)
+        → Stand b c m t → Ran bodies n b room m log Goal → Ran others n c room t log Goal'
+
+    mod _ (n : ℕ) (on : Lasts n) (b c : Body) (words : c.words ≡ b.words) (room : ℕ) (m t : Now) (log : Log) (Goal Goal' : Log → Out → Type 0)
+        (weaker : (log : Log) (o : Out) → Goal log o → Goal' log o) where
+      mod _ (g first gas : ℕ) (comes : Called b c m t g first gas) where
+        after : (h h' : Body) → Remade bodies h h' → (log : Log) (o : Out) → After bodies n b room m.pc m.e Goal first h log o → After others n c room t.pc t.e Goal' first h' log o
+        after h h' alike log (Out.Gives r bytes gas) it = λ after' back.
+            let (after_, back_, stand_) = comes.1 h h' alike r bytes gas after' back in
+            on b c words room (record { pc = m.pc + 1; e = after_; gas = gas }) (record { pc = t.pc + 1; e = after'; gas = gas }) log Goal Goal' weaker stand_ (it after_ back_)
+        after h h' alike log Out.Trapped it = weaker log Out.Trapped it
+        after h h' alike log Out.Spent it = weaker log Out.Spent it
+        after h h' alike log Out.Deep it = weaker log Out.Deep it
+        after h h' alike log Out.Outside it = weaker log Out.Outside it
+        after h h' alike log Out.Broken it = weaker log Out.Broken it
+
+        into_one : (h h' : Body) → get_elem? bodies g ≡ some (some h) → Remade bodies h h' → (full : Bool)
+            → Inner bodies n b room m.pc m.e log Goal first gas h full → Inner others n c room t.pc t.e log Goal' first gas h' full
+        into_one h h' there alike true it = weaker log Out.Deep it
+        into_one h h' there alike false it = λ inner enters.
+            
+              subst (λ w. Ran others n h' (room - (w + 1)) (record { pc = 0; e = inner; gas = gas }) log (After others n c room t.pc t.e Goal' first h')) (sym words)
+              (on h h' alike.words (room - (b.words + 1)) (record { pc = 0; e = inner; gas = gas }) (record { pc = 0; e = inner; gas = gas }) log
+              (After bodies n b room m.pc m.e Goal first h) (After others n c room t.pc t.e Goal' first h') (after h h' alike)
+              (begins h h' alike inner gas) (it inner (comes.0 h h' there alike inner enters)))
+
+        into_it : (one other : Option (Option Body)) → get_elem? bodies g ≡ one → get_elem? others g ≡ other
+            → ((it : Option Body) → one ≡ some it → (it' : Option Body) × (other ≡ some it') × Remade_as bodies it it')
+            → Into bodies n b room m.pc m.e log Goal first gas one → Into others n c room t.pc t.e log Goal' first gas other
+        into_it none other is is' each it = absurd it
+        into_it (some none) other is is' each it = absurd it
+        into_it (some (some h)) other is is' each it = found (each (some h) refl)
+          where
+            found : (it' : Option Body) × (other ≡ some it') × Remade_as bodies (some h) it' → Into others n c room t.pc t.e log Goal' first gas other
+            found (none, other_is, alike) = absurd alike
+            found (some h', other_is, alike) =
+                let full_is : ltb room (b.words + 1 + h.words) ≡ ltb room (c.words + 1 + h'.words) =
+                    ap (λ w. ltb room (w + 1 + h.words)) (sym words) ∙ ap (λ w. ltb room (c.words + 1 + w)) (sym alike.words) in
+                  subst (λ other. Into others n c room t.pc t.e log Goal' first gas other) (sym other_is)
+                    (subst (λ full. Inner others n c room t.pc t.e log Goal' first gas h' full) full_is (into_one h h' is alike (ltb room (b.words + 1 + h.words)) it))
+
+        into : Into bodies n b room m.pc m.e log Goal first gas (get_elem? bodies g) → Into others n c room t.pc t.e log Goal' first gas (get_elem? others g)
+        into = into_it (get_elem? bodies g) (get_elem? others g) refl refl λ it is. made.1 g it (inside bodies g it is) is
+
+      onto : (one other : Then) → Pair b c m t one other → Onto bodies n b room m.pc m.e log Goal one → Onto others n c room t.pc t.e log Goal' other
+      onto (Then.Goes m') other (t', is, stand) it = rw is (on b c words room m' t' log Goal Goal' weaker stand it)
+      onto (Then.Ends x) other (is, ends) it = rw (is, ← ends) (weaker log (out m.e x) it)
+      onto Then.Leaves other is it = rw is (weaker log Out.Outside it)
+      onto (Then.Says bytes m') other (t', is, stand) (broken, cut, it) =
+          rw is (weaker log Out.Broken broken, weaker _ Out.Broken cut, on b c words room m' t' _ Goal Goal' weaker stand it)
+      onto (Then.Hears size m') other (t', is, stand) (broken, it) =
+          rw is (weaker log Out.Broken broken, λ text long small. on b c words room (m' text) (t' text) _ Goal Goal' weaker (stand text) (it text long small))
+      onto Then.Breaks other is it = rw is (weaker log Out.Broken it)
+      onto (Then.Calls g first gas) other (is, comes) it = rw is (into g first gas comes it)
+
+    one_more : (n : ℕ) → Lasts n → Lasts (suc n)
+    one_more n on b c words room m t log Goal Goal' weaker stand =
+        onto n on b c words room m t log Goal Goal' weaker (follow b.lines m) (follow c.lines t) (pair b c m t stand)
+
+    lasts : (n : ℕ) → Lasts n
+    lasts zero = λ b c words room m t log Goal Goal' weaker stand it. absurd it
+    lasts (suc n) = one_more n (lasts n)
+
+    -- What holds at each end of a run of the body holds at each end of a run of its other form.
+    pub ran_too : (n : ℕ) (b c : Body) → Remade bodies b c → (room : ℕ) (e : Slots) (gas : ℕ) (log : Log) (Goal : Log → Out → Type 0)
+        → Ran bodies n b room (record { pc = 0; e = e; gas = gas }) log Goal → Ran others n c room (record { pc = 0; e = e; gas = gas }) log Goal
+    ran_too n b c alike room e gas log Goal it =
+        lasts n b c alike.words room _ _ log Goal Goal (λ _ _ it. it) (begins b c alike e gas) it
+
+    -- And so for the body with a number
+    pub other_form : (k : ℕ) (b : Body) → get_elem? bodies k ≡ some (some b) → (c : Body) × (get_elem? others k ≡ some (some c)) × Remade bodies b c
+    other_form k b there = found (made.1 k (some b) (inside bodies k (some b) there) there)
+      where
+        found : (it : Option Body) × (get_elem? others k ≡ some it) × Remade_as bodies (some b) it → (c : Body) × (get_elem? others k ≡ some (some c)) × Remade bodies b c
+        found (none, there, alike) = absurd alike
+        found (some c, there, alike) = (c, there, alike)
+
+    -- A program begins with it just the same.
+    pub starts_too : (b c : Body) → Remade bodies b c → (ops : List Op_on) (gas : ℕ) (Want : Log → Out → Type 0) → Starts bodies b ops gas Want → Starts others c ops gas Want
+    starts_too b c alike ops gas Want starts = λ start blank.
+        let (f, e, f_is, over, n, ran) = starts start blank in
+        (f, e, f_is, over, n, ran_too n b c alike elf-STACK_WORDS e gas [] Want ran)

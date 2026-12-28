@@ -1,0 +1,316 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operations do when some of their numbers are in other slots.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use binop, unop
+from Rattle.wasmc.crate.proofs.Far use far_is, far_kept, near_with
+from Rattle.wasmc.crate.proofs.Frames use with_other, with_same
+from Rattle.wasmc.specs.Flow use End
+from Rattle.wasmc.specs.Lines use Now, Then, carried, chosen, leaving, steps
+from Rattle.wasmc.specs.Slots use FAR, Slots, does, far, given, with, with_far
+from Rattle.wasmc.specs.Tidy use Agree, Alike, Comes_back, Held, Level, Marked, Same_way, depth_at, known_if
+from Rattle.wasmc.types use flow-Body as Body, flow-Carry as Carry, flow-Exit as Exit, flow-Step as Step, slots-Op as Op, tidy-Where as Where
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from native.List use get_elem?, length, length-set, set
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub set_at : {A : Type 0} (l : List A) (i : ℕ) (v : A) (k : ℕ) (x : A) → get_elem? (set l i v) k ≡ some x
+    → ((k ≡ i) × (x ≡ v)) ⊎ ((k ≢ i) × (get_elem? l k ≡ some x))
+set_at [] i v k x is = absurd cc
+set_at (y ∷ l) zero v zero x is = inl (refl, cc)
+set_at (y ∷ l) zero v (suc k) x is = inr ((λ e. omega (e)), is)
+set_at (y ∷ l) (suc i) v zero x is = inr ((λ e. omega (e)), is)
+set_at (y ∷ l) (suc i) v (suc k) x is = elim (set_at l i v k x is) [
+  | inl (at, is) ↦ inl (omega (at), is)
+  | inr (other, is) ↦ inr ((λ e. other (omega (e))), is)
+]
+
+pub inside : {A : Type 0} (l : List A) (k : ℕ) (x : A) → get_elem? l k ≡ some x → k < length l
+inside [] k x is = absurd cc
+inside (y ∷ l) zero x is = omega
+inside (y ∷ l) (suc k) x is = omega (inside l k x is)
+
+pub at_slot : {a b : ℕ} → Where.At a ≡ Where.At b → a ≡ b
+at_slot e = cc
+
+pub not_gone : {a : ℕ} → Where.At a ≡ Where.Gone → ⊥
+not_gone e = cc
+
+pub not_lost : {v : ℕ} → Where.Is v ≡ Where.Gone → ⊥
+not_lost e = cc
+
+pub not_both : {a v : ℕ} → Where.At a ≡ Where.Is v → ⊥
+not_both e = cc
+
+number_is : {v w : ℕ} → Where.Is v ≡ Where.Is w → v ≡ w
+number_is e = cc
+
+-- Where the numbers are when one was put in slot `at` for slot `to`
+abbrev pub Placed : (old new : List Where) (to at : ℕ) → Type 0
+Placed old new to at =
+    (length new ≡ length old) × (to < length old) × (at < length old)
+    × ((k s : ℕ) → get_elem? new k ≡ some (Where.At s)
+        → ((k ≡ to) × (s ≡ at)) ⊎ ((k ≢ to) × (s ≢ at) × (get_elem? old k ≡ some (Where.At s))))
+    × ((k v : ℕ) → get_elem? new k ≡ some (Where.Is v) → (k ≢ to) × (get_elem? old k ≡ some (Where.Is v)))
+
+pub reads : {now : List Where} {e f : Slots} (k at : ℕ) → Held now e f → get_elem? now k ≡ some (Where.At at) → e k ≡ f at
+reads k at held is = (held.1 k at is).1
+
+pub placed : {old new : List Where} {e f : Slots} (to at v : ℕ) → Placed old new to at → Held old e f → Held new (with e to v) (with f at v)
+placed {old} {new} {e} {f} to at v (size, to_in, at_in, all, still) (few, held, bytes, numbers) =
+    (omega (size, few), (λ k s is. elim (all k s is) [
+        | inl (k_is, s_is) ↦ (omega (s_is, at_in, size), rw (k_is, s_is) (with_same e to v ∙ sym (with_same f at v)))
+        | inr (k_not, s_not, was) ↦
+            let (low, same) = held k s was in
+            (omega (low, size), with_other e to v k k_not ∙ same ∙ sym (with_other f at v s s_not))
+      ]),
+      far_kept e to v (omega (few, to_in)) ∙ bytes ∙ sym (far_kept f at v (omega (few, at_in))),
+      λ k w is. let (k_not, was) = still k w is in with_other e to v k k_not ∙ numbers k w was)
+
+-- A number can be left where it is.
+pub leaves : {now : List Where} {e f : Slots} (to from at : ℕ) → to < length now → get_elem? now from ≡ some (Where.At at) → Held now e f
+    → Held (set now to (Where.At at)) (with e to (e from)) f
+leaves {now} {e} {f} to from at to_in there (few, held, bytes, numbers) =
+    let size = length-set now to (Where.At at) in
+    (omega (size, few), (λ k s is. elim (set_at now to (Where.At at) k (Where.At s) is) [
+        | inl (k_is, s_is) ↦
+            let (low, same) = held from at there in
+            (omega (low, size, at_slot s_is), rw (k_is, at_slot s_is) (with_same e to (e from) ∙ same))
+        | inr (k_not, was) ↦
+            let (low, same) = held k s was in
+            (omega (low, size), with_other e to (e from) k k_not ∙ same)
+      ]),
+      far_kept e to (e from) (omega (few, to_in)) ∙ bytes,
+      λ k w is. elim (set_at now to (Where.At at) k (Where.Is w) is) [
+        | inl (_, both) ↦ absurd (not_both (sym both))
+        | inr (k_not, was) ↦ with_other e to (e from) k k_not ∙ numbers k w was
+      ])
+
+-- A number that is known needs no slot.
+pub noted : {now : List Where} {e f : Slots} (to v : ℕ) → to < length now → Held now e f → Held (set now to (Where.Is v)) (with e to v) f
+noted {now} {e} {f} to v to_in (few, held, bytes, numbers) =
+    let size = length-set now to (Where.Is v) in
+    (omega (size, few), (λ k s is. elim (set_at now to (Where.Is v) k (Where.At s) is) [
+        | inl (_, both) ↦ absurd (not_both both)
+        | inr (k_not, was) ↦
+            let (low, same) = held k s was in
+            (omega (low, size), with_other e to v k k_not ∙ same)
+      ]),
+      far_kept e to v (omega (few, to_in)) ∙ bytes,
+      λ k w is. elim (set_at now to (Where.Is v) k (Where.Is w) is) [
+        | inl (k_is, same) ↦ rw k_is (with_same e to v) ∙ sym (number_is same)
+        | inr (k_not, was) ↦ with_other e to v k k_not ∙ numbers k w was
+      ])
+
+pub stored : {now : List Where} {e f : Slots} (a : ℕ → ℕ) → Held now e f → Held now (with_far e a) (with_far f a)
+stored {now} {e} {f} a (few, held, bytes, numbers) =
+    (few, (λ k s is.
+        let (low, same) = held k s is in
+        let below = inside now k (Where.At s) is in
+        (low, near_with e a k (omega (below, few)) ∙ same ∙ sym (near_with f a s (omega (low, few))))),
+      far_is e a ∙ sym (far_is f a),
+      λ k w is. let below = inside now k (Where.Is w) is in near_with e a k (omega (below, few)) ∙ numbers k w is)
+
+-- ---- The operations
+
+mod _ {old new : List Where} {e f : Slots} (to at : ℕ) (put : Placed old new to at) (held : Held old e f) where
+  gives : (it : Option ℕ) → Alike new (given e to it) (given f at it)
+  gives none = refl
+  gives (some r) = placed to at r put held
+
+  pub does_const : (v : ℕ) → Alike new (does (Op.Const to v) e) (does (Op.Const at v) f)
+  does_const v = placed to at v put held
+
+  pub does_move : (from x : ℕ) → get_elem? old from ≡ some (Where.At x) → Alike new (does (Op.Move to from) e) (does (Op.Move at x) f)
+  does_move from x is = rw (reads from x held is) (placed to at (f x) put held)
+
+  pub does_un : (op from x : ℕ) → get_elem? old from ≡ some (Where.At x) → Alike new (does (Op.Un op to from) e) (does (Op.Un op at x) f)
+  does_un op from x is = rw (reads from x held is) (gives (unop op (f x)))
+
+  pub does_bin : (op a b x y : ℕ) → get_elem? old a ≡ some (Where.At x) → get_elem? old b ≡ some (Where.At y)
+      → Alike new (does (Op.Bin op to a b) e) (does (Op.Bin op at x y) f)
+  does_bin op a b x y is_a is_b = rw (reads a x held is_a, reads b y held is_b) (gives (binop op (f x) (f y)))
+
+  -- The second number may be known.
+  pub does_known : (op a b x v : ℕ) → get_elem? old a ≡ some (Where.At x) → get_elem? old b ≡ some (Where.Is v)
+      → Alike new (does (Op.Bin op to a b) e) (does (Op.Imm op at x v) f)
+  does_known op a b x v is_a is_b = rw (reads a x held is_a, held.3 b v is_b) (gives (binop op (f x) v))
+
+  pub does_imm : (op a v x : ℕ) → get_elem? old a ≡ some (Where.At x) → Alike new (does (Op.Imm op to a v) e) (does (Op.Imm op at x v) f)
+  does_imm op a v x is_a = rw (reads a x held is_a) (gives (binop op (f x) v))
+
+  pub does_select : (a b c x y z : ℕ) → get_elem? old a ≡ some (Where.At x) → get_elem? old b ≡ some (Where.At y) → get_elem? old c ≡ some (Where.At z)
+      → Alike new (does (Op.Select to a b c) e) (does (Op.Select at x y z) f)
+  does_select a b c x y z is_a is_b is_c =
+      rw (reads a x held is_a, reads b y held is_b, reads c z held is_c) (placed to at _ put held)
+
+  past : (b : Bool) (v : ℕ) → Alike new (cond b none (some (with e to v))) (cond b none (some (with f at v)))
+  past true v = refl
+  past false v = placed to at v put held
+
+  pub does_load : (op from offset x : ℕ) → get_elem? old from ≡ some (Where.At x)
+      → Alike new (does (Op.Load op to from offset) e) (does (Op.Load op at x offset) f)
+  does_load op from offset x is = rw (reads from x held is, held.2) (past _ _)
+
+  pub does_size : Alike new (does (Op.Size to) e) (does (Op.Size at) f)
+  does_size = rw held.2 (placed to at _ put held)
+
+  pub does_get : (global : ℕ) → Alike new (does (Op.Get to global) e) (does (Op.Get at global) f)
+  does_get global = rw held.2 (placed to at _ put held)
+
+  grows : (b : Bool) (v w : ℕ) (a : ℕ → ℕ) → Held new (cond b (with e to v) (with (with_far e a) to w)) (cond b (with f at v) (with (with_far f a) at w))
+  grows true v w a = placed to at v put held
+  grows false v w a = placed to at w put (stored a held)
+
+  pub does_grow : (from most x : ℕ) → get_elem? old from ≡ some (Where.At x) → Alike new (does (Op.Grow to from most) e) (does (Op.Grow at x most) f)
+  does_grow from most x is = rw (reads from x held is, held.2) (grows _ _ _ _)
+
+mod _ {now : List Where} {e f : Slots} (held : Held now e f) where
+  past_far : (b : Bool) (a : ℕ → ℕ) → Alike now (cond b none (some (with_far e a))) (cond b none (some (with_far f a)))
+  past_far true a = refl
+  past_far false a = stored a held
+
+  past_both : (b c : Bool) (a : ℕ → ℕ) → Alike now (cond b none (cond c none (some (with_far e a)))) (cond b none (cond c none (some (with_far f a))))
+  past_both true c a = refl
+  past_both false c a = past_far c a
+
+  pub does_store : (op to from offset x y : ℕ) → get_elem? now to ≡ some (Where.At x) → get_elem? now from ≡ some (Where.At y)
+      → Alike now (does (Op.Store op to from offset) e) (does (Op.Store op x y offset) f)
+  does_store op to from offset x y is_to is_from = rw (reads to x held is_to, reads from y held is_from, held.2) (past_far _ _)
+
+  pub does_put : (global from x : ℕ) → get_elem? now from ≡ some (Where.At x) → Alike now (does (Op.Put global from) e) (does (Op.Put global x) f)
+  does_put global from x is = rw (reads from x held is, held.2) (stored _ held)
+
+  pub does_copy : (to from count x y z : ℕ) → get_elem? now to ≡ some (Where.At x) → get_elem? now from ≡ some (Where.At y) → get_elem? now count ≡ some (Where.At z)
+      → Alike now (does (Op.Copy to from count) e) (does (Op.Copy x y z) f)
+  does_copy to from count x y z is_to is_from is_count =
+      rw (reads to x held is_to, reads from y held is_from, reads count z held is_count, held.2) (past_both _ _ _)
+
+  pub does_fill : (to value count x y z : ℕ) → get_elem? now to ≡ some (Where.At x) → get_elem? now value ≡ some (Where.At y) → get_elem? now count ≡ some (Where.At z)
+      → Alike now (does (Op.Fill to value count) e) (does (Op.Fill x y z) f)
+  does_fill to value count x y z is_to is_value is_count =
+      rw (reads to x held is_to, reads value y held is_value, reads count z held is_count, held.2) (past_far _ _)
+
+  -- What a branch takes along
+  pub carries_none : (many : ℕ) → ((k : ℕ) → k < many → get_elem? now k ≡ some (Where.At k)) → Level many e f
+  carries_none many own = ((λ k low. reads k k held (own k low)), held.2)
+
+  pub carries_one : (many place from x : ℕ) → place < length now → ((k : ℕ) → k < many → k ≢ place → get_elem? now k ≡ some (Where.At k))
+      → get_elem? now from ≡ some (Where.At x) → Level many (carried (Carry.One place from) e) (carried (Carry.One place x) f)
+  carries_one many place from x place_in own is =
+      ((λ k low. by_equality k place
+          (λ same. rw same (with_same e place (e from) ∙ reads from x held is ∙ sym (with_same f place (f x))))
+          λ differs. with_other e place (e from) k differs ∙ reads k k held (own k low differs) ∙ sym (with_other f place (f x) k differs)),
+        far_kept e place (e from) (omega (held.0, place_in)) ∙ held.2 ∙ sym (far_kept f place (f x) (omega (held.0, place_in))))
+
+-- ---- The steps
+
+pub missing : {A : Type 0} (l : List A) (k : ℕ) → length l ≤ k → get_elem? l k ≡ none
+missing [] k far = refl
+missing (x ∷ l) zero far = absurd omega
+missing (x ∷ l) (suc k) far = missing l k omega
+
+pub too_far : {A : Type 0} (l : List A) (k : ℕ) → get_elem? l k ≡ none → length l ≤ k
+too_far [] k is = omega
+too_far (x ∷ l) zero is = absurd cc
+too_far (x ∷ l) (suc k) is = omega (too_far l k is)
+
+mod _ (bodies : List (Option Body)) (marks : List Bool) (depths : List ℕ) (pc gas : ℕ) where
+  -- What is known of a jump
+  abbrev pub Jumps : (now : List Where) (to : ℕ) → Carry → Carry → Type 0
+  Jumps now to carry it = Marked marks to × ((e f : Slots) → Held now e f → Level (depth_at depths to) (carried carry e) (carried it f))
+
+  mod _ {now new : List Where} {e f : Slots} where
+    abbrev pub Agrees : (goes : Bool) → Step → Step → Type 0
+    Agrees goes one other = Agree bodies marks depths (pc + 1) (known_if goes new) e f (steps one pc e gas) (steps other pc f gas)
+
+    after : (one other : Option Slots) → Alike new one other → Agree bodies marks depths (pc + 1) (some new) e f
+        (elim one [ | some e ↦ Then.Goes (record { pc = pc + 1; e = e; gas = gas }) | none ↦ Then.Ends End.Trapped ])
+        (elim other [ | some e ↦ Then.Goes (record { pc = pc + 1; e = e; gas = gas }) | none ↦ Then.Ends End.Trapped ])
+    after none other is = rw is refl
+    after (some a) none is = absurd is
+    after (some a) (some b) is = (refl, refl, inl (refl, is))
+
+    pub plain_agrees : (op op' : Op) → Alike new (does op e) (does op' f) → Agrees true (Step.Plain op) (Step.Plain op')
+    plain_agrees op op' is = after (does op e) (does op' f) is
+
+    pub goto_agrees : (to : ℕ) (carry it : Carry) → Held now e f → Jumps now to carry it → Agrees false (Step.Goto to carry) (Step.Goto to it)
+    goto_agrees to carry it held (marked, level) = (refl, refl, inr (marked, level e f held))
+
+    pub unless_agrees : (c x to : ℕ) → Held now e f → new ≡ now → get_elem? now c ≡ some (Where.At x) → Jumps now to Carry.Nothing Carry.Nothing
+        → Agrees true (Step.Unless c to) (Step.Unless x to)
+    unless_agrees c x to held kept is (marked, level) = rw (reads c x held is) (which (eqb (f x % 4294967296) 0))
+      where
+        which : (b : Bool) → Agree bodies marks depths (pc + 1) (some new) e f
+            (Then.Goes (record { pc = cond b to (pc + 1); e = e; gas = gas })) (Then.Goes (record { pc = cond b to (pc + 1); e = f; gas = gas }))
+        which true = (refl, refl, inr (marked, level e f held))
+        which false = (refl, refl, inl (refl, rw kept held))
+
+    pub when_agrees : (c x to : ℕ) (carry it : Carry) → Held now e f → new ≡ now → get_elem? now c ≡ some (Where.At x) → Jumps now to carry it
+        → Agrees true (Step.When c to carry) (Step.When x to it)
+    when_agrees c x to carry it held kept is (marked, level) = rw (reads c x held is) (which (eqb (f x % 4294967296) 0))
+      where
+        which : (b : Bool) → Agree bodies marks depths (pc + 1) (some new) e f
+            (cond b (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) (Then.Goes (record { pc = to; e = carried carry e; gas = gas })))
+            (cond b (Then.Goes (record { pc = pc + 1; e = f; gas = gas })) (Then.Goes (record { pc = to; e = carried it f; gas = gas })))
+        which true = (refl, refl, inl (refl, rw kept held))
+        which false = (refl, refl, inr (marked, level e f held))
+
+    pub return_agrees : (goes : Bool) (from x : ℕ) → Held now e f → get_elem? now from ≡ some (Where.At x) → Agrees goes (Step.Return from) (Step.Return x)
+    return_agrees goes from x held is = rw (reads from x held is) refl
+
+    pub return_when_agrees : (c x from y : ℕ) → Held now e f → new ≡ now → get_elem? now c ≡ some (Where.At x) → get_elem? now from ≡ some (Where.At y)
+        → Agrees true (Step.ReturnWhen c from) (Step.ReturnWhen x y)
+    return_when_agrees c x from y held kept is is' = rw (reads c x held is, reads from y held is') (which (eqb (f x % 4294967296) 0))
+      where
+        which : (b : Bool) → Agree bodies marks depths (pc + 1) (some new) e f
+            (cond b (Then.Goes (record { pc = pc + 1; e = e; gas = gas })) (Then.Ends (End.Gives (f y) gas)))
+            (cond b (Then.Goes (record { pc = pc + 1; e = f; gas = gas })) (Then.Ends (End.Gives (f y) gas)))
+        which true = (refl, refl, inl (refl, rw kept held))
+        which false = refl
+
+    leaves_by : (from y : ℕ) (way it : Exit) → Held now e f → get_elem? now from ≡ some (Where.At y) → Same_way depths marks now way it
+        → Agree bodies marks depths (pc + 1) none e f (leaving way from e gas) (leaving it y f gas)
+    leaves_by from y Exit.Home it held is same = rw (same, reads from y held is) refl
+    leaves_by from y (Exit.To to carry) it held is (carry', same, marked, level) = rw same (refl, refl, inr (marked, level e f held))
+
+    pub table_agrees : (c x from y : ℕ) (ways its : List Exit) (other it : Exit) → Held now e f
+        → get_elem? now c ≡ some (Where.At x) → get_elem? now from ≡ some (Where.At y)
+        → length its ≡ length ways
+        → ((k : ℕ) (way : Exit) → get_elem? ways k ≡ some way → (it : Exit) × (get_elem? its k ≡ some it) × Same_way depths marks now way it)
+        → Same_way depths marks now other it → Agrees false (Step.Table c from ways other) (Step.Table x y its it)
+    table_agrees c x from y ways its other it held is is' many each last = rw (reads c x held is) (which (f x % 4294967296) (get_elem? ways (f x % 4294967296)) refl)
+      where
+        which : (v : ℕ) (way : Option Exit) → get_elem? ways v ≡ way
+            → Agree bodies marks depths (pc + 1) none e f (leaving (chosen ways other v) from e gas) (leaving (chosen its it v) y f gas)
+        which v none there =
+            let gone : get_elem? its v ≡ none = missing its v (omega (too_far ways v there, many)) in
+            rw (there, gone) (leaves_by from y other it held is' last)
+        which v (some way) there =
+            let (way', there', same) = each v way there in
+            rw (there, there') (leaves_by from y way way' held is' same)
+
+    -- What `called` makes sure of
+    pub call_agrees : (g first : ℕ) (b : Body) → get_elem? bodies g ≡ some (some b) → Held now e f → length new ≡ length now → first < length now
+        → ((k : ℕ) → k < b.params → get_elem? now (first + k) ≡ some (Where.At (first + k)))
+        → ((k s : ℕ) → get_elem? new k ≡ some (Where.At s)
+            → ((k ≡ first) × (s ≡ first)) ⊎ ((k < first) × (s < first) × (get_elem? now k ≡ some (Where.At s))))
+        → ((k v : ℕ) → get_elem? new k ≡ some (Where.Is v) → (k < first) × (get_elem? now k ≡ some (Where.Is v)))
+        → Agrees true (Step.Call g first) (Step.Call g first)
+    call_agrees g first b there held size low args rest still =
+        (refl, (omega (low, held.0), held.2, (λ b' there' k below. reads (first + k) (first + k) held (args k (rw (one_body (sym there ∙ there')) below))),
+          λ e' f' e_kept f_kept given bytes.
+            (omega (held.0, size), (λ k s is. elim (rest k s is) [
+                | inl (k_is, s_is) ↦ (omega (s_is, low, size), rw (k_is, s_is) given)
+                | inr (k_low, s_low, was) ↦ (omega (s_low, low, size), e_kept k k_low ∙ reads k s held was ∙ sym (f_kept s s_low))
+              ]), bytes, λ k v is. let (k_low, was) = still k v is in e_kept k k_low ∙ held.3 k v was)))
+      where
+        one_body : {a b : Body} → some (some a) ≡ some (some b) → a ≡ b
+        one_body e = cc

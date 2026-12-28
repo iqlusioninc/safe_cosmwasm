@@ -1,0 +1,201 @@
+-- Copyright 2026 Varun Chopra
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a frame that the slots follow stays followed, one instruction at a time.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.wasm.specs.Numerics use binop, on_top, takes_one, takes_two, unop
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.specs.Slots use Alike, Follows, Simulates, Slots, does, given, with
+from Rattle.wasmc.specs.Straight use step, top, under
+from Rattle.wasmc.types use slots-Op as Op
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, eqb, false, ltb, true, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌
+from RattleLemmas.Proofs.Tests use by_equality, by_order
+from RattleLists.Cases use by_test
+from native.List use
+    get_or, get_or-append, get_or-append_right, get_or-set-ne, get_or-set_same, get_or-take, length,
+    length-append, length-set, length-take_of_le, set, take
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌
+
+pub with_same : (e : Slots) (k v : ℕ) → with e k v k ≡ v
+unfolding with
+with_same e k v = grind_qf
+
+pub with_other : (e : Slots) (k v other : ℕ) → other ≢ k → with e k v other ≡ e other
+unfolding with
+with_other e k v other differs = grind_qf only differs
+
+mod _ (s : List ℕ) (e : Slots) (follows : Follows s e) where
+  -- A number at the end goes to the next slot, whatever was there.
+  pub pushed : (v at : ℕ) → length s ≡ at → Follows (s ++ [ v ]) (with e at v)
+  pushed v at long k below =
+      by_order k (length s)
+        (λ inside. get_or-append s [ v ] 0 k inside ∙ follows k inside
+          ∙ sym (with_other e at v k (λ same. omega)))
+        λ outside.
+          let same : k ≡ length s = omega (length-append s [ v ]) in
+          let zeroed : length s - length s ≡ 0 = omega in
+          rw (same, ← long)
+            (get_or-append_right s [ v ] 0 (length s) omega ∙ rw zeroed refl
+              ∙ sym (with_same e (length s) v))
+
+  pub shorter : (n : ℕ) → n ≤ length s → length (under n s) ≡ length s - n
+  shorter n few = length-take_of_le (length s - n) s omega
+
+  pub dropped : (n : ℕ) → n ≤ length s → Follows (under n s) e
+  dropped n few k below =
+      let inside : k < length s - n = omega (shorter n few) in
+      get_or-take (length s - n) s k 0 inside ∙ follows k omega
+
+  pub written : (at v : ℕ) → at < length s → Follows (set s at v) (with e at v)
+  written at v inside k below =
+      by_equality k at
+        (λ same. rw same (get_or-set_same s at v 0 inside ∙ sym (with_same e at v)))
+        λ differs.
+          get_or-set-ne s at k v 0 (λ same. differs (sym same)) ∙ follows k (omega (length-set s at v))
+          ∙ sym (with_other e at v k differs)
+
+  pub topmost : (n at : ℕ) → length s ≡ at + n + 1 → top n s ≡ e at
+  topmost n at long =
+      let place : length s - 1 - n ≡ at = omega in rw place (follows at omega)
+
+  -- A result, or a trap, in place of the last n numbers.
+  pub replaced : (n at next : ℕ) (it : Option ℕ)
+      → length s ≡ at + n
+      → next ≡ at + 1
+      → Alike next (on_top (under n s) it) (given e at it)
+  replaced n at next None long last = refl
+  replaced n at next (Some v) long last =
+      let size : length (under n s) ≡ at = omega (shorter n omega) in
+      (omega (length-append (under n s) [ v ], size, last),
+        λ k below. pushed_on (under n s) e (dropped n omega) v at size k below)
+    where
+      pushed_on : (t : List ℕ) (f : Slots) → Follows t f → (w place : ℕ) → length t ≡ place
+          → Follows (t ++ [ w ]) (with f place w)
+      pushed_on t f all w place long k below =
+          by_order k (length t)
+            (λ inside. get_or-append t [ w ] 0 k inside ∙ all k inside
+              ∙ sym (with_other f place w k (λ same. omega)))
+            λ outside.
+              let same : k ≡ length t = omega (length-append t [ w ]) in
+              let zeroed : length t - length t ≡ 0 = omega in
+              rw (same, ← long)
+                (get_or-append_right t [ w ] 0 (length t) omega ∙ rw zeroed refl
+                  ∙ sym (with_same f (length t) w))
+
+-- ---- Which rule a number names
+
+never_both : {P : Type 0} → true ≡ false → P
+never_both same = absurd cc
+
+apart_by : (op k : ℕ) → takes_one op ≡ true → takes_one k ≡ false → eqb op k ≡ false
+apart_by op k one never =
+    by_equality op k (λ same. never_both (sym one ∙ ap takes_one same ∙ never)) (λ differs. grind_qf only differs)
+
+apart_two : (op k : ℕ) → takes_two op ≡ true → takes_two k ≡ false → eqb op k ≡ false
+apart_two op k two never =
+    by_equality op k (λ same. never_both (sym two ∙ ap takes_two same ∙ never))
+      (λ differs. grind_qf only differs)
+
+pub past_two : (op : ℕ) → takes_two op ≡ true → 69 ≤ op
+past_two op two = grind_qf
+
+pub past_consts : (op : ℕ) → takes_one op ≡ true → 69 ≤ op
+past_consts op one = grind_qf
+
+no_const : (op : ℕ) → 69 ≤ op → (ltb 64 op && ltb op 69) ≡ false
+no_const op past = grind_qf
+
+pub step_unary : (i : module-Ins) (s : List ℕ)
+    → takes_one i.op ≡ true
+    → step i s ≡ on_top (under 1 s) (unop i.op (top 0 s))
+step_unary i s one =
+    let differs = λ (k : ℕ) (never : takes_one k ≡ false). apart_by i.op k one never in
+    rw (differs 1 refl, differs 26 refl, differs 27 refl, differs 32 refl, differs 33 refl, differs 34 refl,
+        no_const i.op (past_consts i.op one), one) refl
+
+pub step_binary : (i : module-Ins) (s : List ℕ)
+    → takes_one i.op ≡ false
+    → takes_two i.op ≡ true
+    → step i s ≡ on_top (under 2 s) (binop i.op (top 1 s) (top 0 s))
+step_binary i s one two =
+    let differs = λ (k : ℕ) (never : takes_two k ≡ false). apart_two i.op k two never in
+    rw (differs 1 refl, differs 26 refl, differs 27 refl, differs 32 refl, differs 33 refl, differs 34 refl,
+        no_const i.op (past_two i.op two), one) refl
+
+pub unary : (i : module-Ins) (depth : ℕ)
+    → takes_one i.op ≡ true
+    → 1 ≤ depth
+    → Simulates i depth (Op.Un i.op (depth - 1) (depth - 1)) depth
+unary i depth one some_there s e long follows =
+    rw (step_unary i s one, topmost s e follows 0 (depth - 1) omega)
+      (replaced s e follows 1 (depth - 1) depth _ omega omega)
+
+pub binary : (i : module-Ins) (depth : ℕ)
+    → takes_one i.op ≡ false
+    → takes_two i.op ≡ true
+    → 2 ≤ depth
+    → Simulates i depth (Op.Bin i.op (depth - 2) (depth - 2) (depth - 1)) (depth - 1)
+binary i depth one two some_there s e long follows =
+    rw (step_binary i s one two, topmost s e follows 0 (depth - 1) omega, topmost s e follows 1 (depth - 2) omega)
+      (replaced s e follows 2 (depth - 2) (depth - 1) _ omega omega)
+
+pub nothing : (i : module-Ins) (depth : ℕ) → i.op ≡ 1 → Simulates i depth Op.Keep depth
+nothing i depth is s e long follows = rw is (long, follows)
+
+pub drops : (i : module-Ins) (depth : ℕ) → i.op ≡ 26 → 1 ≤ depth → Simulates i depth Op.Keep (depth - 1)
+drops i depth is some_there s e long follows =
+    rw is (omega (shorter s e follows 1 omega), dropped s e follows 1 omega)
+
+pub selects : (i : module-Ins) (depth : ℕ)
+    → i.op ≡ 27
+    → 3 ≤ depth
+    → Simulates i depth (Op.Select (depth - 3) (depth - 3) (depth - 2) (depth - 1)) (depth - 2)
+selects i depth is some_there s e long follows =
+    rw (is, topmost s e follows 0 (depth - 1) omega, topmost s e follows 1 (depth - 2) omega,
+        topmost s e follows 2 (depth - 3) omega)
+      (replaced s e follows 3 (depth - 3) (depth - 2) (Some _) omega omega)
+
+pub gets : (i : module-Ins) (depth : ℕ)
+    → i.op ≡ 32
+    → i.a < depth
+    → Simulates i depth (Op.Move depth i.a) (depth + 1)
+gets i depth is inside s e long follows =
+    rw (is, follows i.a omega) (omega (length-append s [ e i.a ]), pushed s e follows (e i.a) depth long)
+
+pub puts : (i : module-Ins) (depth : ℕ)
+    → i.op ≡ 33
+    → 1 ≤ depth
+    → i.a < depth - 1
+    → Simulates i depth (Op.Move i.a (depth - 1)) (depth - 1)
+puts i depth is some_there inside s e long follows =
+    let size : length (under 1 s) ≡ depth - 1 = omega (shorter s e follows 1 omega) in
+    rw (is, topmost s e follows 0 (depth - 1) omega)
+      (omega (length-set (under 1 s) i.a (e (depth - 1)), size),
+        written (under 1 s) e (dropped s e follows 1 omega) i.a (e (depth - 1)) omega)
+
+pub tees : (i : module-Ins) (depth : ℕ)
+    → i.op ≡ 34
+    → i.a < depth
+    → Simulates i depth (Op.Move i.a (depth - 1)) depth
+tees i depth is inside s e long follows =
+    rw (is, topmost s e follows 0 (depth - 1) omega)
+      (omega (length-set s i.a (e (depth - 1))), written s e follows i.a (e (depth - 1)) omega)
+
+pub step_constant : (i : module-Ins) (s : List ℕ) → 65 ≤ i.op → i.op ≤ 68 → step i s ≡ Some (s ++ [ i.v ])
+step_constant i s low high =
+    let differs = λ (k : ℕ) (small : k < 65). not_same i.op k low small in
+    let inside : (ltb 64 i.op && ltb i.op 69) ≡ true = grind_qf only (low, high) in
+    rw (differs 1 omega, differs 26 omega, differs 27 omega, differs 32 omega, differs 33 omega, differs 34 omega,
+        inside) refl
+  where
+    not_same : (op k : ℕ) → 65 ≤ op → k < 65 → eqb op k ≡ false
+    not_same op k low small = grind_qf only (low, small)
+
+pub constant : (i : module-Ins) (depth : ℕ)
+    → 65 ≤ i.op → i.op ≤ 68
+    → Simulates i depth (Op.Const depth i.v) (depth + 1)
+constant i depth low high s e long follows =
+    rw (step_constant i s low high) (omega (length-append s [ i.v ]), pushed s e follows i.v depth long)

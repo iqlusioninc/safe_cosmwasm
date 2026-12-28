@@ -1,0 +1,131 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The host functions that a module may import: which function each name is, and the types that an import of it may have.
+-- `decode` gives each import of a module the number that `host_of` gives its two names, and only if `allowed` says yes to its type.
+-- A name is its bytes; the comments show them as text. 12 is a function that ends the run. Types are 127 for i32 and 126 for i64.
+-- tools/imports_spec.py writes this file from its table.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, List, Some, [], cond, eqb, false, refl, true, ◌∷◌, ◌≡◌, ◌≢◌
+from native.List use get_elem?
+from Rattle.wasm.types use module-FuncType, module-Import
+from Rattle.wasm.specs.Region use Bytes
+
+-- Whether two strings of bytes are the same.
+unfoldable pub same_bytes : Bytes → Bytes → Bool
+same_bytes [] [] = true
+same_bytes [] (y ∷ ys) = false
+same_bytes (x ∷ xs) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = cond (eqb x y) (same_bytes xs ys) false
+
+pub same_bytes_is : (a b : Bytes) → same_bytes a b ≡ true → a ≡ b
+unfolding same_bytes
+same_bytes_is [] [] _ = refl
+same_bytes_is [] (y ∷ ys) is = absurd (grind_qf (is))
+same_bytes_is (x ∷ xs) [] is = absurd (grind_qf (is))
+same_bytes_is (x ∷ xs) (y ∷ ys) is =
+    let both : (eqb x y ≡ true) × (same_bytes xs ys ≡ true) = grind_qf (is) in
+    grind_qf (both.0, same_bytes_is xs ys both.1)
+
+pub same_bytes_self : (a : Bytes) → same_bytes a a ≡ true
+unfolding same_bytes
+same_bytes_self [] = refl
+same_bytes_self (x ∷ xs) = grind_qf (same_bytes_self xs)
+
+pub same_bytes_not : (a b : Bytes) → a ≢ b → same_bytes a b ≡ false
+same_bytes_not a b differs = grind_qf (λ (is : same_bytes a b ≡ true). differs (same_bytes_is a b is))
+
+-- "env", and "spectest" for the tests of the WebAssembly standard.
+abbrev pub env : Bytes
+env = [ 101, 110, 118 ]
+
+abbrev pub spectest : Bytes
+spectest = [ 115, 112, 101, 99, 116, 101, 115, 116 ]
+
+abbrev pub names : Bytes → ℕ
+names field =
+    cond (same_bytes field [ 112, 114, 105, 110, 116 ]) 1 (  -- print
+    cond (same_bytes field [ 112, 114, 105, 110, 116, 95, 105, 51, 50 ]) 2 (  -- print_i32
+    cond (same_bytes field [ 112, 114, 105, 110, 116, 95, 105, 54, 52 ]) 3 (  -- print_i64
+    cond (same_bytes field [ 105, 110, 112, 117, 116, 95, 108, 101, 110 ]) 4 (  -- input_len
+    cond (same_bytes field [ 105, 110, 112, 117, 116, 95, 114, 101, 97, 100 ]) 5 (  -- input_read
+    cond (same_bytes field [ 100, 98, 95, 114, 101, 97, 100 ]) 7 (  -- db_read
+    cond (same_bytes field [ 100, 98, 95, 119, 114, 105, 116, 101 ]) 8 (  -- db_write
+    cond (same_bytes field [ 100, 98, 95, 114, 101, 109, 111, 118, 101 ]) 9 (  -- db_remove
+    cond (same_bytes field [ 97, 100, 100, 114, 95, 118, 97, 108, 105, 100, 97, 116, 101 ]) 10 (  -- addr_validate
+    cond (same_bytes field [ 100, 101, 98, 117, 103 ]) 11 (  -- debug
+    cond (same_bytes field [ 100, 98, 95, 115, 99, 97, 110 ]) 16 (  -- db_scan
+    cond (same_bytes field [ 100, 98, 95, 110, 101, 120, 116 ]) 17 (  -- db_next
+    cond (same_bytes field [ 100, 98, 95, 110, 101, 120, 116, 95, 107, 101, 121 ]) 18 (  -- db_next_key
+    cond (same_bytes field [ 100, 98, 95, 110, 101, 120, 116, 95, 118, 97, 108, 117, 101 ]) 19 (  -- db_next_value
+    cond (same_bytes field [ 113, 117, 101, 114, 121, 95, 99, 104, 97, 105, 110 ]) 13 (  -- query_chain
+    cond (same_bytes field [ 97, 100, 100, 114, 95, 99, 97, 110, 111, 110, 105, 99, 97, 108, 105, 122, 101 ]) 14 (  -- addr_canonicalize
+    cond (same_bytes field [ 97, 100, 100, 114, 95, 104, 117, 109, 97, 110, 105, 122, 101 ]) 15 (  -- addr_humanize
+    cond (same_bytes field [ 115, 101, 99, 112, 50, 53, 54, 107, 49, 95, 118, 101, 114, 105, 102, 121 ]) 20 (  -- secp256k1_verify
+    cond (same_bytes field [ 115, 101, 99, 112, 50, 53, 54, 107, 49, 95, 114, 101, 99, 111, 118, 101, 114, 95, 112, 117, 98, 107, 101, 121 ]) 21 (  -- secp256k1_recover_pubkey
+    cond (same_bytes field [ 115, 101, 99, 112, 50, 53, 54, 114, 49, 95, 118, 101, 114, 105, 102, 121 ]) 22 (  -- secp256r1_verify
+    cond (same_bytes field [ 115, 101, 99, 112, 50, 53, 54, 114, 49, 95, 114, 101, 99, 111, 118, 101, 114, 95, 112, 117, 98, 107, 101, 121 ]) 23 (  -- secp256r1_recover_pubkey
+    cond (same_bytes field [ 101, 100, 50, 53, 53, 49, 57, 95, 118, 101, 114, 105, 102, 121 ]) 24 (  -- ed25519_verify
+    cond (same_bytes field [ 101, 100, 50, 53, 53, 49, 57, 95, 98, 97, 116, 99, 104, 95, 118, 101, 114, 105, 102, 121 ]) 25 (  -- ed25519_batch_verify
+    cond (same_bytes field [ 98, 108, 115, 49, 50, 95, 51, 56, 49, 95, 97, 103, 103, 114, 101, 103, 97, 116, 101, 95, 103, 49 ]) 26 (  -- bls12_381_aggregate_g1
+    cond (same_bytes field [ 98, 108, 115, 49, 50, 95, 51, 56, 49, 95, 104, 97, 115, 104, 95, 116, 111, 95, 103, 49 ]) 27 (  -- bls12_381_hash_to_g1
+    cond (same_bytes field [ 98, 108, 115, 49, 50, 95, 51, 56, 49, 95, 104, 97, 115, 104, 95, 116, 111, 95, 103, 50 ]) 28 (  -- bls12_381_hash_to_g2
+    cond (same_bytes field [ 98, 108, 115, 49, 50, 95, 51, 56, 49, 95, 112, 97, 105, 114, 105, 110, 103, 95, 101, 113, 117, 97, 108, 105, 116, 121 ]) 29 (  -- bls12_381_pairing_equality
+    cond (same_bytes field [ 97, 98, 111, 114, 116 ]) 12 (  -- abort
+    cond (same_bytes field [ 98, 108, 115, 49, 50, 95, 51, 56, 49, 95, 97, 103, 103, 114, 101, 103, 97, 116, 101, 95, 103, 50 ]) 12 (  -- bls12_381_aggregate_g2
+    0)))))))))))))))))))))))))))))
+
+abbrev pub spectest_of : Bytes → ℕ
+spectest_of field =
+    cond (same_bytes field [ 112, 114, 105, 110, 116 ]) 6 (  -- print
+    cond (same_bytes field [ 112, 114, 105, 110, 116, 95, 105, 51, 50 ]) 6 (  -- print_i32
+    cond (same_bytes field [ 112, 114, 105, 110, 116, 95, 105, 54, 52 ]) 6 (  -- print_i64
+    cond (same_bytes field [ 112, 114, 105, 110, 116, 95, 105, 51, 50, 95, 105, 51, 50 ]) 6 (  -- print_i32_i32
+    cond (same_bytes field [ 112, 114, 105, 110, 116, 95, 105, 54, 52, 95, 105, 54, 52 ]) 6 (  -- print_i64_i64
+    0)))))
+
+-- The function that the field `field` of the module `place` is, or 0 for none.
+abbrev pub host_of : (place field : Bytes) → ℕ
+host_of place field = cond (same_bytes place env) (names field) (cond (same_bytes place spectest) (spectest_of field) 0)
+
+-- Whether an import of function `id` may have these parameters and results.
+abbrev pub allowed : (id : ℕ) (params results : Bytes) → Bool
+allowed id params results =
+    cond (eqb id 1) (cond (same_bytes params [ 127, 127 ]) (same_bytes results []) false) (  -- (i32, i32) -> ()
+    cond (eqb id 2) (cond (same_bytes params [ 127 ]) (same_bytes results []) false) (  -- (i32) -> ()
+    cond (eqb id 3) (cond (same_bytes params [ 126 ]) (same_bytes results []) false) (  -- (i64) -> ()
+    cond (eqb id 4) (cond (same_bytes params []) (same_bytes results [ 127 ]) false) (  -- () -> (i32)
+    cond (eqb id 5) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32) -> (i32)
+    cond (eqb id 7) (cond (same_bytes params [ 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32) -> (i32)
+    cond (eqb id 8) (cond (same_bytes params [ 127, 127 ]) (same_bytes results []) false) (  -- (i32, i32) -> ()
+    cond (eqb id 9) (cond (same_bytes params [ 127 ]) (same_bytes results []) false) (  -- (i32) -> ()
+    cond (eqb id 10) (cond (same_bytes params [ 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32) -> (i32)
+    cond (eqb id 11) (cond (same_bytes params [ 127 ]) (same_bytes results []) false) (  -- (i32) -> ()
+    cond (eqb id 13) (cond (same_bytes params [ 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32) -> (i32)
+    cond (eqb id 14) (cond (same_bytes params [ 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32) -> (i32)
+    cond (eqb id 15) (cond (same_bytes params [ 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32) -> (i32)
+    cond (eqb id 16) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32) -> (i32)
+    cond (eqb id 17) (cond (same_bytes params [ 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32) -> (i32)
+    cond (eqb id 18) (cond (same_bytes params [ 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32) -> (i32)
+    cond (eqb id 19) (cond (same_bytes params [ 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32) -> (i32)
+    cond (eqb id 20) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32) -> (i32)
+    cond (eqb id 21) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 126 ]) false) (  -- (i32, i32, i32) -> (i64)
+    cond (eqb id 22) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32) -> (i32)
+    cond (eqb id 23) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 126 ]) false) (  -- (i32, i32, i32) -> (i64)
+    cond (eqb id 24) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32) -> (i32)
+    cond (eqb id 25) (cond (same_bytes params [ 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32) -> (i32)
+    cond (eqb id 26) (cond (same_bytes params [ 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32) -> (i32)
+    cond (eqb id 27) (cond (same_bytes params [ 127, 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32, i32) -> (i32)
+    cond (eqb id 28) (cond (same_bytes params [ 127, 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32, i32) -> (i32)
+    cond (eqb id 29) (cond (same_bytes params [ 127, 127, 127, 127 ]) (same_bytes results [ 127 ]) false) (  -- (i32, i32, i32, i32) -> (i32)
+    cond (eqb id 6) (same_bytes results []) (cond (eqb id 12) true false))))))))))))))))))))))))))))
+
+-- An import is a function of the table, with a type that it allows.
+abbrev pub Entry : (types : List module-FuncType) (i : module-Import) → Type 0
+Entry types i = (place field : Bytes) × (host_of place field ≡ i.host) × (i.host ≢ 0)
+    × (ty : module-FuncType) × (get_elem? types i.ty ≡ Some ty) × (allowed i.host ty.params ty.results ≡ true)
+
+-- All imports of a module are.
+abbrev pub Imported : (types : List module-FuncType) (imports : List module-Import) → Type 0
+Imported types imports = (k : ℕ) (i : module-Import) → get_elem? imports k ≡ Some i → Entry types i

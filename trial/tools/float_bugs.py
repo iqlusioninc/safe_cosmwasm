@@ -68,6 +68,26 @@ BUGS = [('control', '', ''),
  ('the operands change places', 'let b = pop(stack)?;\n        let a = pop(stack)?;\n        let r = two', 'let a = pop(stack)?;\n        let b = pop(stack)?;\n        let r = two'),
  ('the result is there twice', '        stack.push(r);\n        return Ok(());', '        stack.push(r);\n        stack.push(r);\n        return Ok(());')]
 BUGS = [(*b, 'float.rt')[:4] for b in BUGS]
+V, H, M = 'curves.rt', 'host.rt', 'module.rt'
+BUGS += [
+ ('imports: hash_to_g1 is hash_to_g2', 'else if same_is(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }', 'else if same_is(field, b"bls12_381_hash_to_g1") { BLS_HASH_G2 }', H),
+ ('imports: db_read is db_write', 'if same_is(field, b"db_read") { DB_READ }', 'if same_is(field, b"db_read") { DB_WRITE }', H),
+ ('imports: a name has a typo', 'same_is(field, b"db_next_key")', 'same_is(field, b"db_next_kye")', H),
+ ('imports: abort is not there', '        else if same_is(field, b"abort") { NOT_YET }\n', '', H),
+ ('imports: the module is "enw"', 'if same_is(place, b"env") {', 'if same_is(place, b"enw") {', H),
+ ("imports: spectest's print_i64 is not there", '        else if same_is(field, b"print_i64") { SPECTEST_PRINT }\n', '', H),
+ ('imports: a sum of points takes three numbers', 'id == BLS_AGGREGATE_G1 { types(t, &TWO_I32, &ONE_I32) }', 'id == BLS_AGGREGATE_G1 { types(t, &THREE_I32, &ONE_I32) }', H),
+ ('imports: a hash takes an i64 first', 'const FOUR_I32: [u8; 4] = [I32, I32, I32, I32];', 'const FOUR_I32: [u8; 4] = [I64, I32, I32, I32];', H),
+ ('imports: a recovery gives an i32', 'SECP256K1_RECOVER || id == SECP256R1_RECOVER { types(t, &THREE_I32, &ONE_I64) }', 'SECP256K1_RECOVER || id == SECP256R1_RECOVER { types(t, &THREE_I32, &ONE_I32) }', H),
+ ('imports: input_len takes a parameter', 'id == INPUT_LEN { types(t, &NO_TYPES, &ONE_I32) }', 'id == INPUT_LEN { types(t, &ONE_I32, &ONE_I32) }', H),
+ ('imports: a function that ends the run may not be imported', 'else if id == NOT_YET { true }', 'else if id == NOT_YET { false }', H),
+ ('imports: the results of a type are not looked at', 'same_is(&t.params, p) && same_is(&t.results, r)', 'same_is(&t.params, p)', H),
+ ('imports: each name is the same as itself only', '    same(a, b)\n}', '    same(a, a)\n}', M),
+ ('imports: an import has the first type', 'm.imports.push(Import { host: id, ty: t });', 'm.imports.push(Import { host: id, ty: 0 });', M),
+ ('imports: any type will do', '!host::fits(id, &m.types[t])', '!host::fits(host::NOT_YET, &m.types[t])', M),
+ ('imports: an import is of another function', 'm.imports.push(Import { host: id, ty: t });', 'm.imports.push(Import { host: id + 1, ty: t });', M),
+ ('not refused: the two names of an import change places, as no proof says what the names in the bytes are', 'add_import(m, module, field, t)?;', 'add_import(m, field, module, t)?;', M),
+]
 V, H = 'curves.rt', 'host.rt'
 BUGS += [
  ('bls: a point of a sum costs 1 us more', '(68 + 12 * count)', '(68 + 13 * count)', V),
@@ -99,9 +119,6 @@ BUGS += [
  ('bls: r and s of a pairing change places', 'pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr,', 'pairing(h, mem, ps_ptr, qs_ptr, s_ptr, r_ptr,', H),
  ('bls: a pairing always says equal', 'let code = pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr, fuel, gas)?;\n        stack.push(code as u64);', 'let code = pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr, fuel, gas)?;\n        stack.push(0);', H),
  ('bls: a missing answer is not asked for', '        h.wants = Some(copied(request));\n', '', H),
- ('not refused: hash_to_g1 is hash_to_g2, as no proof says which name is which function', 'else if same(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }', 'else if same(field, b"bls12_381_hash_to_g1") { BLS_HASH_G2 }', H),
- ('not refused: a sum of points takes three numbers, as no proof says what types an import has', 'id == BLS_AGGREGATE_G1 { types_are(p, I32, I32, 0, 2)', 'id == BLS_AGGREGATE_G1 { types_are(p, I32, I32, I32, 3)', H),
- ('not refused: a hash takes an i64 first, as no proof says what types an import has', 'p.len() == 4 && p[0] == I32 &&', 'p.len() == 4 &&', H),
 ]
 source = {f: open(f'{runtime}/wasm/src/{f}').read() for f in {b[3] for b in BUGS}}
 lost = [name for name, old, new, f in BUGS if old and source[f].count(old) != 1]

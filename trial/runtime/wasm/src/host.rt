@@ -20,7 +20,7 @@ use crate::gas::{Meter, Prices};
 use crate::iterator;
 use crate::iterator::Iter;
 use crate::memory::Memory;
-use crate::module::{FuncType, I32, I64, same};
+use crate::module::{FuncType, I32, I64, same, same_is};
 use crate::region;
 use crate::signature;
 use crate::store::Store;
@@ -30,6 +30,8 @@ ghost { from native.List use get_elem?, length, set };
 ghost { from Rattle.wasm.specs.Database use Deletes, Reads, Writes };
 ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
 ghost { from Rattle.wasm.specs.Region use Holds };
+ghost { from Rattle.wasm.specs.Imports use allowed, host_of, same_bytes };
+ghost { from RattleGenerated.Prelude use cond };
 ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
 ghost { from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
@@ -126,83 +128,88 @@ pub fn charge_search(h: &Host<'_>, n: usize, fuel: &mut u64) -> Result<(), u8>
     charge(fuel, entries.saturating_mul(each))
 }
 
-#[total]
-fn is_cosmwasm(field: &[u8]) -> bool {
-    same(field, b"abort") || same(field, b"bls12_381_aggregate_g2")
-}
-
 /// Which host function an import names, or 0 if none.
 #[total]
-pub fn find(module: &[u8], field: &[u8]) -> u8 {
-    if same(module, b"env") {
-        if same(field, b"print") { PRINT }
-        else if same(field, b"print_i32") { PRINT_I32 }
-        else if same(field, b"print_i64") { PRINT_I64 }
-        else if same(field, b"input_len") { INPUT_LEN }
-        else if same(field, b"input_read") { INPUT_READ }
-        else if same(field, b"db_read") { DB_READ }
-        else if same(field, b"db_write") { DB_WRITE }
-        else if same(field, b"db_remove") { DB_REMOVE }
-        else if same(field, b"addr_validate") { ADDR_VALIDATE }
-        else if same(field, b"debug") { DEBUG }
-        else if same(field, b"db_scan") { DB_SCAN }
-        else if same(field, b"db_next") { DB_NEXT }
-        else if same(field, b"db_next_key") { DB_NEXT_KEY }
-        else if same(field, b"db_next_value") { DB_NEXT_VALUE }
-        else if same(field, b"query_chain") { QUERY_CHAIN }
-        else if same(field, b"addr_canonicalize") { ADDR_CANONICALIZE }
-        else if same(field, b"addr_humanize") { ADDR_HUMANIZE }
-        else if same(field, b"secp256k1_verify") { SECP256K1_VERIFY }
-        else if same(field, b"secp256k1_recover_pubkey") { SECP256K1_RECOVER }
-        else if same(field, b"secp256r1_verify") { SECP256R1_VERIFY }
-        else if same(field, b"secp256r1_recover_pubkey") { SECP256R1_RECOVER }
-        else if same(field, b"ed25519_verify") { ED25519_VERIFY }
-        else if same(field, b"ed25519_batch_verify") { ED25519_BATCH }
-        else if same(field, b"bls12_381_aggregate_g1") { BLS_AGGREGATE_G1 }
-        else if same(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }
-        else if same(field, b"bls12_381_hash_to_g2") { BLS_HASH_G2 }
-        else if same(field, b"bls12_381_pairing_equality") { BLS_PAIRING }
-        else if is_cosmwasm(field) { NOT_YET }
+pub fn find(place: &[u8], field: &[u8]) -> u8
+    ensures { result ≡ host_of place.now field.now }
+{
+    if same_is(place, b"env") {
+        if same_is(field, b"print") { PRINT }
+        else if same_is(field, b"print_i32") { PRINT_I32 }
+        else if same_is(field, b"print_i64") { PRINT_I64 }
+        else if same_is(field, b"input_len") { INPUT_LEN }
+        else if same_is(field, b"input_read") { INPUT_READ }
+        else if same_is(field, b"db_read") { DB_READ }
+        else if same_is(field, b"db_write") { DB_WRITE }
+        else if same_is(field, b"db_remove") { DB_REMOVE }
+        else if same_is(field, b"addr_validate") { ADDR_VALIDATE }
+        else if same_is(field, b"debug") { DEBUG }
+        else if same_is(field, b"db_scan") { DB_SCAN }
+        else if same_is(field, b"db_next") { DB_NEXT }
+        else if same_is(field, b"db_next_key") { DB_NEXT_KEY }
+        else if same_is(field, b"db_next_value") { DB_NEXT_VALUE }
+        else if same_is(field, b"query_chain") { QUERY_CHAIN }
+        else if same_is(field, b"addr_canonicalize") { ADDR_CANONICALIZE }
+        else if same_is(field, b"addr_humanize") { ADDR_HUMANIZE }
+        else if same_is(field, b"secp256k1_verify") { SECP256K1_VERIFY }
+        else if same_is(field, b"secp256k1_recover_pubkey") { SECP256K1_RECOVER }
+        else if same_is(field, b"secp256r1_verify") { SECP256R1_VERIFY }
+        else if same_is(field, b"secp256r1_recover_pubkey") { SECP256R1_RECOVER }
+        else if same_is(field, b"ed25519_verify") { ED25519_VERIFY }
+        else if same_is(field, b"ed25519_batch_verify") { ED25519_BATCH }
+        else if same_is(field, b"bls12_381_aggregate_g1") { BLS_AGGREGATE_G1 }
+        else if same_is(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }
+        else if same_is(field, b"bls12_381_hash_to_g2") { BLS_HASH_G2 }
+        else if same_is(field, b"bls12_381_pairing_equality") { BLS_PAIRING }
+        else if same_is(field, b"abort") { NOT_YET }
+        else if same_is(field, b"bls12_381_aggregate_g2") { NOT_YET }
         else { 0 }
-    } else if same(module, b"spectest") {
-        if same(field, b"print") || same(field, b"print_i32") || same(field, b"print_i64")
-            || same(field, b"print_i32_i32") || same(field, b"print_i64_i64") {
-            SPECTEST_PRINT
-        } else {
-            0
-        }
+    } else if same_is(place, b"spectest") {
+        if same_is(field, b"print") { SPECTEST_PRINT }
+        else if same_is(field, b"print_i32") { SPECTEST_PRINT }
+        else if same_is(field, b"print_i64") { SPECTEST_PRINT }
+        else if same_is(field, b"print_i32_i32") { SPECTEST_PRINT }
+        else if same_is(field, b"print_i64_i64") { SPECTEST_PRINT }
+        else { 0 }
     } else {
         0
     }
 }
 
+const NO_TYPES: [u8; 0] = [];
+const ONE_I32: [u8; 1] = [I32];
+const ONE_I64: [u8; 1] = [I64];
+const TWO_I32: [u8; 2] = [I32, I32];
+const THREE_I32: [u8; 3] = [I32, I32, I32];
+const FOUR_I32: [u8; 4] = [I32, I32, I32, I32];
+
+/// Whether the parameters are p and the results r.
 #[total]
-fn types_are(list: &[u8], a: u8, b: u8, c: u8, n: usize) -> bool {
-    if list.len() != n {
-        return false;
-    }
-    (n < 1 || list[0] == a) && (n < 2 || list[1] == b) && (n < 3 || list[2] == c)
+fn types(t: &FuncType, p: &[u8], r: &[u8]) -> bool
+    ensures { result ≡ cond (same_bytes t.now.params p.now) (same_bytes t.now.results r.now) false }
+{
+    same_is(&t.params, p) && same_is(&t.results, r)
 }
 
 /// Whether an import of host function `id` has the type that the function has.
 #[total]
-pub fn fits(id: u8, t: &FuncType) -> bool {
-    let p = &t.params;
-    let r = &t.results;
-    if id == PRINT { types_are(p, I32, I32, 0, 2) && r.is_empty() }
-    else if id == PRINT_I32 { types_are(p, I32, 0, 0, 1) && r.is_empty() }
-    else if id == PRINT_I64 { types_are(p, I64, 0, 0, 1) && r.is_empty() }
-    else if id == INPUT_LEN { p.is_empty() && types_are(r, I32, 0, 0, 1) }
-    else if id == INPUT_READ { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
-    else if id == SPECTEST_PRINT { r.is_empty() }
-    else if id == DB_READ || id == ADDR_VALIDATE || id == QUERY_CHAIN || id == DB_NEXT || id == DB_NEXT_KEY || id == DB_NEXT_VALUE { types_are(p, I32, 0, 0, 1) && types_are(r, I32, 0, 0, 1) }
-    else if id == ADDR_CANONICALIZE || id == ADDR_HUMANIZE { types_are(p, I32, I32, 0, 2) && types_are(r, I32, 0, 0, 1) }
-    else if id == SECP256K1_RECOVER || id == SECP256R1_RECOVER { types_are(p, I32, I32, I32, 3) && types_are(r, I64, 0, 0, 1) }
-    else if id == DB_SCAN || id == SECP256K1_VERIFY || id == SECP256R1_VERIFY || id == ED25519_VERIFY || id == ED25519_BATCH { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
-    else if id == DB_WRITE { types_are(p, I32, I32, 0, 2) && r.is_empty() }
-    else if id == BLS_AGGREGATE_G1 { types_are(p, I32, I32, 0, 2) && types_are(r, I32, 0, 0, 1) }
-    else if id == BLS_HASH_G1 || id == BLS_HASH_G2 || id == BLS_PAIRING { p.len() == 4 && p[0] == I32 && p[1] == I32 && p[2] == I32 && p[3] == I32 && types_are(r, I32, 0, 0, 1) }
-    else if id == DB_REMOVE || id == DEBUG { types_are(p, I32, 0, 0, 1) && r.is_empty() }
+pub fn fits(id: u8, t: &FuncType) -> bool
+    ensures { result ≡ allowed id t.now.params t.now.results }
+{
+    if id == PRINT { types(t, &TWO_I32, &NO_TYPES) }
+    else if id == PRINT_I32 { types(t, &ONE_I32, &NO_TYPES) }
+    else if id == PRINT_I64 { types(t, &ONE_I64, &NO_TYPES) }
+    else if id == INPUT_LEN { types(t, &NO_TYPES, &ONE_I32) }
+    else if id == INPUT_READ { types(t, &THREE_I32, &ONE_I32) }
+    else if id == SPECTEST_PRINT { same_is(&t.results, &NO_TYPES) }
+    else if id == DB_READ || id == ADDR_VALIDATE || id == QUERY_CHAIN || id == DB_NEXT || id == DB_NEXT_KEY || id == DB_NEXT_VALUE { types(t, &ONE_I32, &ONE_I32) }
+    else if id == ADDR_CANONICALIZE || id == ADDR_HUMANIZE { types(t, &TWO_I32, &ONE_I32) }
+    else if id == SECP256K1_RECOVER || id == SECP256R1_RECOVER { types(t, &THREE_I32, &ONE_I64) }
+    else if id == DB_SCAN || id == SECP256K1_VERIFY || id == SECP256R1_VERIFY || id == ED25519_VERIFY || id == ED25519_BATCH { types(t, &THREE_I32, &ONE_I32) }
+    else if id == DB_WRITE { types(t, &TWO_I32, &NO_TYPES) }
+    else if id == BLS_AGGREGATE_G1 { types(t, &TWO_I32, &ONE_I32) }
+    else if id == BLS_HASH_G1 || id == BLS_HASH_G2 || id == BLS_PAIRING { types(t, &FOUR_I32, &ONE_I32) }
+    else if id == DB_REMOVE || id == DEBUG { types(t, &ONE_I32, &NO_TYPES) }
     else if id == NOT_YET { true }
     else { false }
 }

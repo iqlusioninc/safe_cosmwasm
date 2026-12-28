@@ -13,6 +13,7 @@ use crate::reader::{byte, bytes, name, s32_leb, s64_leb, u32_leb};
 ghost { from Rattle.wasm.specs.Machine use type_of };
 ghost { from Rattle.wasm.specs.Blocks use AllWhole };
 ghost { from Rattle.wasm.specs.Gas use AllPriced };
+ghost { from Rattle.wasm.specs.Imports use Imported, same_bytes };
 
 pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
@@ -267,6 +268,14 @@ pub fn same(a: &[u8], b: &[u8]) -> bool
     true
 }
 
+/// `same`, said as the spec's `same_bytes`.
+#[total]
+pub fn same_is(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ same_bytes a.now b.now }
+{
+    same(a, b)
+}
+
 #[total]
 fn value_type(t: u8) -> Result<u8, u8> {
     if t == I32 || t == I64 || t == F32 || t == F64 {
@@ -380,7 +389,13 @@ fn init(s: &[u8], pos: &mut usize, t: u8, known: usize, globals: &[Global]) -> R
 
 /// Section 1.
 #[total]
-fn type_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn type_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures imported { result ≡ Ok tt → Imported m.new.types m.new.imports }
+{
+    // The order of the sections puts this before the imports. Saying so here keeps what is known of them simple.
+    if !m.imports.is_empty() {
+        return Err(MALFORMED);
+    }
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, TYPE_BYTES)?;
@@ -397,9 +412,30 @@ fn type_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> 
     if pos != s.len() { Err(MALFORMED) } else { Ok(()) }
 }
 
+/// The import of field `field` of module `place`, a function of type t, if the host has a function of that name and type.
+#[total]
+fn add_import(m: &mut Module, place: &[u8], field: &[u8], t: usize) -> Result<(), u8>
+    ensures imported { result ≡ Ok tt → Imported m.old.types m.old.imports → Imported m.new.types m.new.imports }
+{
+    if t >= m.types.len() {
+        return Err(INVALID);
+    }
+    let id = host::find(place, field);
+    if id == 0 || !host::fits(id, &m.types[t]) {
+        return Err(UNKNOWN_IMPORT);
+    }
+    if !m.func_types.is_empty() {
+        return Err(MALFORMED);
+    }
+    m.imports.push(Import { host: id, ty: t });
+    Ok(())
+}
+
 /// Section 2. Imports are resolved here, against what the host offers.
 #[total]
-fn import_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn import_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures imported { result ≡ Ok tt → Imported m.new.types m.new.imports }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, IMPORT_BYTES)?;
@@ -411,17 +447,7 @@ fn import_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8
         if kind == 0 {
             let Some(t) = u32_leb(s, &mut pos) else { return Err(MALFORMED) };
             let t = t as usize;
-            if t >= m.types.len() {
-                return Err(INVALID);
-            }
-            let id = host::find(module, field);
-            if id == 0 || !host::fits(id, &m.types[t]) {
-                return Err(UNKNOWN_IMPORT);
-            }
-            if !m.func_types.is_empty() {
-                return Err(MALFORMED);
-            }
-            m.imports.push(Import { host: id, ty: t });
+            add_import(m, module, field, t)?;
         } else if kind == 1 {
             let Some(rt) = byte(s, &mut pos) else { return Err(MALFORMED) };
             if rt != 0x70 {
@@ -459,7 +485,9 @@ fn import_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8
 
 /// Section 3.
 #[total]
-fn function_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn function_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, FUNC_TYPE_BYTES)?;
@@ -477,7 +505,9 @@ fn function_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), 
 
 /// Section 4.
 #[total]
-fn table_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn table_section(s: &[u8], m: &mut Module) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     for _ in 0..n {
@@ -499,7 +529,9 @@ fn table_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 5.
 #[total]
-fn memory_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
+fn memory_section(s: &[u8], m: &mut Module) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     for _ in 0..n {
@@ -514,7 +546,9 @@ fn memory_section(s: &[u8], m: &mut Module) -> Result<(), u8> {
 
 /// Section 6.
 #[total]
-fn global_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn global_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, GLOBAL_BYTES)?;
@@ -535,7 +569,9 @@ fn global_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8
 
 /// Section 7.
 #[total]
-fn export_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn export_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, EXPORT_BYTES)?;
@@ -556,7 +592,9 @@ fn export_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8
 /// Section 9. Active segments of functions or null references for table 0; passive and declared
 /// segments are read and dropped, since no instruction here uses them.
 #[total]
-fn element_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn element_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, SEGMENT_BYTES)?;
@@ -657,7 +695,9 @@ fn code_section(s: &[u8], m: &Module, data_count: Option<u32>, memory: &mut usiz
 
 /// Section 11.
 #[total]
-fn data_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8> {
+fn data_section(s: &[u8], m: &mut Module, memory: &mut usize) -> Result<(), u8>
+    ensures keeps { (m.new.types ≡ m.old.types) × (m.new.imports ≡ m.old.imports) }
+{
     let mut pos = 0;
     let n = count(s, &mut pos)?;
     take_items(memory, n, DATA_BYTES)?;
@@ -702,6 +742,7 @@ fn rank(id: u8) -> u8 {
 pub fn decode(b: &[u8], max_module: usize) -> Result<Module, u8>
     ensures priced { (m : _) → result ≡ Ok m → AllPriced m.funcs }
     ensures whole { (m : _) → result ≡ Ok m → AllWhole m.funcs }
+    ensures imports { (m : _) → result ≡ Ok m → Imported m.types m.imports }
 {
     let mut m = Module {
         types: Vec::new(),

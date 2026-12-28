@@ -1,0 +1,42 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of the table of imports: `same`, said as `same_bytes`, and what `decode` says of each import.
+from RattleGenerated.Prelude use ThisTarget
+mod Imports {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleGenerated.Prelude use Bool, List, Some, [], false, refl, true, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use get_elem?
+from std.Path use subst, sym, ◌∙◌
+from Rattle.wasm.specs.Imports use Entry, Imported, same_bytes, same_bytes_not, same_bytes_self
+from Rattle.wasm.types use module-FuncType, module-Import
+
+pub module-same_is-returns : needs.module-same_is-returns-goal
+module-same_is-returns known =
+    let a = known.args.a.now in
+    let b = known.args.b.now in
+    elim known.same.result as (λ r. known.same.result ≡ r → known.same.result ≡ same_bytes a b) [
+      | true ↦ λ is. let same : a ≡ b = known.same.ensures.yes is in grind_qf (is, same, same_bytes_self a)
+      | false ↦ λ is. grind_qf (is, same_bytes_not a b (known.same.ensures.no is)) ] refl
+
+-- One more import of the table keeps all imports in it.
+imported_more : (types : List module-FuncType) (is : List module-Import) (i : module-Import) → Imported types is → Entry types i
+    → Imported types (is ++ [ i ])
+imported_more types [] i before this zero j at = let same : i ≡ j = grind_qf (at) in subst (λ (j : module-Import). Entry types j) same this
+imported_more types [] i before this (suc k) j at = absurd (grind_qf (at))
+imported_more types (x ∷ rest) i before this zero j at = before zero j at
+imported_more types (x ∷ rest) i before this (suc k) j at = imported_more types rest i (λ k j at. before (suc k) j at) this k j at
+
+pub module-add_import-returns-clause-imported : needs.module-add_import-returns-clause-imported-goal
+module-add_import-returns-clause-imported known _ before =
+    let types = known.args.m.old.types in
+    let ty = known.element-value.value in
+    let found : get_elem? types known.args.t ≡ Some ty = grind_qf (known.deref.ensures.value, known.element-value.is) in
+    let i : module-Import = record { host = known.find-id.result; ty = known.args.t } in
+    let entry : Entry types i =
+        (known.args.place.now, known.args.field.now, sym known.find-id.ensures.value, known.if-id-eq0.is, ty, found,
+            sym known.fits.ensures.value ∙ known.if-not-fits.is) in
+    let more : Imported types known.borrow-push.new =
+        subst (λ l. Imported types l) (sym known.push.ensures.value) (imported_more types known.args.m.old.imports i before entry) in
+    subst (λ n. Imported n.types n.imports) (sym known.end-m) more

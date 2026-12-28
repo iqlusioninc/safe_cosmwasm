@@ -34,7 +34,7 @@ pushing an ordinary frame, so the interpreter still never recurses.
 - `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
 - `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
-- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions, 8 into how it counts the stack of calls 30 into its calls of the checks of signatures and 32 into those for BLS12-381, one at a time, and the proof has to refuse each, but for 3 that are named `not refused`: no proof says which import name is which host function, or what types an import may have. Contracts test that.
+- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions, 8 into how it counts the stack of calls 30 into its calls of the checks of signatures, 29 into those for BLS12-381 and 17 into the table of imports, one at a time, and the proof has to refuse each, but for one that is named `not refused`: no proof says that an import's names are those in the module's bytes.
 
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
 all are equal.
@@ -176,6 +176,8 @@ the same as in the interpreter, with the same replies, storage and gas.
 - Calls nest only as deeply as [a rule](#how-deeply-calls-can-nest) says that depends on nothing but the module: each call takes what its function costs, a return
   gives it back, and a call that doesn't fit stops the run.
 - A call with a read-only store, as for a query, never changes the store, whatever the contract does.
+- Every import of a module that `decode` accepts is the host function that `host_of` in `specs/Imports.antt` gives for its two names, and its type is one that `allowed` there says yes to.
+  `find` and `fits` in `host.rt` are just these two. `tools/imports_spec.py` writes the table, with each name as text beside its bytes.
 
 `specs/Region.antt` and `specs/Database.antt` state these, and for the instructions `specs/Numerics.antt`,
 `specs/Access.antt` and `specs/Machine.antt`. Those three were written by hand from the text of the standard, so they
@@ -190,7 +192,7 @@ the integer definitions, in `proofs/Standard.antt`.
 - That each call of a contract starts without iterators.
 - The flat price of a host function, the prices of addresses, and that every branch
   lands right after an instruction that pays, which is what makes the price of a place that of a run.
-- That an import's name reaches the right host function, and that a job's storage is read and written out correctly.
+- That the names that an import is looked up under are those in the module's bytes, and that a job's storage is read and written out correctly.
 - That the limits and error cases are those of `cosmwasm-vm`, and that all other instructions do what the standard says:
   `memory.init` and `data.drop`, and filling the table. That the decoder reads each block's type right, and gives
   each function the type that its module declares.

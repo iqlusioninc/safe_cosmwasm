@@ -1,0 +1,110 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Linux has set up when the program's thread starts, from a file whose every program header
+-- is a loadable segment: an ELF64 file for ARM64, little-endian, of type ET_EXEC, with no
+-- interpreter. Each segment's addresses have the bytes of the file from its offset, and zeros after
+-- them, with the access of its flags; the thread starts at the entry point. The registers, the flags,
+-- FPCR and the rest of memory are any at all. Linux maps more (a stack, the vDSO, the rest of each
+-- page), which the model leaves out: a run that touches it is one the model claims nothing of.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Execution use Access, Permissions, can_read
+from ArmThread.Linux use Process
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from native.Bool use all_below, eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The byte at the index, or zero past the end
+abbrev pub byte_at : List Byte → ℕ → ℕ
+byte_at [] k = 0
+byte_at (b ∷ rest) zero = Bits.toNat b
+byte_at (b ∷ rest) (suc k) = byte_at rest k
+
+-- A little-endian number of `width` bytes from the index
+abbrev pub number : List Byte → (at width : ℕ) → ℕ
+number file at zero = 0
+number file at (suc k) = byte_at file at + 256 * number file (at + 1) k
+
+-- The header's fields
+abbrev pub entry : List Byte → ℕ
+entry file = number file 24 8
+
+abbrev pub headers_at : List Byte → ℕ
+headers_at file = number file 32 8
+
+abbrev pub header_count : List Byte → ℕ
+header_count file = number file 56 2
+
+-- The fields of program header `k`, of 56 bytes each
+abbrev pub segment_field : List Byte → (k at width : ℕ) → ℕ
+segment_field file k at width = number file (headers_at file + 56 * k + at) width
+
+abbrev pub p_type : List Byte → ℕ → ℕ
+p_type file k = segment_field file k 0 4
+
+abbrev pub p_flags : List Byte → ℕ → ℕ
+p_flags file k = segment_field file k 4 4
+
+abbrev pub p_offset : List Byte → ℕ → ℕ
+p_offset file k = segment_field file k 8 8
+
+abbrev pub p_vaddr : List Byte → ℕ → ℕ
+p_vaddr file k = segment_field file k 16 8
+
+abbrev pub p_filesz : List Byte → ℕ → ℕ
+p_filesz file k = segment_field file k 32 8
+
+abbrev pub p_memsz : List Byte → ℕ → ℕ
+p_memsz file k = segment_field file k 40 8
+
+-- `\x7fELF`, 64 bits (ELFCLASS64), little-endian (ELFDATA2LSB), version 1; ET_EXEC; EM_AARCH64;
+-- program headers of 56 bytes, each a PT_LOAD
+abbrev pub is_loadable : List Byte → Bool
+is_loadable file =
+    eqb (number file 0 4) 0x464C457F && eqb (byte_at file 4) 2 && eqb (byte_at file 5) 1
+      && eqb (byte_at file 6) 1 && eqb (number file 16 2) 2 && eqb (number file 18 2) 183
+      && eqb (number file 54 2) 56
+      && all_below (header_count file) (λ k. eqb (p_type file k) 1)
+
+abbrev pub holds_address : List Byte → (k address : ℕ) → Bool
+holds_address file k a = leb (p_vaddr file k) a && ltb a (p_vaddr file k + p_memsz file k)
+
+-- How many segments hold the address
+abbrev pub holders : List Byte → (k address : ℕ) → ℕ
+holders file zero a = 0
+holders file (suc k) a = cond (holds_address file k a) 1 0 + holders file k a
+
+-- The segment that holds the address, among the first `k`, if one does
+abbrev pub holder : List Byte → (k address : ℕ) → ℕ
+holder file zero a = 0
+holder file (suc k) a = cond (holds_address file k a) k (holder file k a)
+
+-- PF_R with PF_X, or PF_R with PF_W
+abbrev pub access_of : (flags : ℕ) → Access
+access_of flags = cond (eqb flags 5) Access.read_execute (cond (eqb flags 6) Access.read_write Access.unmapped)
+
+-- An address that one segment holds has its access; the model takes no other.
+abbrev pub permission_at : List Byte → ℕ → Access
+permission_at file a =
+    let n = header_count file in
+    cond (eqb (holders file n a) 1) (access_of (p_flags file (holder file n a))) Access.unmapped
+
+abbrev pub content_at : List Byte → ℕ → ℕ
+content_at file a =
+    let k = holder file (header_count file) a in
+    let index = a - p_vaddr file k in
+    cond (ltb index (p_filesz file k)) (byte_at file (p_offset file k + index)) 0
+
+-- Linux has started the program from the file.
+pub record Starts (file : List Byte) (p : Permissions) (s : Process) : Type 0 where
+  pub is_elf : is_loadable file ≡ true
+  pub permitted : (address : ℕ) → p address ≡ permission_at file address
+  pub has_contents : (address : ℕ)
+      → can_read (p address) ≡ true
+      → Bits.toNat (s.machine.memory address) ≡ content_at file address
+  pub at_entry : Bits.toNat s.machine.core.pc ≡ entry file
+  pub no_trace : s.trace ≡ []

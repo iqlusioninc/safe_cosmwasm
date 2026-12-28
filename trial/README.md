@@ -19,6 +19,8 @@ An argon2 call of a real contract that needs no host takes 43 to 50 ms in it. Se
 `inside/` is a copy of it whose code runs in its host's own process, with its own proof. `engine/` is that process: it compiles a contract, runs it and
 answers its host calls. Its proof rests on three assumptions about foreign functions, which its README lists.
 
+`arm64/` is the start of the compiler for ARM64: a model of the processor and of Linux, and the encoder of the instructions, proved on it. No whole program is proved yet.
+
 `host/` is the process that holds the storage and answers a compiled contract's host calls. `joined/` has the theorem on the two together:
 a reply that the host has is one that the contract gave, with that storage and that gas.
 

@@ -1,0 +1,97 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole programs in the model: from what Linux sets up from the file, with every `write` taken whole,
+-- the output and the exit status.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Execution use Core, Effect, Machine, Permissions, step
+from ArmThread.Linux use Call, system_call
+from ArmThread.Loading use content_at, entry, is_loadable, permission_at
+from ArmThread.Numbers use flags
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86User.Linux.Interface use Arg, ExitStatus, SyscallReply
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, Option-elim, none, some
+
+pub data Result : Type 0 where
+  exited : (status : ℕ) (output : List ℕ) → Result
+  failed : (at : ℕ) → Result
+
+pub data Next : Type 0 where
+  -- The machine, what it has written, and what the world will send it
+  more : Machine → List ℕ → List (List ℕ) → Next
+  stop : Result → Next
+
+-- The bytes that a `write` to standard output asks to write
+abbrev pub written : List Arg → Option (List Byte)
+written (Arg.value fd ∷ Arg.input text ∷ rest) = cond (eqb (Bits.toNat fd) 1) (some text) none
+written _ = none
+
+abbrev pub whole : List Byte → SyscallReply
+whole text = record { result = Bits.ofNat 64 (length text); outputs = []; signal = none }
+
+abbrev pub on_exit : ExitStatus → List ℕ → Next
+on_exit (ExitStatus.exited status) out = stop (Result.exited (Bits.toNat status) out)
+on_exit _ out = stop (Result.failed 2)
+
+-- The world sends the next bytes whole, or nothing once there are no more.
+abbrev pub sent : List (List ℕ) → SyscallReply
+sent [] = record { result = Bits.ofNat 64 0; outputs = [ [] ]; signal = none }
+sent (bytes ∷ _) = record { result = Bits.ofNat 64 (length bytes); outputs = [ map (Bits.ofNat 8) bytes ]; signal = none }
+
+abbrev pub rest : List (List ℕ) → List (List ℕ)
+rest [] = []
+rest (_ ∷ later) = later
+
+abbrev pub is_receive : List Arg → Bool
+is_receive (Arg.value fd ∷ Arg.output size ∷ _) = eqb (Bits.toNat fd) 3
+is_receive _ = false
+
+abbrev pub on_call : Call → List ℕ → List (List ℕ) → Next
+on_call (Call.ask call args admits after) out inputs =
+    cond (is_receive args)
+      (cond (admits (sent inputs))
+        (Option-elim (after (sent inputs)) (stop (Result.failed 9)) λ m. more m out (rest inputs))
+        (stop (Result.failed 10)))
+      (Option-elim (written args) (stop (Result.failed 3)) λ text.
+        cond (admits (whole text))
+          (Option-elim (after (whole text)) (stop (Result.failed 4)) λ m. more m (out ++ map Bits.toNat text) inputs)
+          (stop (Result.failed 5)))
+on_call (Call.exit status) out inputs = on_exit status out
+on_call Call.unmodelled out inputs = stop (Result.failed 6)
+
+abbrev pub on_effect : Permissions → Effect → List ℕ → List (List ℕ) → Next
+on_effect p (Effect.next m) out inputs = more m out inputs
+on_effect p (Effect.call m) out inputs = on_call (system_call p m) out inputs
+on_effect p Effect.stuck out inputs = stop (Result.failed 7)
+
+abbrev pub simulate : (fuel : ℕ) → Permissions → Next → Result
+simulate fuel p (stop r) = r
+simulate zero p (more m out inputs) = Result.failed 8
+simulate (suc k) p (more m out inputs) = simulate k p (on_effect p (step p m) out inputs)
+
+-- The thread as Linux starts it, with the registers zero
+abbrev pub started : List Byte → (fpcr : ℕ) → Machine
+started file fpcr = record {
+  core = record {
+    x = λ _. Bits.ofNat 64 0;
+    v = λ _. Bits.ofNat 128 0;
+    pc = Bits.ofNat 64 (entry file);
+    flags = flags false false false false;
+    fpcr = Bits.ofNat 64 fpcr;
+  };
+  memory = λ a. Bits.ofNat 8 (content_at file a);
+}
+
+abbrev pub runs_with : (bytes : List ℕ) (fpcr fuel : ℕ) (inputs : List (List ℕ)) → Result
+runs_with bytes fpcr fuel inputs =
+    let file = map (Bits.ofNat 8) bytes in
+    cond (is_loadable file) (simulate fuel (permission_at file) (more (started file fpcr) [] inputs)) (Result.failed 1)
+
+abbrev pub runs : (bytes : List ℕ) (fpcr fuel : ℕ) → Result
+runs bytes fpcr fuel = runs_with bytes fpcr fuel []

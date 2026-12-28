@@ -1,0 +1,192 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A Linux process on ARM64 with one thread, that only `write`, `recvfrom` and `exit_group` take
+-- out of the processor. Its events are those of Rattle's model of Linux (`X86User.Linux.Interface`),
+-- which the specifications of the x86 compiler speak of: a call shows as its request, and then the
+-- reply that the world chose, among those that Linux could give.
+--
+-- What this leaves out, and what it assumes of Linux and of the program's start:
+-- * No signal comes, nothing else maps or unmaps memory of the program, and no other thread or
+--   process writes it. A reply that brings a signal is one that the model does not cover.
+-- * Linux lets the three calls through (no seccomp filter or other check refuses them), and
+--   returns from a call with the registers as they were, but for X0 with the result. The flags,
+--   the vector registers' low 128 bits and FPCR are kept too.
+-- * A call with arguments that the model does not cover, or any other call, stops the model,
+--   which then claims nothing; so does any fault.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Execution use
+    Core, Effect, Machine, Memory, Permissions, can_read, can_write, get_x, load, next_address, set_x,
+    step, write_byte
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, ExitStatus, Request, SyscallReply, interface
+from X86User.Machine.Interface use Event, U64
+from X86User.Machine.World use World
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ◌≡◌
+
+abbrev pub Trace : Type 0
+Trace = List (Event interface)
+
+-- The world outside, as for the x86 compiler
+abbrev pub Outside : Type 1
+Outside = World interface (Unit {0})
+
+pub record Process : Type 0 where
+  pub machine : Machine
+  pub trace : Trace
+
+-- A result that is an error: the last 4095 values, as Linux has it (`isErrno`)
+abbrev pub is_error : U64 → Bool
+is_error result = leb (2 ^ 64 - 4095) (Bits.toNat result)
+
+-- The bytes from `address` on that the program may read, `count` of them
+abbrev pub read_bytes : Permissions → Memory → (address count : ℕ) → Option (List Byte)
+read_bytes p memory a zero = some []
+read_bytes p memory a (suc k) =
+    cond (can_read (p a))
+      (Option-elim (read_bytes p memory (next_address a) k) none λ rest. some (memory a ∷ rest))
+      none
+
+-- The program may write `count` bytes from `address` on.
+abbrev pub can_write_all : Permissions → (address count : ℕ) → Bool
+can_write_all p a zero = true
+can_write_all p a (suc k) = can_write (p a) && can_write_all p (next_address a) k
+
+abbrev pub write_bytes : Memory → (address : ℕ) → List Byte → Memory
+write_bytes memory a [] = memory
+write_bytes memory a (b ∷ rest) = write_bytes (write_byte memory a b) (next_address a) rest
+
+-- An argument of type `int`, such as a descriptor, is the register's low 32 bits.
+abbrev pub int_argument : U64 → U64
+int_argument word = Bits.ofNat 64 (Bits.toNat word % 2 ^ 32)
+
+abbrev pub has_no_signal : SyscallReply → Bool
+has_no_signal reply = Option-elim reply.signal true λ _. false
+
+abbrev pub has_no_outputs : SyscallReply → Bool
+has_no_outputs reply = cond (eqb (length reply.outputs) 0) true false
+
+-- What a call leads to
+pub data Call : Type 0 where
+  -- Linux asks the world. It gives one of the replies that `admits` takes, and then the process goes
+  -- on as `after` says, if the model covers the reply.
+  ask : (call : Sysno) (args : List Arg) (admits : SyscallReply → Bool)
+      (after : SyscallReply → Option Machine) → Call
+  -- The process ends.
+  exit : ExitStatus → Call
+  -- The model claims nothing.
+  unmodelled : Call
+
+-- The thread with its result in X0
+abbrev pub returning : Machine → SyscallReply → Machine
+returning m reply = record { core = set_x m.core 0 (Bits.toNat reply.result); memory = m.memory }
+
+-- `write(fd, buffer, count)`: Linux takes the bytes, the world writes some of them, and the result
+-- says how many, or that there was an error.
+abbrev pub write_call : Permissions → Machine → Call
+write_call p m =
+    let c = m.core in
+    let count = get_x c 2 64 in
+    Option-elim (read_bytes p m.memory (get_x c 1 64) count) Call.unmodelled λ text.
+      Call.ask Sysno.write
+        [ Arg.value (int_argument (Bits.ofNat 64 (get_x c 0 64))), Arg.input text, Arg.value (Bits.ofNat 64 count) ]
+        (λ reply. has_no_outputs reply && (is_error reply.result || leb (Bits.toNat reply.result) count))
+        (λ reply. cond (has_no_signal reply) (some (returning m reply)) none)
+
+-- The bytes of a reply to `recvfrom`, if it has one buffer's worth that fits
+abbrev pub received_of : List (List Byte) → U64 → (size : ℕ) → Option (List Byte)
+received_of (bytes ∷ []) result size =
+    cond
+      (leb (length bytes) size
+        && (is_error result || (leb (Bits.toNat result) (length bytes) && leb (Bits.toNat result) size)))
+      (some bytes) none
+received_of _ result size = none
+
+abbrev pub received : SyscallReply → (size : ℕ) → Option (List Byte)
+received reply size = received_of reply.outputs reply.result size
+
+-- `recvfrom(fd, buffer, size, MSG_WAITALL, NULL, _)`: the world sends bytes, which Linux stores in the
+-- buffer, perhaps more than the result says.
+abbrev pub receive_call : Permissions → Machine → Call
+receive_call p m =
+    let c = m.core in
+    let buffer = get_x c 1 64 in
+    let size = get_x c 2 64 in
+    cond (eqb (get_x c 3 64) 256 && eqb (get_x c 4 64) 0 && can_write_all p buffer size)
+      (Call.ask Sysno.recvfrom
+        [ Arg.value (int_argument (Bits.ofNat 64 (get_x c 0 64))), Arg.output size, Arg.value (Bits.ofNat 64 size),
+          Arg.value (Bits.ofNat 64 256), Arg.value (Bits.ofNat 64 0) ]
+        (λ reply. Option-elim (received reply size) false λ _. true)
+        (λ reply.
+          cond (has_no_signal reply)
+            (Option-elim (received reply size) none λ bytes.
+              some (returning (record { core = c; memory = write_bytes m.memory buffer bytes }) reply))
+            none))
+      Call.unmodelled
+
+-- The call that X8 names: 64 is `write`, 207 `recvfrom` and 94 `exit_group`, as ARM64's table of
+-- Linux has them
+abbrev pub system_call : Permissions → Machine → Call
+system_call p m =
+    let number = get_x m.core 8 64 in
+    cond (eqb number 64) (write_call p m) (
+      cond (eqb number 207) (receive_call p m) (
+        cond (eqb number 94) (Call.exit (ExitStatus.exited (Bits.ofNat 8 (get_x m.core 0 8))))
+          Call.unmodelled))
+
+abbrev pub request : Sysno → List Arg → Request
+request call args = Request.syscall call args false
+
+-- ## Runs
+
+-- Every run from the process gets to the goal, or ends as `Ended` says, after finitely many
+-- instructions, whatever replies the world gives. Until then it is covered by the model.
+pub data Runs (p : Permissions) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (Goal : Process → Type 0) : Process → Type 0 where
+  done : {s : Process} → Goal s → Runs p world Ended Goal s
+  go : {s : Process} {m : Machine}
+      → step p s.machine ≡ Effect.next m
+      → Runs p world Ended Goal (record { machine = m; trace = s.trace })
+      → Runs p world Ended Goal s
+  ask : {s : Process} {m : Machine} {call : Sysno} {args : List Arg}
+      {admits : SyscallReply → Bool} {after : SyscallReply → Option Machine}
+      → step p s.machine ≡ Effect.call m
+      → system_call p m ≡ Call.ask call args admits after
+      → world.describes tt 0 (request call args) ≡ true
+      → world.willReply tt 0 (request call args) ≡ true
+      -- Some reply can come.
+      → (reply : SyscallReply) × (admits reply ≡ true) × world.Replies tt 0 (request call args) reply tt
+      -- Each that can is covered,
+      → ((reply : SyscallReply)
+          → admits reply ≡ true
+          → world.Replies tt 0 (request call args) reply tt
+          → after reply ≡ none
+          → ⊥)
+      -- and the run goes on from there.
+      → ((reply : SyscallReply) (next : Machine)
+          → admits reply ≡ true
+          → world.Replies tt 0 (request call args) reply tt
+          → after reply ≡ some next
+          → Runs p world Ended Goal (record {
+              machine = next;
+              trace = (s.trace ++ [ Event.request 0 (request call args) ])
+                ++ [ Event.reply 0 (request call args) reply ];
+            }))
+      → Runs p world Ended Goal s
+  exit : {s : Process} {m : Machine} {status : ExitStatus}
+      → step p s.machine ≡ Effect.call m
+      → system_call p m ≡ Call.exit status
+      → Ended s.trace status
+      → Runs p world Ended Goal s
+
+-- No goal: the run ends.
+abbrev pub Ends : Permissions → Outside → (Ended : Trace → ExitStatus → Type 0) → Process → Type 0
+Ends p world Ended = Runs p world Ended (λ _. ⊥)

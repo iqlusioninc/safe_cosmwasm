@@ -1,0 +1,64 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a case of the tests asks of the model: from the state before, the word does what qemu did.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Decoding use Instruction, decode
+from ArmThread.Execution use Access, Core, Effect, Machine, Permissions, execute, get_v, get_x, pc_of
+from ArmThread.Numbers use Flags, bit, flags
+use X86.Base.Bits
+from native.Bool use all_below, eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, Option-elim, none, some
+
+abbrev pub nth : List ℕ → ℕ → ℕ
+nth [] k = 0
+nth (x ∷ xs) zero = x
+nth (x ∷ xs) (suc k) = nth xs k
+
+abbrev pub of_nzcv : ℕ → Flags
+of_nzcv b = flags (bit b 3) (bit b 2) (bit b 1) (bit b 0)
+
+abbrev pub same_flags : Flags → ℕ → Bool
+same_flags f b = beq f.n (bit b 3) && beq f.z (bit b 2) && beq f.c (bit b 1) && beq f.v (bit b 0)
+
+abbrev pub inside : (at a : ℕ) → Bool
+inside at a = leb at a && ltb a (at + 64)
+
+abbrev pub permissions : (at : ℕ) → Permissions
+permissions at a = cond (inside at a) Access.read_write Access.unmapped
+
+abbrev pub start : (pc nzcv at : ℕ) (xs vs scratch : List ℕ) → Machine
+start pc nzcv at xs vs scratch = record {
+  core = record {
+    x = λ k. Bits.ofNat 64 (nth xs k);
+    v = λ k. Bits.ofNat 128 (nth vs k);
+    pc = Bits.ofNat 64 pc;
+    flags = of_nzcv nzcv;
+    fpcr = Bits.ofNat 64 0;
+  };
+  memory = λ a. Bits.ofNat 8 (cond (inside at a) (nth scratch (a - at)) 0);
+}
+
+abbrev pub agrees : Machine → (pc nzcv at : ℕ) (xs vs scratch : List ℕ) → Bool
+agrees m pc nzcv at xs vs scratch =
+    eqb (pc_of m.core) pc && same_flags (Core.flags m.core) nzcv
+      && all_below 28 (λ k. eqb (get_x m.core k 64) (nth xs k))
+      && all_below 32 (λ k. eqb (get_v m.core k 128) (nth vs k))
+      && all_below 64 (λ k. eqb (Bits.toNat (m.memory (at + k))) (nth scratch k))
+
+abbrev pub outcome : Effect → (pc nzcv at : ℕ) (xs vs scratch : List ℕ) → Bool
+outcome (Effect.next m) pc nzcv at xs vs scratch = agrees m pc nzcv at xs vs scratch
+outcome (Effect.call m) pc nzcv at xs vs scratch = false
+outcome Effect.stuck pc nzcv at xs vs scratch = false
+
+abbrev pub test :
+    (word pc nzcv at : ℕ) (xs vs scratch : List ℕ) (pc' nzcv' : ℕ) (xs' vs' scratch' : List ℕ) → Bool
+test w pc nzcv at xs vs scratch pc' nzcv' xs' vs' scratch' =
+    Option-elim (decode w) false λ i.
+      outcome (execute (permissions at) (start pc nzcv at xs vs scratch) i) pc' nzcv' at xs' vs' scratch'
+
+abbrev pub refused : ℕ → Bool
+refused w = Option-elim (decode w) true λ _. false

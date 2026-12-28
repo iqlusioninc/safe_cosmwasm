@@ -1,0 +1,143 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arm's floating point, on bit patterns, with FPCR all zeros: to the nearest with ties to even, no
+-- flushing to zero, and NaNs passed on rather than made the default one. The values that are not
+-- NaNs are those of IEEE 754, as `RattleIeee` has them; this file adds which NaN comes out, as Arm's
+-- `FPProcessNaNs` says, and the cases that the standard leaves to the processor.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Numbers use Flags, field, flags, negative
+from RattleIeee.Arithmetic use Rounding, add, div, mul, sqrt, sub, to_whole
+from RattleIeee.Bits use hid, nan_bits, of_bits, quiet, to_bits
+from RattleIeee.Compare use eq, lt
+from RattleIeee.Convert use of_int, rounded, to_signed
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, nan, up
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, Option-elim, none, some
+from Prim.Native.Nat use bit_and, bit_or
+
+-- `ftype` 0 is single precision, and 1 double.
+abbrev pub format : (ftype : ℕ) → Format
+format t = cond (eqb t 1) binary64 binary32
+
+abbrev pub width : (ftype : ℕ) → ℕ
+width t = cond (eqb t 1) 64 32
+
+abbrev pub is_signaling : Format → ℕ → Bool
+is_signaling f b = nan_bits f b && ltb (b % hid f) (quiet f)
+
+-- `FPProcessNaN`, with FPCR.DN zero
+abbrev pub quieten : Format → ℕ → ℕ
+quieten f b = cond (ltb (b % hid f) (quiet f)) (b + quiet f) b
+
+-- `FPProcessNaN`: the NaN that an operation on one value gives, if the value is one
+abbrev pub process_nan : Format → ℕ → Option ℕ
+process_nan f a = cond (nan_bits f a) (some (quieten f a)) none
+
+-- `FPProcessNaNs`: a signaling NaN first, then a quiet one, the first operand before the second
+abbrev pub process_nans : Format → ℕ → ℕ → Option ℕ
+process_nans f a b =
+    cond (is_signaling f a) (some (quieten f a)) (
+      cond (is_signaling f b) (some (quieten f b)) (
+        cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none)))
+
+-- Where IEEE 754 makes a new NaN, `RattleIeee` gives its canonical one, which has the bits of Arm's
+-- default NaN: positive and quiet, with no payload.
+abbrev pub unary : (op : Format → Float → Float) (ftype a : ℕ) → ℕ
+unary op t a = let f = format t in Option-elim (process_nan f a) (to_bits f (op f (of_bits f a))) λ r. r
+
+abbrev pub binary : (op : Format → Float → Float → Float) (ftype a b : ℕ) → ℕ
+binary op t a b =
+    let f = format t in
+    Option-elim (process_nans f a b) (to_bits f (op f (of_bits f a) (of_bits f b))) λ r. r
+
+-- `FPMax` and `FPMin`. Of equal values, the two zeros give the positive one to the maximum and the
+-- negative one to the minimum; any other two equal values have the same bits.
+abbrev pub maximum : (ftype a b : ℕ) → ℕ
+maximum t a b =
+    let f = format t in
+    Option-elim (process_nans f a b) (
+      let x = of_bits f a in
+      let y = of_bits f b in cond (lt y x) a (cond (eq x y) (bit_and a b) b)) λ r. r
+
+abbrev pub minimum : (ftype a b : ℕ) → ℕ
+minimum t a b =
+    let f = format t in
+    Option-elim (process_nans f a b) (
+      let x = of_bits f a in
+      let y = of_bits f b in cond (lt x y) a (cond (eq x y) (bit_or a b) b)) λ r. r
+
+-- `FPRoundInt`, by `opcode` 8 to 11 of FRINTN, FRINTP, FRINTM and FRINTZ
+abbrev pub rounding : (opcode : ℕ) → Rounding
+rounding k =
+    cond (eqb k 8) Rounding.ties_even (
+      cond (eqb k 9) Rounding.toward_positive (
+        cond (eqb k 10) Rounding.toward_negative Rounding.toward_zero))
+
+abbrev pub round_whole : (opcode ftype a : ℕ) → ℕ
+round_whole k t a = unary (to_whole (rounding k)) t a
+
+-- `FPConvert` from single to double precision. A NaN is made quiet and keeps its payload.
+abbrev pub widen : ℕ → ℕ
+widen a =
+    cond (nan_bits binary32 a)
+      (field a 31 1 * 2 ^ 63 + 4095 * 2 ^ 51 + field a 0 22 * 2 ^ 29)
+      (to_bits binary64 (rounded binary64 (of_bits binary32 a)))
+
+-- `FPConvert` from double to single precision. A NaN keeps the top of its payload.
+abbrev pub narrow : ℕ → ℕ
+narrow a =
+    cond (nan_bits binary64 a)
+      (field a 63 1 * 2 ^ 31 + 511 * 2 ^ 22 + field a 29 22)
+      (to_bits binary32 (rounded binary32 (of_bits binary64 a)))
+
+-- The integer of `n` bits in two's complement
+abbrev pub signed : (n x : ℕ) → ℤ
+signed n x = cond (negative n x) (negsuc (2 ^ n - x % 2 ^ n - 1)) (pos (x % 2 ^ n))
+
+-- An integer's `n` bits in two's complement
+abbrev pub twos : (n : ℕ) → ℤ → ℕ
+twos n (pos k) = k % 2 ^ n
+twos n (negsuc k) = (2 ^ n - suc k % 2 ^ n) % 2 ^ n
+
+-- SCVTF and UCVTF: an integer of `n` bits to the nearest float
+abbrev pub of_signed : (n ftype x : ℕ) → ℕ
+of_signed n t x = to_bits (format t) (of_int (format t) (signed n x))
+
+abbrev pub of_unsigned : (n ftype x : ℕ) → ℕ
+of_unsigned n t x = to_bits (format t) (of_int (format t) (pos (x % 2 ^ n)))
+
+-- FCVTZS: toward zero, to the nearest integer of `n` bits that is there if it doesn't fit, and zero
+-- for a NaN
+abbrev pub to_signed_bits : (n ftype a : ℕ) → ℕ
+to_signed_bits n t a = twos n (to_signed (n - 1) (of_bits (format t) a))
+
+-- FCVTZU, likewise
+abbrev pub unsigned_of : (n : ℕ) → Float → ℕ
+unsigned_of n (nan _ _ _) = 0
+unsigned_of n (inf s) = cond s 0 (2 ^ n - 1)
+unsigned_of n (fin s m e) = cond s 0 (min (m * up e / down e) (2 ^ n - 1))
+
+abbrev pub to_unsigned_bits : (n ftype a : ℕ) → ℕ
+to_unsigned_bits n t a = unsigned_of n (of_bits (format t) a)
+
+-- `FPCompare`, for FCMP: unordered, equal, less or greater
+abbrev pub compare : (ftype a b : ℕ) → Flags
+compare t a b =
+    let f = format t in
+    let x = of_bits f a in
+    let y = of_bits f b in
+    cond (nan_bits f a || nan_bits f b) (flags false false true true) (
+      cond (eq x y) (flags false true true false) (
+        cond (lt x y) (flags true false false false) (flags false false true false)))
+
+-- FP data-processing with two sources, by `opcode`: FMUL, FDIV, FADD, FSUB, FMAX, FMIN
+abbrev pub two : (opcode ftype a b : ℕ) → ℕ
+two k t a b =
+    cond (eqb k 0) (binary mul t a b) (
+      cond (eqb k 1) (binary div t a b) (
+        cond (eqb k 2) (binary add t a b) (
+          cond (eqb k 3) (binary sub t a b) (cond (eqb k 4) (maximum t a b) (minimum t a b)))))

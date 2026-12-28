@@ -1,0 +1,89 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the decoder's masks take of a word: each is runs of ones, so it takes a sum of fields, which
+-- `omega` can compare with the fields that a word was made of.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_or-eq-add, digit_laws, eq_of_test_bit-eq
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- One run of `n` ones, from bit `low` up
+pub run : (w low n : ℕ) → bit_and w ((2 ^ n - 1) * 2 ^ low) ≡ w / 2 ^ low % 2 ^ n * 2 ^ low
+run w low n = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+apart : (w a b : ℕ) → bit_and a b ≡ 0 → bit_and (bit_and w a) (bit_and w b) ≡ 0
+apart w a b none = subset ∙ ap (bit_and w) none ∙ eq_of_test_bit-eq _ _ (λ i. simp digit_laws grind_qf)
+  where
+    subset : bit_and (bit_and w a) (bit_and w b) ≡ bit_and w (bit_and a b)
+    subset = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- Masks with no one in common
+pub both : (w a b : ℕ) → bit_and a b ≡ 0 → bit_and w (a + b) ≡ bit_and w a + bit_and w b
+both w a b none =
+    ap (bit_and w) (sym (bit_or-eq-add a b none))
+      ∙ bit_and-bit_or_distrib_left w a b
+      ∙ bit_or-eq-add (bit_and w a) (bit_and w b) (apart w a b none)
+
+-- ## The masks of `decode`
+
+pub mask_1F800000 : (w : ℕ) → bit_and w 0x1F800000 ≡ w / 8388608 % 64 * 8388608
+mask_1F800000 w = run w 23 6
+
+pub mask_1FE0FC00 : (w : ℕ) → bit_and w 0x1FE0FC00 ≡ w / 2097152 % 256 * 2097152 + w / 1024 % 64 * 1024
+mask_1FE0FC00 w = both w 534773760 64512 refl ∙ ap₂ (λ x y. x + y) (run w 21 8) (run w 10 6)
+
+pub mask_7FE00000 : (w : ℕ) → bit_and w 0x7FE00000 ≡ w / 2097152 % 1024 * 2097152
+mask_7FE00000 w = run w 21 10
+
+pub mask_7FFF0000 : (w : ℕ) → bit_and w 0x7FFF0000 ≡ w / 65536 % 32768 * 65536
+mask_7FFF0000 w = run w 16 15
+
+pub mask_7FA00000 : (w : ℕ) → bit_and w 0x7FA00000 ≡ w / 8388608 % 256 * 8388608 + w / 2097152 % 2 * 2097152
+mask_7FA00000 w = both w 2139095040 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 23 8) (run w 21 1)
+
+pub mask_3F20FC00 : (w : ℕ) → bit_and w 0x3F20FC00 ≡ w / 16777216 % 64 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 64 * 1024
+mask_3F20FC00 w = both w 1059061760 64512 refl ∙ ap₂ (λ x y. x + y) ((both w 1056964608 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 6) (run w 21 1))) (run w 10 6)
+
+pub mask_3F200C00 : (w : ℕ) → bit_and w 0x3F200C00 ≡ w / 16777216 % 64 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 4 * 1024
+mask_3F200C00 w = both w 1059061760 3072 refl ∙ ap₂ (λ x y. x + y) ((both w 1056964608 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 6) (run w 21 1))) (run w 10 2)
+
+pub mask_3F200400 : (w : ℕ) → bit_and w 0x3F200400 ≡ w / 16777216 % 64 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 2 * 1024
+mask_3F200400 w = both w 1059061760 1024 refl ∙ ap₂ (λ x y. x + y) ((both w 1056964608 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 6) (run w 21 1))) (run w 10 1)
+
+pub mask_FC000000 : (w : ℕ) → bit_and w 0xFC000000 ≡ w / 67108864 % 64 * 67108864
+mask_FC000000 w = run w 26 6
+
+pub mask_FF000010 : (w : ℕ) → bit_and w 0xFF000010 ≡ w / 16777216 % 256 * 16777216 + w / 16 % 2 * 16
+mask_FF000010 w = both w 4278190080 16 refl ∙ ap₂ (λ x y. x + y) (run w 24 8) (run w 4 1)
+
+pub mask_7E000000 : (w : ℕ) → bit_and w 0x7E000000 ≡ w / 33554432 % 64 * 33554432
+mask_7E000000 w = run w 25 6
+
+pub mask_9F000000 : (w : ℕ) → bit_and w 0x9F000000 ≡ w / 2147483648 % 2 * 2147483648 + w / 16777216 % 32 * 16777216
+mask_9F000000 w = both w 2147483648 520093696 refl ∙ ap₂ (λ x y. x + y) (run w 31 1) (run w 24 5)
+
+pub mask_FFFFFC1F : (w : ℕ) → bit_and w 0xFFFFFC1F ≡ w / 1024 % 4194304 * 1024 + w / 1 % 32 * 1
+mask_FFFFFC1F w = both w 4294966272 31 refl ∙ ap₂ (λ x y. x + y) (run w 10 22) (run w 0 5)
+
+pub mask_FFE0001F : (w : ℕ) → bit_and w 0xFFE0001F ≡ w / 2097152 % 2048 * 2097152 + w / 1 % 32 * 1
+mask_FFE0001F w = both w 4292870144 31 refl ∙ ap₂ (λ x y. x + y) (run w 21 11) (run w 0 5)
+
+pub mask_7F20FC00 : (w : ℕ) → bit_and w 0x7F20FC00 ≡ w / 16777216 % 128 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 64 * 1024
+mask_7F20FC00 w = both w 2132803584 64512 refl ∙ ap₂ (λ x y. x + y) ((both w 2130706432 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 7) (run w 21 1))) (run w 10 6)
+
+pub mask_FF200C00 : (w : ℕ) → bit_and w 0xFF200C00 ≡ w / 16777216 % 256 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 4 * 1024
+mask_FF200C00 w = both w 4280287232 3072 refl ∙ ap₂ (λ x y. x + y) ((both w 4278190080 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 8) (run w 21 1))) (run w 10 2)
+
+pub mask_FF207C00 : (w : ℕ) → bit_and w 0xFF207C00 ≡ w / 16777216 % 256 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 32 * 1024
+mask_FF207C00 w = both w 4280287232 31744 refl ∙ ap₂ (λ x y. x + y) ((both w 4278190080 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 8) (run w 21 1))) (run w 10 5)
+
+pub mask_FF20FC1F : (w : ℕ) → bit_and w 0xFF20FC1F ≡ w / 16777216 % 256 * 16777216 + w / 2097152 % 2 * 2097152 + w / 1024 % 64 * 1024 + w / 1 % 32 * 1
+mask_FF20FC1F w = both w 4280351744 31 refl ∙ ap₂ (λ x y. x + y) ((both w 4280287232 64512 refl ∙ ap₂ (λ x y. x + y) ((both w 4278190080 2097152 refl ∙ ap₂ (λ x y. x + y) (run w 24 8) (run w 21 1))) (run w 10 6))) (run w 0 5)
+
+pub mask_FFFFFC00 : (w : ℕ) → bit_and w 0xFFFFFC00 ≡ w / 1024 % 4194304 * 1024
+mask_FFFFFC00 w = run w 10 22
+
+pub mask_FFFFFFE0 : (w : ℕ) → bit_and w 0xFFFFFFE0 ≡ w / 32 % 134217728 * 32
+mask_FFFFFFE0 w = run w 5 27

@@ -1,0 +1,74 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that end the program do end it, with the status, and make no other call.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from ArmThread.Execution use Core, Effect, Machine, Memory, get_x, pc_of, set_pc, step
+from ArmThread.Linux use Call, Ends, Outside, Process, Runs, Trace, system_call
+from ArmThread.Proofs.Running use IsAt, Program, at_word
+use ArmThread.Proofs.Running as Running
+from Rattle.arm64.specs.Constants use exiting, loading
+from Rattle.arm64.specs.Lemmas.Moves use Changed, loading_runs
+from Rattle.arm64.specs.Meaning use Codes, meaning
+from Rattle.arm64.types use Inst
+use X86.Base.Bits
+from X86User.Linux.Interface use ExitStatus
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes of one list of instructions after another
+pub record Split (bytes : List ℕ) (a b : List Inst) : Type 0 where
+  pub first : List ℕ
+  pub second : List ℕ
+  pub is : bytes ≡ first ++ second
+  pub codes₁ : Codes first a
+  pub codes₂ : Codes second b
+
+pub split : (bytes : List ℕ) (a b : List Inst) → Codes bytes (a ++ b) → Split bytes a b
+split bytes [] b codes = record { first = []; second = bytes; is = refl; codes₁ = refl; codes₂ = codes }
+split bytes (i ∷ a) b (w, after, is, word, codes) =
+    let rest = split after a b codes in
+    record {
+      first = Running.word_bytes w ++ rest.first;
+      second = rest.second;
+      is = is ∙ rw rest.is refl;
+      codes₁ = (w, rest.first, refl, word, rest.codes₁);
+      codes₂ = rest.codes₂;
+    }
+
+in_three : {bytes a b c d : List ℕ} (e after : List ℕ) → bytes ≡ a ++ b → b ≡ c ++ d → d ≡ e ++ after → (rest : List ℕ)
+    → bytes ++ rest ≡ a ++ (c ++ (e ++ (after ++ rest)))
+in_three e after first second third rest = rw (first, second, third) (simp append_assoc)
+
+abbrev pub exited : ℕ → ExitStatus
+exited status = ExitStatus.exited (Bits.ofNat 8 status)
+
+pub exits : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0)
+    (trace : Trace) (status : ℕ) (m : Machine) (before bytes rest : List ℕ)
+    → status < 256
+    → Codes bytes (exiting status)
+    → IsAt x m before (bytes ++ rest)
+    → Ended trace (exited status)
+    → Ends x.permissions world Ended (record { machine = m; trace = trace })
+exits x world Ended trace status m before bytes rest small codes here ended =
+    let whole : status % 65536 ≡ status = omega in
+    let one = split bytes (loading 0 (status % 65536)) (loading 8 94 ++ [ Inst.Svc ]) codes in
+    let two = split one.second (loading 8 94) [ Inst.Svc ] one.codes₂ in
+    let (w, after, is, ((low, word), _), none) = two.codes₂ in
+    let here₁ : IsAt x m before (one.first ++ (two.first ++ (Running.word_bytes w ++ (after ++ rest)))) =
+      subst (λ code. IsAt x m before code) (in_three (Running.word_bytes w) after one.is two.is is rest) here in
+    loading_runs x world Ended _ trace 0 (status % 65536) m before one.first
+      (two.first ++ (Running.word_bytes w ++ (after ++ rest))) omega omega one.codes₁ here₁ λ m₁ c₁.
+      loading_runs x world Ended _ trace 8 94 m₁ (before ++ one.first) two.first
+        (Running.word_bytes w ++ (after ++ rest)) omega omega two.codes₁ c₁.at λ m₂ c₂.
+        let x0 : Bits.toNat (Core.x m₂.core 0) ≡ status =
+          ap Bits.toNat (c₂.others 0 omega) ∙ c₁.sets ∙ whole in
+        let called : Machine = record { core = set_pc m₂.core (pc_of m₂.core + 4); memory = m₂.memory } in
+        let goes : step x.permissions m₂ ≡ Effect.call called =
+          at_word x m₂ ((before ++ one.first) ++ two.first) (after ++ rest) w (meaning Inst.Svc) c₂.at low word in
+        let byte : status % 2 ^ 8 ≡ status = omega in
+        let calls : system_call x.permissions called ≡ Call.exit (exited status) = rw (c₂.sets, x0, byte) refl in
+        Runs.exit goes calls ended

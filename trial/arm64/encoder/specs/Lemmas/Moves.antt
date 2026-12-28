@@ -1,0 +1,179 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread at the instructions of `loading` gets past them with the number in the register, and with all else as it was.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from ArmThread.Execution use Core, Effect, Machine, execute, set_x, step
+from ArmThread.Linux use Outside, Process, Runs, Trace
+from ArmThread.Proofs.Running use IsAt, Program, at_next, at_word, on_next
+use ArmThread.Proofs.Running as Running
+from Rattle.arm64.specs.Constants use begins, how_many, loading, part_of, parts, skipped, still
+from Rattle.arm64.specs.Lemmas.Constants use all_moved, loads, moved
+from Rattle.arm64.specs.Meaning use Codes, meaning, word_bytes
+from Rattle.arm64.types use Inst
+use X86.Base.Bits
+use X86.Std.BitVec
+from X86User.Linux.Interface use ExitStatus
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, append-nil, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Moves
+
+pub data Is_move (rd : ℕ) : Inst → Type 0 where
+  zeros_first : (imm hw : ℕ) → imm < 65536 → hw < 4 → Is_move rd (Inst.MovZ true rd imm hw)
+  ones_first : (imm hw : ℕ) → imm < 65536 → hw < 4 → Is_move rd (Inst.MovN true rd imm hw)
+  keeps_others : (imm hw : ℕ) → imm < 65536 → hw < 4 → Is_move rd (Inst.MovK true rd imm hw)
+
+abbrev pub Moves : ℕ → List Inst → Type 0
+Moves rd [] = Unit {0}
+Moves rd (i ∷ rest) = Is_move rd i × Moves rd rest
+
+moves-append : (rd : ℕ) (a b : List Inst) → Moves rd a → Moves rd b → Moves rd (a ++ b)
+moves-append rd [] b _ mb = mb
+moves-append rd (i ∷ a) b (is, ma) mb = (is, moves-append rd a b ma mb)
+
+part_moves : (inverted first same : Bool) (rd part hw : ℕ) → part < 65536 → hw < 4
+    → eqb part (skipped inverted) ≡ same
+    → Moves rd (part_of inverted first rd part hw)
+part_moves inverted first true rd part hw small few e = rw e tt
+part_moves inverted false false rd part hw small few e = rw e (keeps_others part hw small few, tt)
+part_moves false true false rd part hw small few e = rw e (zeros_first part hw small few, tt)
+part_moves true true false rd part hw small few e = rw e (ones_first (65535 - part) hw omega few, tt)
+
+last_moves : (inverted first : Bool) (rd : ℕ) → Moves rd (cond first [ begins inverted rd (skipped inverted) 0 ] [])
+last_moves inverted false rd = tt
+last_moves false true rd = (zeros_first 0 0 omega omega, tt)
+last_moves true true rd = (ones_first 0 0 omega omega, tt)
+
+parts_moves : (inverted : Bool) (rd a b c d : ℕ) → a < 65536 → b < 65536 → c < 65536 → d < 65536
+    → Moves rd (parts inverted rd a b c d)
+parts_moves inverted rd a b c d sa sb sc sd =
+    let f₁ = still inverted true a in
+    let f₂ = still inverted f₁ b in
+    let f₃ = still inverted f₂ c in
+    let f₄ = still inverted f₃ d in
+    let p₄ = part_moves inverted f₃ _ rd d 3 sd omega refl in
+    let p₃ = part_moves inverted f₂ _ rd c 2 sc omega refl in
+    let p₂ = part_moves inverted f₁ _ rd b 1 sb omega refl in
+    let p₁ = part_moves inverted true _ rd a 0 sa omega refl in
+    let end = cond f₄ [ begins inverted rd (skipped inverted) 0 ] [] in
+    let l₄ = part_of inverted f₃ rd d 3 in
+    let l₃ = part_of inverted f₂ rd c 2 in
+    let l₂ = part_of inverted f₁ rd b 1 in
+    let l₁ = part_of inverted true rd a 0 in
+    moves-append rd l₁ (l₂ ++ (l₃ ++ (l₄ ++ end))) p₁ (
+      moves-append rd l₂ (l₃ ++ (l₄ ++ end)) p₂ (
+        moves-append rd l₃ (l₄ ++ end) p₃ (moves-append rd l₄ end p₄ (last_moves inverted f₄ rd))))
+
+pub loading_moves : (rd value : ℕ) → Moves rd (loading rd value)
+loading_moves rd value =
+    let a = value % 65536 in
+    let b = value / 65536 % 65536 in
+    let c = value / 4294967296 % 65536 in
+    let d = value / 281474976710656 % 65536 in
+    parts_moves (ltb (how_many 0 a b c d) (how_many 65535 a b c d)) rd a b c d omega omega omega omega
+
+-- What a move makes fits in the register.
+fits_z : (imm hw : ℕ) → imm < 65536 → hw < 4 → imm * 2 ^ (16 * hw) < 2 ^ 64
+fits_z imm zero small few = omega
+fits_z imm (suc zero) small few = omega
+fits_z imm (suc (suc zero)) small few = omega
+fits_z imm (suc (suc (suc zero))) small few = omega
+fits_z imm (suc (suc (suc (suc hw)))) small few = absurd omega
+
+fits_k : (imm hw old : ℕ) → imm < 65536 → hw < 4 → old < 2 ^ 64
+    → old - old / 2 ^ (16 * hw) % 2 ^ 16 * 2 ^ (16 * hw) + imm * 2 ^ (16 * hw) < 2 ^ 64
+fits_k imm zero old small few low = omega
+fits_k imm (suc zero) old small few low = omega
+fits_k imm (suc (suc zero)) old small few low = omega
+fits_k imm (suc (suc (suc zero))) old small few low = omega
+fits_k imm (suc (suc (suc (suc hw)))) old small few low = absurd omega
+
+-- ## One register changes
+
+-- The thread is as it was, but for this register and for how far it is.
+pub record Changed (x : Program) (m after : Machine) (rd value : ℕ) (before rest : List ℕ) : Type 0 where
+  pub at : IsAt x after before rest
+  pub memory : after.memory ≡ m.memory
+  pub sets : Bits.toNat (Core.x after.core rd) ≡ value
+  pub others : (k : ℕ) → k ≢ rd → Core.x after.core k ≡ Core.x m.core k
+  pub vectors : Core.v after.core ≡ Core.v m.core
+  pub flags : Core.flags after.core ≡ Core.flags m.core
+  pub fpcr : Core.fpcr after.core ≡ Core.fpcr m.core
+
+one_move : (x : Program) (m : Machine) (rd : ℕ) (i : Inst)
+    → rd < 31
+    → Is_move rd i
+    → execute x.permissions m (meaning i)
+        ≡ Effect.next (on_next (set_x m.core rd (moved i (Bits.toNat (Core.x m.core rd)))) m.memory)
+      × moved i (Bits.toNat (Core.x m.core rd)) < 2 ^ 64
+one_move x m rd _ reg (zeros_first imm hw small few) =
+    let not_zero : eqb rd 31 ≡ false = (eqb-eq-false_iff rd 31).1 omega in
+    (rw not_zero refl, fits_z imm hw small few)
+one_move x m rd _ reg (ones_first imm hw small few) =
+    let not_zero : eqb rd 31 ≡ false = (eqb-eq-false_iff rd 31).1 omega in
+    (rw not_zero refl, omega)
+one_move x m rd _ reg (keeps_others imm hw small few) =
+    let not_zero : eqb rd 31 ≡ false = (eqb-eq-false_iff rd 31).1 omega in
+    let low = BitVec.toNat_lt (Core.x m.core rd) in
+    let whole : Bits.toNat (Core.x m.core rd) % 2 ^ 64 ≡ Bits.toNat (Core.x m.core rd) = omega low in
+    (rw (not_zero, whole) refl, fits_k imm hw _ small few low)
+
+-- The code from here on reaches the goal, if it does from where the moves have been made.
+pub moves_run : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0)
+    (trace : Trace) (rd : ℕ) (insts : List Inst) (m : Machine) (before bytes rest : List ℕ)
+    → rd < 31
+    → Moves rd insts
+    → Codes bytes insts
+    → IsAt x m before (bytes ++ rest)
+    → ((after : Machine)
+        → Changed x m after rd (all_moved insts (Bits.toNat (Core.x m.core rd))) (before ++ bytes) rest
+        → Runs x.permissions world Ended Goal (record { machine = after; trace = trace }))
+    → Runs x.permissions world Ended Goal (record { machine = m; trace = trace })
+moves_run x world Ended Goal trace rd [] m before bytes rest reg _ none here then =
+    then m (record {
+      at = rw (none, append-nil) (rw none at here);
+      memory = refl; sets = refl; others = λ k _. refl; vectors = refl; flags = refl; fpcr = refl;
+    })
+moves_run x world Ended Goal trace rd (i ∷ insts) m before bytes rest reg (is_move, moves) (w, later, is, ((small, word), _), codes) here then =
+    let c = set_x m.core rd (moved i (Bits.toNat (Core.x m.core rd))) in
+    let (does, fits) = one_move x m rd i reg is_move in
+    let not_zero : eqb rd 31 ≡ false = (eqb-eq-false_iff rd 31).1 omega in
+    let here' : IsAt x m before (Running.word_bytes w ++ (later ++ rest)) = rw is at here in
+    let next : IsAt x (on_next c m.memory) (before ++ Running.word_bytes w) (later ++ rest) =
+      at_next x m before (later ++ rest) w c m.memory here' (rw not_zero refl) (λ _ _. refl) in
+    let goes : step x.permissions m ≡ Effect.next (on_next c m.memory) =
+      at_word x m before (later ++ rest) w (meaning i) here' small word ∙ does in
+    let now : Bits.toNat (Core.x c rd) ≡ moved i (Bits.toNat (Core.x m.core rd)) =
+      rw (not_zero, (eqb-eq-true_iff rd rd).1 refl) (BitVec.toNat_ofNat 64 _ ∙ omega fits) in
+    Runs.go goes (
+      moves_run x world Ended Goal trace rd insts (on_next c m.memory) (before ++ Running.word_bytes w) later rest
+        reg moves codes next λ after done.
+          then after (record {
+            at = rw (is, sym (append_assoc before (Running.word_bytes w) later)) done.at;
+            memory = done.memory;
+            sets = done.sets ∙ ap (all_moved insts) now;
+            others = λ k other.
+              done.others k other ∙ rw (not_zero, (eqb-eq-false_iff k rd).1 other) refl;
+            vectors = done.vectors ∙ rw not_zero refl;
+            flags = done.flags ∙ rw not_zero refl;
+            fpcr = done.fpcr ∙ rw not_zero refl;
+          }))
+
+-- `loading`: the register gets the number.
+pub loading_runs : (x : Program) (world : Outside) (Ended : Trace → ExitStatus → Type 0) (Goal : Process → Type 0)
+    (trace : Trace) (rd value : ℕ) (m : Machine) (before bytes rest : List ℕ)
+    → rd < 31
+    → value < 2 ^ 64
+    → Codes bytes (loading rd value)
+    → IsAt x m before (bytes ++ rest)
+    → ((after : Machine) → Changed x m after rd value (before ++ bytes) rest
+        → Runs x.permissions world Ended Goal (record { machine = after; trace = trace }))
+    → Runs x.permissions world Ended Goal (record { machine = m; trace = trace })
+loading_runs x world Ended Goal trace rd value m before bytes rest reg small codes here then =
+    moves_run x world Ended Goal trace rd (loading rd value) m before bytes rest reg (loading_moves rd value) codes here
+      λ after done. then after (rw (loads rd value (Bits.toNat (Core.x m.core rd)) small) at done)

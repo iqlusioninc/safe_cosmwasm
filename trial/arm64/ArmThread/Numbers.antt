@@ -1,0 +1,94 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers as the model of ARM64 takes them: the fields of an instruction's word, values of so many
+-- bits, and the condition flags. The names follow the pseudocode of Arm's reference manual.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+
+-- The `width` bits of `x` from bit `low` up
+abbrev pub field : (x low width : ℕ) → ℕ
+field x low width = x / 2 ^ low % 2 ^ width
+
+abbrev pub bit : (x i : ℕ) → Bool
+bit x i = eqb (field x i 1) 1
+
+abbrev pub ones : ℕ → ℕ
+ones n = 2 ^ n - 1
+
+-- The top bit of a value of `n` bits
+abbrev pub negative : (n x : ℕ) → Bool
+negative n x = bit x (n - 1)
+
+-- `NOT(x)`, in `n` bits
+abbrev pub invert : (n x : ℕ) → ℕ
+invert n x = ones n - x % 2 ^ n
+
+-- `ROR(x, r)`, in `n` bits
+abbrev pub ror : (n x r : ℕ) → ℕ
+ror n x r = let s = r % n in (x % 2 ^ n / 2 ^ s + x * 2 ^ (n - s)) % 2 ^ n
+
+-- `BitReverse(x)`, in `n` bits
+abbrev pub reverse : (n x : ℕ) → ℕ
+reverse zero x = 0
+reverse (suc n) x = x % 2 * 2 ^ n + reverse n (x / 2)
+
+-- `CountLeadingZeroBits(x)`, in `n` bits
+abbrev pub leading_zeros : (n x : ℕ) → ℕ
+leading_zeros zero x = 0
+leading_zeros (suc n) x = cond (bit x n) 0 (1 + leading_zeros n x)
+
+-- `BitCount(x)`, in `n` bits
+abbrev pub count_ones : (n x : ℕ) → ℕ
+count_ones zero x = 0
+count_ones (suc n) x = x % 2 + count_ones n (x / 2)
+
+-- `SignExtend(x, m)` of a value of `n` bits
+abbrev pub sign_extend : (n m x : ℕ) → ℕ
+sign_extend n m x = cond (negative n x) (x % 2 ^ n + (2 ^ m - 2 ^ n)) (x % 2 ^ n)
+
+-- `x + SignExtend(offset) * scale`, in 64 bits, where the offset has `n` bits
+abbrev pub offset_by : (x n offset scale : ℕ) → ℕ
+offset_by x n offset scale =
+    (x + offset % 2 ^ n * scale + 2 ^ 64 - cond (negative n offset) (2 ^ n * scale) 0) % 2 ^ 64
+
+-- ## The flags
+
+pub record Flags : Type 0 where
+  pub n : Bool
+  pub z : Bool
+  pub c : Bool
+  pub v : Bool
+
+abbrev pub flags : (n z c v : Bool) → Flags
+flags n z c v = record { n = n; z = z; c = c; v = v }
+
+-- `AddWithCarry(x, y, carry)` in `n` bits: the result and the flags
+abbrev pub add_with_carry : (n x y : ℕ) (carry : Bool) → ℕ × Flags
+add_with_carry n x y carry =
+    let total = x % 2 ^ n + y % 2 ^ n + cond carry 1 0 in
+    let result = total % 2 ^ n in
+    (result,
+     flags (negative n result) (eqb result 0) (leb (2 ^ n) total)
+       (beq (negative n x) (negative n y) && not (beq (negative n result) (negative n x))))
+
+-- The flags of `ANDS`
+abbrev pub logic_flags : (n result : ℕ) → Flags
+logic_flags n result = flags (negative n result) (eqb result 0) false false
+
+-- `ConditionHolds(cond)`
+abbrev pub base_holds : (pair : ℕ) → Flags → Bool
+base_holds k f =
+    cond (eqb k 0) f.z (
+      cond (eqb k 1) f.c (
+        cond (eqb k 2) f.n (
+          cond (eqb k 3) f.v (
+            cond (eqb k 4) (f.c && not f.z) (
+              cond (eqb k 5) (beq f.n f.v) (cond (eqb k 6) (beq f.n f.v && not f.z) true))))))
+
+abbrev pub holds : (condition : ℕ) → Flags → Bool
+holds c f =
+    let result = base_holds (c / 2 % 8) f in
+    cond (bit c 0 && not (eqb (c % 16) 15)) (not result) result

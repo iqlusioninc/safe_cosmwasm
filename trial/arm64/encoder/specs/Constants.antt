@@ -1,0 +1,49 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that give a register a number of 64 bits: a move for each of its four parts of 16 bits, but
+-- none for a part that the first move leaves right, which is zeros after MOVZ and ones after MOVN.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.arm64.specs.Meaning use one
+from Rattle.arm64.types use Inst
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub skipped : (inverted : Bool) → ℕ
+skipped inverted = cond inverted 65535 0
+
+abbrev pub begins : (inverted : Bool) (rd part hw : ℕ) → Inst
+begins inverted rd part hw = cond inverted (Inst.MovN true rd (65535 - part) hw) (Inst.MovZ true rd part hw)
+
+abbrev pub part_of : (inverted first : Bool) (rd part hw : ℕ) → List Inst
+part_of inverted first rd part hw =
+    cond (eqb part (skipped inverted)) [] (cond first [ begins inverted rd part hw ] [ Inst.MovK true rd part hw ])
+
+abbrev pub still : (inverted first : Bool) (part : ℕ) → Bool
+still inverted first part = first && eqb part (skipped inverted)
+
+abbrev pub how_many : (x a b c d : ℕ) → ℕ
+how_many x a b c d = one (eqb a x) + one (eqb b x) + one (eqb c x) + one (eqb d x)
+
+abbrev pub parts : (inverted : Bool) (rd a b c d : ℕ) → List Inst
+parts inverted rd a b c d =
+    let first₁ = still inverted true a in
+    let first₂ = still inverted first₁ b in
+    let first₃ = still inverted first₂ c in
+    let first₄ = still inverted first₃ d in
+    part_of inverted true rd a 0 ++ (part_of inverted first₁ rd b 1 ++ (part_of inverted first₂ rd c 2
+      ++ (part_of inverted first₃ rd d 3 ++ cond first₄ [ begins inverted rd (skipped inverted) 0 ] [])))
+
+abbrev pub loading : (rd value : ℕ) → List Inst
+loading rd value =
+    let a = value % 65536 in
+    let b = value / 65536 % 65536 in
+    let c = value / 4294967296 % 65536 in
+    let d = value / 281474976710656 % 65536 in
+    parts (ltb (how_many 0 a b c d) (how_many 65535 a b c d)) rd a b c d
+
+-- `exit_group` of the status
+abbrev pub exiting : (status : ℕ) → List Inst
+exiting status = loading 0 (status % 65536) ++ (loading 8 94 ++ [ Inst.Svc ])

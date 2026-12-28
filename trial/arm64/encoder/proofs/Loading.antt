@@ -1,0 +1,61 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `constant` adds the instructions that `loading` lists.
+from RattleGenerated.Prelude use ThisTarget
+mod Loading {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌
+use Rattle.arm64.crate.needs {𝓁} as needs
+from Rattle.arm64.specs.Constants use begins, how_many, loading, part_of, parts, skipped, still
+from Rattle.arm64.types use Inst
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Four parts and the last move, one after another, from what was there
+chained : (inverted : Bool) (rd a b c d : ℕ) {old one₁ two₂ three₃ four₄ new : List Inst} (f₁ f₂ f₃ f₄ : Bool)
+    → one₁ ≡ old ++ part_of inverted true rd a 0 → f₁ ≡ still inverted true a
+    → two₂ ≡ one₁ ++ part_of inverted f₁ rd b 1 → f₂ ≡ still inverted f₁ b
+    → three₃ ≡ two₂ ++ part_of inverted f₂ rd c 2 → f₃ ≡ still inverted f₂ c
+    → four₄ ≡ three₃ ++ part_of inverted f₃ rd d 3 → f₄ ≡ still inverted f₃ d
+    → new ≡ four₄ ++ cond f₄ [ begins inverted rd (skipped inverted) 0 ] []
+    → new ≡ old ++ parts inverted rd a b c d
+chained inverted rd a b c d f₁ f₂ f₃ f₄ e₁ g₁ e₂ g₂ e₃ g₃ e₄ g₄ e =
+    rw (e, e₄, e₃, e₂, e₁, g₄, g₃, g₂, g₁) (simp append_assoc)
+
+pub constant-returns : needs.constant-returns-goal
+constant-returns it =
+    let inv : Bool = it.inverted.result in
+    let rd = it.args.rd in
+    let f₄ : Bool = it.part-first-4.result in
+    let last : it.args.out.new ≡ it.borrow-part-4.new ++ cond f₄ [ begins inv rd (skipped inv) 0 ] [] =
+      elim it.if-first.branch [
+        | inl way ↦
+            let filler : way.if-inverted.value ≡ skipped inv = elim way.if-inverted.branch [
+              | inl side ↦ rw (side.if-inverted.is, side.value-is) refl
+              | inr side ↦ rw (side.if-inverted.is, side.value-is) refl
+            ] in
+            way.push.ensures.value ∙ rw (way.begin.ensures.value, filler, way.if-first.is) refl
+        | inr way ↦ way.end-out ∙ rw (way.if-first.is) (sym (append-nil _))
+      ] in
+    let counted : inv ≡ ltb (how_many 0 it.a.result it.b.result it.c.result it.d.result)
+        (how_many 65535 it.a.result it.b.result it.c.result it.d.result) =
+      it.inverted.is ∙ rw (it.zeros.is, it.ones.is, it.flag.ensures.value, it.flag-2.ensures.value,
+        it.flag-3.ensures.value, it.flag-4.ensures.value, it.flag-5.ensures.value, it.flag-6.ensures.value,
+        it.flag-7.ensures.value, it.flag-8.ensures.value) refl in
+    let all = chained inv rd it.a.result it.b.result it.c.result it.d.result
+      it.part-first.result it.part-first-2.result it.part-first-3.result f₄
+      it.part-first.ensures.made it.part-first.ensures.next it.part-first-2.ensures.made it.part-first-2.ensures.next
+      it.part-first-3.ensures.made it.part-first-3.ensures.next it.part-first-4.ensures.made it.part-first-4.ensures.next last in
+    all ∙ rw (counted, it.a.is, it.b.is, it.c.is, it.d.is) refl
+
+pub part-returns-then-imm-clause-made : needs.part-returns-then-imm-clause-made-goal
+part-returns-then-imm-clause-made it =
+    let same : it.args.imm ≡ skipped it.args.inverted = elim it.if-inverted.branch [
+      | inl way ↦ it.if-imm.is ∙ rw (way.if-inverted.is, way.value-is) refl
+      | inr way ↦ it.if-imm.is ∙ rw (way.if-inverted.is, way.value-is) refl
+    ] in
+    let yes : eqb it.args.imm (skipped it.args.inverted) ≡ true = (eqb-eq-true_iff _ _).1 same in
+    rw (yes, append-nil) it.end-out

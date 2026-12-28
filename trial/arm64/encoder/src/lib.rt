@@ -1,0 +1,751 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! The ARM64 instructions that the compiler uses, and their words. Register 31 is the zero register in every one of them:
+//! none of them is given the stack pointer.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from ArmThread.Decoding use Instruction };
+ghost { from Rattle.arm64.specs.Constants use begins, exiting, loading, part_of, still };
+ghost { from Rattle.arm64.specs.Meaning use Codes, In_reach, IsWord, Reaches, alu_meaning, load_meaning, meaning, one, wrapped };
+ghost { from Prim.Native.Nat use ℕ };
+ghost { from Rattle.arm64.specs.Meaning use cond_bits as bits_of_cond };
+
+/// The zero register
+pub const ZR: u32 = 31;
+
+/// A condition on the flags
+#[derive(Clone, Copy)]
+pub enum Cond {
+    Eq,
+    Ne,
+    Hs,
+    Lo,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+}
+
+/// Operations on two registers that may set the flags
+#[derive(Clone, Copy)]
+pub enum AluOp {
+    Add,
+    Sub,
+    Adds,
+    Subs,
+    And,
+    Orr,
+    Eor,
+    Ands,
+}
+
+/// Operations with a number of 12 bits, which may be shifted up by 12
+#[derive(Clone, Copy)]
+pub enum ImmOp {
+    Add,
+    Sub,
+    Adds,
+    Subs,
+}
+
+#[derive(Clone, Copy)]
+pub enum ShiftOp {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+/// What a load reads: so many bytes, and whether they are signed and to how many bits
+#[derive(Clone, Copy)]
+pub enum Load {
+    X,
+    W,
+    H,
+    B,
+    SbX,
+    SbW,
+    ShX,
+    ShW,
+    Sw,
+}
+
+#[derive(Clone, Copy)]
+pub enum Store {
+    X,
+    W,
+    H,
+    B,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Max,
+    Min,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatUn {
+    Sqrt,
+    /// Toward plus infinity, minus infinity, zero, and to the nearest with ties to even
+    Up,
+    Down,
+    Cut,
+    Near,
+}
+
+/// `wide` says 64 bits, and `double` a double. The destination comes first.
+#[derive(Clone, Copy)]
+pub enum Inst {
+    MovZ { wide: bool, rd: u32, imm: u32, hw: u32 },
+    MovN { wide: bool, rd: u32, imm: u32, hw: u32 },
+    MovK { wide: bool, rd: u32, imm: u32, hw: u32 },
+    Alu { op: AluOp, wide: bool, rd: u32, rn: u32, rm: u32 },
+    AluImm { op: ImmOp, wide: bool, rd: u32, rn: u32, imm: u32, high: bool },
+    /// `rd = ra + rn * rm`, or `ra - rn * rm`
+    Madd { wide: bool, rd: u32, rn: u32, rm: u32, ra: u32 },
+    Msub { wide: bool, rd: u32, rn: u32, rm: u32, ra: u32 },
+    Udiv { wide: bool, rd: u32, rn: u32, rm: u32 },
+    Sdiv { wide: bool, rd: u32, rn: u32, rm: u32 },
+    Shift { op: ShiftOp, wide: bool, rd: u32, rn: u32, rm: u32 },
+    Ubfm { wide: bool, rd: u32, rn: u32, immr: u32, imms: u32 },
+    Sbfm { wide: bool, rd: u32, rn: u32, immr: u32, imms: u32 },
+    Extr { wide: bool, rd: u32, rn: u32, rm: u32, lsb: u32 },
+    Csel { wide: bool, rd: u32, rn: u32, rm: u32, cond: Cond },
+    Csinc { wide: bool, rd: u32, rn: u32, rm: u32, cond: Cond },
+    Clz { wide: bool, rd: u32, rn: u32 },
+    Rbit { wide: bool, rd: u32, rn: u32 },
+    /// `[rn + rm]`
+    LoadReg { how: Load, rt: u32, rn: u32, rm: u32 },
+    StoreReg { how: Store, rt: u32, rn: u32, rm: u32 },
+    /// `[rn - by]`, with `by` from 1 to 256, in eight bytes
+    LoadDown { rt: u32, rn: u32, by: u32 },
+    StoreDown { rt: u32, rn: u32, by: u32 },
+    /// Eight bytes to `[rn - 8]`, and `rn` goes there
+    Push { rt: u32, rn: u32 },
+    /// Eight bytes from `[rn]`, and `rn` goes eight up
+    Pop { rt: u32, rn: u32 },
+    /// The distances count instructions, from this one.
+    B { by: i32 },
+    BCond { cond: Cond, by: i32 },
+    Cbnz { wide: bool, rt: u32, by: i32 },
+    Adr { rd: u32, by: i32 },
+    Ret { rn: u32 },
+    Svc,
+    /// Between an integer register and a float register of the same size
+    ToFloat { double: bool, rd: u32, rn: u32 },
+    FromFloat { double: bool, rd: u32, rn: u32 },
+    Float { op: FloatOp, double: bool, rd: u32, rn: u32, rm: u32 },
+    FloatOne { op: FloatUn, double: bool, rd: u32, rn: u32 },
+    Fcmp { double: bool, rn: u32, rm: u32 },
+    /// To a double, or from one
+    Widen { rd: u32, rn: u32 },
+    Narrow { rd: u32, rn: u32 },
+    /// From the integer, signed or not, to the nearest float
+    OfInt { signed: bool, wide: bool, double: bool, rd: u32, rn: u32 },
+    /// To the integer, toward zero, with the nearest that fits if it doesn't
+    ToInt { signed: bool, wide: bool, double: bool, rd: u32, rn: u32 },
+    /// The ones in each of the low eight bytes of the vector register, and their sum
+    Cnt { rd: u32, rn: u32 },
+    Addv { rd: u32, rn: u32 },
+    /// FPCR gets the register.
+    WriteFpcr { rt: u32 },
+}
+
+pub fn cond_bits(c: Cond) -> u32
+    ensures value { result ≡ bits_of_cond c }
+{
+    match c {
+        Cond::Eq => 0,
+        Cond::Ne => 1,
+        Cond::Hs => 2,
+        Cond::Lo => 3,
+        Cond::Mi => 4,
+        Cond::Pl => 5,
+        Cond::Vs => 6,
+        Cond::Vc => 7,
+        Cond::Hi => 8,
+        Cond::Ls => 9,
+        Cond::Ge => 10,
+        Cond::Lt => 11,
+        Cond::Gt => 12,
+        Cond::Le => 13,
+    }
+}
+
+/// The condition that holds when this one doesn't
+pub fn invert(c: Cond) -> Cond {
+    match c {
+        Cond::Eq => Cond::Ne,
+        Cond::Ne => Cond::Eq,
+        Cond::Hs => Cond::Lo,
+        Cond::Lo => Cond::Hs,
+        Cond::Mi => Cond::Pl,
+        Cond::Pl => Cond::Mi,
+        Cond::Vs => Cond::Vc,
+        Cond::Vc => Cond::Vs,
+        Cond::Hi => Cond::Ls,
+        Cond::Ls => Cond::Hi,
+        Cond::Ge => Cond::Lt,
+        Cond::Lt => Cond::Ge,
+        Cond::Gt => Cond::Le,
+        Cond::Le => Cond::Gt,
+    }
+}
+
+fn flag(b: bool) -> u32
+    ensures value { result ≡ one b }
+{
+    if b { 1 } else { 0 }
+}
+
+/// A distance of 26 bits, in two's complement, if it fits
+fn far(by: i32) -> Option<u32>
+    ensures { (field : _) → result ≡ Option.some field → (field ≡ wrapped 26 by) × Reaches 26 by }
+{
+    if by < -0x200_0000 || by > 0x1FF_FFFF {
+        return None;
+    }
+    Some(if by < 0 { (by + 0x400_0000) as u32 } else { by as u32 })
+}
+
+/// And one of 19 bits
+fn near(by: i32) -> Option<u32>
+    ensures { (field : _) → result ≡ Option.some field → (field ≡ wrapped 19 by) × Reaches 19 by }
+{
+    if by < -0x4_0000 || by > 0x3_FFFF {
+        return None;
+    }
+    Some(if by < 0 { (by + 0x8_0000) as u32 } else { by as u32 })
+}
+
+/// The instruction's word, if its fields fit
+pub fn encode(i: Inst) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (meaning i) × In_reach i }
+{
+    match i {
+        Inst::MovZ { wide, rd, imm, hw } => move_wide(wide, 2, hw, imm, rd),
+        Inst::MovN { wide, rd, imm, hw } => move_wide(wide, 0, hw, imm, rd),
+        Inst::MovK { wide, rd, imm, hw } => move_wide(wide, 3, hw, imm, rd),
+        Inst::Alu { op, wide, rd, rn, rm } => alu(op, wide, rd, rn, rm),
+        // Register 31 would be the stack pointer here, except as the destination of the two that set the flags.
+        Inst::AluImm { op, wide, rd, rn, imm, high } => match op {
+            ImmOp::Add => add_sub_immediate(wide, 0, 0, flag(high), imm, rn, rd),
+            ImmOp::Adds => add_sub_immediate(wide, 0, 1, flag(high), imm, rn, rd),
+            ImmOp::Sub => add_sub_immediate(wide, 1, 0, flag(high), imm, rn, rd),
+            ImmOp::Subs => add_sub_immediate(wide, 1, 1, flag(high), imm, rn, rd),
+        },
+        Inst::Madd { wide, rd, rn, rm, ra } => multiply_add(wide, 0, rm, ra, rn, rd),
+        Inst::Msub { wide, rd, rn, rm, ra } => multiply_add(wide, 1, rm, ra, rn, rd),
+        Inst::Udiv { wide, rd, rn, rm } => two_source(wide, 2, rm, rn, rd),
+        Inst::Sdiv { wide, rd, rn, rm } => two_source(wide, 3, rm, rn, rd),
+        Inst::Shift { op, wide, rd, rn, rm } => match op {
+            ShiftOp::Lsl => two_source(wide, 8, rm, rn, rd),
+            ShiftOp::Lsr => two_source(wide, 9, rm, rn, rd),
+            ShiftOp::Asr => two_source(wide, 10, rm, rn, rd),
+            ShiftOp::Ror => two_source(wide, 11, rm, rn, rd),
+        },
+        Inst::Ubfm { wide, rd, rn, immr, imms } => bitfield(wide, 2, immr, imms, rn, rd),
+        Inst::Sbfm { wide, rd, rn, immr, imms } => bitfield(wide, 0, immr, imms, rn, rd),
+        Inst::Extr { wide, rd, rn, rm, lsb } => extract(wide, rm, lsb, rn, rd),
+        Inst::Csel { wide, rd, rn, rm, cond } => conditional_select(wide, rm, cond_bits(cond), 0, rn, rd),
+        Inst::Csinc { wide, rd, rn, rm, cond } => conditional_select(wide, rm, cond_bits(cond), 1, rn, rd),
+        Inst::Clz { wide, rd, rn } => one_source(wide, 4, rn, rd),
+        Inst::Rbit { wide, rd, rn } => one_source(wide, 0, rn, rd),
+        // The index register is added whole: the option is LSL with no shift.
+        Inst::LoadReg { how, rt, rn, rm } => load(how, rt, rn, rm),
+        Inst::StoreReg { how, rt, rn, rm } => match how {
+            Store::X => load_store_register(3, 0, rm, rn, rt),
+            Store::W => load_store_register(2, 0, rm, rn, rt),
+            Store::H => load_store_register(1, 0, rm, rn, rt),
+            Store::B => load_store_register(0, 0, rm, rn, rt),
+        },
+        Inst::LoadDown { rt, rn, by } => {
+            if by < 1 || by > 256 {
+                return None;
+            }
+            load_store_unscaled(1, 512 - by, rn, rt)
+        }
+        Inst::StoreDown { rt, rn, by } => {
+            if by < 1 || by > 256 {
+                return None;
+            }
+            load_store_unscaled(0, 512 - by, rn, rt)
+        }
+        Inst::Push { rt, rn } => load_store_indexed(0, 504, 1, rn, rt),
+        Inst::Pop { rt, rn } => load_store_indexed(1, 8, 0, rn, rt),
+        Inst::B { by } => branch(far(by)?),
+        Inst::BCond { cond, by } => branch_conditional(near(by)?, cond_bits(cond)),
+        Inst::Cbnz { wide, rt, by } => compare_branch(wide, 1, near(by)?, rt),
+        // The distance counts bytes, but its low two bits have a field of their own.
+        Inst::Adr { rd, by } => pc_relative(0, near(by)?, rd),
+        Inst::Ret { rn } => return_to(rn),
+        Inst::Svc => Some(0xD400_0001),
+        Inst::ToFloat { double, rd, rn } => float_integer(double, double, 0, 7, rn, rd),
+        Inst::FromFloat { double, rd, rn } => float_integer(double, double, 0, 6, rn, rd),
+        Inst::Float { op, double, rd, rn, rm } => match op {
+            FloatOp::Mul => float_two(double, rm, 0, rn, rd),
+            FloatOp::Div => float_two(double, rm, 1, rn, rd),
+            FloatOp::Add => float_two(double, rm, 2, rn, rd),
+            FloatOp::Sub => float_two(double, rm, 3, rn, rd),
+            FloatOp::Max => float_two(double, rm, 4, rn, rd),
+            FloatOp::Min => float_two(double, rm, 5, rn, rd),
+        },
+        Inst::FloatOne { op, double, rd, rn } => match op {
+            FloatUn::Sqrt => float_one(double, 3, rn, rd),
+            FloatUn::Near => float_one(double, 8, rn, rd),
+            FloatUn::Up => float_one(double, 9, rn, rd),
+            FloatUn::Down => float_one(double, 10, rn, rd),
+            FloatUn::Cut => float_one(double, 11, rn, rd),
+        },
+        Inst::Fcmp { double, rn, rm } => float_compare(double, rm, rn),
+        Inst::Widen { rd, rn } => float_one(false, 5, rn, rd),
+        Inst::Narrow { rd, rn } => float_one(true, 4, rn, rd),
+        Inst::OfInt { signed, wide, double, rd, rn } => float_integer(wide, double, 0, 3 - flag(signed), rn, rd),
+        Inst::ToInt { signed, wide, double, rd, rn } => float_integer(wide, double, 3, 1 - flag(signed), rn, rd),
+        Inst::Cnt { rd, rn } => count_bits(rn, rd),
+        Inst::Addv { rd, rn } => add_across(rn, rd),
+        Inst::WriteFpcr { rt } => write_fpcr(rt),
+    }
+}
+
+fn alu(op: AluOp, wide: bool, rd: u32, rn: u32, rm: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (alu_meaning op (one wide) rm rn rd) }
+{
+    match op {
+        AluOp::Add => add_sub_register(wide, 0, 0, rm, rn, rd),
+        AluOp::Adds => add_sub_register(wide, 0, 1, rm, rn, rd),
+        AluOp::Sub => add_sub_register(wide, 1, 0, rm, rn, rd),
+        AluOp::Subs => add_sub_register(wide, 1, 1, rm, rn, rd),
+        AluOp::And => logical_register(wide, 0, rm, rn, rd),
+        AluOp::Orr => logical_register(wide, 1, rm, rn, rd),
+        AluOp::Eor => logical_register(wide, 2, rm, rn, rd),
+        AluOp::Ands => logical_register(wide, 3, rm, rn, rd),
+    }
+}
+
+fn load(how: Load, rt: u32, rn: u32, rm: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (load_meaning how rm rn rt) }
+{
+    match how {
+        Load::X => load_store_register(3, 1, rm, rn, rt),
+        Load::W => load_store_register(2, 1, rm, rn, rt),
+        Load::H => load_store_register(1, 1, rm, rn, rt),
+        Load::B => load_store_register(0, 1, rm, rn, rt),
+        Load::SbX => load_store_register(0, 2, rm, rn, rt),
+        Load::SbW => load_store_register(0, 3, rm, rn, rt),
+        Load::ShX => load_store_register(1, 2, rm, rn, rt),
+        Load::ShW => load_store_register(1, 3, rm, rn, rt),
+        Load::Sw => load_store_register(2, 2, rm, rn, rt),
+    }
+}
+
+// ---- A function for each class of instructions in the model. The words are sums, since no two fields share a bit.
+
+fn move_wide(wide: bool, opc: u32, hw: u32, imm16: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.move_wide (one wide) opc hw imm16 d) }
+{
+    if opc > 3 || hw > 3 || imm16 > 65535 || d > 31 {
+        return None;
+    }
+    if opc == 1 || (!wide && hw > 1) {
+        return None;
+    }
+    Some(0x12800000 + flag(wide) * 0x80000000 + opc * 0x20000000 + hw * 0x200000 + imm16 * 0x20 + d)
+}
+
+fn add_sub_register(wide: bool, op: u32, s: u32, m: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.add_sub_register (one wide) op s m n d) }
+{
+    if op > 1 || s > 1 || m > 31 || n > 31 || d > 31 {
+        return None;
+    }
+    Some(0xB000000 + flag(wide) * 0x80000000 + op * 0x40000000 + s * 0x20000000 + m * 0x10000 + n * 0x20 + d)
+}
+
+fn logical_register(wide: bool, opc: u32, m: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.logical_register (one wide) opc m n d) }
+{
+    if opc > 3 || m > 31 || n > 31 || d > 31 {
+        return None;
+    }
+    Some(0xA000000 + flag(wide) * 0x80000000 + opc * 0x20000000 + m * 0x10000 + n * 0x20 + d)
+}
+
+fn add_sub_immediate(wide: bool, op: u32, s: u32, sh: u32, imm12: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.add_sub_immediate (one wide) op s sh imm12 n d) }
+{
+    if op > 1 || s > 1 || sh > 1 || imm12 > 4095 || n > 31 || d > 31 {
+        return None;
+    }
+    if n == 31 || (d == 31 && s != 1) {
+        return None;
+    }
+    Some(0x11000000 + flag(wide) * 0x80000000 + op * 0x40000000 + s * 0x20000000 + sh * 0x400000 + imm12 * 0x400 + n * 0x20 + d)
+}
+
+fn multiply_add(wide: bool, o0: u32, m: u32, a: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.multiply_add (one wide) o0 m a n d) }
+{
+    if o0 > 1 || m > 31 || a > 31 || n > 31 || d > 31 {
+        return None;
+    }
+    Some(0x1B000000 + flag(wide) * 0x80000000 + o0 * 0x8000 + m * 0x10000 + a * 0x400 + n * 0x20 + d)
+}
+
+fn two_source(wide: bool, opcode: u32, m: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.two_source (one wide) opcode m n d) }
+{
+    if opcode > 63 || m > 31 || n > 31 || d > 31 {
+        return None;
+    }
+    if opcode < 2 || (opcode > 3 && opcode < 8) || opcode > 11 {
+        return None;
+    }
+    Some(0x1AC00000 + flag(wide) * 0x80000000 + opcode * 0x400 + m * 0x10000 + n * 0x20 + d)
+}
+
+fn one_source(wide: bool, opcode: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.one_source (one wide) opcode n d) }
+{
+    if opcode > 63 || n > 31 || d > 31 {
+        return None;
+    }
+    if opcode != 0 && opcode != 4 {
+        return None;
+    }
+    Some(0x5AC00000 + flag(wide) * 0x80000000 + opcode * 0x400 + n * 0x20 + d)
+}
+
+fn bitfield(wide: bool, opc: u32, immr: u32, imms: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.bitfield (one wide) opc immr imms n d) }
+{
+    if opc > 3 || immr > 63 || imms > 63 || n > 31 || d > 31 {
+        return None;
+    }
+    if (opc != 0 && opc != 2) || (!wide && (immr > 31 || imms > 31)) {
+        return None;
+    }
+    Some(0x13000000 + flag(wide) * 0x80000000 + opc * 0x20000000 + immr * 0x10000 + imms * 0x400 + n * 0x20 + d + flag(wide) * 0x400000)
+}
+
+fn extract(wide: bool, m: u32, imms: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.extract (one wide) m imms n d) }
+{
+    if m > 31 || imms > 63 || n > 31 || d > 31 {
+        return None;
+    }
+    if !wide && imms > 31 {
+        return None;
+    }
+    Some(0x13800000 + flag(wide) * 0x80000000 + m * 0x10000 + imms * 0x400 + n * 0x20 + d + flag(wide) * 0x400000)
+}
+
+fn conditional_select(wide: bool, m: u32, condition: u32, op2: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.conditional_select (one wide) m condition op2 n d) }
+{
+    if m > 31 || condition > 15 || op2 > 3 || n > 31 || d > 31 {
+        return None;
+    }
+    if op2 > 1 {
+        return None;
+    }
+    Some(0x1A800000 + flag(wide) * 0x80000000 + m * 0x10000 + condition * 0x1000 + op2 * 0x400 + n * 0x20 + d)
+}
+
+fn load_store_register(size: u32, opc: u32, m: u32, n: u32, t: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.load_store_register size opc m n t) }
+{
+    if size > 3 || opc > 3 || m > 31 || n > 31 || t > 31 {
+        return None;
+    }
+    if n == 31 || (opc == 2 && size > 2) || (opc == 3 && size > 1) {
+        return None;
+    }
+    Some(0x38206800 + size * 0x40000000 + opc * 0x400000 + m * 0x10000 + n * 0x20 + t)
+}
+
+fn load_store_unscaled(opc: u32, imm9: u32, n: u32, t: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.load_store_unscaled opc imm9 n t) }
+{
+    if opc > 3 || imm9 > 511 || n > 31 || t > 31 {
+        return None;
+    }
+    if opc > 1 || n == 31 {
+        return None;
+    }
+    Some(0xF8000000 + opc * 0x400000 + imm9 * 0x1000 + n * 0x20 + t)
+}
+
+fn load_store_indexed(opc: u32, imm9: u32, pre: u32, n: u32, t: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.load_store_indexed opc imm9 pre n t) }
+{
+    if opc > 3 || imm9 > 511 || pre > 1 || n > 31 || t > 31 {
+        return None;
+    }
+    if opc > 1 || n == 31 || n == t {
+        return None;
+    }
+    Some(0xF8000400 + opc * 0x400000 + imm9 * 0x1000 + pre * 0x800 + n * 0x20 + t)
+}
+
+fn branch(imm26: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.branch imm26) }
+{
+    if imm26 > 67108863 {
+        return None;
+    }
+    Some(0x14000000 + imm26)
+}
+
+fn branch_conditional(imm19: u32, condition: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.branch_conditional imm19 condition) }
+{
+    if imm19 > 524287 || condition > 15 {
+        return None;
+    }
+    Some(0x54000000 + imm19 * 0x20 + condition)
+}
+
+fn compare_branch(wide: bool, op: u32, imm19: u32, t: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.compare_branch (one wide) op imm19 t) }
+{
+    if op > 1 || imm19 > 524287 || t > 31 {
+        return None;
+    }
+    Some(0x34000000 + flag(wide) * 0x80000000 + op * 0x1000000 + imm19 * 0x20 + t)
+}
+
+fn pc_relative(immlo: u32, immhi: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.pc_relative immlo immhi d) }
+{
+    if immlo > 3 || immhi > 524287 || d > 31 {
+        return None;
+    }
+    Some(0x10000000 + immlo * 0x20000000 + immhi * 0x20 + d)
+}
+
+fn return_to(n: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.return n) }
+{
+    if n > 31 {
+        return None;
+    }
+    Some(0xD65F0000 + n * 0x20)
+}
+
+fn float_integer(wide: bool, double: bool, rmode: u32, opcode: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.float_integer (one wide) (one double) rmode opcode n d) }
+{
+    if rmode > 3 || opcode > 7 || n > 31 || d > 31 {
+        return None;
+    }
+    if rmode == 0 {
+        if opcode < 2 || opcode == 4 || opcode == 5 || (opcode > 5 && wide != double) {
+            return None;
+        }
+    } else if rmode != 3 || opcode > 1 {
+        return None;
+    }
+    Some(0x1E200000 + flag(wide) * 0x80000000 + flag(double) * 0x400000 + rmode * 0x80000 + opcode * 0x10000 + n * 0x20 + d)
+}
+
+fn float_two(double: bool, m: u32, opcode: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.float_two (one double) m opcode n d) }
+{
+    if m > 31 || opcode > 15 || n > 31 || d > 31 {
+        return None;
+    }
+    if opcode > 5 {
+        return None;
+    }
+    Some(0x1E200800 + flag(double) * 0x400000 + m * 0x10000 + opcode * 0x1000 + n * 0x20 + d)
+}
+
+fn float_one(double: bool, opcode: u32, n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.float_one (one double) opcode n d) }
+{
+    if opcode > 63 || n > 31 || d > 31 {
+        return None;
+    }
+    if (opcode != 3 && opcode < 8 && (opcode != 4 || !double) && (opcode != 5 || double)) || opcode > 11 {
+        return None;
+    }
+    Some(0x1E204000 + flag(double) * 0x400000 + opcode * 0x8000 + n * 0x20 + d)
+}
+
+fn float_compare(double: bool, m: u32, n: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.float_compare (one double) m n) }
+{
+    if m > 31 || n > 31 {
+        return None;
+    }
+    Some(0x1E202000 + flag(double) * 0x400000 + m * 0x10000 + n * 0x20)
+}
+
+fn count_bits(n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.count_bits n d) }
+{
+    if n > 31 || d > 31 {
+        return None;
+    }
+    Some(0xE205800 + n * 0x20 + d)
+}
+
+fn add_across(n: u32, d: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.add_across n d) }
+{
+    if n > 31 || d > 31 {
+        return None;
+    }
+    Some(0xE31B800 + n * 0x20 + d)
+}
+
+fn write_fpcr(t: u32) -> Option<u32>
+    ensures { (w : _) → result ≡ Option.some w → IsWord w (Instruction.write_fpcr t) }
+{
+    if t > 31 {
+        return None;
+    }
+    Some(0xD51B4400 + t)
+}
+
+/// Adds the instruction's four bytes, the lowest first, if it has a word.
+pub fn add(code: &mut Vec<u8>, i: Inst) -> bool
+    ensures { result ≡ true → (bytes : List ℕ) × (code.new ≡ code.old ++ bytes) × Codes bytes [ i ] }
+{
+    let Some(w) = encode(i) else {
+        return false
+    };
+    code.push((w % 256) as u8);
+    code.push((w / 256 % 256) as u8);
+    code.push((w / 65536 % 256) as u8);
+    code.push((w / 16777216) as u8);
+    true
+}
+
+/// Adds the instructions, if each has a word.
+pub fn add_all(code: &mut Vec<u8>, all: &[Inst]) -> bool
+    ensures { result ≡ true → (bytes : List ℕ) × (code.new ≡ code.old ++ bytes) × Codes bytes all.now }
+{
+    let mut k = 0;
+    while k < all.len() {
+        if !add(code, all[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// A register's 64 bits: the fewest of MOVZ or MOVN, and then MOVK.
+pub fn constant(out: &mut Vec<Inst>, rd: u32, value: u64)
+    ensures { out.new ≡ out.old ++ loading rd value }
+{
+    let a = (value % 0x1_0000) as u32;
+    let b = (value / 0x1_0000 % 0x1_0000) as u32;
+    let c = (value / 0x1_0000_0000 % 0x1_0000) as u32;
+    let d = (value / 0x1_0000_0000_0000 % 0x1_0000) as u32;
+    let zeros = flag(a == 0) + flag(b == 0) + flag(c == 0) + flag(d == 0);
+    let ones = flag(a == 0xffff) + flag(b == 0xffff) + flag(c == 0xffff) + flag(d == 0xffff);
+    let inverted = zeros < ones;
+    let first = part(out, rd, a, 0, inverted, true);
+    let first = part(out, rd, b, 1, inverted, first);
+    let first = part(out, rd, c, 2, inverted, first);
+    let first = part(out, rd, d, 3, inverted, first);
+    if first {
+        // Every part is the one that is skipped.
+        out.push(begin(rd, if inverted { 0xffff } else { 0 }, 0, inverted));
+    }
+}
+
+fn begin(rd: u32, imm: u32, hw: u32, inverted: bool) -> Inst
+    requires { imm ≤ 65535 }
+    ensures { result ≡ begins inverted rd imm hw }
+{
+    if inverted {
+        Inst::MovN { wide: true, rd, imm: 0xffff - imm, hw }
+    } else {
+        Inst::MovZ { wide: true, rd, imm, hw }
+    }
+}
+
+/// The move for one part, if it needs one. Whether the next one would be the first
+fn part(out: &mut Vec<Inst>, rd: u32, imm: u32, hw: u32, inverted: bool, first: bool) -> bool
+    requires { imm ≤ 65535 }
+    ensures made { out.new ≡ out.old ++ part_of inverted first rd imm hw }
+    ensures next { result ≡ still inverted first imm }
+{
+    if imm == (if inverted { 0xffff } else { 0 }) {
+        return first;
+    }
+    if first {
+        out.push(begin(rd, imm, hw, inverted));
+    } else {
+        out.push(Inst::MovK { wide: true, rd, imm, hw });
+    }
+    false
+}
+
+/// `rd = rn`, all 64 bits
+pub fn mov(rd: u32, rn: u32) -> Inst {
+    Inst::Alu { op: AluOp::Orr, wide: true, rd, rn: ZR, rm: rn }
+}
+
+/// `rd` gets the low 32 bits of `rn`, and zeros above them.
+pub fn low(rd: u32, rn: u32) -> Inst {
+    Inst::Alu { op: AluOp::Orr, wide: false, rd, rn: ZR, rm: rn }
+}
+
+/// `rd` is 1 if the condition holds, and otherwise 0.
+pub fn cset(rd: u32, c: Cond) -> Inst {
+    Inst::Csinc { wide: true, rd, rn: ZR, rm: ZR, cond: invert(c) }
+}
+
+/// Compares the two registers.
+pub fn cmp(wide: bool, rn: u32, rm: u32) -> Inst {
+    Inst::Alu { op: AluOp::Subs, wide, rd: ZR, rn, rm }
+}
+
+/// Tests the register's bits.
+pub fn tst(wide: bool, rn: u32) -> Inst {
+    Inst::Alu { op: AluOp::Ands, wide, rd: ZR, rn, rm: rn }
+}
+
+/// A shift by a known count, from 1 to the size less 1
+pub fn shift_by(op: ShiftOp, wide: bool, rd: u32, rn: u32, count: u32) -> Inst {
+    let bits = if wide { 64 } else { 32 };
+    let c = count % bits;
+    match op {
+        ShiftOp::Lsl => Inst::Ubfm { wide, rd, rn, immr: (bits - c) % bits, imms: bits - 1 - c },
+        ShiftOp::Lsr => Inst::Ubfm { wide, rd, rn, immr: c, imms: bits - 1 },
+        ShiftOp::Asr => Inst::Sbfm { wide, rd, rn, immr: c, imms: bits - 1 },
+        ShiftOp::Ror => Inst::Extr { wide, rd, rn, rm: rn, lsb: c },
+    }
+}
+
+const EXIT_GROUP: u64 = 94;
+
+/// The instructions that end the program with the status
+pub fn exit(status: u64) -> Vec<Inst>
+    ensures { result ≡ exiting status }
+{
+    let mut out = Vec::new();
+    constant(&mut out, 0, status % 65536);
+    constant(&mut out, 8, EXIT_GROUP);
+    out.push(Inst::Svc);
+    out
+}

@@ -1,0 +1,247 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions of ARM64 that the model knows, by the classes and fields of Arm's reference
+-- manual (the encoding index of A64), and how a word decodes to one. A word that is not one of them
+-- decodes to nothing, and so does one whose fields the model does not cover: a shift, the stack
+-- pointer as a base or a destination, an encoding that is UNDEFINED or CONSTRAINED UNPREDICTABLE.
+-- The model claims nothing of a run that gets to such a word.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Numbers use field
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- Register 31 is the zero register in each field that the model takes it in.
+pub data Instruction : Type 0 where
+  -- Move wide (immediate): MOVN, MOVZ or MOVK, by `opc` 0, 2 or 3
+  move_wide : (sf opc hw imm16 d : ℕ) → Instruction
+  -- Add/subtract (shifted register), unshifted: ADD, ADDS, SUB, SUBS
+  add_sub_register : (sf op s m n d : ℕ) → Instruction
+  -- Logical (shifted register), unshifted and not inverted: AND, ORR, EOR, ANDS, by `opc`
+  logical_register : (sf opc m n d : ℕ) → Instruction
+  -- Add/subtract (immediate), with no stack pointer
+  add_sub_immediate : (sf op s sh imm12 n d : ℕ) → Instruction
+  -- Data-processing (3 source): MADD, MSUB, by `o0`
+  multiply_add : (sf o0 m a n d : ℕ) → Instruction
+  -- Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV, by `opcode` 2, 3, 8 to 11
+  two_source : (sf opcode m n d : ℕ) → Instruction
+  -- Data-processing (1 source): RBIT, CLZ, by `opcode` 0 or 4
+  one_source : (sf opcode n d : ℕ) → Instruction
+  -- Bitfield: SBFM, UBFM, by `opc` 0 or 2
+  bitfield : (sf opc immr imms n d : ℕ) → Instruction
+  -- Extract: EXTR
+  extract : (sf m imms n d : ℕ) → Instruction
+  -- Conditional select: CSEL, CSINC, by `op2`
+  conditional_select : (sf m condition op2 n d : ℕ) → Instruction
+  -- Load/store register (register offset), with the offset neither extended nor shifted, and no
+  -- stack pointer
+  load_store_register : (size opc m n t : ℕ) → Instruction
+  -- Load/store register (unscaled immediate), of eight bytes: STUR, LDUR
+  load_store_unscaled : (opc imm9 n t : ℕ) → Instruction
+  -- Load/store register (immediate post-indexed or pre-indexed), of eight bytes: STR, LDR
+  load_store_indexed : (opc imm9 pre n t : ℕ) → Instruction
+  -- Unconditional branch (immediate): B
+  branch : (imm26 : ℕ) → Instruction
+  -- Conditional branch (immediate): B.cond
+  branch_conditional : (imm19 condition : ℕ) → Instruction
+  -- Compare and branch (immediate): CBZ, CBNZ, by `op`
+  compare_branch : (sf op imm19 t : ℕ) → Instruction
+  -- PC-rel. addressing: ADR
+  pc_relative : (immlo immhi d : ℕ) → Instruction
+  -- Unconditional branch (register): RET
+  return : (n : ℕ) → Instruction
+  -- Exception generation: SVC
+  supervisor_call : (imm16 : ℕ) → Instruction
+  -- Conversion between floating-point and integer: FMOV (general), SCVTF, UCVTF, FCVTZS, FCVTZU
+  float_integer : (sf ftype rmode opcode n d : ℕ) → Instruction
+  -- Floating-point data-processing (2 source): FMUL, FDIV, FADD, FSUB, FMAX, FMIN
+  float_two : (ftype m opcode n d : ℕ) → Instruction
+  -- Floating-point data-processing (1 source): FSQRT, FCVT, FRINTN, FRINTP, FRINTM, FRINTZ
+  float_one : (ftype opcode n d : ℕ) → Instruction
+  -- Floating-point compare: FCMP of two registers
+  float_compare : (ftype m n : ℕ) → Instruction
+  -- Advanced SIMD two-register miscellaneous: CNT, of eight bytes
+  count_bits : (n d : ℕ) → Instruction
+  -- Advanced SIMD across lanes: ADDV, of eight bytes
+  add_across : (n d : ℕ) → Instruction
+  -- System register move: MSR FPCR
+  write_fpcr : (t : ℕ) → Instruction
+
+-- The word has these bits where the mask has ones.
+abbrev pub fits : (word mask value : ℕ) → Bool
+fits w mask value = eqb (bit_and w mask) value
+
+abbrev pub only : Bool → Instruction → Option Instruction
+only b i = cond b (some i) none
+
+abbrev pub among : ℕ → ℕ → ℕ → Bool
+among k a b = eqb k a || eqb k b
+
+-- ## Data processing
+
+abbrev pub move_wide? : ℕ → Option Instruction
+move_wide? w =
+    let sf = field w 31 1 in
+    let opc = field w 29 2 in
+    let hw = field w 21 2 in
+    only (not (eqb opc 1) && (eqb sf 1 || ltb hw 2))
+      (Instruction.move_wide sf opc hw (field w 5 16) (field w 0 5))
+
+abbrev pub add_sub_register? : ℕ → Option Instruction
+add_sub_register? w =
+    some (Instruction.add_sub_register (field w 31 1) (field w 30 1) (field w 29 1) (field w 16 5)
+      (field w 5 5) (field w 0 5))
+
+abbrev pub logical_register? : ℕ → Option Instruction
+logical_register? w =
+    some (Instruction.logical_register (field w 31 1) (field w 29 2) (field w 16 5) (field w 5 5)
+      (field w 0 5))
+
+-- Register 31 would be the stack pointer as `n`, and as `d` unless the flags are set.
+abbrev pub add_sub_immediate? : ℕ → Option Instruction
+add_sub_immediate? w =
+    let s = field w 29 1 in
+    let n = field w 5 5 in
+    let d = field w 0 5 in
+    only (not (eqb n 31) && (eqb s 1 || not (eqb d 31)))
+      (Instruction.add_sub_immediate (field w 31 1) (field w 30 1) s (field w 22 1) (field w 10 12) n d)
+
+abbrev pub multiply_add? : ℕ → Option Instruction
+multiply_add? w =
+    some (Instruction.multiply_add (field w 31 1) (field w 15 1) (field w 16 5) (field w 10 5)
+      (field w 5 5) (field w 0 5))
+
+abbrev pub two_source? : ℕ → Option Instruction
+two_source? w =
+    let opcode = field w 10 6 in
+    only (among opcode 2 3 || (leb 8 opcode && leb opcode 11))
+      (Instruction.two_source (field w 31 1) opcode (field w 16 5) (field w 5 5) (field w 0 5))
+
+abbrev pub one_source? : ℕ → Option Instruction
+one_source? w =
+    let opcode = field w 10 6 in
+    only (among opcode 0 4) (Instruction.one_source (field w 31 1) opcode (field w 5 5) (field w 0 5))
+
+-- `N` is `sf`, and in 32 bits the two counts are below 32.
+abbrev pub bitfield? : ℕ → Option Instruction
+bitfield? w =
+    let sf = field w 31 1 in
+    let opc = field w 29 2 in
+    let immr = field w 16 6 in
+    let imms = field w 10 6 in
+    only (among opc 0 2 && eqb (field w 22 1) sf && (eqb sf 1 || (ltb immr 32 && ltb imms 32)))
+      (Instruction.bitfield sf opc immr imms (field w 5 5) (field w 0 5))
+
+abbrev pub extract? : ℕ → Option Instruction
+extract? w =
+    let sf = field w 31 1 in
+    let imms = field w 10 6 in
+    only (eqb (field w 22 1) sf && (eqb sf 1 || ltb imms 32))
+      (Instruction.extract sf (field w 16 5) imms (field w 5 5) (field w 0 5))
+
+abbrev pub conditional_select? : ℕ → Option Instruction
+conditional_select? w =
+    let op2 = field w 10 2 in
+    only (among op2 0 1)
+      (Instruction.conditional_select (field w 31 1) (field w 16 5) (field w 12 4) op2 (field w 5 5)
+        (field w 0 5))
+
+-- ## Loads and stores
+
+-- Stores, loads, and signed loads to 64 or 32 bits of so many bytes as there are
+abbrev pub load_store_register? : ℕ → Option Instruction
+load_store_register? w =
+    let size = field w 30 2 in
+    let opc = field w 22 2 in
+    let n = field w 5 5 in
+    only
+      (not (eqb n 31)
+        && (ltb opc 2 || (eqb opc 2 && ltb size 3) || (eqb opc 3 && ltb size 2)))
+      (Instruction.load_store_register size opc (field w 16 5) n (field w 0 5))
+
+abbrev pub load_store_unscaled? : ℕ → Option Instruction
+load_store_unscaled? w =
+    let opc = field w 22 2 in
+    let n = field w 5 5 in
+    only (eqb (field w 30 2) 3 && ltb opc 2 && not (eqb n 31))
+      (Instruction.load_store_unscaled opc (field w 12 9) n (field w 0 5))
+
+-- With the base written back, it may be neither the stack pointer nor the register loaded or stored.
+abbrev pub load_store_indexed? : ℕ → Option Instruction
+load_store_indexed? w =
+    let opc = field w 22 2 in
+    let n = field w 5 5 in
+    let t = field w 0 5 in
+    only (eqb (field w 30 2) 3 && ltb opc 2 && not (eqb n 31) && not (eqb n t))
+      (Instruction.load_store_indexed opc (field w 12 9) (field w 11 1) n t)
+
+-- ## Branches and the rest
+
+abbrev pub float_integer? : ℕ → Option Instruction
+float_integer? w =
+    let sf = field w 31 1 in
+    let ftype = field w 22 2 in
+    let rmode = field w 19 2 in
+    let opcode = field w 16 3 in
+    let converts = ltb ftype 2 && ((eqb rmode 0 && among opcode 2 3) || (eqb rmode 3 && among opcode 0 1)) in
+    let moves = eqb rmode 0 && among opcode 6 7 && eqb ftype sf in
+    only (converts || moves) (Instruction.float_integer sf ftype rmode opcode (field w 5 5) (field w 0 5))
+
+abbrev pub float_two? : ℕ → Option Instruction
+float_two? w =
+    let ftype = field w 22 2 in
+    let opcode = field w 12 4 in
+    only (ltb ftype 2 && ltb opcode 6)
+      (Instruction.float_two ftype (field w 16 5) opcode (field w 5 5) (field w 0 5))
+
+-- FCVT goes from double to single precision by `opcode` 4, and back by 5.
+abbrev pub float_one? : ℕ → Option Instruction
+float_one? w =
+    let ftype = field w 22 2 in
+    let opcode = field w 15 6 in
+    only
+      (ltb ftype 2
+        && (eqb opcode 3 || (eqb opcode 4 && eqb ftype 1) || (eqb opcode 5 && eqb ftype 0)
+          || (leb 8 opcode && leb opcode 11)))
+      (Instruction.float_one ftype opcode (field w 5 5) (field w 0 5))
+
+abbrev pub float_compare? : ℕ → Option Instruction
+float_compare? w =
+    let ftype = field w 22 2 in
+    only (ltb ftype 2) (Instruction.float_compare ftype (field w 16 5) (field w 5 5))
+
+-- A word, from the instruction's four bytes, the lowest first
+abbrev pub decode : ℕ → Option Instruction
+decode w =
+    cond (fits w 0x1F800000 0x12800000) (move_wide? w) (
+    cond (fits w 0x1FE0FC00 0x0B000000) (add_sub_register? w) (
+    cond (fits w 0x1FE0FC00 0x0A000000) (logical_register? w) (
+    cond (fits w 0x1F800000 0x11000000) (add_sub_immediate? w) (
+    cond (fits w 0x7FE00000 0x1B000000) (multiply_add? w) (
+    cond (fits w 0x7FE00000 0x1AC00000) (two_source? w) (
+    cond (fits w 0x7FFF0000 0x5AC00000) (one_source? w) (
+    cond (fits w 0x1F800000 0x13000000) (bitfield? w) (
+    cond (fits w 0x7FA00000 0x13800000) (extract? w) (
+    cond (fits w 0x7FE00000 0x1A800000) (conditional_select? w) (
+    cond (fits w 0x3F20FC00 0x38206800) (load_store_register? w) (
+    cond (fits w 0x3F200C00 0x38000000) (load_store_unscaled? w) (
+    cond (fits w 0x3F200400 0x38000400) (load_store_indexed? w) (
+    cond (fits w 0xFC000000 0x14000000) (some (Instruction.branch (field w 0 26))) (
+    cond (fits w 0xFF000010 0x54000000)
+      (some (Instruction.branch_conditional (field w 5 19) (field w 0 4))) (
+    cond (fits w 0x7E000000 0x34000000)
+      (some (Instruction.compare_branch (field w 31 1) (field w 24 1) (field w 5 19) (field w 0 5))) (
+    cond (fits w 0x9F000000 0x10000000)
+      (some (Instruction.pc_relative (field w 29 2) (field w 5 19) (field w 0 5))) (
+    cond (fits w 0xFFFFFC1F 0xD65F0000) (some (Instruction.return (field w 5 5))) (
+    cond (fits w 0xFFE0001F 0xD4000001) (some (Instruction.supervisor_call (field w 5 16))) (
+    cond (fits w 0x7F20FC00 0x1E200000) (float_integer? w) (
+    cond (fits w 0xFF200C00 0x1E200800) (float_two? w) (
+    cond (fits w 0xFF207C00 0x1E204000) (float_one? w) (
+    cond (fits w 0xFF20FC1F 0x1E202000) (float_compare? w) (
+    cond (fits w 0xFFFFFC00 0x0E205800) (some (Instruction.count_bits (field w 5 5) (field w 0 5))) (
+    cond (fits w 0xFFFFFC00 0x0E31B800) (some (Instruction.add_across (field w 5 5) (field w 0 5))) (
+    cond (fits w 0xFFFFFFE0 0xD51B4400) (some (Instruction.write_fpcr (field w 0 5)))
+      none)))))))))))))))))))))))))

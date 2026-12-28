@@ -1,0 +1,335 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction that the model knows does to a thread at EL0, as the `Operation` sections of
+-- Arm's reference manual have it: little-endian data, unaligned accesses allowed (SCTLR_EL1.A zero, as
+-- Linux sets it), no tags in addresses. An access to memory that the program may not make in that way,
+-- or an instruction fetch from memory it may not run, stops the model, which then claims nothing.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from ArmThread.Decoding use Instruction, decode
+use ArmThread.Decoding.Instruction.{
+  add_across, add_sub_immediate, add_sub_register, bitfield, branch, branch_conditional, compare_branch,
+  conditional_select, count_bits, extract, float_compare, float_integer, float_one, float_two,
+  load_store_indexed, load_store_register, load_store_unscaled, logical_register, move_wide, multiply_add,
+  one_source, pc_relative, return, supervisor_call, two_source, write_fpcr,
+}
+from ArmThread.Floats use
+    compare, narrow, of_signed, of_unsigned, round_whole, to_signed_bits, to_unsigned_bits, two, unary, widen,
+    width
+from ArmThread.Numbers use
+    Flags, add_with_carry, bit, count_ones, field, holds, invert, leading_zeros, logic_flags, negative,
+    offset_by, ones, reverse, ror, sign_extend
+from RattleIeee.Arithmetic use sqrt
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte
+from X86User.Machine.Interface use U64
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, Option-elim, none, some
+
+-- ## Memory
+
+-- What the program may do at an address
+pub data Access : Type 0 where
+  unmapped read_write read_execute : Access
+
+abbrev pub can_read : Access → Bool
+can_read Access.unmapped = false
+can_read Access.read_write = true
+can_read Access.read_execute = true
+
+abbrev pub can_write : Access → Bool
+can_write Access.unmapped = false
+can_write Access.read_write = true
+can_write Access.read_execute = false
+
+abbrev pub can_execute : Access → Bool
+can_execute Access.unmapped = false
+can_execute Access.read_write = false
+can_execute Access.read_execute = true
+
+abbrev pub Permissions : Type 0
+Permissions = ℕ → Access
+
+abbrev pub Memory : Type 0
+Memory = ℕ → Byte
+
+abbrev pub next_address : ℕ → ℕ
+next_address a = (a + 1) % 2 ^ 64
+
+-- `count` bytes from `address` on, as a number, the lowest first
+abbrev pub load : Permissions → Memory → (address count : ℕ) → Option ℕ
+load p memory a zero = some 0
+load p memory a (suc k) =
+    cond (can_read (p a))
+      (Option-elim (load p memory (next_address a) k) none λ rest. some (Bits.toNat (memory a) + 256 * rest))
+      none
+
+abbrev pub write_byte : Memory → (address : ℕ) → Byte → Memory
+write_byte memory a byte = λ b. cond (eqb b a) byte (memory b)
+
+-- The `count` low bytes of `value`, from `address` on
+abbrev pub store : Permissions → Memory → (address value count : ℕ) → Option Memory
+store p memory a value zero = some memory
+store p memory a value (suc k) =
+    cond (can_write (p a))
+      (store p (write_byte memory a (Bits.ofNat 8 value)) (next_address a) (value / 256) k)
+      none
+
+-- ## The thread
+
+pub record Core : Type 0 where
+  -- X0 to X30
+  pub x : ℕ → U64
+  -- V0 to V31
+  pub v : ℕ → Bits 128
+  pub pc : U64
+  pub flags : Flags
+  pub fpcr : U64
+
+pub record Machine : Type 0 where
+  pub core : Core
+  pub memory : Memory
+
+-- The low `size` bits of a register, where register 31 is the zero register
+abbrev pub get_x : Core → (r size : ℕ) → ℕ
+get_x c r size = cond (eqb r 31) 0 (Bits.toNat (Core.x c r) % 2 ^ size)
+
+-- Sets the register to the value's 64 bits. Register 31 is the zero register, and is left alone.
+abbrev pub set_x : Core → (r value : ℕ) → Core
+set_x c r value =
+    cond (eqb r 31) c (record c { x = λ k. cond (eqb k r) (Bits.ofNat 64 value) (Core.x c k) })
+
+abbrev pub get_v : Core → (r size : ℕ) → ℕ
+get_v c r size = Bits.toNat (Core.v c r) % 2 ^ size
+
+-- A scalar result clears the rest of the vector register.
+abbrev pub set_v : Core → (r value : ℕ) → Core
+set_v c r value = record c { v = λ k. cond (eqb k r) (Bits.ofNat 128 value) (Core.v c k) }
+
+abbrev pub set_flags : Core → Flags → Core
+set_flags c f = record c { flags = f }
+
+abbrev pub set_pc : Core → ℕ → Core
+set_pc c pc = record c { pc = Bits.ofNat 64 pc }
+
+abbrev pub pc_of : Core → ℕ
+pc_of c = Bits.toNat (Core.pc c)
+
+-- What an instruction leads to
+pub data Effect : Type 0 where
+  -- The thread goes on.
+  next : Machine → Effect
+  -- The thread calls Linux, which returns to the program counter given.
+  call : Machine → Effect
+  -- The model claims nothing from here on.
+  stuck : Effect
+
+-- On to the next instruction
+abbrev pub on : Memory → Core → Effect
+on memory c = Effect.next (record { core = set_pc c (pc_of c + 4); memory = memory })
+
+abbrev pub jump : Memory → Core → (target : ℕ) → Effect
+jump memory c target = Effect.next (record { core = set_pc c target; memory = memory })
+
+abbrev pub size : (sf : ℕ) → ℕ
+size sf = cond (eqb sf 1) 64 32
+
+-- ## Numbers
+
+-- The magnitude of a value in two's complement
+abbrev pub magnitude : (n x : ℕ) → ℕ
+magnitude n x = cond (negative n x) (2 ^ n - x % 2 ^ n) (x % 2 ^ n)
+
+-- SDIV: rounded toward zero, and zero for a divisor of zero
+abbrev pub signed_divide : (n a b : ℕ) → ℕ
+signed_divide n a b =
+    cond (eqb (b % 2 ^ n) 0) 0 (
+      let q = magnitude n a / magnitude n b in
+      cond (beq (negative n a) (negative n b)) (q % 2 ^ n) ((2 ^ n - q % 2 ^ n) % 2 ^ n))
+
+abbrev pub unsigned_divide : (n a b : ℕ) → ℕ
+unsigned_divide n a b = cond (eqb (b % 2 ^ n) 0) 0 (a % 2 ^ n / (b % 2 ^ n))
+
+-- ASR by fewer places than the size
+abbrev pub shift_signed : (n a s : ℕ) → ℕ
+shift_signed n a s = a % 2 ^ n / 2 ^ s + cond (negative n a) (ones n - ones (n - s)) 0
+
+abbrev pub shift_by : (opcode n a s : ℕ) → ℕ
+shift_by k n a s =
+    cond (eqb k 8) (a * 2 ^ s % 2 ^ n) (
+      cond (eqb k 9) (a % 2 ^ n / 2 ^ s) (cond (eqb k 10) (shift_signed n a s) (ror n a s)))
+
+-- SBFM and UBFM, with `DecodeBitMasks` for an element as wide as the register
+abbrev pub move_bits : (signed : Bool) (n src immr imms : ℕ) → ℕ
+move_bits signed n src r s =
+    let wmask = ror n (ones (s + 1)) r in
+    let tmask = ones ((s + n - r) % n + 1) in
+    let bot = bit_and (ror n src r) wmask in
+    cond signed (bit_or (bit_and (cond (bit src s) (ones n) 0) (invert n tmask)) (bit_and bot tmask))
+      (bit_and bot tmask)
+
+-- CNT and ADDV on the low eight bytes
+abbrev pub counts : (bytes value : ℕ) → ℕ
+counts zero v = 0
+counts (suc k) v = count_ones 8 (v % 256) + 256 * counts k (v / 256)
+
+abbrev pub byte_sum : (bytes value : ℕ) → ℕ
+byte_sum zero v = 0
+byte_sum (suc k) v = v % 256 + byte_sum k (v / 256)
+
+-- ## Instructions
+
+abbrev pub loaded : Memory → Core → (t opc bytes value : ℕ) → Core
+loaded memory c t opc bytes value =
+    set_x c t (
+      cond (eqb opc 2) (sign_extend (8 * bytes) 64 value) (
+        cond (eqb opc 3) (sign_extend (8 * bytes) 32 value) value))
+
+-- A load or store of register `t`, by `opc` 0 a store, 1 a load and 2 or 3 a signed load, at the
+-- address
+abbrev pub access : Permissions → Memory → Core → (opc bytes t address : ℕ) → Option Machine
+access p memory c opc bytes t address =
+    cond (eqb opc 0)
+      (Option-elim (store p memory address (get_x c t 64) bytes) none λ written.
+        some (record { core = c; memory = written }))
+      (Option-elim (load p memory address bytes) none λ value.
+        some (record { core = loaded memory c t opc bytes value; memory = memory }))
+
+abbrev pub then_on : Option Machine → Effect
+then_on m = Option-elim m Effect.stuck λ after. on after.memory after.core
+
+-- Floating point is modelled with FPCR all zeros.
+abbrev pub floats : Core → Effect → Effect
+floats c e = cond (eqb (Bits.toNat (Core.fpcr c)) 0) e Effect.stuck
+
+abbrev pub execute : Permissions → Machine → Instruction → Effect
+execute p m (move_wide sf opc hw imm d) =
+    let c = m.core in
+    let n = size sf in
+    let at = 16 * hw in
+    let old = get_x c d n in
+    on m.memory (set_x c d (
+      cond (eqb opc 0) (invert n (imm * 2 ^ at)) (
+        cond (eqb opc 2) (imm * 2 ^ at) (old - field old at 16 * 2 ^ at + imm * 2 ^ at))))
+execute p m (add_sub_register sf op s rm rn d) =
+    let c = m.core in
+    let n = size sf in
+    let b = get_x c rm n in
+    let r = add_with_carry n (get_x c rn n) (cond (eqb op 1) (invert n b) b) (eqb op 1) in
+    let c1 = set_x c d r.0 in
+    on m.memory (cond (eqb s 1) (set_flags c1 r.1) c1)
+execute p m (logical_register sf opc rm rn d) =
+    let c = m.core in
+    let n = size sf in
+    let a = get_x c rn n in
+    let b = get_x c rm n in
+    let r = cond (eqb opc 1) (bit_or a b) (cond (eqb opc 2) (bit_xor a b) (bit_and a b)) in
+    let c1 = set_x c d r in
+    on m.memory (cond (eqb opc 3) (set_flags c1 (logic_flags n r)) c1)
+execute p m (add_sub_immediate sf op s sh imm rn d) =
+    let c = m.core in
+    let n = size sf in
+    let b = imm * cond (eqb sh 1) 4096 1 in
+    let r = add_with_carry n (get_x c rn n) (cond (eqb op 1) (invert n b) b) (eqb op 1) in
+    let c1 = set_x c d r.0 in
+    on m.memory (cond (eqb s 1) (set_flags c1 r.1) c1)
+execute p m (multiply_add sf o0 rm ra rn d) =
+    let c = m.core in
+    let n = size sf in
+    let product = get_x c rn n * get_x c rm n % 2 ^ n in
+    let a = get_x c ra n in
+    on m.memory (set_x c d (cond (eqb o0 1) ((a + 2 ^ n - product) % 2 ^ n) ((a + product) % 2 ^ n)))
+execute p m (two_source sf opcode rm rn d) =
+    let c = m.core in
+    let n = size sf in
+    let a = get_x c rn n in
+    let b = get_x c rm n in
+    on m.memory (set_x c d (
+      cond (eqb opcode 2) (unsigned_divide n a b) (
+        cond (eqb opcode 3) (signed_divide n a b) (shift_by opcode n a (b % n)))))
+execute p m (one_source sf opcode rn d) =
+    let c = m.core in
+    let n = size sf in
+    let a = get_x c rn n in
+    on m.memory (set_x c d (cond (eqb opcode 0) (reverse n a) (leading_zeros n a)))
+execute p m (bitfield sf opc immr imms rn d) =
+    let c = m.core in
+    let n = size sf in
+    on m.memory (set_x c d (move_bits (eqb opc 0) n (get_x c rn n) immr imms))
+execute p m (extract sf rm imms rn d) =
+    let c = m.core in
+    let n = size sf in
+    on m.memory (set_x c d ((get_x c rn n * 2 ^ n + get_x c rm n) / 2 ^ imms % 2 ^ n))
+execute p m (conditional_select sf rm condition op2 rn d) =
+    let c = m.core in
+    let n = size sf in
+    let other = get_x c rm n in
+    on m.memory (set_x c d (
+      cond (holds condition (Core.flags c)) (get_x c rn n)
+        (cond (eqb op2 0) other ((other + 1) % 2 ^ n))))
+execute p m (load_store_register size opc rm rn t) =
+    let c = m.core in
+    then_on (access p m.memory c opc (2 ^ size) t ((get_x c rn 64 + get_x c rm 64) % 2 ^ 64))
+execute p m (load_store_unscaled opc imm9 rn t) =
+    let c = m.core in
+    then_on (access p m.memory c opc 8 t (offset_by (get_x c rn 64) 9 imm9 1))
+execute p m (load_store_indexed opc imm9 pre rn t) =
+    let c = m.core in
+    let base = get_x c rn 64 in
+    let moved = offset_by base 9 imm9 1 in
+    Option-elim (access p m.memory c opc 8 t (cond (eqb pre 1) moved base)) Effect.stuck λ after.
+      on after.memory (set_x after.core rn moved)
+execute p m (branch imm26) = jump m.memory m.core (offset_by (pc_of m.core) 26 imm26 4)
+execute p m (branch_conditional imm19 condition) =
+    let c = m.core in
+    cond (holds condition (Core.flags c)) (jump m.memory c (offset_by (pc_of c) 19 imm19 4)) (on m.memory c)
+execute p m (compare_branch sf op imm19 t) =
+    let c = m.core in
+    let zero = eqb (get_x c t (size sf)) 0 in
+    cond (cond (eqb op 1) (not zero) zero) (jump m.memory c (offset_by (pc_of c) 19 imm19 4)) (on m.memory c)
+execute p m (pc_relative immlo immhi d) =
+    let c = m.core in on m.memory (set_x c d (offset_by (pc_of c) 21 (immhi * 4 + immlo) 1))
+execute p m (return rn) = jump m.memory m.core (get_x m.core rn 64)
+execute p m (supervisor_call imm16) =
+    Effect.call (record { core = set_pc m.core (pc_of m.core + 4); memory = m.memory })
+execute p m (float_integer sf ftype rmode opcode rn d) =
+    let c = m.core in
+    let n = size sf in
+    let w = width ftype in
+    floats c (on m.memory (
+      cond (eqb opcode 6) (set_x c d (get_v c rn w)) (
+        cond (eqb opcode 7) (set_v c d (get_x c rn w)) (
+          cond (eqb rmode 0)
+            (set_v c d (cond (eqb opcode 2) (of_signed n ftype (get_x c rn n)) (of_unsigned n ftype (get_x c rn n))))
+            (set_x c d (
+              cond (eqb opcode 0) (to_signed_bits n ftype (get_v c rn w)) (to_unsigned_bits n ftype (get_v c rn w))))))))
+execute p m (float_two ftype rm opcode rn d) =
+    let c = m.core in
+    let w = width ftype in floats c (on m.memory (set_v c d (two opcode ftype (get_v c rn w) (get_v c rm w))))
+execute p m (float_one ftype opcode rn d) =
+    let c = m.core in
+    let a = get_v c rn (width ftype) in
+    floats c (on m.memory (set_v c d (
+      cond (eqb opcode 3) (unary sqrt ftype a) (
+        cond (eqb opcode 4) (narrow a) (cond (eqb opcode 5) (widen a) (round_whole opcode ftype a))))))
+execute p m (float_compare ftype rm rn) =
+    let c = m.core in
+    let w = width ftype in floats c (on m.memory (set_flags c (compare ftype (get_v c rn w) (get_v c rm w))))
+execute p m (count_bits rn d) = let c = m.core in on m.memory (set_v c d (counts 8 (get_v c rn 64)))
+execute p m (add_across rn d) = let c = m.core in on m.memory (set_v c d (byte_sum 8 (get_v c rn 64) % 256))
+execute p m (write_fpcr t) =
+    let c = m.core in on m.memory (record c { fpcr = Bits.ofNat 64 (get_x c t 64) })
+
+-- The instruction at the program counter: four bytes that the program may run, the lowest first,
+-- at an address that is a multiple of four
+abbrev pub fetch : Permissions → Machine → Option ℕ
+fetch p m =
+    let pc = pc_of m.core in
+    cond (eqb (pc % 4) 0 && can_execute (p pc) && can_execute (p (pc + 1)) && can_execute (p (pc + 2))
+        && can_execute (p (pc + 3)))
+      (load p m.memory pc 4) none
+
+abbrev pub step : Permissions → Machine → Effect
+step p m = Option-elim (fetch p m) Effect.stuck λ w. Option-elim (decode w) Effect.stuck λ i. execute p m i

@@ -1,0 +1,51 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes that are added spell the instructions.
+from RattleGenerated.Prelude use ThisTarget
+mod Adding {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+use Rattle.arm64.crate.needs {𝓁} as needs
+from Rattle.arm64.specs.Meaning use Codes, word_bytes
+from native.List use drop, drop_of_length-le, get_elem?, length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+drop_suc : {A : Type 0} (list : List A) (n : ℕ) (x : A)
+    → get_elem? list n ≡ some x
+    → drop n list ≡ x ∷ drop (suc n) list
+drop_suc [] n x is = absurd cc
+drop_suc (first ∷ rest) zero x is = cc
+drop_suc (first ∷ rest) (suc n) x is = drop_suc rest n x is
+
+drop_at : {A : Type 0} (list : List A) (n next : ℕ) (x : A)
+    → get_elem? list n ≡ some x
+    → next ≡ n + 1
+    → drop n list ≡ x ∷ drop next list
+drop_at list n next x is last =
+    let same : next ≡ suc n = omega in rw same (drop_suc list n x is)
+
+pub add-returns : needs.add-returns-goal
+add-returns it _ =
+    let w = it.in-Some.field-0 in
+    (word_bytes w,
+      it.push-4.ensures.value ∙ rw (it.push-3.ensures.value, it.push-2.ensures.value, it.push.ensures.value) (simp append_assoc),
+      (w, [], refl, it.encode-w.ensures.value w it.in-Some.is, refl))
+
+pub add_all-returns : needs.add_all-returns-goal
+add_all-returns it _ =
+    let (inside, all) = it.loop-k.invariant in
+    let past : length it.args.all.now ≤ it.loop-k.k = omega (it.loop-k-test.is, it.len.ensures.value) in
+    let over : drop it.loop-k.k it.args.all.now ≡ [] = drop_of_length-le it.args.all.now past in
+    let (bytes, made, spells) = all [] (rw over refl) in
+    (bytes, it.end-code ∙ sym (append-nil _) ∙ made, spells)
+
+pub add_all-loop-k-preserved : needs.add_all-loop-k-preserved-goal
+add_all-loop-k-preserved it =
+    let (inside, all) = it.loop-k.invariant in
+    let next = drop_at _ _ _ _ it.element-all.is it.k.is in
+    let (bytes, added, (w, after, is, word, none)) = it.add.ensures.value it.if-not-add.is in
+    (omega (it.k.is, it.loop-k-test.is, it.len.ensures.value), λ later spells.
+      let (whole, made, codes) = all (word_bytes w ++ later) (rw next (w, later, refl, word, spells)) in
+      (whole, rw (added, is, none, append_assoc) made, codes))

@@ -13,6 +13,7 @@ The work is in [`trial/`](trial). The Cargo workspace in `crates/` is still empt
 | [`trial/runtime`](trial/runtime) | An interpreter for contracts, with storage, iterators, chain queries, addresses and gas |
 | [`trial/compiler`](trial/compiler) | `wasmc`, which compiles a contract to a Linux program for x86-64 |
 | [`trial/inside`](trial/inside) | A copy of `wasmc` whose code runs in its host's own process. Its proof is done, and so is that of the switch between host and contract, but there is no whole host for it here yet |
+| [`trial/arm64`](trial/arm64) | The start of an ARM64 compiler: a model of the processor and of Linux, and a proved encoder for its instructions. The compiler itself isn't here yet |
 | [`trial/host`](trial/host) | The process that holds the storage and answers a compiled contract's host calls |
 | [`trial/joined`](trial/joined) | The theorem about a compiled contract and its host together |
 | [`trial/signatures`](trial/signatures) | Checks secp256k1, secp256r1 and Ed25519 signatures, and recovers the keys of the first two. The interpreter, the host and the engine use it as a library |
@@ -29,6 +30,7 @@ All of these programs are written in Rattle, with contracts and proofs that Ratt
 - **The two together**: if the host has a reply, then the contract gave it, by rules that know nothing of messages or processes, and the storage and gas are as the contract left them. If the contract failed, the storage has what it wrote until then. This assumes that a Linux socket pair delivers in order.
 - **BLS12-381**: `bls12_381_aggregate_g1` gives what our written rules for adding points of G1 say, and those rules are the group of Mathlib. `bls12_381_hash_to_g1`, `bls12_381_hash_to_g2` and `bls12_381_pairing_equality` take the gas and make the checks of `cosmwasm-vm`, in its order, and then give the contract what `cosmwasm-crypto` answered.
 - **The check of secp256k1, secp256r1 and Ed25519 signatures and the recovery of the keys of the first two** give exactly what our written rules say for any bytes. A second proof shows that these rules are ECDSA, and the equation that Ed25519 checks, in each curve's group as Mathlib defines it. The second one rests on excluded middle and choice. SHA-512 is as we wrote it down from its standard.
+- **For ARM64**, only the lowest layer: the bytes that the encoder writes are the instructions that they were meant to be, by our own model of ARM64, and those that load a number and those that end the program do so. No theorem covers a compiled ARM64 program.
 
 ## What is not proved
 
@@ -36,7 +38,7 @@ All of these programs are written in Rattle, with contracts and proofs that Ratt
 - The host may end a run at any time, as far as the theorems go. That it only does so where the interpreter does is tested.
 - No theorem says that the compiler and the interpreter agree over a whole run, only instruction by instruction.
 - Reading the job, finding the entry point and address encoding are only tested. So is decoding a module's bytes: that the names an import is checked under are the ones in the module, for instance.
-- The proofs rest on AnTT's checker and on Rattle's models of the processor and of Linux.
+- The proofs rest on AnTT's checker and on Rattle's models of the processor and of Linux. The ones for ARM64 rest on a model that we wrote. Tests compare it with qemu.
 
 The READMEs of the parts have the exact statements and all the limits.
 
@@ -50,7 +52,7 @@ The READMEs of the parts have the exact statements and all the limits.
 - `bls12_381_aggregate_g2` and `abort`. A call that reaches one ends the run. The sum of points of G2 is written and proved, but it takes about 750 µs a point here, for a price that stands for 24.5 µs, so it isn't connected.
 - The pairing and hashing to G1 and G2 aren't computed here. The engine asks `cosmwasm-crypto` for them, as it asks the chain for a query. Only what is around them is proved: the gas, the checks and their order, and what the contract gets.
 - The gas and the limit of `ed25519_batch_verify` for a message that signatures share are those of [CosmWasm's pull request 2728](https://github.com/CosmWasm/cosmwasm/pull/2728), which isn't merged. Until it is, such a call takes more gas here than in `cosmwasm-vm`.
-- Anything but x86-64 Linux.
+- Anything but x86-64 Linux. A compiler for ARM64 runs in our tests, but it isn't proved, so it isn't here.
 - A way to use it from a chain.
 
 ## License

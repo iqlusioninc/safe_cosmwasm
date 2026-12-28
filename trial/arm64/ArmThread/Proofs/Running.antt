@@ -1,0 +1,173 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread at the bytes of an instruction does what the instruction does, and nothing that the thread
+-- stores changes the code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Decoding use Instruction, decode
+from ArmThread.Linux use Outside, Process, Runs, Trace
+from X86User.Linux.Interface use ExitStatus
+from ArmThread.Execution use
+    Access, Core, Effect, Machine, Memory, Permissions, can_execute, can_read, can_write, execute, fetch, load,
+    next_address, pc_of, set_pc, step, store, write_byte
+use X86.Base.Bits
+use X86.Std.BitVec
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Code in memory
+
+-- From the address on, the program may run these bytes.
+abbrev pub HasCode : Permissions → Memory → (address : ℕ) → List ℕ → Type 0
+HasCode p memory a [] = Unit {0}
+HasCode p memory a (byte ∷ rest) =
+    (p a ≡ Access.read_execute) × (Bits.toNat (memory a) ≡ byte % 256) × HasCode p memory (a + 1) rest
+
+abbrev pub word_bytes : ℕ → List ℕ
+word_bytes w = (w % 256) ∷ (w / 256 % 256) ∷ (w / 65536 % 256) ∷ (w / 16777216) ∷ []
+
+pub moved_code : (p : Permissions) (memory : Memory) (a b : ℕ) (code : List ℕ)
+    → a ≡ b → HasCode p memory a code → HasCode p memory b code
+moved_code p memory a b code same has = rw⁻¹ same has
+
+pub first_code : (p : Permissions) (memory : Memory) (a : ℕ) (before after : List ℕ)
+    → HasCode p memory a (before ++ after) → HasCode p memory a before
+first_code p memory a [] after has = tt
+first_code p memory a (x ∷ before) after (may, is, has) = (may, is, first_code p memory (a + 1) before after has)
+
+pub later_code : (p : Permissions) (memory : Memory) (a : ℕ) (before after : List ℕ)
+    → HasCode p memory a (before ++ after) → HasCode p memory (a + length before) after
+later_code p memory a [] after has = moved_code p memory a (a + 0) after omega has
+later_code p memory a (x ∷ before) after (may, is, has) =
+    moved_code p memory (a + 1 + length before) (a + length (x ∷ before)) after omega
+      (later_code p memory (a + 1) before after has)
+
+-- ## Fetching
+
+pub fetched : (p : Permissions) (m : Machine) (w : ℕ)
+    → w < 2 ^ 32
+    → pc_of m.core % 4 ≡ 0
+    → pc_of m.core + 4 < 2 ^ 64
+    → HasCode p m.memory (pc_of m.core) (word_bytes w)
+    → fetch p m ≡ some w
+unfolding Option-elim
+fetched p m w small aligned low (p₀, b₀, (p₁, b₁, (p₂, b₂, (p₃, b₃, _)))) =
+    let pc = pc_of m.core in
+    let n₁ : next_address pc ≡ pc + 1 = omega in
+    let n₂ : next_address (pc + 1) ≡ pc + 1 + 1 = omega in
+    let n₃ : next_address (pc + 1 + 1) ≡ pc + 1 + 1 + 1 = omega in
+    let e₂ : pc + 2 ≡ pc + 1 + 1 = omega in
+    let e₃ : pc + 3 ≡ pc + 1 + 1 + 1 = omega in
+    let all : w % 256 % 256 + 256 * (w / 256 % 256 % 256 + 256 * (w / 65536 % 256 % 256 + 256 * (w / 16777216 % 256 + 256 * 0))) ≡ w =
+      omega in
+    rw (aligned, e₂, e₃, n₁, n₂, n₃, p₀, p₁, p₂, p₃, b₀, b₁, b₂, b₃) (ap some all)
+
+pub stepped : (p : Permissions) (m : Machine) (w : ℕ) (i : Instruction)
+    → w < 2 ^ 32
+    → decode w ≡ some i
+    → pc_of m.core % 4 ≡ 0
+    → pc_of m.core + 4 < 2 ^ 64
+    → HasCode p m.memory (pc_of m.core) (word_bytes w)
+    → step p m ≡ execute p m i
+unfolding Option-elim
+stepped p m w i small is aligned low has = rw (fetched p m w small aligned low has, is) refl
+
+-- ## Storing
+
+one_kept : (p : Permissions) (memory written : Memory) (a value k : ℕ)
+    → store p memory a value (suc k) ≡ some written
+    → (b : ℕ) → can_write (p b) ≡ false
+    → (may : Bool) → can_write (p a) ≡ may
+    → (store p (write_byte memory a (Bits.ofNat 8 value)) (next_address a) (value / 256) k ≡ some written
+        → written b ≡ write_byte memory a (Bits.ofNat 8 value) b)
+    → written b ≡ memory b
+one_kept p memory written a value k is b shut false may rest = absurd (cc (rw may at is))
+one_kept p memory written a value k is b shut true may rest =
+    let other : b ≢ a = λ same. absurd (cc (sym may, ap (λ x. can_write (p x)) same, shut)) in
+    let apart : eqb b a ≡ false = (eqb-eq-false_iff b a).1 other in
+    rest (rw may at is) ∙ rw apart refl
+
+-- A store leaves each address alone where the program may not write.
+pub store_keeps : (p : Permissions) (memory written : Memory) (a value count : ℕ)
+    → store p memory a value count ≡ some written
+    → (b : ℕ) → can_write (p b) ≡ false
+    → written b ≡ memory b
+unfolding Option-elim
+store_keeps p memory written a value zero is b shut = ap (λ m. Option-elim m (memory b) λ it. it b) (sym is)
+store_keeps p memory written a value (suc k) is b shut =
+    one_kept p memory written a value k is b shut (can_write (p a)) refl
+      λ rest. store_keeps p (write_byte memory a (Bits.ofNat 8 value)) written (next_address a) (value / 256) k rest b shut
+
+pub kept_code : (p : Permissions) (memory written : Memory) (a : ℕ) (code : List ℕ)
+    → ((b : ℕ) → can_write (p b) ≡ false → written b ≡ memory b)
+    → HasCode p memory a code
+    → HasCode p written a code
+kept_code p memory written a [] keeps has = tt
+kept_code p memory written a (x ∷ rest) keeps (may, is, has) =
+    (may, ap Bits.toNat (keeps a (ap can_write may)) ∙ is, kept_code p memory written (a + 1) rest keeps has)
+
+-- ## At a place in the code
+
+-- What does not change while the program runs: its code, and where it is
+pub record Program : Type 0 where
+  pub permissions : Permissions
+  pub base : ℕ
+  pub code : List ℕ
+  pub aligned : base % 4 ≡ 0
+  pub low : base + length code < 2 ^ 63
+
+-- The thread is about to run `rest`, which ends the code after `before`.
+pub record IsAt (x : Program) (m : Machine) (before rest : List ℕ) : Type 0 where
+  pub whole : x.code ≡ before ++ rest
+  pub in_step : length before % 4 ≡ 0
+  pub at : pc_of m.core ≡ x.base + length before
+  pub has : HasCode x.permissions m.memory x.base x.code
+
+-- The machine that the next instruction finds, if this one only writes registers and memory
+abbrev pub on_next : Core → Memory → Machine
+on_next c memory = record { core = set_pc c (pc_of c + 4); memory = memory }
+
+sized : (code before rest : List ℕ) (w : ℕ)
+    → code ≡ before ++ (word_bytes w ++ rest)
+    → length code ≡ length before + (4 + length rest)
+sized code before rest w whole =
+    let four : length (word_bytes w ++ rest) ≡ 4 + length rest = omega in
+    ap length whole ∙ length-append before (word_bytes w ++ rest) ∙ ap (λ n. length before + n) four
+
+pub at_word : (x : Program) (m : Machine) (before rest : List ℕ) (w : ℕ) (i : Instruction)
+    → IsAt x m before (word_bytes w ++ rest)
+    → w < 2 ^ 32
+    → decode w ≡ some i
+    → step x.permissions m ≡ execute x.permissions m i
+at_word x m before rest w i here small is =
+    let size : length x.code ≡ length before + (4 + length rest) =
+      sized x.code before rest w here.whole in
+    let code : HasCode x.permissions m.memory x.base (before ++ (word_bytes w ++ rest)) = rw here.whole at here.has in
+    let there = later_code x.permissions m.memory x.base before (word_bytes w ++ rest) code in
+    stepped x.permissions m w i small is
+      (omega (here.at, here.in_step, x.aligned))
+      (omega (here.at, x.low, size))
+      (rw here.at (first_code x.permissions m.memory (x.base + length before) (word_bytes w) rest there))
+
+-- After such an instruction the thread is at the next one.
+pub at_next : (x : Program) (m : Machine) (before rest : List ℕ) (w : ℕ) (c : Core) (written : Memory)
+    → IsAt x m before (word_bytes w ++ rest)
+    → pc_of c ≡ pc_of m.core
+    → ((b : ℕ) → can_write (x.permissions b) ≡ false → written b ≡ m.memory b)
+    → IsAt x (on_next c written) (before ++ word_bytes w) rest
+at_next x m before rest w c written here same keeps =
+    let size : length x.code ≡ length before + (4 + length rest) =
+      sized x.code before rest w here.whole in
+    let longer : length (before ++ word_bytes w) ≡ length before + 4 = length-append before (word_bytes w) in
+    record {
+      whole = here.whole ∙ sym (append_assoc before (word_bytes w) rest);
+      in_step = omega (longer, here.in_step);
+      at = BitVec.toNat_ofNat 64 (pc_of c + 4) ∙ omega (longer, same, here.at, x.low, size);
+      has = kept_code x.permissions m.memory written x.base x.code keeps here.has;
+    }

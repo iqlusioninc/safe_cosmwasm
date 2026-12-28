@@ -1,0 +1,166 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the compiler's instructions are in the model of ARM64, and the bytes that spell them.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from ArmThread.Decoding use Instruction, decode
+from Rattle.arm64.types use AluOp, Cond, FloatOp, FloatUn, ImmOp, Inst, Load, ShiftOp, Store
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The word decodes to this instruction.
+abbrev pub IsWord : ℕ → Instruction → Type 0
+IsWord w i = w < 2 ^ 32 × decode w ≡ some i
+
+abbrev pub one : Bool → ℕ
+one b = cond b 1 0
+
+-- A distance in two's complement of so many bits
+abbrev pub wrapped : (bits : ℕ) → ℤ → ℕ
+wrapped bits (pos n) = n
+wrapped bits (negsuc n) = 2 ^ bits - suc n
+
+-- The distance fits in so many bits, with its sign. Else the processor would take it for another one.
+abbrev pub Reaches : (bits : ℕ) → ℤ → Type 0
+Reaches bits (pos n) = n < 2 ^ (bits - 1)
+Reaches bits (negsuc n) = n < 2 ^ (bits - 1)
+
+abbrev pub cond_bits : Cond → ℕ
+cond_bits Cond.Eq = 0
+cond_bits Cond.Ne = 1
+cond_bits Cond.Hs = 2
+cond_bits Cond.Lo = 3
+cond_bits Cond.Mi = 4
+cond_bits Cond.Pl = 5
+cond_bits Cond.Vs = 6
+cond_bits Cond.Vc = 7
+cond_bits Cond.Hi = 8
+cond_bits Cond.Ls = 9
+cond_bits Cond.Ge = 10
+cond_bits Cond.Lt = 11
+cond_bits Cond.Gt = 12
+cond_bits Cond.Le = 13
+
+-- In the order of the model's fields: the second operand, the first one, and the destination
+abbrev pub alu_meaning : AluOp → (sf m n d : ℕ) → Instruction
+alu_meaning AluOp.Add sf m n d = Instruction.add_sub_register sf 0 0 m n d
+alu_meaning AluOp.Adds sf m n d = Instruction.add_sub_register sf 0 1 m n d
+alu_meaning AluOp.Sub sf m n d = Instruction.add_sub_register sf 1 0 m n d
+alu_meaning AluOp.Subs sf m n d = Instruction.add_sub_register sf 1 1 m n d
+alu_meaning AluOp.And sf m n d = Instruction.logical_register sf 0 m n d
+alu_meaning AluOp.Orr sf m n d = Instruction.logical_register sf 1 m n d
+alu_meaning AluOp.Eor sf m n d = Instruction.logical_register sf 2 m n d
+alu_meaning AluOp.Ands sf m n d = Instruction.logical_register sf 3 m n d
+
+abbrev pub immediate_meaning : ImmOp → (sf sh imm n d : ℕ) → Instruction
+immediate_meaning ImmOp.Add sf sh imm n d = Instruction.add_sub_immediate sf 0 0 sh imm n d
+immediate_meaning ImmOp.Adds sf sh imm n d = Instruction.add_sub_immediate sf 0 1 sh imm n d
+immediate_meaning ImmOp.Sub sf sh imm n d = Instruction.add_sub_immediate sf 1 0 sh imm n d
+immediate_meaning ImmOp.Subs sf sh imm n d = Instruction.add_sub_immediate sf 1 1 sh imm n d
+
+abbrev pub shift_opcode : ShiftOp → ℕ
+shift_opcode ShiftOp.Lsl = 8
+shift_opcode ShiftOp.Lsr = 9
+shift_opcode ShiftOp.Asr = 10
+shift_opcode ShiftOp.Ror = 11
+
+-- By the size of what is loaded, and whether its sign fills 64 or 32 bits
+abbrev pub load_meaning : Load → (m n t : ℕ) → Instruction
+load_meaning Load.X m n t = Instruction.load_store_register 3 1 m n t
+load_meaning Load.W m n t = Instruction.load_store_register 2 1 m n t
+load_meaning Load.H m n t = Instruction.load_store_register 1 1 m n t
+load_meaning Load.B m n t = Instruction.load_store_register 0 1 m n t
+load_meaning Load.SbX m n t = Instruction.load_store_register 0 2 m n t
+load_meaning Load.SbW m n t = Instruction.load_store_register 0 3 m n t
+load_meaning Load.ShX m n t = Instruction.load_store_register 1 2 m n t
+load_meaning Load.ShW m n t = Instruction.load_store_register 1 3 m n t
+load_meaning Load.Sw m n t = Instruction.load_store_register 2 2 m n t
+
+abbrev pub store_size : Store → ℕ
+store_size Store.X = 3
+store_size Store.W = 2
+store_size Store.H = 1
+store_size Store.B = 0
+
+abbrev pub float_opcode : FloatOp → ℕ
+float_opcode FloatOp.Mul = 0
+float_opcode FloatOp.Div = 1
+float_opcode FloatOp.Add = 2
+float_opcode FloatOp.Sub = 3
+float_opcode FloatOp.Max = 4
+float_opcode FloatOp.Min = 5
+
+abbrev pub float_one_opcode : FloatUn → ℕ
+float_one_opcode FloatUn.Sqrt = 3
+float_one_opcode FloatUn.Near = 8
+float_one_opcode FloatUn.Up = 9
+float_one_opcode FloatUn.Down = 10
+float_one_opcode FloatUn.Cut = 11
+
+abbrev pub meaning : Inst → Instruction
+meaning (Inst.MovZ wide rd imm hw) = Instruction.move_wide (one wide) 2 hw imm rd
+meaning (Inst.MovN wide rd imm hw) = Instruction.move_wide (one wide) 0 hw imm rd
+meaning (Inst.MovK wide rd imm hw) = Instruction.move_wide (one wide) 3 hw imm rd
+meaning (Inst.Alu op wide rd rn rm) = alu_meaning op (one wide) rm rn rd
+meaning (Inst.AluImm op wide rd rn imm high) = immediate_meaning op (one wide) (one high) imm rn rd
+meaning (Inst.Madd wide rd rn rm ra) = Instruction.multiply_add (one wide) 0 rm ra rn rd
+meaning (Inst.Msub wide rd rn rm ra) = Instruction.multiply_add (one wide) 1 rm ra rn rd
+meaning (Inst.Udiv wide rd rn rm) = Instruction.two_source (one wide) 2 rm rn rd
+meaning (Inst.Sdiv wide rd rn rm) = Instruction.two_source (one wide) 3 rm rn rd
+meaning (Inst.Shift op wide rd rn rm) = Instruction.two_source (one wide) (shift_opcode op) rm rn rd
+meaning (Inst.Ubfm wide rd rn immr imms) = Instruction.bitfield (one wide) 2 immr imms rn rd
+meaning (Inst.Sbfm wide rd rn immr imms) = Instruction.bitfield (one wide) 0 immr imms rn rd
+meaning (Inst.Extr wide rd rn rm lsb) = Instruction.extract (one wide) rm lsb rn rd
+meaning (Inst.Csel wide rd rn rm c) = Instruction.conditional_select (one wide) rm (cond_bits c) 0 rn rd
+meaning (Inst.Csinc wide rd rn rm c) = Instruction.conditional_select (one wide) rm (cond_bits c) 1 rn rd
+meaning (Inst.Clz wide rd rn) = Instruction.one_source (one wide) 4 rn rd
+meaning (Inst.Rbit wide rd rn) = Instruction.one_source (one wide) 0 rn rd
+meaning (Inst.LoadReg how rt rn rm) = load_meaning how rm rn rt
+meaning (Inst.StoreReg how rt rn rm) = Instruction.load_store_register (store_size how) 0 rm rn rt
+meaning (Inst.LoadDown rt rn by) = Instruction.load_store_unscaled 1 (512 - by) rn rt
+meaning (Inst.StoreDown rt rn by) = Instruction.load_store_unscaled 0 (512 - by) rn rt
+meaning (Inst.Push rt rn) = Instruction.load_store_indexed 0 504 1 rn rt
+meaning (Inst.Pop rt rn) = Instruction.load_store_indexed 1 8 0 rn rt
+meaning (Inst.B by) = Instruction.branch (wrapped 26 by)
+meaning (Inst.BCond c by) = Instruction.branch_conditional (wrapped 19 by) (cond_bits c)
+meaning (Inst.Cbnz wide rt by) = Instruction.compare_branch (one wide) 1 (wrapped 19 by) rt
+meaning (Inst.Adr rd by) = Instruction.pc_relative 0 (wrapped 19 by) rd
+meaning (Inst.Ret rn) = Instruction.return rn
+meaning Inst.Svc = Instruction.supervisor_call 0
+meaning (Inst.ToFloat double rd rn) = Instruction.float_integer (one double) (one double) 0 7 rn rd
+meaning (Inst.FromFloat double rd rn) = Instruction.float_integer (one double) (one double) 0 6 rn rd
+meaning (Inst.Float op double rd rn rm) = Instruction.float_two (one double) rm (float_opcode op) rn rd
+meaning (Inst.FloatOne op double rd rn) = Instruction.float_one (one double) (float_one_opcode op) rn rd
+meaning (Inst.Fcmp double rn rm) = Instruction.float_compare (one double) rm rn
+meaning (Inst.Widen rd rn) = Instruction.float_one 0 5 rn rd
+meaning (Inst.Narrow rd rn) = Instruction.float_one 1 4 rn rd
+meaning (Inst.OfInt signed wide double rd rn) =
+    Instruction.float_integer (one wide) (one double) 0 (3 - one signed) rn rd
+meaning (Inst.ToInt signed wide double rd rn) =
+    Instruction.float_integer (one wide) (one double) 3 (1 - one signed) rn rd
+meaning (Inst.Cnt rd rn) = Instruction.count_bits rn rd
+meaning (Inst.Addv rd rn) = Instruction.add_across rn rd
+meaning (Inst.WriteFpcr rt) = Instruction.write_fpcr rt
+
+-- Each distance that the instruction has is in reach.
+abbrev pub In_reach : Inst → Type 0
+In_reach (Inst.B by) = Reaches 26 by
+In_reach (Inst.BCond c by) = Reaches 19 by
+In_reach (Inst.Cbnz wide rt by) = Reaches 19 by
+In_reach (Inst.Adr rd by) = Reaches 19 by
+In_reach _ = Unit {0}
+
+-- A word's four bytes, the lowest first
+abbrev pub word_bytes : ℕ → List ℕ
+word_bytes w = (w % 256) ∷ (w / 256 % 256) ∷ (w / 65536 % 256) ∷ (w / 16777216) ∷ []
+
+-- These bytes are the instructions, one after another.
+abbrev pub Codes : List ℕ → List Inst → Type 0
+Codes bytes [] = bytes ≡ []
+Codes bytes (i ∷ rest) =
+    (w : ℕ) × (after : List ℕ) × (bytes ≡ word_bytes w ++ after) × (IsWord w (meaning i) × In_reach i)
+    × Codes after rest

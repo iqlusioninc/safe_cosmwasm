@@ -1,6 +1,6 @@
 """crypto_verify.py COSMWASM: queries for CosmWasm's own contract crypto-verify, one in each line, for `harness queries`. They use the values of its tests in
-contracts/crypto-verify/tests/integration.rs, as they are and damaged. Those for BLS12-381 are left out, as the engines don't have it."""
-import base64, json, re, sys
+contracts/crypto-verify/tests/integration.rs, as they are and damaged."""
+import base64, hashlib, json, re, sys
 text = open(sys.argv[1] + '/contracts/crypto-verify/tests/integration.rs').read(); b = lambda x: base64.b64encode(bytes(x)).decode()
 const = dict(re.findall(r'const (\w+): &str\s*=\s*r?#?"((?:[^"]|"(?!#?;))*)"#?;', text)); raw = {k: bytes.fromhex(v) for k, v in re.findall(r'const (\w+): &\[u8\]\s*=\s*&hex!\("(\w+)"\)', text)}
 said = lambda kind, **m: print(json.dumps({kind: m}, separators=(',', ':')))
@@ -29,4 +29,15 @@ w = {k[9:]: v for k, v in raw.items() if k.startswith('WEBAUTHN_')}
 for json_ in (const['WEBAUTHN_CLIENT_DATA_JSON'], const['WEBAUTHN_CLIENT_DATA_JSON'] + 'tampering'):
     for r in (w['SIGNATURE_R'], flipped(w['SIGNATURE_R'], 0)):
         for x in (w['PUBLIC_KEY_X'], flipped(w['PUBLIC_KEY_X'])): said('verify_webauthn', authenticator_data=b(w['AUTHENTICATOR_DATA']), client_data_json=json_, challenge=b(w['CHALLENGE']), x=b(x), y=b(w['PUBLIC_KEY_Y']), r=b(r), s=b(w['SIGNATURE_S']))
+pk_leo = bytes.fromhex(re.search(r'const PK_LEO_MAINNET: \[u8; 48\] = hex!\("(\w+)"\)', text)[1]); pk_quick = bytes.fromhex(re.search(r'const PK_QUICKNET: \[u8; 96\] = hex!\("(\w+)"\)', text)[1])
+dst = dict(re.findall(r'const (DOMAIN_HASH_TO_G[12]): &\[u8\] = b"([^"]+)";', text)); g1 = text[text.index('fn bls12_381_verifies_g1'):]; g2 = text[text.index('fn bls12_381_verifies_g2'):]
+drand = lambda round_, previous: hashlib.sha256(previous + round_.to_bytes(8, 'big')).digest()
+hexes = lambda body: re.findall(r'hex::decode\("(\w+)"\)', body)
+for kind, pk, (sig,), m, d in (('verify_bls12_pairing_equality_g1', pk_leo, hexes(g1)[1:2], drand(72785, bytes.fromhex(hexes(g1)[0])), dst['DOMAIN_HASH_TO_G2'].encode()),
+                               ('verify_bls12_pairing_equality_g2', pk_quick, hexes(g2)[:1], drand(123, b''), dst['DOMAIN_HASH_TO_G1'].encode())):
+    sig = bytes.fromhex(sig)
+    for mm in (m, flipped(m), b''):
+        for ss in (sig, flipped(sig), flipped(sig, 0), sig[:-1], b''):
+            for pp in (pk, flipped(pk, 30), pk[:-1]):
+                for dd in (d, d[:-1], b''): said(kind, signature=b(ss), pubkey=b(pp), msg=b(mm), dst=b(dd))
 print('{"list_verification_schemes":{}}')

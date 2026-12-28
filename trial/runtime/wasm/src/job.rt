@@ -6,12 +6,13 @@
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
 //! through; 2: a module size limit follows; 4: a storage follows; 8: the calls may only read the storage;
-//! 16: a chain follows; 32: gas prices follow, and calls of entry points have a gas limit; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
+//! 16: a chain follows; 32: gas prices follow, and calls of entry points have a gas limit; 64: cosmwasm-crypto's answers follow; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
 //! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), with flag 4 a u32
 //! count of storage entries, each a u32 length and the key, and a u32 length and the value, with flag 16 a
 //! u32 length and the prefix of the chain's addresses, and the chain's answers to queries in the way of a
 //! storage, by request, with flag 32 the `Prices` of gas.rt as u64s in their order and the gas that the chain took
-//! for each answer, in the way of a storage, by request and as a u64, a u32 count of calls, and then each call:
+//! for each answer, in the way of a storage, by request and as a u64, with flag 64 the answers of cosmwasm-crypto in the way of a storage, by request
+//! (see `curves.rt`), a u32 count of calls, and then each call:
 //! a u8 kind (1: call an export, 2: read an exported global, 3: write out the storage, with nothing more
 //! after the kind, 4: call a CosmWasm entry point), a u32 length and the export's name,
 //! and for a call, a u32 count of arguments, each a u8 type (0x7f i32, 0x7e i64) and its u64 bits,
@@ -25,7 +26,8 @@
 //! An entry point gives `ok` and its result in hexadecimal. The storage is a line `entry KEY VALUE` for
 //! each entry, in hexadecimal and in the order of the keys, and then `ok`. If a contract asks the
 //! chain something that the job has no answer to, the output ends with a line `query REQUEST`, in hexadecimal:
-//! run the job again with the answer. With flag 32, a line `gas N` after each call of an entry point says how much
+//! run the job again with the answer. If it needs an answer of cosmwasm-crypto that the job doesn't have, the output ends with a line
+//! `crypto REQUEST`, in the same way. With flag 32, a line `gas N` after each call of an entry point says how much
 //! gas is left, and before a `query` line, how much the chain may take for the answer.
 
 use crate::address;
@@ -382,6 +384,7 @@ pub struct Job<'a> {
     pub answers: Store,
     pub prices: Prices,
     pub costs: Store,
+    pub crypto: Store,
     pub count: u32,
 }
 
@@ -395,7 +398,7 @@ pub fn head<'a>(job: &'a [u8], pos: &mut usize) -> Option<Job<'a>> {
     let Some(cap) = u32_le(job, pos) else { return None };
     let Some(flags) = byte(job, pos) else { return None };
     let Some(start_fuel) = u64_le(job, pos) else { return None };
-    if flags & !63 != 0 {
+    if flags & !127 != 0 {
         return None;
     }
     let mut max_module = module::MAX_MODULE;
@@ -427,8 +430,13 @@ pub fn head<'a>(job: &'a [u8], pos: &mut usize) -> Option<Job<'a>> {
         given_prices = p;
         costs = given;
     }
+    let mut crypto = Store::new();
+    if flags & 64 != 0 {
+        let Some(given) = storage(job, pos) else { return None };
+        crypto = given;
+    }
     let Some(count) = u32_le(job, pos) else { return None };
-    Some(Job { wasm, input, cap, flags, start_fuel, max_module, store, prefix, answers, prices: given_prices, costs, count })
+    Some(Job { wasm, input, cap, flags, start_fuel, max_module, store, prefix, answers, prices: given_prices, costs, crypto, count })
 }
 
 /// Whether the bytes begin as a job does.
@@ -450,7 +458,7 @@ pub fn run(job: &[u8]) -> Vec<u8> {
         return out;
     }
     let Some(it) = head(job, &mut pos) else { push_str(&mut out, b"error: bad job\n"); return out };
-    let Job { wasm, input, cap, flags, start_fuel, max_module, store, prefix, answers, prices: given_prices, costs, count } = it;
+    let Job { wasm, input, cap, flags, start_fuel, max_module, store, prefix, answers, prices: given_prices, costs, crypto, count } = it;
     let priced = flags & 32 != 0;
 
     let m = match module::decode(wasm, max_module) {
@@ -469,12 +477,12 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices: given_prices, costs };
+    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, crypto, wants: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices: given_prices, costs };
     if let Some(f) = start {
         if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel, &mut unlimited()) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
-            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _, prices: _, costs: _ } = h;
+            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, crypto: _, wants: _, iterators: _, room: _, prices: _, costs: _ } = h;
             return out;
         }
     }
@@ -499,11 +507,17 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             h.out.push(b'\n');
             break;
         }
+        if let Some(request) = &h.wants {
+            push_str(&mut h.out, b"crypto ");
+            push_hex(&mut h.out, request);
+            h.out.push(b'\n');
+            break;
+        }
         if !ok {
             push_str(&mut h.out, b"error: bad job\n");
             break;
         }
     }
-    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, iterators: _, room: _, prices: _, costs: _ } = h;
+    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, crypto: _, wants: _, iterators: _, room: _, prices: _, costs: _ } = h;
     out
 }

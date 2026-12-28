@@ -1,5 +1,5 @@
 """den1-heavy float_bugs.py TOOLCHAIN WORK [PATTERN] [WORKERS]: puts one bug at a time into what the interpreter does with floats, with the stack of
-calls and with signatures, and shows what its proof says. Every bug has to be refused, and the control proved. WORK is a folder for its files."""
+calls and with signatures, and shows what its proof says. Every bug has to be refused, but for those named `not refused`, and the control proved. WORK is a folder for its files."""
 import concurrent.futures as cf, os, queue, re, shutil, subprocess, sys, time
 toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern, workers = (sys.argv[3:] + [''] * 2)[:2]; workers = int(workers or 2)
 here = os.path.dirname(os.path.abspath(__file__)); runtime = f'{here}/../runtime'
@@ -68,6 +68,41 @@ BUGS = [('control', '', ''),
  ('the operands change places', 'let b = pop(stack)?;\n        let a = pop(stack)?;\n        let r = two', 'let a = pop(stack)?;\n        let b = pop(stack)?;\n        let r = two'),
  ('the result is there twice', '        stack.push(r);\n        return Ok(());', '        stack.push(r);\n        stack.push(r);\n        return Ok(());')]
 BUGS = [(*b, 'float.rt')[:4] for b in BUGS]
+V, H = 'curves.rt', 'host.rt'
+BUGS += [
+ ('bls: a point of a sum costs 1 us more', '(68 + 12 * count)', '(68 + 13 * count)', V),
+ ('bls: a sum costs 1 us more', '(68 + 12 * count)', '(69 + 12 * count)', V),
+ ('bls: hashing to G1 costs 1 us more', '{ 563 } else { 871 }', '{ 564 } else { 871 }', V),
+ ('bls: the prices of hashing change places', '{ 563 } else { 871 }', '{ 871 } else { 563 }', V),
+ ('bls: a pair costs 1 us less', '163 * ((ps.len() / 48) as u64 + 1)', '162 * ((ps.len() / 48) as u64 + 1)', V),
+ ('bls: a pairing is priced for one pair less', '163 * ((ps.len() / 48) as u64 + 1)', '163 * ((ps.len() / 48) as u64)', V),
+ ('bls: one point may be too many', 'pub const MOST_POINTS: u32 = 2097152;', 'pub const MOST_POINTS: u32 = 2097200;', V),
+ ('bls: the request for a hash has another tag', 'r.push(id - 25);', 'r.push(id - 24);', V),
+ ('bls: the request for a hash has no length', '    r.extend_from_slice(&word(msg.len()));\n', '', V),
+ ('bls: the message and the domain change places', '    r.extend_from_slice(msg);\n    r.extend_from_slice(dst);', '    r.extend_from_slice(dst);\n    r.extend_from_slice(msg);', V),
+ ('bls: a point of G1 is as long as one of G2', '{ 48 } else { 96 }', '{ 96 } else { 96 }', V),
+ ('bls: the first code of the shape is the second', 'ps.len() % 48 != 0 {\n        11', 'ps.len() % 48 != 0 {\n        12', V),
+ ('bls: as many points of each are not needed', 'ps.len() / 48 != qs.len() / 96', 'false', V),
+ ('bls: the request for a pairing has no length of r', '    v.extend_from_slice(&word(r.len()));\n', '', V),
+ ('bls: r and s change places', '    v.extend_from_slice(r);\n    v.extend_from_slice(s);', '    v.extend_from_slice(s);\n    v.extend_from_slice(r);', V),
+ ('bls: the request for a pairing has the tag of a hash', 'v.push(4);', 'v.push(3);', V),
+ ('bls: a pairing may answer 2', 'answer[0] != 1 && answer[0] != 8)', 'answer[0] != 1 && answer[0] != 2)', V),
+ ('bls: another hash function is told before it is paid', '    curves::pay_hash(id, gas)?;\n    if f != 0 {\n        return Ok(None);\n    }', '    if f != 0 {\n        return Ok(None);\n    }\n    curves::pay_hash(id, gas)?;', H),
+ ('bls: a point of the wrong size will do', 'if point.len() != curves::point_size(id) {', 'if false {', H),
+ ('bls: another hash function gets another code', '{ return Ok(9) };', '{ return Ok(10) };', H),
+ ('bls: the shape is checked before it is paid', '    curves::pay_pairing(ps, gas)?;\n    let wrong = curves::shape(ps, qs);', '    let wrong = curves::shape(ps, qs);\n    if wrong != 0 {\n        return Ok(Err(wrong));\n    }\n    curves::pay_pairing(ps, gas)?;', H),
+ ('bls: r may be as long as a point of G2', 'let r = region::read(memory, r_ptr, G1, gas)?;', 'let r = region::read(memory, r_ptr, G2, gas)?;', H),
+ ('bls: a sum that is written says 1', 'region::write(memory, out_ptr, &sum)?;\n            Ok(0)', 'region::write(memory, out_ptr, &sum)?;\n            Ok(1)', H),
+ ('bls: the pointers of a sum change places', 'aggregate(mem, points_ptr, out_ptr,', 'aggregate(mem, out_ptr, points_ptr,', H),
+ ('bls: the message and the domain of a hash change places', 'hash(h, mem, id, f, msg_ptr, dst_ptr,', 'hash(h, mem, id, f, dst_ptr, msg_ptr,', H),
+ ('bls: hashing to G1 hashes to G2', 'hash(h, mem, id, f,', 'hash(h, mem, BLS_HASH_G2, f,', H),
+ ('bls: r and s of a pairing change places', 'pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr,', 'pairing(h, mem, ps_ptr, qs_ptr, s_ptr, r_ptr,', H),
+ ('bls: a pairing always says equal', 'let code = pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr, fuel, gas)?;\n        stack.push(code as u64);', 'let code = pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr, fuel, gas)?;\n        stack.push(0);', H),
+ ('bls: a missing answer is not asked for', '        h.wants = Some(copied(request));\n', '', H),
+ ('not refused: hash_to_g1 is hash_to_g2, as no proof says which name is which function', 'else if same(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }', 'else if same(field, b"bls12_381_hash_to_g1") { BLS_HASH_G2 }', H),
+ ('not refused: a sum of points takes three numbers, as no proof says what types an import has', 'id == BLS_AGGREGATE_G1 { types_are(p, I32, I32, 0, 2)', 'id == BLS_AGGREGATE_G1 { types_are(p, I32, I32, I32, 3)', H),
+ ('not refused: a hash takes an i64 first, as no proof says what types an import has', 'p.len() == 4 && p[0] == I32 &&', 'p.len() == 4 &&', H),
+]
 source = {f: open(f'{runtime}/wasm/src/{f}').read() for f in {b[3] for b in BUGS}}
 lost = [name for name, old, new, f in BUGS if old and source[f].count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')
@@ -89,7 +124,7 @@ def tried(bug):
     finally: free.put(i)
     errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
     weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|that can be named', x) for x in errors) and not any('goal' in x[:9] for x in said)
-    fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or bool(said)) and not weak
+    fine = (p.returncode == 0) == (name == 'control' or name.startswith('not refused')) and (p.returncode == 0 or bool(said)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s', ' | '.join(s.strip() for s in said[:3])[:260], flush=True)
     return not fine
 todo = [b for b in BUGS if b[0] == 'control' or re.search(pattern, b[0])]

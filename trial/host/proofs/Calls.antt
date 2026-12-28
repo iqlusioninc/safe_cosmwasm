@@ -12,10 +12,16 @@ from Rattle.host.specs.Calls use Does, key_or_code, region_or_0, u32
 from Rattle.wasm.specs.Gas use bound_price, number, region_price
 from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price
 from Rattle.wasm.specs.Iterator use Bound, Scans
-from Rattle.wasm.specs.Region use Bytes, Holds
+from Rattle.wasm.specs.Region use Bytes, Holds, Valid, capacity
+from Rattle.wasm.specs.Curves use pair_request, shape
 from Rattle.wasm.types use iterator-Iter
 use Rattle.host.types as types
 from std.Path use ap, subst, sym, ◌∙◌
+from RattleGenerated.Prelude use Err
+from Rattle.host.specs.Calls use Summed
+from Rattle.wasm.specs.Curves use Paired
+from Rattle.sig.specs.Bls use aggregate
+from Rattle.sig.specs.Bytes use number_at
 
 pub calls-query_chain-returns : needs.calls-query_chain-returns-goal
 calls-query_chain-returns it v m is known =
@@ -59,6 +65,9 @@ calls-answer-returns-then-id-eq13-clause-does known given m is parts =
         verify = grind_qf;
         batch = grind_qf;
         recover = grind_qf;
+        aggregate = grind_qf;
+        hash = grind_qf;
+        pairing = grind_qf;
         address = grind_qf;
         fill = grind_qf;
         put = grind_qf;
@@ -102,6 +111,9 @@ calls-answer-returns-then-id-eq16-clause-does known given m is parts =
         verify = grind_qf;
         batch = grind_qf;
         recover = grind_qf;
+        aggregate = grind_qf;
+        hash = grind_qf;
+        pairing = grind_qf;
         address = grind_qf;
         fill = grind_qf;
         put = grind_qf;
@@ -155,6 +167,9 @@ calls-answer-returns-then-id-eq24-clause-does known given m is parts =
         verify = λ _. done;
         batch = grind_qf;
         recover = grind_qf;
+        aggregate = grind_qf;
+        hash = grind_qf;
+        pairing = grind_qf;
         address = grind_qf;
         fill = grind_qf;
         put = grind_qf;
@@ -188,6 +203,9 @@ calls-answer-returns-then-id-eq25-clause-does known given m is parts =
         verify = grind_qf;
         batch = λ _. done;
         recover = grind_qf;
+        aggregate = grind_qf;
+        hash = grind_qf;
+        pairing = grind_qf;
         address = grind_qf;
         fill = grind_qf;
         put = grind_qf;
@@ -221,6 +239,9 @@ calls-answer-returns-then-id-eq23-clause-does known given m is parts =
         verify = grind_qf;
         batch = grind_qf;
         recover = λ _. done;
+        aggregate = grind_qf;
+        hash = grind_qf;
+        pairing = grind_qf;
         address = grind_qf;
         fill = grind_qf;
         put = grind_qf;
@@ -239,3 +260,92 @@ calls-batch-returns it code m is known =
     let third = it.read-keys.ensures.paid k it.in_ok-keys.is in
     (x.now, s.now, k.now, price, it.read-messages.ensures.holds x m it.in_ok-messages.is known, it.read-signatures.ensures.holds s m it.in_ok-signatures.is known,
         it.read-keys.ensures.holds k m it.in_ok-keys.is known, does, omega (first, second, third, paid))
+
+pub calls-aggregate-returns : needs.calls-aggregate-returns-goal
+unfolding Summed
+calls-aggregate-returns it given m is known =
+    let x = it.in_ok-points.field-0 in
+    let found = it.in_ok-or_ends.field-0 in
+    let ran = it.or_ends.ensures.ok found it.in_ok-or_ends.is in
+    let sums = it.aggregate_g1.ensures.value found ran in
+    let first = it.read-points.ensures.paid x it.in_ok-points.is in
+    let second = it.aggregate_g1.ensures.paid found ran in
+    (x.now, it.read-points.ensures.holds x m it.in_ok-points.is known, grind_qf (it.read-points.ensures.short x it.in_ok-points.is),
+      elim it.match-or_ends.branch [
+        inl way ↦
+          let sum = way.in-Ok.field-0 in
+          let agg : aggregate x.now ≡ inr (number_at sum 0 48) =
+              subst (λ f. elim f [ | Ok s ↦ aggregate x.now ≡ inr (number_at s 0 48) | Err c ↦ aggregate x.now ≡ inl c ]) way.in-Ok.is sums in
+          let copy = way.copied-bytes.ensures.value in
+          rw agg (way.copied-bytes.result, way.in_ok-at.field-0.0, way.in_ok-at.field-0.1, ap (λ s. number_at s 0 48) copy,
+              ap length copy ∙ way.ranges-value-field-0-3.sum-length, grind_qf (is, way.value-is))
+        | inr way ↦
+          let agg : aggregate x.now ≡ inl way.in-Err.field-0 =
+              subst (λ f. elim f [ | Ok s ↦ aggregate x.now ≡ inr (number_at s 0 48) | Err c ↦ aggregate x.now ≡ inl c ]) way.in-Err.is sums in
+          rw agg (grind_qf (is, way.value-is)) ],
+      grind_qf (first, second))
+
+pub calls-hash-returns-clause-fill : needs.calls-hash-returns-clause-fill-goal
+calls-hash-returns-clause-fill it given m ptr at bytes size is known fills =
+    let (valid, fits, at_is, size_is) = it.fill-at.ensures.value it.in_ok-at.field-0 m it.in_ok-at.is known in
+    let same = it.deref-2.ensures.value in
+    let (p, a, b, z) : (ptr ≡ it.args.out_ptr) × (at ≡ it.in_ok-at.field-0.0) × (bytes ≡ it.in_ok-point.field-0) × (size ≡ it.in_ok-at.field-0.1) =
+        grind_qf (is, fills) in
+    (p, subst (λ q. Valid m q) (sym p) valid, rw (b, ← same) (subst (λ q. length it.deref-2.result.now ≤ capacity m q) (sym p) fits),
+        rw (a, p) at_is, rw (z, b, ← same) size_is)
+
+pub calls-pairing-returns : needs.calls-pairing-returns-goal
+calls-pairing-returns it code m is known =
+    let p = it.in_ok-ps.field-0 in
+    let q = it.in_ok-qs.field-0 in
+    let r = it.in_ok-r.field-0 in
+    let s = it.in_ok-s.field-0 in
+    let one = it.read-ps.ensures.paid p it.in_ok-ps.is in
+    let two = it.read-qs.ensures.paid q it.in_ok-qs.is in
+    let three = it.read-r.ensures.paid r it.in_ok-r.is in
+    let four = it.read-s.ensures.paid s it.in_ok-s.is in
+    let five = it.pay_pairing.ensures.paid (it.or_ends.ensures.ok it.in_ok-or_ends.field-0 it.in_ok-or_ends.is) in
+    let answer = it.in_ok-answer.field-0 in
+    let asked = it.crypto.ensures.value answer (it.or_ends-answer.ensures.ok answer it.in_ok-answer.is) in
+    let coded = it.pair_code.ensures.value code (it.or_ends-2.ensures.ok code is) in
+    let req : it.pair_request-request.result ≡ pair_request p.now q.now r.now s.now = it.pair_request-request.ensures.value in
+    let request : it.deref.result.now ≡ pair_request p.now q.now r.now s.now = it.deref.ensures.value ∙ req in
+    let told : answer ≡ code ∷ [] = sym it.deref-2.ensures.value ∙ coded.0 in
+    let shaped : shape p.now q.now ≡ 0 = sym it.shape-wrong.ensures.value ∙ it.if-wrong-ne0.is in
+    (p.now, q.now, r.now, s.now, it.read-ps.ensures.holds p m it.in_ok-ps.is known, it.read-qs.ensures.holds q m it.in_ok-qs.is known,
+        it.read-r.ensures.holds r m it.in_ok-r.is known, it.read-s.ensures.holds s m it.in_ok-s.is known,
+        grind_qf (it.read-ps.ensures.short p it.in_ok-ps.is), grind_qf (it.read-qs.ensures.short q it.in_ok-qs.is),
+        grind_qf (it.read-r.ensures.short r it.in_ok-r.is), grind_qf (it.read-s.ensures.short s it.in_ok-s.is),
+        inr (shaped, rw (← request, ← told) asked, coded.1), grind_qf (one, two, three, four, five))
+
+pub calls-answer-returns-then-id-eq29-clause-does : needs.calls-answer-returns-then-id-eq29-clause-does-goal
+calls-answer-returns-then-id-eq29-clause-does known given m is parts =
+    let code = known.in_ok-code-3.field-0 in
+    let (p, q, r, s, held, held2, held3, held4, f1, f2, f3, f4, paired, paid) = known.pairing-code.ensures.value code m known.in_ok-code-3.is parts in
+    let a = known.lo-then-id-eq29.ensures.value in
+    let b = known.lo-then-id-eq29-2.ensures.value in
+    let c = known.lo-then-id-eq29-3.ensures.value in
+    let d = known.lo-then-id-eq29-4.ensures.value in
+    let first = known.if-id-ge7.branch in
+    let before : known.if-id-ge7.gas.left + 18000 ≡ known.args.gas.old.left = grind (first, known.if-id-eq29.is) in
+    record {
+        db_read = grind_qf;
+        db_write = grind_qf;
+        db_remove = grind_qf;
+        debug = grind_qf;
+        query_chain = grind_qf;
+        db_scan = grind_qf;
+        db_next = grind_qf;
+        verify = grind_qf;
+        batch = grind_qf;
+        recover = grind_qf;
+        aggregate = grind_qf;
+        hash = grind_qf;
+        pairing = λ _. (p, q, r, s, code, subst (λ x. Holds m x p) a held, subst (λ x. Holds m x q) b held2, subst (λ x. Holds m x r) c held3,
+            subst (λ x. Holds m x s) d held4, f1, f2, f3, f4, paired, grind_qf (is), omega (paid, before));
+        address = grind_qf;
+        fill = grind_qf;
+        put = grind_qf;
+        store = grind_qf;
+        keeps = grind;
+        no_more = grind }

@@ -60,7 +60,7 @@ BUGS = [('control', W, '', ''),
  ('the part that came is put elsewhere', T, 'pieces.push(Piece { at, bytes: message });', 'pieces.push(Piece { at: n, bytes: message });'),
  ('messages are not counted', T, '    s.left -= 1;\n', ''),
  ('it waits for a byte too few', T, 'wants: n as usize }', 'wants: n as usize / 2 }'),
- ('a late id reaches the interpreter', T, 'gas > s.gas || id > ED25519_BATCH as u64', 'gas > s.gas'),
+ ('a late id reaches the interpreter', T, 'gas > s.gas || id > BLS_PAIRING as u64', 'gas > s.gas'),
  ('every argument is the first', T, 'known::fill(pieces, *ptr, &args[i])?;\n            return Ok(Done::Stored { out: puts(*ptr, at, &args[i], &size)', 'known::fill(pieces, *ptr, &args[0])?;\n            return Ok(Done::Stored { out: puts(*ptr, at, &args[0], &size)'),
  ('a part of a message is lost', I, 'waiting = &waiting[count..];\n    }\n    true', 'waiting = &waiting[waiting.len()..];\n    }\n    true'),
  ('a short message is taken for a whole one', I, """        if count == 0 {
@@ -112,6 +112,29 @@ BUGS = [('control', W, '', ''),
  ('turn: the code goes on after a run that is over', 'turn.rt', 'talk::gone(s);\n                    return [5,', 'talk::gone(s);\n                    return [4,'),
  ('turn: the host gets the first message again', 'turn.rt', 'message = bytes;', 'message = Vec::new();'),
  ('turn: the last message of a step is refused', 'turn.rt', 'while out.len() - at >= WORDS {', 'while out.len() - at >= WORDS + 1 {')]
+BUGS += [
+ ('bls: the sum is read from the region for it', C, 'return aggregate(known, lo(a), lo(b), gas);', 'return aggregate(known, lo(b), lo(a), gas);'),
+ ('bls: the sum goes to the region of the points', C, 'let (at, size) = fill(known, out_ptr, &bytes)?;\n            Ok(Given::Fill { ptr: out_ptr,', 'let (at, size) = fill(known, points_ptr, &bytes)?;\n            Ok(Given::Fill { ptr: points_ptr,'),
+ ('bls: a sum that is wrong says 0', C, 'Err(code) => Ok(Given::Number { r: code as u64 }),\n    }\n}', 'Err(_) => Ok(Given::Number { r: 0 }),\n    }\n}'),
+ ('bls: the points of a sum may be more', C, 'let points = read(known, points_ptr, MOST_POINTS, gas)?;', 'let points = read(known, points_ptr, MOST_POINTS + 48, gas)?;'),
+ ('bls: another hash function is not paid', C, '    or_ends(curves::pay_hash(id, gas))?;\n    if f != 0 {\n        return Ok(Given::Number { r: 9 });\n    }', '    if f != 0 {\n        return Ok(Given::Number { r: 9 });\n    }\n    or_ends(curves::pay_hash(id, gas))?;'),
+ ('bls: the domain may be longer', C, 'let dst = read(known, dst_ptr, MOST_DST, gas)?;', 'let dst = read(known, dst_ptr, MOST_MESSAGE, gas)?;'),
+ ('bls: the message and the domain of a hash change places', C, 'hash(h, known, id, lo(a), lo(b), lo(c), lo(d), gas)', 'hash(h, known, id, lo(a), lo(c), lo(b), lo(d), gas)'),
+ ('bls: a hash goes to the region of the message', C, 'hash(h, known, id, lo(a), lo(b), lo(c), lo(d), gas)', 'hash(h, known, id, lo(a), lo(b), lo(c), lo(b), gas)'),
+ ('bls: the hash function is the message', C, 'hash(h, known, id, lo(a), lo(b), lo(c), lo(d), gas)', 'hash(h, known, id, lo(b), lo(b), lo(c), lo(d), gas)'),
+ ('bls: a point of any size will do', C, 'if point.len() != curves::point_size(id) {', 'if point.is_empty() {'),
+ ('bls: the request for a hash is for G2', C, 'let request = curves::hash_request(id, msg, dst);', 'let request = curves::hash_request(host::BLS_HASH_G2, msg, dst);'),
+ ('bls: a pairing of the wrong shape says equal', C, '        return Ok(wrong);', '        return Ok(0);'),
+ ('bls: the shape is of the points the other way round', C, 'let wrong = curves::shape(ps, qs);', 'let wrong = curves::shape(qs, ps);'),
+ ('bls: the shape is checked before it is paid', C, '    or_ends(curves::pay_pairing(ps, gas))?;\n    let wrong = curves::shape(ps, qs);\n    if wrong != 0 {\n        return Ok(wrong);\n    }', '    let wrong = curves::shape(ps, qs);\n    if wrong != 0 {\n        return Ok(wrong);\n    }\n    or_ends(curves::pay_pairing(ps, gas))?;'),
+ ('bls: s may be as long as two points', C, 'let s = read(known, s_ptr, G2, gas)?;', 'let s = read(known, s_ptr, 2 * G2, gas)?;'),
+ ('bls: r and s of a pairing change places', C, 'pairing(h, known, lo(a), lo(b), lo(c), lo(d), gas)', 'pairing(h, known, lo(a), lo(b), lo(d), lo(c), gas)'),
+ ('bls: a pairing always says equal', C, 'let code = pairing(h, known, lo(a), lo(b), lo(c), lo(d), gas)?;\n        return Ok(Given::Number { r: code as u64 });', 'let code = pairing(h, known, lo(a), lo(b), lo(c), lo(d), gas)?;\n        return Ok(Given::Number { r: 0 * code as u64 });'),
+ ('bls: a pairing gets the answer for its points alone', C, 'let request = curves::pair_request(ps, qs, r, s);', 'let request = curves::pair_request(ps, qs, r, r);'),
+ ('bls: hashing to G1 is a sum', C, '    if id == host::BLS_AGGREGATE_G1 {\n        return aggregate', '    if id == host::BLS_AGGREGATE_G1 || id == host::BLS_HASH_G1 {\n        return aggregate'),
+ ('bls: the last message is not heard', T, 'id > BLS_PAIRING as u64', 'id >= BLS_PAIRING as u64'),
+ ('not refused: a message past the last ends the run as a trap, not as a broken rule', T, 'id > BLS_PAIRING as u64', 'id > BLS_PAIRING as u64 + 1'),
+]
 for name, file, old, new in BUGS:
     count = open(f'{crate}/src/{file}').read().count(old)
     if old and count != 1: sys.exit(f'{name}: found {count} times')

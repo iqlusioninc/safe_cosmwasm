@@ -60,7 +60,7 @@ goes_not (Given.Put at bytes r) s s' step (runs, _) = runs_not runs
 goes_not (Given.Fill ptr at bytes size) s s' step (runs, _) = runs_not runs
 
 achieves_not : (task : Task) (m : Bytes) (s s' : Session) (step : Step) → Achieves task m s s' step → Not_waiting s'
-achieves_not (Task.Call id a b c) m s s' step (t, given, _, _, _, _, _, goes) = goes_not given t s' step goes
+achieves_not (Task.Call id a b c d) m s s' step (t, given, _, _, _, _, _, goes) = goes_not given t s' step goes
 achieves_not (Task.Give ptr value) m s s' step (_, runs, _, _) = runs_not runs
 achieves_not (Task.Argument ptr) m s s' step (_, _, inl (inl (_, (runs, _)))) = runs_not runs
 achieves_not (Task.Argument ptr) m s s' step (_, _, inl (inr (_, (runs, _)))) = runs_not runs
@@ -126,21 +126,21 @@ whole_task task m s s1 s' first step does serves = whole_from m task s s s1 s' f
 -- its memory m until the host has what it needs. In the end the host ends the run and leaves the storage alone, or `Does`
 -- holds, which is what the interpreter's contracts say of this function on m, and the host gives what the function gives.
 pub host_call : (id a b c d gas : ℕ) (m : Bytes) (s s1 s' : Session) (first step : Step)
-    → s.now ≡ Now.Runs → s.left ≢ 0 → (1 ≤ id) × (id ≤ 25) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.gas)
+    → s.now ≡ Now.Runs → s.left ≢ 0 → (1 ≤ id) × (id ≤ 29) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.gas)
     → Next s s1 (said (Says.Asks id a b c d gas)) first → Serves m s1 first s' step
     → (t : Session) × (t.host ≡ s.host) × (t.gas ≡ gas) × (t.waiting ≡ s.waiting)
         × (Ends t s' step
-            ⊎ ((after : Session) × (given : Given) × Does id a b c m s.host after.host gas after.gas given × Goes_on given after s' step))
+            ⊎ ((after : Session) × (given : Given) × Does id a b c d m s.host after.host gas after.gas given × Goes_on given after s' step))
 host_call id a b c d gas m s s1 s' first step now left fine next serves =
     let (t, takes, waiting, does) = next.asks id a b c d gas now left fine refl in
-    let (u, like, rest) = whole_task (Task.Call id a b c) m t s1 s' first step does serves in
+    let (u, like, rest) = whole_task (Task.Call id a b c d) m t s1 s' first step does serves in
     let host : u.host ≡ s.host = like.host ∙ takes.host in
     let paid : u.gas ≡ gas = like.gas ∙ takes.gas_is in
     (u, host, paid, like.waiting ∙ waiting, elim rest [
         inl ends ↦ inl ends
         | inr (after, given, _, _, _, _, does, goes) ↦
-            inr (after, given, subst (λ h. Does id a b c m h after.host gas after.gas given) host
-                (subst (λ g. Does id a b c m u.host after.host g after.gas given) paid does), goes) ])
+            inr (after, given, subst (λ h. Does id a b c d m h after.host gas after.gas given) host
+                (subst (λ g. Does id a b c d m u.host after.host g after.gas given) paid does), goes) ])
 
 -- The two messages that fill a region do to the memory what the interpreter's `write` does.
 pub filled : (m m' : Bytes) (p : ℕ) (d : Bytes) → Valid m p → length d ≤ capacity m p → Applies (filling m p d) m m' → Fills p d m m'

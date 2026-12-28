@@ -12,6 +12,8 @@
 //! - `spectest.print*` take any arguments and do nothing, for WebAssembly's own tests.
 
 use crate::address;
+use crate::curves;
+use crate::curves::{G1, G2, MOST_DST, MOST_MESSAGE, MOST_POINTS};
 use crate::exec::{HOST, QUERY, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
 use crate::gas;
 use crate::gas::{Meter, Prices};
@@ -31,6 +33,10 @@ ghost { from Rattle.wasm.specs.Region use Holds };
 ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
 ghost { from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
+ghost { from Rattle.wasm.specs.Curves use Aggregated, Hashed, Paired, aggregate_price, hash_price, hash_request, pair_price, pair_request, shape };
+ghost { from Rattle.sig.specs.Bls use aggregate };
+ghost { from Rattle.sig.specs.Bytes use number_at };
+ghost { from Rattle.wasm.specs.Region use Fills };
 
 pub const PRINT: u8 = 1;
 pub const PRINT_I32: u8 = 2;
@@ -61,6 +67,11 @@ pub const SECP256R1_VERIFY: u8 = 22;
 pub const SECP256R1_RECOVER: u8 = 23;
 pub const ED25519_VERIFY: u8 = 24;
 pub const ED25519_BATCH: u8 = 25;
+/// CosmWasm's functions on BLS12-381, but for adding up points of G2.
+pub const BLS_AGGREGATE_G1: u8 = 26;
+pub const BLS_HASH_G1: u8 = 27;
+pub const BLS_HASH_G2: u8 = 28;
+pub const BLS_PAIRING: u8 = 29;
 
 /// The limits of cosmwasm-vm 2.3.7's imports.rs.
 pub const MAX_KEY: u32 = 65536;
@@ -94,6 +105,9 @@ pub struct Host<'a> {
     /// The chain's answers to queries, by request, and the request that stopped the run for lack of one.
     pub answers: Store,
     pub asked: Option<Vec<u8>>,
+    /// cosmwasm-crypto's answers, by request, and the request that stopped the run for lack of one.
+    pub crypto: Store,
+    pub wants: Option<Vec<u8>>,
     /// The iterators of this call. The contract knows them by their numbers, from 1.
     pub iterators: Vec<Iter>,
     pub room: usize,
@@ -114,10 +128,7 @@ pub fn charge_search(h: &Host<'_>, n: usize, fuel: &mut u64) -> Result<(), u8>
 
 #[total]
 fn is_cosmwasm(field: &[u8]) -> bool {
-    same(field, b"abort")
-        || same(field, b"bls12_381_aggregate_g1") || same(field, b"bls12_381_aggregate_g2")
-        || same(field, b"bls12_381_pairing_equality")
-        || same(field, b"bls12_381_hash_to_g1") || same(field, b"bls12_381_hash_to_g2")
+    same(field, b"abort") || same(field, b"bls12_381_aggregate_g2")
 }
 
 /// Which host function an import names, or 0 if none.
@@ -147,6 +158,10 @@ pub fn find(module: &[u8], field: &[u8]) -> u8 {
         else if same(field, b"secp256r1_recover_pubkey") { SECP256R1_RECOVER }
         else if same(field, b"ed25519_verify") { ED25519_VERIFY }
         else if same(field, b"ed25519_batch_verify") { ED25519_BATCH }
+        else if same(field, b"bls12_381_aggregate_g1") { BLS_AGGREGATE_G1 }
+        else if same(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }
+        else if same(field, b"bls12_381_hash_to_g2") { BLS_HASH_G2 }
+        else if same(field, b"bls12_381_pairing_equality") { BLS_PAIRING }
         else if is_cosmwasm(field) { NOT_YET }
         else { 0 }
     } else if same(module, b"spectest") {
@@ -185,6 +200,8 @@ pub fn fits(id: u8, t: &FuncType) -> bool {
     else if id == SECP256K1_RECOVER || id == SECP256R1_RECOVER { types_are(p, I32, I32, I32, 3) && types_are(r, I64, 0, 0, 1) }
     else if id == DB_SCAN || id == SECP256K1_VERIFY || id == SECP256R1_VERIFY || id == ED25519_VERIFY || id == ED25519_BATCH { types_are(p, I32, I32, I32, 3) && types_are(r, I32, 0, 0, 1) }
     else if id == DB_WRITE { types_are(p, I32, I32, 0, 2) && r.is_empty() }
+    else if id == BLS_AGGREGATE_G1 { types_are(p, I32, I32, 0, 2) && types_are(r, I32, 0, 0, 1) }
+    else if id == BLS_HASH_G1 || id == BLS_HASH_G2 || id == BLS_PAIRING { p.len() == 4 && p[0] == I32 && p[1] == I32 && p[2] == I32 && p[3] == I32 && types_are(r, I32, 0, 0, 1) }
     else if id == DB_REMOVE || id == DEBUG { types_are(p, I32, 0, 0, 1) && r.is_empty() }
     else if id == NOT_YET { true }
     else { false }
@@ -595,6 +612,172 @@ pub fn recover(memory: &Memory, id: u8, hash_ptr: u32, signature_ptr: u32, param
     signature::recover(id, hash, signature, parameter, fuel, gas)
 }
 
+/// cosmwasm-crypto's answer to this request. If the job doesn't give one, this keeps the request, and the run stops, so that the job can be
+/// run again with the answer. As for a query, a run comes to the same request again.
+#[total]
+pub fn crypto(h: &mut Host<'_>, request: &[u8], fuel: &mut u64) -> Result<Vec<u8>, u8>
+    ensures { (v : _) → result ≡ Ok v → h.old.crypto request.now ≡ Some v }
+    ensures asks { result ≡ Err 16 → h.new.wants ≡ Some request.now }
+    ensures found { (v : _) → result ≡ Ok v → h.new ≡ h.old }
+    ensures crypto { h.new.crypto ≡ h.old.crypto }
+    ensures answers { h.new.answers ≡ h.old.answers }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    let entries = h.crypto.entries().len() as u64;
+    let each = 1 + for_bytes(request.len() as u64);
+    charge(fuel, entries.saturating_mul(each))?;
+    let Some(answer) = h.crypto.get(request) else {
+        h.wants = Some(copied(request));
+        return Err(QUERY);
+    };
+    charge(fuel, for_bytes(answer.len() as u64))?;
+    Ok(copied(answer))
+}
+
+/// Reads the points of G1 in the region at points_ptr, pays, and adds them up.
+#[total]
+fn summed(memory: &Memory, points_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Result<[u8; 48], u32>, u8>
+    ensures {
+        (found : _) → result ≡ Ok found → (x : _) × Holds memory.now points_ptr x × (length x ≤ 2097152)
+        × elim found [
+          | Ok sum ↦ aggregate x ≡ inr (number_at sum 0 48)
+          | Err code ↦ aggregate x ≡ inl code ]
+        × (gas.new.left + aggregate_price x + region_price (length x) ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let points = region::read(memory, points_ptr, MOST_POINTS, gas)?;
+    curves::aggregate_g1(points, fuel, gas)
+}
+
+/// `bls12_381_aggregate_g1`: the sum of the points of G1 in the region at points_ptr goes to the region at out_ptr.
+#[total]
+fn aggregate(memory: &mut Memory, points_ptr: u32, out_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    ensures {
+        (code : _) → result ≡ Ok code → (x : _) × Holds memory.old points_ptr x × (length x ≤ 2097152) × Aggregated x out_ptr memory.old memory.new code
+        × (gas.new.left + aggregate_price x + region_price (length x) ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    match summed(memory, points_ptr, fuel, gas)? {
+        Ok(sum) => {
+            region::write(memory, out_ptr, &sum)?;
+            Ok(0)
+        }
+        Err(code) => Ok(code),
+    }
+}
+
+/// Reads the message and the domain, and pays. Gives what to ask cosmwasm-crypto, or nothing if the hash function isn't SHA-256.
+#[total]
+fn hash_asks(memory: &Memory, id: u8, f: u32, msg_ptr: u32, dst_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Option<Vec<u8>>, u8>
+    requires { 27 ≤ id }
+    ensures {
+        (asks : _) → result ≡ Ok asks → (x : _) × (d : _) × Holds memory.now msg_ptr x × Holds memory.now dst_ptr d × (length x ≤ 5242880) × (length d ≤ 5120)
+        × elim asks [
+          | None ↦ f ≢ 0
+          | Some request ↦ (f ≡ 0) × (request ≡ hash_request id x d) ]
+        × (gas.new.left + hash_price id + region_price (length d) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let msg = region::read(memory, msg_ptr, MOST_MESSAGE, gas)?;
+    let dst = region::read(memory, dst_ptr, MOST_DST, gas)?;
+    curves::pay_hash(id, gas)?;
+    if f != 0 {
+        return Ok(None);
+    }
+    curves::pay_request(msg.len() + dst.len(), fuel)?;
+    Ok(Some(curves::hash_request(id, msg, dst)))
+}
+
+/// `bls12_381_hash_to_g1` and `bls12_381_hash_to_g2`: cosmwasm-crypto's point for the message goes to the region at out_ptr.
+#[total]
+fn hash(h: &mut Host<'_>, memory: &mut Memory, id: u8, f: u32, msg_ptr: u32, dst_ptr: u32, out_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    requires { 27 ≤ id }
+    ensures {
+        (code : _) → result ≡ Ok code → (x : _) × (d : _) × Holds memory.old msg_ptr x × Holds memory.old dst_ptr d × (length x ≤ 5242880) × (length d ≤ 5120)
+        × Hashed id f x d h.old.crypto out_ptr memory.old memory.new code
+        × (gas.new.left + hash_price id + region_price (length d) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures crypto { h.new.crypto ≡ h.old.crypto }
+    ensures answers { h.new.answers ≡ h.old.answers }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let Some(request) = hash_asks(memory, id, f, msg_ptr, dst_ptr, fuel, gas)? else { return Ok(9) };
+    let point = crypto(h, &request, fuel)?;
+    if point.len() != curves::point_size(id) {
+        return Err(HOST);
+    }
+    region::write(memory, out_ptr, &point)?;
+    Ok(0)
+}
+
+/// Reads the four regions of a pairing, and pays. Gives what to ask cosmwasm-crypto, or what is wrong with the shape.
+#[total]
+fn pair_asks(memory: &Memory, ps_ptr: u32, qs_ptr: u32, r_ptr: u32, s_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Result<Vec<u8>, u32>, u8>
+    ensures {
+        (asks : _) → result ≡ Ok asks → (p : _) × (q : _) × (r : _) × (s : _) × Holds memory.now ps_ptr p × Holds memory.now qs_ptr q
+        × Holds memory.now r_ptr r × Holds memory.now s_ptr s × (length p ≤ 2097152) × (length q ≤ 2097152) × (length r ≤ 48) × (length s ≤ 96)
+        × elim asks [
+          | Ok request ↦ (shape p q ≡ 0) × (request ≡ pair_request p q r s)
+          | Err code ↦ (shape p q ≢ 0) × (code ≡ shape p q) ]
+        × (gas.new.left + pair_price p + region_price (length s) + region_price (length r) + region_price (length q) + region_price (length p) ≡ gas.old.left)
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let ps = region::read(memory, ps_ptr, MOST_POINTS, gas)?;
+    let qs = region::read(memory, qs_ptr, MOST_POINTS, gas)?;
+    let r = region::read(memory, r_ptr, G1, gas)?;
+    let s = region::read(memory, s_ptr, G2, gas)?;
+    curves::pay_pairing(ps, gas)?;
+    let wrong = curves::shape(ps, qs);
+    if wrong != 0 {
+        return Ok(Err(wrong));
+    }
+    curves::pay_request(ps.len() + qs.len() + r.len() + s.len(), fuel)?;
+    Ok(Ok(curves::pair_request(ps, qs, r, s)))
+}
+
+/// `bls12_381_pairing_equality`: what is wrong with the shape of the points, or cosmwasm-crypto's code for the pairing.
+#[total]
+fn pairing(h: &mut Host<'_>, memory: &Memory, ps_ptr: u32, qs_ptr: u32, r_ptr: u32, s_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    ensures {
+        (code : _) → result ≡ Ok code → (p : _) × (q : _) × (r : _) × (s : _) × Holds memory.now ps_ptr p × Holds memory.now qs_ptr q
+        × Holds memory.now r_ptr r × Holds memory.now s_ptr s × (length p ≤ 2097152) × (length q ≤ 2097152) × (length r ≤ 48) × (length s ≤ 96) × Paired p q r s h.old.crypto code
+        × (gas.new.left + pair_price p + region_price (length s) + region_price (length r) + region_price (length q) + region_price (length p) ≡ gas.old.left)
+    }
+    ensures crypto { h.new.crypto ≡ h.old.crypto }
+    ensures answers { h.new.answers ≡ h.old.answers }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    match pair_asks(memory, ps_ptr, qs_ptr, r_ptr, s_ptr, fuel, gas)? {
+        Err(code) => Ok(code),
+        Ok(request) => {
+            let answer = crypto(h, &request, fuel)?;
+            curves::pair_code(&answer)
+        }
+    }
+}
+
 /// Pays for checking that an address is text, and if so, for converting it.
 #[total]
 fn pay_text(h: &Host<'_>, s: &[u8], gas: &mut Meter) -> Result<(), u8>
@@ -704,6 +887,23 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
         → (x : _) × (s : _) × (k : _) × (code : _) × (price : _) × Holds mem.old (p % 4294967296) x × Holds mem.old (q % 4294967296) s
         × Holds mem.old (r % 4294967296) k × Batched x s k code price × (stack.new ≡ rest ++ [ code ])
     }
+    ensures aggregate {
+        (rest : _) (p q : ℕ) → id ≡ 26 → result ≡ Ok tt → stack.old ≡ rest ++ [ p ] ++ [ q ]
+        → (x : _) × (code : _) × Holds mem.old (p % 4294967296) x × (length x ≤ 2097152) × Aggregated x (q % 4294967296) mem.old mem.new code
+        × (stack.new ≡ rest ++ [ code ]) × (gas.new.left + aggregate_price x + region_price (length x) ≡ gas.old.left)
+    }
+    ensures hash {
+        (rest : _) (f p q o : ℕ) → (id ≡ 27) ⊎ (id ≡ 28) → result ≡ Ok tt → stack.old ≡ rest ++ [ f ] ++ [ p ] ++ [ q ] ++ [ o ]
+        → (x : _) × (d : _) × (code : _) × Holds mem.old (p % 4294967296) x × Holds mem.old (q % 4294967296) d × (length x ≤ 5242880) × (length d ≤ 5120)
+        × Hashed id (f % 4294967296) x d h.old.crypto (o % 4294967296) mem.old mem.new code × (stack.new ≡ rest ++ [ code ])
+        × (gas.new.left + hash_price id + region_price (length d) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures pairing {
+        (rest : _) (p q r s : ℕ) → id ≡ 29 → result ≡ Ok tt → stack.old ≡ rest ++ [ p ] ++ [ q ] ++ [ r ] ++ [ s ]
+        → (a : _) × (b : _) × (c : _) × (d : _) × (code : _) × Holds mem.old (p % 4294967296) a × Holds mem.old (q % 4294967296) b
+        × Holds mem.old (r % 4294967296) c × Holds mem.old (s % 4294967296) d × (length a ≤ 2097152) × (length b ≤ 2097152) × (length c ≤ 48) × (length d ≤ 96) × Paired a b c d h.old.crypto code × (stack.new ≡ rest ++ [ code ])
+        × (gas.new.left + pair_price a + region_price (length d) + region_price (length c) + region_price (length b) + region_price (length a) ≡ gas.old.left)
+    }
     ensures others { id ≢ 8 → id ≢ 9 → h.new.store ≡ h.old.store }
     ensures flag { h.new.read_only ≡ h.old.read_only }
     ensures prices { h.new.prices ≡ h.old.prices }
@@ -731,6 +931,31 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
         let signature_ptr = lo(stack.pop())?;
         let signed_ptr = lo(stack.pop())?;
         let code = verify(mem, id, signed_ptr, signature_ptr, key_ptr, fuel, gas)?;
+        stack.push(code as u64);
+        return Ok(());
+    }
+    if id == BLS_AGGREGATE_G1 {
+        let out_ptr = lo(stack.pop())?;
+        let points_ptr = lo(stack.pop())?;
+        let code = aggregate(mem, points_ptr, out_ptr, fuel, gas)?;
+        stack.push(code as u64);
+        return Ok(());
+    }
+    if id == BLS_HASH_G1 || id == BLS_HASH_G2 {
+        let out_ptr = lo(stack.pop())?;
+        let dst_ptr = lo(stack.pop())?;
+        let msg_ptr = lo(stack.pop())?;
+        let f = lo(stack.pop())?;
+        let code = hash(h, mem, id, f, msg_ptr, dst_ptr, out_ptr, fuel, gas)?;
+        stack.push(code as u64);
+        return Ok(());
+    }
+    if id == BLS_PAIRING {
+        let s_ptr = lo(stack.pop())?;
+        let r_ptr = lo(stack.pop())?;
+        let qs_ptr = lo(stack.pop())?;
+        let ps_ptr = lo(stack.pop())?;
+        let code = pairing(h, mem, ps_ptr, qs_ptr, r_ptr, s_ptr, fuel, gas)?;
         stack.push(code as u64);
         return Ok(());
     }

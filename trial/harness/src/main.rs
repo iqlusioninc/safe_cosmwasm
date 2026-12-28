@@ -860,6 +860,182 @@ fn signatures(dir: &str, files: &[String]) {
     queries("signatures", &wasm, &cases);
 }
 
+/// A contract that hands the parts of its message to the function on BLS12-381 that the first byte tells: 0 adds up points of G1, 1 and 2 hash
+/// to G1 and G2, and 3 is the pairing. Then come the hash function, three lengths and the capacity of the region for the result, all u32, and the
+/// parts; the fourth part is the rest. It gives the code, as 4 bytes, and what the result's region holds.
+const BLS: &str = r#"(module
+  (import "env" "bls12_381_aggregate_g1" (func $agg (param i32 i32) (result i32)))
+  (import "env" "bls12_381_hash_to_g1" (func $h1 (param i32 i32 i32 i32) (result i32)))
+  (import "env" "bls12_381_hash_to_g2" (func $h2 (param i32 i32 i32 i32) (result i32)))
+  (import "env" "bls12_381_pairing_equality" (func $pair (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 200)
+  (global $next (mut i32) (i32.const 1024))
+  (func (export "interface_version_8"))
+  (func $allocate (export "allocate") (param $n i32) (result i32) (local $p i32)
+    (local.set $p (global.get $next))
+    (global.set $next (i32.add (i32.add (local.get $p) (i32.const 12)) (local.get $n)))
+    (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 12)))
+    (i32.store offset=4 (local.get $p) (local.get $n))
+    (i32.store offset=8 (local.get $p) (i32.const 0))
+    (local.get $p))
+  (func (export "deallocate") (param i32))
+  (func $region (param $p i32) (param $at i32) (param $n i32) (result i32)
+    (i32.store (local.get $p) (local.get $at))
+    (i32.store offset=4 (local.get $p) (local.get $n))
+    (i32.store offset=8 (local.get $p) (local.get $n))
+    (i32.add (local.get $at) (local.get $n)))
+  (func (export "instantiate") (param i32 i32 i32) (result i32) (local.get 2))
+  (func (export "query") (param $env i32) (param $m i32) (result i32) (local $d i32) (local $op i32) (local $at i32) (local $code i32) (local $out i32) (local $n i32) (local $i i32)
+    (local.set $d (i32.load (local.get $m)))
+    (local.set $op (i32.load8_u (local.get $d)))
+    (local.set $at (call $region (i32.const 64) (i32.add (local.get $d) (i32.const 21)) (i32.load offset=5 (local.get $d))))
+    (local.set $at (call $region (i32.const 76) (local.get $at) (i32.load offset=9 (local.get $d))))
+    (local.set $at (call $region (i32.const 88) (local.get $at) (i32.load offset=13 (local.get $d))))
+    (drop (call $region (i32.const 100) (local.get $at) (i32.sub (i32.add (local.get $d) (i32.load offset=8 (local.get $m))) (local.get $at))))
+    (i32.store (i32.const 112) (i32.const 13106176))
+    (i32.store offset=4 (i32.const 112) (i32.load offset=17 (local.get $d)))
+    (i32.store offset=8 (i32.const 112) (i32.const 0))
+    (block $done (block $3 (block $2 (block $1 (block $0 (br_table $0 $1 $2 $3 (local.get $op)))
+      (local.set $code (call $agg (i32.const 64) (i32.const 112))) (br $done))
+      (local.set $code (call $h1 (i32.load offset=1 (local.get $d)) (i32.const 64) (i32.const 76) (i32.const 112))) (br $done))
+      (local.set $code (call $h2 (i32.load offset=1 (local.get $d)) (i32.const 64) (i32.const 76) (i32.const 112))) (br $done))
+      (local.set $code (call $pair (i32.const 64) (i32.const 76) (i32.const 88) (i32.const 100))))
+    (local.set $n (i32.load offset=8 (i32.const 112)))
+    (local.set $out (call $allocate (i32.add (local.get $n) (i32.const 4))))
+    (i32.store offset=12 (local.get $out) (local.get $code))
+    (block $end (loop $copy
+      (br_if $end (i32.ge_u (local.get $i) (local.get $n)))
+      (i32.store8 offset=16 (i32.add (local.get $out) (local.get $i)) (i32.load8_u offset=13106176 (local.get $i)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $copy)))
+    (i32.store offset=8 (local.get $out) (i32.add (local.get $n) (i32.const 4)))
+    (local.get $out)))"#;
+
+/// The bytes of a "0x..." or plain hexadecimal string of the test files.
+fn unhex(v: &serde_json::Value) -> Vec<u8> {
+    let s = v.as_str().unwrap();
+    hex::decode(s.strip_prefix("0x").unwrap_or(s)).unwrap()
+}
+
+/// Asks the contract above about the files of cosmwasm-crypto's testdata/bls-tests in DIR (with `verify`, `aggregate_verify`, `deserialization_G1`,
+/// `deserialization_G2` and `hash_to_G2`), and about parts that are wrong, too long or too short. Writes OUT/contracts/bls.wasm, and prints the calls
+/// as `seq` does.
+fn bls(out: &str, dir: &str) {
+    use cosmwasm_crypto::{HashFunction, bls12_381_hash_to_g1, bls12_381_hash_to_g2};
+    use cosmwasm_std::{BLS12_381_G1_GENERATOR, BLS12_381_G2_GENERATOR};
+    let wasm = wat::parse_str(BLS).unwrap();
+    fs::create_dir_all(format!("{out}/contracts")).unwrap();
+    fs::write(format!("{out}/contracts/bls.wasm"), &wasm).unwrap();
+    let message = |op: u8, f: u32, parts: [&[u8]; 4], cap: u32| {
+        let mut m = vec![op];
+        for n in [f, parts[0].len() as u32, parts[1].len() as u32, parts[2].len() as u32, cap] {
+            m.extend(n.to_le_bytes());
+        }
+        [&m[..], parts[0], parts[1], parts[2], parts[3]].concat()
+    };
+    let files = |kind: &str| -> Vec<serde_json::Value> {
+        let mut names: Vec<_> = fs::read_dir(format!("{dir}/{kind}")).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        names.iter().map(|p| serde_json::from_slice(&fs::read(p).unwrap()).unwrap()).collect()
+    };
+    const DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+    let h2 = |m: &[u8]| bls12_381_hash_to_g2(HashFunction::Sha256, m, DST).to_vec();
+    let h1 = |m: &[u8], n: u8| bls12_381_hash_to_g1(HashFunction::Sha256, m, &[n; 7]).to_vec();
+    let mut cases: Vec<Vec<u8>> = vec![];
+    let none: &[u8] = b"";
+    // Pairings: e(pk, H(m)) = e(g1, signature), as crypto-verify asks it, and with the sides swapped and the points damaged
+    let flip = |x: &[u8], i: usize| {
+        let mut y = x.to_vec();
+        if !y.is_empty() {
+            let at = i % y.len();
+            y[at] ^= 1;
+        }
+        y
+    };
+    for t in files("verify") {
+        let (pk, m, sig) = (unhex(&t["input"]["pubkey"]), unhex(&t["input"]["message"]), unhex(&t["input"]["signature"]));
+        let hm = h2(&m);
+        cases.push(message(3, 0, [&BLS12_381_G1_GENERATOR, &sig, &pk, &hm], 0));
+        cases.push(message(3, 0, [&pk, &hm, &BLS12_381_G1_GENERATOR, &sig], 0));
+        cases.push(message(3, 0, [&BLS12_381_G1_GENERATOR, &sig, &flip(&pk, 20), &hm], 0));
+        cases.push(message(3, 0, [&BLS12_381_G1_GENERATOR, &flip(&sig, 50), &pk, &hm], 0));
+    }
+    for t in files("aggregate_verify") {
+        let pks: Vec<Vec<u8>> = t["input"]["pubkeys"].as_array().unwrap().iter().map(unhex).collect();
+        let ms: Vec<Vec<u8>> = t["input"]["messages"].as_array().unwrap().iter().map(unhex).collect();
+        let sig = unhex(&t["input"]["signature"]);
+        let qs: Vec<u8> = ms.iter().flat_map(|m| h2(m)).collect();
+        cases.push(message(3, 0, [&pks.concat(), &qs, &BLS12_381_G1_GENERATOR, &sig], 0));
+        cases.push(message(0, 0, [&pks.concat(), none, none, none], 48));
+    }
+    // Points that may not be points, alone and with others
+    for t in files("deserialization_G1") {
+        let p = unhex(&t["input"]["pubkey"]);
+        cases.push(message(0, 0, [&p, none, none, none], 48));
+        cases.push(message(0, 0, [&[&BLS12_381_G1_GENERATOR[..], &p].concat(), none, none, none], 48));
+        cases.push(message(3, 0, [&p, &BLS12_381_G2_GENERATOR, &BLS12_381_G1_GENERATOR, &BLS12_381_G2_GENERATOR], 0));
+        cases.push(message(3, 0, [&BLS12_381_G1_GENERATOR, &BLS12_381_G2_GENERATOR, &p, &BLS12_381_G2_GENERATOR], 0));
+    }
+    for t in files("deserialization_G2") {
+        let q = unhex(&t["input"]["signature"]);
+        cases.push(message(3, 0, [&BLS12_381_G1_GENERATOR, &q, &BLS12_381_G1_GENERATOR, &BLS12_381_G2_GENERATOR], 0));
+        cases.push(message(3, 0, [&BLS12_381_G1_GENERATOR, &BLS12_381_G2_GENERATOR, &BLS12_381_G1_GENERATOR, &q], 0));
+    }
+    // Hashing, with the messages of the test files
+    for t in files("hash_to_G2") {
+        let m = t["input"]["msg"].as_str().unwrap().as_bytes().to_vec();
+        for (op, cap) in [(2, 96), (1, 48), (2, 95), (1, 47), (2, 200)] {
+            cases.push(message(op, 0, [&m, DST, none, none], cap));
+        }
+    }
+    let x = vec![0x61u8; 5 * 1024 * 1024 + 1];
+    for op in [1, 2] {
+        for f in [0, 1, 7, u32::MAX] {
+            cases.push(message(op, f, [b"abc", DST, none, none], 96));
+        }
+        for (m, d) in [(0, 0), (1, 1), (1000, 5120), (1000, 5121), (5 * 1024 * 1024, 3), (5 * 1024 * 1024 + 1, 3), (3, 255), (3, 256)] {
+            cases.push(message(op, 0, [&x[..m], &x[..d], none, none], 96));
+        }
+        // A hash function that isn't SHA-256, with a domain that is too long
+        cases.push(message(op, 1, [b"abc", &x[..5121], none, none], 96));
+    }
+    // Sums of points of G1
+    let g1s: Vec<Vec<u8>> = (0..40).map(|i| h1(&[i], i)).collect();
+    for n in [0, 1, 2, 3, 7, 40] {
+        let all = g1s[..n].concat();
+        for cap in [48, 47, 0, 49] {
+            cases.push(message(0, 0, [&all, none, none, none], cap));
+        }
+        cases.push(message(0, 0, [&all[..all.len().saturating_sub(1)], none, none, none], 48));
+        cases.push(message(0, 0, [&[&all[..], &[0]].concat(), none, none, none], 48));
+    }
+    let infinity = [&[0xc0u8][..], &[0; 47]].concat();
+    cases.push(message(0, 0, [&[&g1s[0][..], &infinity].concat(), none, none, none], 48));
+    cases.push(message(0, 0, [&infinity, none, none, none], 48));
+    let many = g1s.iter().cycle().take(2 * 1024 * 1024 / 48).flatten().copied().collect::<Vec<u8>>();
+    cases.push(message(0, 0, [&many[..2 * 1024 * 1024 / 48 * 48], none, none, none], 48));
+    cases.push(message(0, 0, [&[&many[..], &g1s[0][..]].concat(), none, none, none], 48));
+    // The shape of a pairing: whole points, as many of each, the regions' limits
+    let g1 = &BLS12_381_G1_GENERATOR[..];
+    let g2 = &BLS12_381_G2_GENERATOR[..];
+    for (ps, qs) in [(0, 0), (1, 1), (2, 2), (1, 2), (2, 1), (0, 1)] {
+        let (p, q) = (g1.repeat(ps), g2.repeat(qs));
+        cases.push(message(3, 0, [&p, &q, g1, g2], 0));
+        cases.push(message(3, 0, [&p[..p.len().saturating_sub(1)], &q, g1, g2], 0));
+        cases.push(message(3, 0, [&p, &q[..q.len().saturating_sub(1)], g1, g2], 0));
+        cases.push(message(3, 0, [&p[..p.len().saturating_sub(1)], &q[..q.len().saturating_sub(1)], g1, g2], 0));
+    }
+    for (r, s) in [(&g1[..47], g2), (g1, &g2[..95]), (&[&g1[..], &[0]].concat()[..], g2), (g1, &[&g2[..], &[0]].concat()[..]), (none, g2), (g1, none), (&infinity[..], g2)] {
+        cases.push(message(3, 0, [g1, g2, r, s], 0));
+        cases.push(message(3, 0, [none, none, r, s], 0));
+    }
+    let p_many = g1.repeat(2 * 1024 * 1024 / 48);
+    cases.push(message(3, 0, [&p_many, &g2.repeat(2 * 1024 * 1024 / 48), g1, g2], 0));
+    cases.push(message(3, 0, [&[&p_many[..], g1].concat(), &g2.repeat(10), g1, g2], 0));
+    let cases: Vec<Case> = cases.into_iter().map(|m| (m, None, 0)).collect();
+    queries("bls", &wasm, &cases);
+}
+
 /// Queries the contract, each time in a new instance without storage, and prints the calls as `seq` does.
 fn queries(name: &str, wasm: &[u8], cases: &[Case]) {
     use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
@@ -1141,6 +1317,8 @@ fn main() {
         };
         let cases: Vec<Case> = text.lines().map(|l| (l.into(), None, more(l))).collect();
         queries(&a[2], &fs::read(&a[3]).unwrap(), &cases)
+    } else if a[1] == "bls" {
+        bls(&a[2], &a[3])
     } else if a[1] == "signatures" {
         signatures(&a[2], &a[3..])
     } else if a[1] == "seq" {

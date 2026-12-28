@@ -47,7 +47,8 @@ The verified engine against the interpreter, with the tools of `../tools`. How a
 | addresses and requests, good and bad | 12,023 | 3,000 |
 | calls that compute much, of 4 contracts | 8 | 40 |
 | signatures and batches, good and bad | 10,156 | 1,800 |
-| signatures, by CosmWasm's contract `crypto-verify` | 796 | 2,370 |
+| signatures, by CosmWasm's contract `crypto-verify` | 1,066 | 3,180 |
+| BLS12-381, good and bad | 334 | 668 |
 
 `../tools/engine_many.py` gives one engine 764 jobs of 27 contracts, mixed, some of them bad, and each output is that of a new engine with only this job.
 

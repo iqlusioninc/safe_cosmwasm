@@ -11,7 +11,7 @@ use std::mem;
 
 use wasm::exec::{CALL_STACK, FUEL, GAS, HOST, SIGNATURE};
 use wasm::gas::Meter;
-use wasm::host::{ED25519_BATCH, Host};
+use wasm::host::{BLS_PAIRING, Host};
 use wasm::job::MAX_RESULT;
 
 use crate::calls;
@@ -45,7 +45,7 @@ pub const DEALLOCATE: u64 = 2;
 #[derive(Drop)]
 pub enum Task {
     /// Host function `id`, with its arguments.
-    Call { id: u8, a: u64, b: u64, c: u64 },
+    Call { id: u8, a: u64, b: u64, c: u64, d: u64 },
     /// Fills the region at ptr, which `allocate` gave for a host function, and gives ptr.
     Give { ptr: u32, value: Vec<u8> },
     /// Fills the region at ptr with the next argument of the entry point.
@@ -266,7 +266,7 @@ fn attempt(
     ensures said { (done : _) → result ≡ Ok done → Said done }
 {
     match task {
-        Task::Call { id, a, b, c } => return answer(h, pieces, *id, *a, *b, *c, room, gas),
+        Task::Call { id, a, b, c, d } => return answer(h, pieces, *id, *a, *b, *c, *d, room, gas),
         Task::Give { ptr, value } => {
             let (at, size) = known::fill(pieces, *ptr, value)?;
             return Ok(Done::Gives { out: puts(*ptr, at, value, &size), r: *ptr as u64 });
@@ -288,17 +288,17 @@ fn attempt(
 
 /// Runs a host function, and makes messages of what it gives.
 #[total]
-fn answer(h: &mut Host<'_>, pieces: &[Piece], id: u8, a: u64, b: u64, c: u64, room: &mut u64, gas: &mut Meter) -> Result<Done, Stop>
+fn answer(h: &mut Host<'_>, pieces: &[Piece], id: u8, a: u64, b: u64, c: u64, d: u64, room: &mut u64, gas: &mut Meter) -> Result<Done, Stop>
     ensures finds {
         (done : _) (m : List ℕ) → result ≡ Ok done → Known m pieces.now
-        → Finds (types.talk-Task.Call id a b c) m h.old h.new [] [] gas.old.left gas.new.left done
+        → Finds (types.talk-Task.Call id a b c d) m h.old h.new [] [] gas.old.left gas.new.left done
     }
     ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
     ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
     ensures keeps { Keeps h.old h.new }
     ensures said { (done : _) → result ≡ Ok done → Said done }
 {
-    let given = calls::answer(h, pieces, id, a, b, c, room, gas)?;
+    let given = calls::answer(h, pieces, id, a, b, c, d, room, gas)?;
     Ok(done(given))
 }
 
@@ -442,10 +442,10 @@ fn begins(s: &mut Session<'_>, message: &[u8]) -> Step
 #[total]
 fn hears(s: &mut Session<'_>, message: &[u8]) -> Step
     ensures asks {
-        (id a b c d gas : ℕ) → (1 ≤ id) × (id ≤ 25) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.old.gas)
+        (id a b c d gas : ℕ) → (1 ≤ id) × (id ≤ 29) × U64 a × U64 b × U64 c × U64 d × U64 gas × (gas ≤ s.old.gas)
         → message.now ≡ said (Says.Asks id a b c d gas)
         → (t : _) × Takes_up s.old t s.old.left gas × (t.waiting ≡ s.old.waiting)
-        × Does_step (types.talk-Task.Call id a b c) [] t s.new result
+        × Does_step (types.talk-Task.Call id a b c d) [] t s.new result
     }
     ensures returns {
         (r gas : ℕ) (before : _) (last : _) → U64 r × U64 gas × (gas ≤ s.old.gas)
@@ -460,15 +460,15 @@ fn hears(s: &mut Session<'_>, message: &[u8]) -> Step
     if message.len() != WORDS {
         return wrong(s);
     }
-    let [id, a, b, c, _, gas] = wire::read_words(message);
-    if gas > s.gas || id > ED25519_BATCH as u64 {
+    let [id, a, b, c, d, gas] = wire::read_words(message);
+    if gas > s.gas || id > BLS_PAIRING as u64 {
         return wrong(s);
     }
     s.gas = gas;
     if id == 0 {
         return returned(s, a);
     }
-    work(s, Task::Call { id: id as u8, a, b, c }, Vec::new())
+    work(s, Task::Call { id: id as u8, a, b, c, d }, Vec::new())
 }
 
 /// The part of the memory that the host asked for.

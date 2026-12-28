@@ -70,6 +70,9 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | `secp256k1_verify` 20, `secp256r1_verify` 22, `ed25519_verify` 24, `ed25519_batch_verify` 25 | takes three regions, gives the code: at most 7 |
 | `secp256k1_recover_pubkey` 21, `secp256r1_recover_pubkey` 23 | takes two regions, and gives one with the key, or else the code × 2^32: at most 9 |
 | `db_next` 17, `db_next_key` 18, `db_next_value` 19 | gives one: at most 5 |
+| `bls12_381_aggregate_g1` 26 | reads one, and fills one that the contract has made, or gives the code: at most 6 |
+| `bls12_381_hash_to_g1` 27, `bls12_381_hash_to_g2` 28 | reads two, and fills one that the contract has made, or gives the code: at most 8 |
+| `bls12_381_pairing_equality` 29 | reads four, gives the code: at most 9 |
 | `print` 1 and the functions for a plugin's input 2 to 5 | at most 2 |
 | the others 12, among them `abort` | trap: 1 |
 

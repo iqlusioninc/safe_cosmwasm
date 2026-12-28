@@ -27,6 +27,7 @@ All of these programs are written in Rattle, with contracts and proofs that Ratt
 - **The compiler for code in the host's process**: the code touches nothing outside of the place that its host gives it, runs no system call, and does what the rules say. A host gets into the code and back through 124 bytes of machine code, which are proved too: each call returns to the host with its stack and registers as they were, and changes no memory but the place and 48 bytes of the host's stack. This takes for granted that the host prepares the place and answers as described. No host is proved to do that.
 - **The host** makes only the system calls it should, and its host functions give what the interpreter's give, or it ends the run with the storage as it was.
 - **The two together**: if the host has a reply, then the contract gave it, by rules that know nothing of messages or processes, and the storage and gas are as the contract left them. If the contract failed, the storage has what it wrote until then. This assumes that a Linux socket pair delivers in order.
+- **BLS12-381**: `bls12_381_aggregate_g1` gives what our written rules for adding points of G1 say, and those rules are the group of Mathlib. `bls12_381_hash_to_g1`, `bls12_381_hash_to_g2` and `bls12_381_pairing_equality` take the gas and make the checks of `cosmwasm-vm`, in its order, and then give the contract what `cosmwasm-crypto` answered.
 - **The check of secp256k1, secp256r1 and Ed25519 signatures and the recovery of the keys of the first two** give exactly what our written rules say for any bytes. A second proof shows that these rules are ECDSA, and the equation that Ed25519 checks, in each curve's group as Mathlib defines it. The second one rests on excluded middle and choice. SHA-512 is as we wrote it down from its standard.
 
 ## What is not proved
@@ -34,7 +35,7 @@ All of these programs are written in Rattle, with contracts and proofs that Ratt
 - We wrote the rules for WebAssembly by hand from the text of the standard. Tests check them, but they still need a second reader.
 - The host may end a run at any time, as far as the theorems go. That it only does so where the interpreter does is tested.
 - No theorem says that the compiler and the interpreter agree over a whole run, only instruction by instruction.
-- Reading the job, finding the entry point and address encoding are only tested.
+- Reading the job, finding the entry point and address encoding are only tested. So are the names of the imports, which host function each one is, and the types it may have.
 - The proofs rest on AnTT's checker and on Rattle's models of the processor and of Linux.
 
 The READMEs of the parts have the exact statements and all the limits.
@@ -46,7 +47,8 @@ The READMEs of the parts have the exact statements and all the limits.
 
 ## What is missing
 
-- The functions for BLS12-381, and `abort`. A call that reaches one ends the run. Of the first, `bls12_381_aggregate_g1` and `bls12_381_aggregate_g2` are written and proved, but not connected. The pairing will call `cosmwasm-crypto` from the host.
+- `bls12_381_aggregate_g2` and `abort`. A call that reaches one ends the run. The sum of points of G2 is written and proved, but it takes about 750 µs a point here, for a price that stands for 24.5 µs, so it isn't connected.
+- The pairing and hashing to G1 and G2 aren't computed here. The engine asks `cosmwasm-crypto` for them, as it asks the chain for a query. Only what is around them is proved: the gas, the checks and their order, and what the contract gets.
 - The gas and the limit of `ed25519_batch_verify` for a message that signatures share are those of [CosmWasm's pull request 2728](https://github.com/CosmWasm/cosmwasm/pull/2728), which isn't merged. Until it is, such a call takes more gas here than in `cosmwasm-vm`.
 - Anything but x86-64 Linux.
 - A way to use it from a chain.

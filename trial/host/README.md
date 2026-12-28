@@ -41,7 +41,9 @@ It is the interpreter's too: `module: ok`, then
 | `ended` | the program ended by itself | 2 a trap, 3 out of gas, 4 its stack is full, 6 the messages or its socket were wrong |
 | `error: the program broke the rules` | the host understood a message, but it can't be right | 6 |
 
-then `gas N` if the job has gas limits, then the storage and so on. After a query without an answer, `gas N` and `query HEX` are the last lines, as in the interpreter: run it again with the answer.
+then `gas N` if the job has gas limits, then the storage and so on. After a query without an answer, `gas N` and `query HEX` are the last lines, as in the interpreter: run it again with the answer. A hash to G1 or G2 or a pairing without its answer ends the same way, with `crypto HEX`.
+
+In compiled code, if the contract hasn't yet shown the host the region for a sum of points of G1, the host may add the points up twice.
 
 After `ended`, `gas N` is there only if the host was waiting for a part of the memory, as then it knows what was left. Otherwise only the program knew. After `error: the program broke the rules` there is no `gas` line. The storage is written out after every ending; as in the interpreter, it holds what was written before the end, and the caller decides whether that counts.
 

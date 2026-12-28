@@ -88,7 +88,7 @@ This is `hosted`'s contract in `wasmc/src/body.rt`. `wasmc/specs/Called.antt`, `
 - **That there is such a place.** No theorem shows that a host can get to the state that the theorem begins with. The tests do it.
 - **What the processor does beside its results.** The model has no caches and no speculation, so nothing is said of what a contract could learn of its host's memory by timing.
 - **Which function runs, and which functions are compiled.** As in `../compiler`, that `job.rt` finds the right functions is only tested, and a function that isn't compiled ends the run with status 5 when it is called.
-- Everything that `../compiler` leaves out: `bls12_381_*` and `abort`, the start function, imports with more than 4 arguments, and the rest of its list. There is also no theorem on this code and a whole host together.
+- Everything that `../compiler` leaves out: `bls12_381_aggregate_g2` and `abort`, the start function, imports with more than 4 arguments, and the rest of its list. There is also no theorem on this code and a whole host together.
 
 ## What is tested
 

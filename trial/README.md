@@ -34,7 +34,7 @@ pushing an ordinary frame, so the interpreter still never recurses.
 - `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
 - `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
-- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions, 8 into how it counts the stack of calls and 30 into its calls of the checks of signatures, one at a time, and the proof has to refuse each.
+- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions, 8 into how it counts the stack of calls 30 into its calls of the checks of signatures and 32 into those for BLS12-381, one at a time, and the proof has to refuse each, but for 3 that are named `not refused`: no proof says which import name is which host function, or what types an import may have. Contracts test that.
 
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
 all are equal.
@@ -75,8 +75,22 @@ If it changes there, it will change here.
 
 `harness signatures DIR FILE...` asks `cosmwasm-vm` about signatures from `tools/signatures.py` and `tools/eddsa.py` through a small contract, with some that have regions that are too long, lists that aren't any and parameters that aren't a byte. For the rules of the pull request it corrects what `cosmwasm-vm` says; a `cosmwasm-vm` with that change says the same by itself.
 `tools/contracts.py --inputs signatures` repeats the calls: 10,156, of which 207 are batches, and 1,800 more with exactly the gas, 1 less, or a random limit. In the interpreter, in compiled programs with their host, and in the engine, all give the same reply and gas.
-CosmWasm's own contract `crypto-verify` does too, on 796 queries of `tools/crypto_verify.py` (for `harness queries`) with the values of its tests, as they are and damaged, and 2,370 runs with little gas.
-Six of the 796 come to `abort`, which ends the run here.
+CosmWasm's own contract `crypto-verify` does too, on 1,066 queries of `tools/crypto_verify.py` (for `harness queries`) with the values of its tests, as they are and damaged, and 3,180 runs with little gas.
+Of these, 270 are its checks of BLS signatures. Six of the 1,066 come to `abort`, which ends the run here.
+
+## BLS12-381
+
+`bls12_381_aggregate_g1` adds up points of G1 with [`signatures/`](signatures/README.md#bls12-381), at CosmWasm's price. `bls12_381_hash_to_g1`, `bls12_381_hash_to_g2` and `bls12_381_pairing_equality`
+aren't computed here: their maths is left to `cosmwasm-crypto`, and only what is around them is proved. [`Curves.antt`](runtime/wasm/specs/Curves.antt) says what that is. Each reads its regions with
+`cosmwasm-vm`'s limits, takes its gas, and only then looks at the hash function (9 if it isn't SHA-256) or at the shape of the points (11, 12 and 13, in that order). Then it asks for the answer
+in the job, by the request that `Curves.antt` spells out. A point has to have the length of a point of its group and an answer of the pairing has to be 0, 1 or 8, or the run ends.
+
+The job has the answers in a section of its own, which flag 64 says is there. When an answer isn't in it, the run ends with `crypto REQUEST`, as for a query: the caller asks
+[`answers/`](answers), a small program around `cosmwasm-crypto` 2.3.7, and runs the job again with the answer. Each call can take a run more.
+
+`harness bls DIR TESTDATA` asks `cosmwasm-vm` 334 questions through a small contract, from the files of `cosmwasm-crypto`'s `testdata/bls-tests` and with regions that are too long or too short,
+other hash functions, points that aren't any and pairings of other shapes. In the interpreter, in compiled programs with their host and in the engine, all give the same reply and gas, also with
+exactly the gas and 1 less. The tools ask `answers/` when `ANSWERS` names it.
 
 ## Gas
 
@@ -206,5 +220,5 @@ stopped where they should each time.
 
 A function that could never run by this rule, and one with more than 1,000 blocks open in one another, is refused when the module is decoded. The most in 63 real contracts was 178.
 
-**Not done:** `bls12_381_*` and `abort`, which end the run. A failed call's
+**Not done:** `bls12_381_aggregate_g2` and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

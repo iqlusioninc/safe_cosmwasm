@@ -1,0 +1,66 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- CosmWasm's functions on BLS12-381, with the prices of cosmwasm-vm 2.3.7. The interpreter adds up points of G1 itself, with the crate `sig`.
+-- For hashing to a curve and for the pairing it asks cosmwasm-crypto: the run stops with a request, and the job has to be run again with the
+-- answer. These are the requests, and what an answer has to be for the contract to get it. Nothing here says that the answers are right.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from RattleGenerated.Prelude use List, Some, [], cond, eqb, inl, inr, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use length
+from Rattle.wasm.specs.Region use Bytes, Fills, word_bytes
+from Rattle.wasm.specs.Storage use Storage
+from Rattle.sig.specs.Bls use aggregate
+from Rattle.sig.specs.Bytes use number_at
+
+-- ---- `bls12_381_aggregate_g1`, number 26
+
+abbrev pub aggregate_price : Bytes → ℕ
+aggregate_price points = 68000000 + 12000000 * (length points / 48)
+
+-- The sum goes to the region at out, and the contract gets 0, or it gets the code of what is wrong, and the memory stays.
+unfoldable pub Aggregated : (points : Bytes) (out : ℕ) (m m' : Bytes) (code : ℕ) → Type 0
+Aggregated points out m m' code =
+    elim (aggregate points) [
+      | inl wrong ↦ (m' ≡ m) × (code ≡ wrong)
+      | inr n ↦ (sum : Bytes) × (number_at sum 0 48 ≡ n) × (length sum ≡ 48) × Fills out sum m m' × (code ≡ 0) ]
+
+-- ---- `bls12_381_hash_to_g1`, number 27, and `bls12_381_hash_to_g2`, number 28
+
+-- The request: 2 for G1 or 3 for G2, the length of the message as a little-endian u32, the message, and the domain.
+abbrev pub hash_request : (id : ℕ) (msg dst : Bytes) → Bytes
+hash_request id msg dst = (id - 25) ∷ (word_bytes (length msg) ++ msg ++ dst)
+
+abbrev pub hash_price : ℕ → ℕ
+hash_price id = cond (eqb id 27) 563000000 871000000
+
+abbrev pub point_size : ℕ → ℕ
+point_size id = cond (eqb id 27) 48 96
+
+-- A hash function other than 0, SHA-256, gives 9, and the memory stays. Otherwise the answer to the request is a point, which goes to the
+-- region at out, and the contract gets 0.
+abbrev pub Hashed : (id f : ℕ) (msg dst : Bytes) (answers : Storage) (out : ℕ) (m m' : Bytes) (code : ℕ) → Type 0
+Hashed id f msg dst answers out m m' code =
+    ((f ≢ 0) × (m' ≡ m) × (code ≡ 9))
+    ⊎ ((point : Bytes) × (f ≡ 0) × (answers (hash_request id msg dst) ≡ Some point) × (length point ≡ point_size id) × Fills out point m m' × (code ≡ 0))
+
+-- ---- `bls12_381_pairing_equality`, number 29
+
+-- The request: 4, and then ps, qs and r, each after its length as a little-endian u32, and s.
+abbrev pub pair_request : (ps qs r s : Bytes) → Bytes
+pair_request ps qs r s = 4 ∷ (word_bytes (length ps) ++ ps ++ word_bytes (length qs) ++ qs ++ word_bytes (length r) ++ r ++ s)
+
+-- The price counts the points of G1 as if ps held whole points.
+abbrev pub pair_price : Bytes → ℕ
+pair_price ps = 2112000000 + 163000000 * (length ps / 48 + 1)
+
+-- 11 if ps doesn't hold whole points of G1, 12 if qs doesn't of G2, 13 if they don't hold as many, and 0 if they do. cosmwasm-crypto
+-- checks in this order.
+abbrev pub shape : (ps qs : Bytes) → ℕ
+shape ps qs = cond (eqb (length ps % 48) 0) (cond (eqb (length qs % 96) 0) (cond (eqb (length ps / 48) (length qs / 96)) 0 13) 12) 11
+
+-- What is wrong with the shape, or the answer to the request: 0 if the pairings are equal, 1 if they aren't, and 8 for a point that isn't one.
+abbrev pub Paired : (ps qs r s : Bytes) (answers : Storage) (code : ℕ) → Type 0
+Paired ps qs r s answers code =
+    ((shape ps qs ≢ 0) × (code ≡ shape ps qs))
+    ⊎ ((shape ps qs ≡ 0) × (answers (pair_request ps qs r s) ≡ Some (code ∷ [])) × ((code ≡ 0) ⊎ (code ≡ 1) ⊎ (code ≡ 8)))

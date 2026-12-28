@@ -2,7 +2,7 @@
 Rattle runtime. For each
 call, from the same storage, the response and every entry of the storage after it have to equal cosmwasm-vm's.
 RUNNER is a static binary, which gets an empty root and no network."""
-import collections, concurrent.futures as cf, os, shutil, struct, subprocess, sys, tempfile
+import collections, concurrent.futures as cf, os, shutil, struct, subprocess, sys, tempfile, threading
 
 def sized(b): return struct.pack('<I', len(b)) + b
 
@@ -16,14 +16,27 @@ def call(entry, args, fuel=2**62, gas=None):
     return (b'\4' + sized(entry.encode()) + struct.pack('<I', len(args)) + b''.join(map(sized, args))
             + struct.pack('<Q', fuel) + (b'' if gas is None else struct.pack('<Q', gas)))
 
-def jobs(wasm, calls, storage, read_only=False, answers={}, prefix=b'cosmwasm', pages=512, priced=False):
-    return (b'WJOB' + sized(wasm) + sized(b'') + struct.pack('<IBQ', pages, 4 | 16 | (8 if read_only else 0) | (32 if priced else 0), 0)
+def jobs(wasm, calls, storage, read_only=False, answers={}, prefix=b'cosmwasm', pages=512, priced=False, crypto={}):
+    return (b'WJOB' + sized(wasm) + sized(b'') + struct.pack('<IBQ', pages, 4 | 16 | (8 if read_only else 0) | (32 if priced else 0) | (64 if crypto else 0), 0)
             + table(storage) + sized(prefix) + table(answers)
             + (struct.pack('<15Q', *PRICES) + table({q: struct.pack('<Q', cost(a)) for q, a in answers.items()}) if priced else b'')
+            + (table(crypto) if crypto else b'')
             + struct.pack('<I', len(calls)) + b''.join(calls))
 
 def job(wasm, entry, args, storage, fuel=2**62, read_only=False, answers={}, gas=None):
     return jobs(wasm, [call(entry, args, fuel, gas), b'\3'], storage, read_only, answers, priced=gas is not None)
+
+class Answers:
+    """cosmwasm-crypto's answers to `crypto` lines, from the program in ../answers, whose path is in $ANSWERS. One process for all threads."""
+    def __init__(self): self.lock, self.p, self.known = threading.Lock(), None, {}
+    def __call__(self, request):
+        with self.lock:
+            if request not in self.known:
+                if self.p is None: self.p = subprocess.Popen([os.environ['ANSWERS']], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                self.p.stdin.write(request.hex().encode() + b'\n'); self.p.stdin.flush()
+                self.known[request] = bytes.fromhex(self.p.stdout.readline().decode().strip())
+            return self.known[request]
+crypto_answer = Answers()
 
 def parse(s): return {} if s == '-' else {bytes.fromhex(k): bytes.fromhex(v) for k, v in (e.split(':') for e in s.split(','))}
 

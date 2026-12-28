@@ -11,6 +11,8 @@ use wasm::host;
 use wasm::host::Host;
 use wasm::memory::Memory;
 use wasm::signature;
+use wasm::curves;
+use wasm::curves::{G1, G2, MOST_DST, MOST_MESSAGE, MOST_POINTS};
 
 use crate::known::{Piece, Stop, bound, fill, or_ends, piece, reaches, read};
 
@@ -20,7 +22,8 @@ ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
 ghost { from Rattle.wasm.specs.Region use Holds, Valid, capacity, offset, word_bytes };
 ghost { from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price };
 ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
-ghost { from Rattle.host.specs.Calls use Does, Keeps, key_or_code, region_or_0 };
+ghost { from Rattle.host.specs.Calls use Does, Hashes, Keeps, Summed, key_or_code, region_or_0 };
+ghost { from Rattle.wasm.specs.Curves use Paired, aggregate_price, hash_price, pair_price };
 ghost { from Rattle.host.specs.Memory use Known };
 
 /// The most bytes that a run may write to the storage, counting 64 more for each write. The interpreter's fuel
@@ -238,6 +241,95 @@ fn recover(known: &[Piece], id: u8, hash_ptr: u32, signature_ptr: u32, parameter
     }
 }
 
+/// `bls12_381_aggregate_g1`: the sum of the points of G1 in the region at points_ptr, for the region at out_ptr. The sum is
+/// computed again if the host doesn't have the region at out_ptr yet.
+#[total]
+fn aggregate(known: &[Piece], points_ptr: u32, out_ptr: u32, gas: &mut Meter) -> Result<Given, Stop>
+    ensures {
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → (x : _) × Holds m points_ptr x × (length x ≤ 2097152) × Summed x out_ptr given
+        × (gas.new.left + aggregate_price x + region_price (length x) ≡ gas.old.left)
+    }
+    ensures fill {
+        (given : _) (m : List ℕ) (ptr at : ℕ) (bytes size : _) → result ≡ Ok given → Known m known.now → given ≡ types.calls-Given.Fill ptr at bytes size
+        → (ptr ≡ out_ptr) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
+    }
+    ensures no_put { (given : _) (at r : ℕ) (bytes : _) → result ≡ Ok given → given ≢ types.calls-Given.Put at bytes r }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let points = read(known, points_ptr, MOST_POINTS, gas)?;
+    match or_ends(curves::aggregate_g1(points, &mut u64::MAX, gas))? {
+        Ok(sum) => {
+            let bytes = host::copied(&sum);
+            let (at, size) = fill(known, out_ptr, &bytes)?;
+            Ok(Given::Fill { ptr: out_ptr, at, bytes, size })
+        }
+        Err(code) => Ok(Given::Number { r: code as u64 }),
+    }
+}
+
+/// `bls12_381_hash_to_g1` and `bls12_381_hash_to_g2`: cosmwasm-crypto's point for the message, for the region at out_ptr.
+#[total]
+fn hash(h: &mut Host<'_>, known: &[Piece], id: u8, f: u32, msg_ptr: u32, dst_ptr: u32, out_ptr: u32, gas: &mut Meter) -> Result<Given, Stop>
+    requires { 27 ≤ id }
+    ensures {
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → (x : _) × (y : _) × Holds m msg_ptr x × Holds m dst_ptr y × (length x ≤ 5242880) × (length y ≤ 5120)
+        × Hashes id f x y h.old.crypto out_ptr given
+        × (gas.new.left + hash_price id + region_price (length y) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures fill {
+        (given : _) (m : List ℕ) (ptr at : ℕ) (bytes size : _) → result ≡ Ok given → Known m known.now → given ≡ types.calls-Given.Fill ptr at bytes size
+        → (ptr ≡ out_ptr) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
+    }
+    ensures no_put { (given : _) (at r : ℕ) (bytes : _) → result ≡ Ok given → given ≢ types.calls-Given.Put at bytes r }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures found { (given : _) → result ≡ Ok given → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let msg = read(known, msg_ptr, MOST_MESSAGE, gas)?;
+    let dst = read(known, dst_ptr, MOST_DST, gas)?;
+    or_ends(curves::pay_hash(id, gas))?;
+    if f != 0 {
+        return Ok(Given::Number { r: 9 });
+    }
+    let request = curves::hash_request(id, msg, dst);
+    let point = or_ends(host::crypto(h, &request, &mut u64::MAX))?;
+    if point.len() != curves::point_size(id) {
+        return Err(Stop::Ends { code: HOST });
+    }
+    let (at, size) = fill(known, out_ptr, &point)?;
+    Ok(Given::Fill { ptr: out_ptr, at, bytes: point, size })
+}
+
+/// `bls12_381_pairing_equality`: what is wrong with the shape of the points, or cosmwasm-crypto's code for the pairing.
+#[total]
+fn pairing(h: &mut Host<'_>, known: &[Piece], ps_ptr: u32, qs_ptr: u32, r_ptr: u32, s_ptr: u32, gas: &mut Meter) -> Result<u32, Stop>
+    ensures {
+        (code : _) (m : List ℕ) → result ≡ Ok code → Known m known.now → (p : _) × (q : _) × (r : _) × (s : _) × Holds m ps_ptr p × Holds m qs_ptr q
+        × Holds m r_ptr r × Holds m s_ptr s × (length p ≤ 2097152) × (length q ≤ 2097152) × (length r ≤ 48) × (length s ≤ 96) × Paired p q r s h.old.crypto code
+        × (gas.new.left + pair_price p + region_price (length s) + region_price (length r) + region_price (length q) + region_price (length p) ≡ gas.old.left)
+    }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures found { (code : _) → result ≡ Ok code → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let ps = read(known, ps_ptr, MOST_POINTS, gas)?;
+    let qs = read(known, qs_ptr, MOST_POINTS, gas)?;
+    let r = read(known, r_ptr, G1, gas)?;
+    let s = read(known, s_ptr, G2, gas)?;
+    or_ends(curves::pay_pairing(ps, gas))?;
+    let wrong = curves::shape(ps, qs);
+    if wrong != 0 {
+        return Ok(wrong);
+    }
+    let request = curves::pair_request(ps, qs, r, s);
+    let answer = or_ends(host::crypto(h, &request, &mut u64::MAX))?;
+    or_ends(curves::pair_code(&answer))
+}
+
 /// A plugin's `print`. If its bytes don't go to the output, it matters only whether the memory has them.
 #[total]
 fn print(h: &mut Host<'_>, known: &[Piece], ptr: u32, len: u32) -> Result<(), Stop>
@@ -295,9 +387,9 @@ fn plain(h: &mut Host<'_>, id: u8, a: u64, gas: &mut Meter) -> Result<Given, Sto
 
 /// Host function `id` with these arguments. This is `call` of the interpreter's exec.rt, for an import.
 #[total]
-pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64, room: &mut u64, gas: &mut Meter) -> Result<Given, Stop>
+pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64, d: u64, room: &mut u64, gas: &mut Meter) -> Result<Given, Stop>
     ensures does {
-        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → Does id a b c m h.old h.new gas.old.left gas.new.left given
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → Does id a b c d m h.old h.new gas.old.left gas.new.left given
     }
     ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
     ensures refused { (stop : _) → result ≡ Err stop → h.new.store ≡ h.old.store }
@@ -346,6 +438,16 @@ pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64,
     }
     if id == host::SECP256K1_RECOVER || id == host::SECP256R1_RECOVER {
         return recover(known, id, lo(a), lo(b), lo(c), gas);
+    }
+    if id == host::BLS_AGGREGATE_G1 {
+        return aggregate(known, lo(a), lo(b), gas);
+    }
+    if id == host::BLS_HASH_G1 || id == host::BLS_HASH_G2 {
+        return hash(h, known, id, lo(a), lo(b), lo(c), lo(d), gas);
+    }
+    if id == host::BLS_PAIRING {
+        let code = pairing(h, known, lo(a), lo(b), lo(c), lo(d), gas)?;
+        return Ok(Given::Number { r: code as u64 });
     }
     if id == host::PRINT {
         print(h, known, lo(a), lo(b))?;

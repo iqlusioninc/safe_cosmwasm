@@ -2,7 +2,7 @@
 
 `secp256k1_verify`, `secp256k1_recover_pubkey`, `secp256r1_verify`, `secp256r1_recover_pubkey`, `ed25519_verify` and `ed25519_batch_verify` as `cosmwasm-crypto` 2.3.7 has them,
 proved from the bytes of a contract's call to the group of the curve. The interpreter, the host of compiled contracts and the engine
-call all of them. `bls12_381_aggregate_g1` and `bls12_381_aggregate_g2` are written and proved here too, but they don't call them yet. `scripts/library.py` makes the library that they are proved with.
+call all of them. `bls12_381_aggregate_g1` and `bls12_381_aggregate_g2` are written and proved here too. They call the first; the second is too slow yet. `scripts/library.py` makes the library that they are proved with.
 
 ## What is proved
 
@@ -48,7 +48,7 @@ the points of y² = x³ + 4:
 
 For G2, `bls2::aggregate_g2` gives what `aggregate2` in [`specs/Bls2.antt`](specs/Bls2.antt) says: points of y² = x³ + 4 + 4u, whose coordinates are pairs a + b u with u² = -1 ([`specs/Pairs.antt`](specs/Pairs.antt),
 [`specs/Twist.antt`](specs/Twist.antt)), and the test for the group that the parameter times a point is the opposite of its image under (x, y) ↦ (c<sub>x</sub> x̄, c<sub>y</sub> ȳ). That proof is of the program only: nothing
-proves in Mathlib that this spec is the group, as `curves/` does for G1. It is tested against `cosmwasm-crypto`. The pairing will not be written here: the host will call `cosmwasm-crypto` for it.
+proves in Mathlib that this spec is the group, as `curves/` does for G1. It is tested against `cosmwasm-crypto`. The pairing and hashing to the curves are not written here: [the engine asks `cosmwasm-crypto`](../README.md#bls12-381) for them.
 
 Zero is told by the two highest bits. What comes after them may be anything, as in CosmWasm 2, and so in `cosmwasm-vm` 2.3.7. CosmWasm 3 uses a newer library that wants zeros there, and gives code 8 for all else.
 

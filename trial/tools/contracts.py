@@ -186,7 +186,7 @@ def selftest(a):
                 f'in {len(f.planted)} calls, found in {len(found)}, blamed on {dict(collections.Counter(" and ".join(sorted(v)) for v in found.values()))}')
         # Differences that are expected, with contracts made for it, and the same excuses where they don't hold
         call = lambda wasm: R.Call('made', '0', wasm, 'execute', (b'{}', b'{}', b'{}'), {b'k': b'v'}, {}, False)
-        reply = b'\x20\2'; missing = call(tiny(b'\x41\0\x10\0', [b'bls12_381_aggregate_g1'])); again = call(tiny(b'\x20\0\x20\1\x20\2\x10\2'))
+        reply = b'\x20\2'; missing = call(tiny(b'\x41\0\x10\0', [b'bls12_381_aggregate_g2'])); again = call(tiny(b'\x20\0\x20\1\x20\2\x10\2'))
         init = b'\x41\0' * 3 + b'\xfc\x08\0\0\x20\0'; left_out = call(tiny(b'\x41\1\x10\3\x1a' + reply, extra=[init], data=True)); plain = call(tiny(reply)); idle = call(tiny(reply, extra=[init], data=True))
         def verdict(call, one, two):
             c = Comparison(one, two, plans, show=0).run([(call, None, False)]); return next(iter(c.verdicts))

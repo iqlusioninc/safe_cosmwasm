@@ -10,7 +10,7 @@ A runner has
 import collections, dataclasses, hashlib, os, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import program
-from sequences import call as call_bytes, jobs
+from sequences import call as call_bytes, crypto_answer, jobs
 
 GAS = 2 ** 62    # The gas of a call that isn't meant to run out
 FUEL = 2 ** 62   # The interpreter's own limit of work, far more than GAS pays for
@@ -22,7 +22,7 @@ REFUSED = 'refused by the host'    # A host function refused, or a region was ba
 TRAP = 'trap'                      # The contract's own code trapped
 SPENT = 'out of gas'
 ASKED = 'no answer'                # It asked the chain something that `Call.chain` has no answer to
-MISSING = 'missing host function'  # It called a function that the interpreter's host doesn't have: `bls12_381_*`, `abort`
+MISSING = 'missing host function'  # It called a function that the interpreter's host doesn't have: `bls12_381_aggregate_g2`, `abort`
 OUTSIDE = 'function left out'      # Compiled code only: it called a function that wasmc didn't compile (status 5)
 DEEP = 'too many open calls'       # The limit of open calls or of the stack (the interpreter's, or status 4)
 FUEL_GONE = 'out of fuel'          # The interpreter only
@@ -68,10 +68,14 @@ class Interpreter:
         return ([f'status {p.returncode}'] if p.returncode else p.stdout.decode().splitlines()), t
     def idle(self, wasm): return self.start(jobs(wasm, [], {}, pages=PAGES, priced=True))[1]
     def run(self, call):
-        answers = {}
+        answers, crypto = {}, {}
         while True:
-            lines, seconds = self.start(jobs(call.wasm, [call_bytes(call.entry, call.args, self.fuel, call.gas), b'\3'], call.storage, call.read_only, answers, pages=PAGES, priced=True))
+            lines, seconds = self.start(jobs(call.wasm, [call_bytes(call.entry, call.args, self.fuel, call.gas), b'\3'], call.storage, call.read_only, answers, pages=PAGES, priced=True, crypto=crypto))
             if lines[0] != 'module: ok' or len(lines) < 2: return Result(BROKEN, why=lines[0][:200], asked=frozenset(answers))
+            if lines[-1].startswith('crypto '):
+                request = bytes.fromhex(lines[-1][7:])
+                if request in crypto: return Result(BROKEN, why='asked cosmwasm-crypto again', asked=frozenset(answers))
+                crypto[request] = crypto_answer(request); continue
             if not lines[-1].startswith('query '): break
             request = bytes.fromhex(lines[-1][6:])
             if request not in call.chain or request in answers: return Result(ASKED, asked=frozenset(answers) | {request}, seconds=seconds)
@@ -140,11 +144,15 @@ class Compiled:
         if call.entry not in self.exports[call.wasm]: return Result(NO_ENTRY, storage=dict(call.storage), left=call.gas)
         folder, wrong = self.compile(call.wasm, call.entry)
         if wrong: return Result(BROKEN, why=wrong)
-        answers = {}
+        answers, crypto = {}, {}
         while True:
-            data = jobs(call.wasm, [call_bytes(call.entry, call.args, FUEL, call.gas), b'\3'], call.storage, call.read_only, answers, pages=PAGES, priced=True)
+            data = jobs(call.wasm, [call_bytes(call.entry, call.args, FUEL, call.gas), b'\3'], call.storage, call.read_only, answers, pages=PAGES, priced=True, crypto=crypto)
             status, lines, left, seconds = self.start(folder, data); broken = lambda: Result(BROKEN, why=f'host {status}, program {left}, {lines[:3]}'[:300], asked=frozenset(answers))
             if status != 0 or len(lines) < 2 or lines[0] != 'module: ok': return broken()
+            if lines[-1].startswith('crypto '):
+                request = bytes.fromhex(lines[-1][7:])
+                if left != 2 or request in crypto: return broken()
+                crypto[request] = crypto_answer(request); continue
             if not lines[-1].startswith('query '): break
             request = bytes.fromhex(lines[-1][6:])
             if left != 2: return broken()

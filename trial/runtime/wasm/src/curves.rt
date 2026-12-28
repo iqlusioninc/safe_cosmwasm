@@ -1,0 +1,151 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! CosmWasm's functions on BLS12-381. The crate `sig` adds up points of G1. For hashing to a curve and for the pairing, the run asks
+//! cosmwasm-crypto, as it asks the chain for a query: these are the requests. `specs/Curves.antt` says what comes of them.
+
+use crate::exec::{HOST, charge};
+use crate::gas;
+use crate::gas::Meter;
+use sig::bls;
+
+ghost { from native.List use length };
+ghost { from Rattle.sig.specs.Bls use aggregate };
+ghost { from Rattle.sig.specs.Bytes use number_at };
+ghost { from Rattle.wasm.specs.Curves use aggregate_price, hash_price, hash_request, pair_request, pair_price, point_size, shape };
+ghost { from Rattle.wasm.specs.Region use word_bytes };
+
+/// The gas of a microsecond, as cosmwasm-vm counts it.
+const MICROSECOND: u64 = 1000000;
+/// The most bytes of points, of a message and of a domain, as cosmwasm-vm 2.3.7 reads them.
+pub const MOST_POINTS: u32 = 2097152;
+pub const MOST_MESSAGE: u32 = 5242880;
+pub const MOST_DST: u32 = 5120;
+pub const G1: u32 = 48;
+pub const G2: u32 = 96;
+/// The fuel for adding a point of G1, and for each byte of a request.
+const POINT_FUEL: u64 = 100000;
+const BYTE_FUEL: u64 = 2;
+
+/// The bytes of a u32, little-endian.
+#[total]
+fn word(n: usize) -> [u8; 4]
+    requires { n < 4294967296 }
+    ensures { result ≡ word_bytes n }
+{
+    [(n % 256) as u8, (n / 256 % 256) as u8, (n / 65536 % 256) as u8, (n / 16777216) as u8]
+}
+
+/// The sum of the points of G1, or the code of what is wrong. It pays first, as for whole points.
+#[total]
+pub fn aggregate_g1(points: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<Result<[u8; 48], u32>, u8>
+    requires { length points.now ≤ 2097152 }
+    ensures {
+        (found : _) → result ≡ Ok found → elim found [
+          | Ok sum ↦ aggregate points.now ≡ inr (number_at sum 0 48)
+          | Err code ↦ aggregate points.now ≡ inl code ]
+    }
+    ensures paid { (found : _) → result ≡ Ok found → gas.new.left + aggregate_price points.now ≡ gas.old.left }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let count = (points.len() / 48) as u64;
+    gas::take(gas, (68 + 12 * count) * MICROSECOND)?;
+    charge(fuel, POINT_FUEL * (count + 1))?;
+    Ok(bls::aggregate_g1(&bls::bls12_381(), points))
+}
+
+/// What to ask cosmwasm-crypto for the point of G1 (27) or G2 (28) of this message and domain.
+#[total]
+pub fn hash_request(id: u8, msg: &[u8], dst: &[u8]) -> Vec<u8>
+    requires { (length msg.now ≤ 5242880) × (27 ≤ id) }
+    ensures { result ≡ hash_request id msg.now dst.now }
+{
+    let mut r = Vec::with_capacity(5 + msg.len() + dst.len());
+    r.push(id - 25);
+    r.extend_from_slice(&word(msg.len()));
+    r.extend_from_slice(msg);
+    r.extend_from_slice(dst);
+    r
+}
+
+/// Pays for hashing to G1 (27) or G2 (28).
+#[total]
+pub fn pay_hash(id: u8, gas: &mut Meter) -> Result<(), u8>
+    ensures paid { result ≡ Ok tt → gas.new.left + hash_price id ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let price = if id == 27 { 563 } else { 871 };
+    gas::take(gas, price * MICROSECOND)
+}
+
+/// The bytes of a point of G1 (27) or G2 (28).
+#[total]
+pub fn point_size(id: u8) -> usize
+    ensures { result ≡ point_size id }
+{
+    if id == 27 { 48 } else { 96 }
+}
+
+/// What is wrong with the shape of the points of a pairing, or 0.
+#[total]
+pub fn shape(ps: &[u8], qs: &[u8]) -> u32
+    ensures { result ≡ shape ps.now qs.now }
+{
+    if ps.len() % 48 != 0 {
+        11
+    } else if qs.len() % 96 != 0 {
+        12
+    } else if ps.len() / 48 != qs.len() / 96 {
+        13
+    } else {
+        0
+    }
+}
+
+/// Pays for a pairing.
+#[total]
+pub fn pay_pairing(ps: &[u8], gas: &mut Meter) -> Result<(), u8>
+    requires { length ps.now ≤ 2097152 }
+    ensures paid { result ≡ Ok tt → gas.new.left + pair_price ps.now ≡ gas.old.left }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    gas::take(gas, (2112 + 163 * ((ps.len() / 48) as u64 + 1)) * MICROSECOND)
+}
+
+/// What to ask cosmwasm-crypto for the pairing.
+#[total]
+pub fn pair_request(ps: &[u8], qs: &[u8], r: &[u8], s: &[u8]) -> Vec<u8>
+    requires { (length ps.now ≤ 2097152) × (length qs.now ≤ 2097152) × (length r.now ≤ 48) }
+    ensures { result ≡ pair_request ps.now qs.now r.now s.now }
+{
+    let mut v = Vec::with_capacity(13 + ps.len() + qs.len() + r.len() + s.len());
+    v.push(4);
+    v.extend_from_slice(&word(ps.len()));
+    v.extend_from_slice(ps);
+    v.extend_from_slice(&word(qs.len()));
+    v.extend_from_slice(qs);
+    v.extend_from_slice(&word(r.len()));
+    v.extend_from_slice(r);
+    v.extend_from_slice(s);
+    v
+}
+
+/// The fuel for a request of n bytes.
+#[total]
+pub fn pay_request(n: usize, fuel: &mut u64) -> Result<(), u8>
+    ensures fuel { fuel.new ≤ fuel.old }
+{
+    charge(fuel, (n as u64).saturating_mul(BYTE_FUEL))
+}
+
+/// Whether an answer to a pairing is one that cosmwasm-crypto may give: 0, 1 or 8.
+#[total]
+pub fn pair_code(answer: &[u8]) -> Result<u32, u8>
+    ensures { (code : _) → result ≡ Ok code → (answer.now ≡ [ code ]) × ((code ≡ 0) ⊎ (code ≡ 1) ⊎ (code ≡ 8)) }
+{
+    if answer.len() != 1 || (answer[0] != 0 && answer[0] != 1 && answer[0] != 8) {
+        return Err(HOST);
+    }
+    Ok(answer[0] as u32)
+}

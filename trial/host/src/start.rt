@@ -94,11 +94,11 @@ pub fn read(wasm: &[u8], max_module: usize) -> Result<Module, Vec<u8>> {
 pub fn ready<'a>(bytes: &'a [u8], pos: usize, it: Job<'a>, m: &Module) -> Plan<'a>
     ensures { Fresh result.session }
 {
-    let Job { wasm, input, cap: _, flags, start_fuel: _, max_module: _, store, prefix, answers, prices, costs, count } = it;
+    let Job { wasm, input, cap: _, flags, start_fuel: _, max_module: _, store, prefix, answers, prices, costs, crypto, count } = it;
     let priced = flags & 32 != 0;
     let host = Host {
         input, out: says(b"module: ok\n"), echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None,
-        iterators: Vec::new(), room: ITERATOR_ROOM, prices, costs,
+        crypto, wants: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices, costs,
     };
     let session = Session {
         host, args: Vec::new(), ptrs: Vec::new(),
@@ -165,7 +165,7 @@ fn entry<'a>(bytes: &'a [u8], plan: &mut Plan<'a>, m: &Module) -> bool
 pub fn finish(bytes: &[u8], plan: Plan<'_>) -> Vec<u8> {
     let Plan { session, pos, count, priced, wasm: _, entry: _ } = plan;
     let Session { host, args: _, ptrs: _, allocates: _, frees: _, fits: _, waiting: _, held: _, now, gas, spare, left: _, room: _ } = session;
-    let Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, iterators: _, room: _, prices: _, costs: _ } = host;
+    let Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, crypto: _, wants, iterators: _, room: _, prices: _, costs: _ } = host;
     let mut out = out;
     let mut pos = pos;
     let mut gas = gas;
@@ -203,6 +203,12 @@ pub fn finish(bytes: &[u8], plan: Plan<'_>) -> Vec<u8> {
     }
     if let Some(request) = asked {
         push_str(&mut out, b"query ");
+        push_hex(&mut out, &request);
+        out.push(b'\n');
+        return out;
+    }
+    if let Some(request) = wants {
+        push_str(&mut out, b"crypto ");
         push_hex(&mut out, &request);
         out.push(b'\n');
         return out;

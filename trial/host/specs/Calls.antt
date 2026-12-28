@@ -5,13 +5,16 @@
 -- `host.rt` and `exec.rt`, from its `specs/`. Here the key that a function looks up is also the one that it pays for.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, [], cond, eqb, false, length, inl, inr, ltb, not, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?, set
 from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price
 from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown
 from Rattle.wasm.specs.Region use Bytes, Holds, Valid, capacity, offset, word_bytes
 from Rattle.wasm.specs.Signature use Batched, Recovers, recover_price, verify_code, verify_price
 from Rattle.wasm.specs.Storage use Removes, Sets, Storage
+from Rattle.wasm.specs.Curves use Paired, aggregate_price, hash_price, hash_request, pair_price, point_size
+from Rattle.sig.specs.Bls use aggregate
+from Rattle.sig.specs.Bytes use number_at
 from Rattle.wasm.types use host-Host, iterator-Iter
 from Rattle.host.types use calls-Given as Given
 
@@ -32,6 +35,20 @@ abbrev pub key_or_code : Result Bytes ℕ → Given
 key_or_code (Ok key) = Given.Bytes key
 key_or_code (Err code) = Given.Number (code * 4294967296)
 
+-- `bls12_381_aggregate_g1`: the sum goes to the region at out, or the contract gets the code of what is wrong.
+unfoldable pub Summed : (points : Bytes) (out : ℕ) (given : Given) → Type 0
+Summed points out given =
+    elim (aggregate points) [
+      | inl wrong ↦ given ≡ Given.Number wrong
+      | inr n ↦ (sum : Bytes) × (at : ℕ) × (size : Bytes) × (number_at sum 0 48 ≡ n) × (length sum ≡ 48) × (given ≡ Given.Fill out at sum size) ]
+
+-- `bls12_381_hash_to_g1` and `bls12_381_hash_to_g2`: 9 for a hash function other than SHA-256, or cosmwasm-crypto's point for the region at out.
+abbrev pub Hashes : (id f : ℕ) (msg dst : Bytes) (answers : Storage) (out : ℕ) (given : Given) → Type 0
+Hashes id f msg dst answers out given =
+    ((f ≢ 0) × (given ≡ Given.Number 9))
+    ⊎ ((point : Bytes) × (at : ℕ) × (size : Bytes) × (f ≡ 0) × (answers (hash_request id msg dst) ≡ Some point) × (length point ≡ point_size id)
+        × (given ≡ Given.Fill out at point size))
+
 -- What stays as it is in any host function.
 pub record Keeps (h h' : Host) : Type 0 where
   pub input : h'.input ≡ h.input
@@ -39,8 +56,8 @@ pub record Keeps (h h' : Host) : Type 0 where
   pub prices : h'.prices ≡ h.prices
   pub in_query : h.read_only ≡ true → h'.store ≡ h.store
 
--- Host function `id` with arguments a, b and c comes to `given`, and takes h to h' and the gas to gas'. 18,000 is the price of any call.
-pub record Does (id a b c : ℕ) (m : Bytes) (h h' : Host) (gas gas' : ℕ) (given : Given) : Type 0 where
+-- Host function `id` with arguments a, b, c and d comes to `given`, and takes h to h' and the gas to gas'. 18,000 is the price of any call.
+pub record Does (id a b c d : ℕ) (m : Bytes) (h h' : Host) (gas gas' : ℕ) (given : Given) : Type 0 where
   pub db_read : id ≡ 7 → (k : Bytes) × (found : Option Bytes) × Holds m (u32 a) k × (h.store k ≡ found)
       × (given ≡ region_or_0 found)
       × (gas' + get_price h.prices k found + region_price (length k) + 18000 ≡ gas)
@@ -72,11 +89,18 @@ pub record Does (id a b c : ℕ) (m : Bytes) (h h' : Host) (gas gas' : ℕ) (giv
   pub recover : (id ≡ 21) ⊎ (id ≡ 23) → (x : Bytes) × (s : Bytes) × (found : Result Bytes ℕ) × Holds m (u32 a) x × Holds m (u32 b) s
       × Recovers id x s (u32 c) found × (given ≡ key_or_code found)
       × (gas' + recover_price id (u32 c) + region_price (length s) + region_price (length x) + 18000 ≡ gas)
+  pub aggregate : id ≡ 26 → (x : Bytes) × Holds m (u32 a) x × (length x ≤ 2097152) × Summed x (u32 b) given
+      × (gas' + aggregate_price x + region_price (length x) + 18000 ≡ gas)
+  pub hash : (id ≡ 27) ⊎ (id ≡ 28) → (x : Bytes) × (y : Bytes) × Holds m (u32 b) x × Holds m (u32 c) y × (length x ≤ 5242880) × (length y ≤ 5120) × Hashes id (u32 a) x y h.crypto (u32 d) given
+      × (gas' + hash_price id + region_price (length y) + region_price (length x) + 18000 ≡ gas)
+  pub pairing : id ≡ 29 → (p : Bytes) × (q : Bytes) × (r : Bytes) × (s : Bytes) × (code : ℕ) × Holds m (u32 a) p × Holds m (u32 b) q × Holds m (u32 c) r
+      × Holds m (u32 d) s × (length p ≤ 2097152) × (length q ≤ 2097152) × (length r ≤ 48) × (length s ≤ 96) × Paired p q r s h.crypto code × (given ≡ Given.Number code)
+      × (gas' + pair_price p + region_price (length s) + region_price (length r) + region_price (length q) + region_price (length p) + 18000 ≡ gas)
   -- An address that is right gives 0, and `addr_canonicalize` and `addr_humanize` fill the contract's region b. A wrong one gives a message.
   pub address : (id ≡ 10) ⊎ (id ≡ 14) ⊎ (id ≡ 15) → (k : Bytes) × Holds m (u32 a) k
       × (gas' + region_price (length k) + 18000 ≤ gas)
   pub fill : (ptr at : ℕ) (bytes size : Bytes) → given ≡ Given.Fill ptr at bytes size
-      → (ptr ≡ u32 b) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
+      → ((ptr ≡ u32 b) ⊎ (ptr ≡ u32 d)) × Valid m ptr × (length bytes ≤ capacity m ptr) × (at ≡ offset m ptr) × (size ≡ word_bytes (length bytes))
   -- An address and a length have 32 bits.
   pub put : (at r : ℕ) (bytes : Bytes) → given ≡ Given.Put at bytes r → (at < 4294967296) × (length bytes < 4294967296)
   pub store : id ≢ 8 → id ≢ 9 → h'.store ≡ h.store

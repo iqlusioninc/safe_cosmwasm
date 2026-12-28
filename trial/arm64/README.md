@@ -82,12 +82,12 @@ The 51,300 instruction declarations were checked with `--no-cache`.
     - `Values`: comparisons (10 conditions), `tst`, add/sub, signed and unsigned division and remainder (`Msub`), known shifts (left, right, arithmetic), register shifts, rotations (`Ror`/`Rotl`), sign extension (8, 16 and 32 bits), and bit counts (`Clz`, `Rbit`, `Cnt`, `Addv`) in the terms of the runtime's `Numerics`.
     - `Forms`: state rules for the instruction forms, conditional select, ALU (register and immediate), multiply/divide/remainder, shifts/rotates, bit counts (`clz`, `ctz`, `popcnt` 64 and 32), and `loading`.
     - `Memory`: loads and stores (register, unscaled down-offset, `Push` and `Pop`, including signed loads) against `load_bytes` and `store_bytes` of `RattleLemmas.Memory`.
+    - `Floats`: canonical NaN settling (`settle_all`), float unary/binary operations (`Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Sqrt`, `Ceil`, `Floor`, `Trunc`, `Nearest`) including `fmin`/`fmax` NaN and signed-zero rules, comparisons (`Fcmp` + `Cset`), bitwise `fabs`/`fneg`/`fcopysign`, `fpromote`/`fdemote`, `int -> float` (`OfInt`), saturating `float -> int` (`ToInt`), and the 8 trapping-truncation bound lemmas (`trunc_bounds_is`).
 
 `tests/bugs.py` makes 20 deliberate mistakes in the crate, one at a time. The proof refuses each of them. The first run let one through, a branch one instruction out of reach, because the specification did not ask for that. Now it does.
 
 ## Not yet
 
-- Floating-point instruction rules are not proved yet.
 - The rest of the compiler's Arm code is not proved: `pieces.rt` (operations on slots), calls, the emitter, the messages to the host, the printing, and the file's header. No theorem covers a whole compiled program yet.
 - The model has not been compared with Arm's own model (Sail), or with a real processor.
 - Two names are x86-only, and nothing in the model needs them: `SampleSource` in the events, and the numbering of `Sysno`.

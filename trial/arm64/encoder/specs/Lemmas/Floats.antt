@@ -1,0 +1,1664 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Floating-point instruction rules on `State`, matching the runtime's `Numerics`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from ArmThread.Execution use Permissions, size
+from ArmThread.Floats use
+    binary, compare, format, is_signaling, narrow, of_signed, of_unsigned, process_nan, process_nans,
+    quieten, round_whole, rounding, to_signed_bits, to_unsigned_bits, two, unary, widen, width
+from ArmThread.Numbers use holds
+from ArmThread.Proofs.Running use Program
+from ArmThread.Proofs.Straight use
+    Fits, State, does, flagged, put, put_fits, put_other, put_put_same, put_same, put_v, put_v_fits,
+    read, read_64_fits, read_lt, read_v
+from Rattle.arm64.specs.Constants use loading
+from Rattle.arm64.specs.Forms use setting
+from Rattle.arm64.specs.Lemmas.Blocks use all, all_append
+from Rattle.arm64.specs.Lemmas.Forms use all_step, csel_does, loading_does, put_v_put_v_same, setting_does
+from Rattle.arm64.specs.Lemmas.Values use signed
+from Rattle.arm64.specs.Meaning use cond_bits, float_one_opcode, float_opcode, meaning, one
+from Rattle.arm64.types use Cond, FloatOp, FloatUn, Inst
+from RattleIeee.Arithmetic use Rounding, add, div, mul, sqrt, sub, to_whole
+from RattleIeee.Bits use hid, nan_bits, of_bits, quiet, to_bits, top
+from RattleIeee.Compare use below, eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, is_nan, low, nan, prec, up
+from RattleIeee.Round use size as float_size
+from RattleIntegers.Integer use neg_ℤ, negsuc, pos, ℤ
+from RattleSep.Proofs.Ieee.Bits use nan_bits_is, of_bits-to_bits, to_bits-lt, to_bits-of_bits
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use add-fits, div-fits, down_pos, mul-fits, of_int-fits, rounded-fits, sqrt-fits, sub-fits, to_whole-fits, up_pos
+from RattleSep.Proofs.Ieee.Nan use is_nan-add, is_nan-div, is_nan-mul, is_nan-of_int, is_nan-sqrt, is_nan-sub, is_nan-to_whole
+from RattleSep.Proofs.Ieee.Nearest use div_same
+from RattleTriples.Tests use T
+from native.Bits use bit_and-two-pow-sub-one, bit_and_self, bit_and_step, bit_or_comm, bit_or_self, bit_xor_step, mul-two-pow-bit_or
+from native.Bool use eqb, leb, ltb
+from native.Nat use div-lt_iff_lt-mul, div-one, mod-eq_of_lt, mod-lt, mul-le-mul_right, mul-one, mul-pos, pow-suc, zero-div, zero-mul
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, Option-elim, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Canonical NaN and settling
+
+abbrev pub one_nan : Format → ℕ
+one_nan binary32 = 2143289344
+one_nan binary64 = 9221120237041090560
+
+abbrev pub float_bits : Format → Float → ℕ
+float_bits f r = cond (is_nan r) (one_nan f) (to_bits f r)
+
+abbrev pub settled : Format → ℕ → ℕ
+settled f r = cond (nan_bits f r) (one_nan f) r
+
+pub quieten_is_nan : (f : Format) (a : ℕ) → nan_bits f a ≡ true → nan_bits f (quieten f a) ≡ true
+quieten_is_nan binary32 a is = grind_qf
+quieten_is_nan binary64 a is = grind_qf
+
+pub quieten_lt : (f : Format) (a : ℕ) → a < 2 * top f → quieten f a < 2 * top f
+quieten_lt binary32 a small = grind_qf
+quieten_lt binary64 a small = grind_qf
+
+pub settled_result : (f : Format) (v : Float) → T (fits f v) → settled f (to_bits f v) ≡ float_bits f v
+settled_result f v good = by (is_nan v) refl
+  where
+    by : (b : Bool) → is_nan v ≡ b
+        → cond (nan_bits f (to_bits f v)) (one_nan f) (to_bits f v) ≡ cond b (one_nan f) (to_bits f v)
+    by true is = rw (nan_bits_is f (to_bits f v) ∙ ap is_nan (of_bits-to_bits f v good) ∙ is) refl
+    by false is = rw (nan_bits_is f (to_bits f v) ∙ ap is_nan (of_bits-to_bits f v good) ∙ is) refl
+
+pub settled_nan : (f : Format) (a : ℕ) (v : Float) → nan_bits f a ≡ true → is_nan v ≡ true
+    → settled f (quieten f a) ≡ float_bits f v
+settled_nan f a v is result = rw (quieten_is_nan f a is, result) refl
+
+pub settled_nan_raw : (f : Format) (a : ℕ) (v : Float) → nan_bits f a ≡ true → is_nan v ≡ true
+    → settled f a ≡ float_bits f v
+settled_nan_raw f a v is result = rw (is, result) refl
+
+pub fcmp_self_vs : (double : Bool) (a : ℕ)
+    → holds (cond_bits Cond.Vs) (compare (one double) a a) ≡ nan_bits (format (one double)) a
+fcmp_self_vs true a = grind_qf
+fcmp_self_vs false a = grind_qf
+
+-- ## Ordering and equality helpers
+
+pub one_way : (x y : Float) → (is_nan x || is_nan y) ≡ false
+    → (lt x y ≡ false → eq x y ≡ false → lt y x ≡ true)
+      × (eq x y ≡ true → lt x y ≡ false)
+      × (eq x y ≡ true → lt y x ≡ false)
+      × (lt x y ≡ true → lt y x ≡ false)
+one_way (nan _ _ _) _ no_nan = absurd cc
+one_way (inf _) (nan _ _ _) no_nan = absurd cc
+one_way (fin _ _ _) (nan _ _ _) no_nan = absurd cc
+one_way (inf _) (inf _) no_nan = grind_qf
+one_way (inf _) (fin _ _ _) no_nan = grind_qf
+one_way (fin _ _ _) (inf _) no_nan = grind_qf
+one_way (fin _ _ _) (fin _ _ _) no_nan = grind_qf
+
+pub nan_first : (x y : Float) → (is_nan x || is_nan y) ≡ true → (lt x y ≡ false) × (eq x y ≡ false)
+nan_first (nan _ _ _) y _ = (refl, refl)
+nan_first (inf _) (nan _ _ _) _ = (refl, refl)
+nan_first (fin _ _ _) (nan _ _ _) _ = (refl, refl)
+nan_first (inf _) (inf _) h = absurd cc
+nan_first (inf _) (fin _ _ _) h = absurd cc
+nan_first (fin _ _ _) (inf _) h = absurd cc
+nan_first (fin _ _ _) (fin _ _ _) h = absurd cc
+
+to_bits_fin_eq : (f : Format) (s : Bool) (m n : ℕ) (e d : ℤ)
+    → m * up e * 2 ^ low f / down e ≡ n * up d * 2 ^ low f / down d
+    → to_bits f (fin s m e) ≡ to_bits f (fin s n d)
+to_bits_fin_eq f s m n e d same =
+    ap (λ x. cond s (top f) 0 + (float_size x - prec f) * hid f + x / 2 ^ (float_size x - prec f)) same
+
+to_bits_zero : (f : Format) (s : Bool) (e : ℤ) → to_bits f (fin s 0 e) ≡ cond s (top f) 0
+to_bits_zero binary32 s e =
+    let z : 0 * up e * 2 ^ low binary32 / down e ≡ 0 = rw (zero-mul (up e), zero-mul (2 ^ low binary32), zero-div (down e)) refl in
+    ap (λ x. cond s (top binary32) 0 + (float_size x - prec binary32) * hid binary32 + x / 2 ^ (float_size x - prec binary32)) z ∙ omega
+to_bits_zero binary64 s e =
+    let z : 0 * up e * 2 ^ low binary64 / down e ≡ 0 = rw (zero-mul (up e), zero-mul (2 ^ low binary64), zero-div (down e)) refl in
+    ap (λ x. cond s (top binary64) 0 + (float_size x - prec binary64) * hid binary64 + x / 2 ^ (float_size x - prec binary64)) z ∙ omega
+
+mul_eq_zero_left : (x y : ℕ) → 0 < y → x * y ≡ 0 → x ≡ 0
+mul_eq_zero_left zero y _ _ = refl
+mul_eq_zero_left (suc x) y py h = absurd (omega (mul-pos {m = suc x} {n = y} omega py))
+
+pub eq_bits_or_zeros : (f : Format) (a b : ℕ) → a < 2 * top f → b < 2 * top f
+    → eq (of_bits f a) (of_bits f b) ≡ true
+    → (a ≡ b) ⊎ (((a ≡ 0) ⊎ (a ≡ top f)) × ((b ≡ 0) ⊎ (b ≡ top f)))
+eq_bits_or_zeros f a b small few e =
+    let ba : to_bits f (of_bits f a) ≡ a = to_bits-of_bits f a small in
+    let bb : to_bits f (of_bits f b) ≡ b = to_bits-of_bits f b few in
+    by (of_bits f a) (of_bits f b) ba bb e
+  where
+    zero_pair : (s : Bool) → ((cond s (top f) 0 ≡ 0) ⊎ (cond s (top f) 0 ≡ top f))
+    zero_pair false = inl refl
+    zero_pair true = inr refl
+    beq_same : (s t : Bool) → beq s t ≡ true → s ≡ t
+    beq_same false false _ = refl
+    beq_same true true _ = refl
+    beq_same false true h = absurd (cc h)
+    beq_same true false h = absurd (cc h)
+    by : (x y : Float) → to_bits f x ≡ a → to_bits f y ≡ b → eq x y ≡ true
+        → (a ≡ b) ⊎ (((a ≡ 0) ⊎ (a ≡ top f)) × ((b ≡ 0) ⊎ (b ≡ top f)))
+    by (nan _ _ _) _ _ _ h = absurd (cc h)
+    by (inf _) (nan _ _ _) _ _ h = absurd (cc h)
+    by (fin _ _ _) (nan _ _ _) _ _ h = absurd (cc h)
+    by (inf _) (fin _ _ _) _ _ h = absurd (cc h)
+    by (fin _ _ _) (inf _) _ _ h = absurd (cc h)
+    by (inf s) (inf t) ha hb h = inl (sym ha ∙ ap (λ u. to_bits f (inf u)) (beq_same s t h) ∙ hb)
+    by (fin s m e) (fin t n d) ha hb h = by_sign (beq s t) refl h
+      where
+        by_sign : (same_s : Bool) → beq s t ≡ same_s → eq (fin s m e) (fin t n d) ≡ true
+            → (a ≡ b) ⊎ (((a ≡ 0) ⊎ (a ≡ top f)) × ((b ≡ 0) ⊎ (b ≡ top f)))
+        by_sign true hs h1 =
+            let st : s ≡ t = beq_same s t hs in
+            let prod_eq : m * up e * down d ≡ n * up d * down e = grind_qf in
+            let scaled : m * up e * 2 ^ low f * down d ≡ n * up d * 2 ^ low f * down e =
+              omega (ap (λ v. v * 2 ^ low f) prod_eq) in
+            let q_eq : m * up e * 2 ^ low f / down e ≡ n * up d * 2 ^ low f / down d =
+              div_same (m * up e * 2 ^ low f) (down e) (n * up d * 2 ^ low f) (down d) (down_pos e) (down_pos d) scaled in
+            inl (sym ha ∙ ap (λ u. to_bits f (fin u m e)) st ∙ to_bits_fin_eq f t m n e d q_eq ∙ hb)
+        by_sign false hs h1 =
+            let m_eq : m * up e * down d ≡ n * up d * down e = grind_qf in
+            let m_z0 : m * up e * down d ≡ 0 = grind_qf in
+            let m_z1 : m * up e ≡ 0 = mul_eq_zero_left (m * up e) (down d) (down_pos d) m_z0 in
+            let m_z : m ≡ 0 = mul_eq_zero_left m (up e) (up_pos e) m_z1 in
+            let n_z0 : n * up d * down e ≡ 0 = sym m_eq ∙ m_z0 in
+            let n_z1 : n * up d ≡ 0 = mul_eq_zero_left (n * up d) (down e) (down_pos e) n_z0 in
+            let n_z : n ≡ 0 = mul_eq_zero_left n (up d) (up_pos d) n_z1 in
+            let za : a ≡ cond s (top f) 0 = sym ha ∙ ap (λ u. to_bits f (fin s u e)) m_z ∙ to_bits_zero f s e in
+            let zb : b ≡ cond t (top f) 0 = sym hb ∙ ap (λ u. to_bits f (fin t u d)) n_z ∙ to_bits_zero f t d in
+            inr (rw za (zero_pair s), rw zb (zero_pair t))
+
+pub eq_bit_and : (f : Format) (a b : ℕ) → a < 2 * top f → b < 2 * top f
+    → eq (of_bits f a) (of_bits f b) ≡ true
+    → bit_and a b ≡ cond (ltb a (top f)) a b
+eq_bit_and f a b small few e = elim (eq_bits_or_zeros f a b small few e) [
+  | inl same ↦ rw same (bit_and_self b ∙ sym (same_cond (ltb b (top f))))
+  | inr (za, zb) ↦ zeros f za zb
+]
+  where
+    same_cond : (c : Bool) → cond c b b ≡ b
+    same_cond true = refl
+    same_cond false = refl
+    zeros : (f : Format) → (a ≡ 0) ⊎ (a ≡ top f) → (b ≡ 0) ⊎ (b ≡ top f)
+        → bit_and a b ≡ cond (ltb a (top f)) a b
+    zeros binary32 (inl ha) (inl hb) = rw (ha, hb) refl
+    zeros binary32 (inl ha) (inr hb) = rw (ha, hb) refl
+    zeros binary32 (inr ha) (inl hb) = rw (ha, hb) refl
+    zeros binary32 (inr ha) (inr hb) = rw (ha, hb) refl
+    zeros binary64 (inl ha) (inl hb) = rw (ha, hb) refl
+    zeros binary64 (inl ha) (inr hb) = rw (ha, hb) refl
+    zeros binary64 (inr ha) (inl hb) = rw (ha, hb) refl
+    zeros binary64 (inr ha) (inr hb) = rw (ha, hb) refl
+
+pub eq_bit_or : (f : Format) (a b : ℕ) → a < 2 * top f → b < 2 * top f
+    → eq (of_bits f a) (of_bits f b) ≡ true
+    → bit_or a b ≡ cond (ltb a (top f)) b a
+eq_bit_or f a b small few e = elim (eq_bits_or_zeros f a b small few e) [
+  | inl same ↦ rw same (bit_or_self b ∙ sym (same_cond (ltb b (top f))))
+  | inr (za, zb) ↦ zeros f za zb
+]
+  where
+    same_cond : (c : Bool) → cond c b b ≡ b
+    same_cond true = refl
+    same_cond false = refl
+    zeros : (f : Format) → (a ≡ 0) ⊎ (a ≡ top f) → (b ≡ 0) ⊎ (b ≡ top f)
+        → bit_or a b ≡ cond (ltb a (top f)) b a
+    zeros binary32 (inl ha) (inl hb) = rw (ha, hb) refl
+    zeros binary32 (inl ha) (inr hb) = rw (ha, hb) refl
+    zeros binary32 (inr ha) (inl hb) = rw (ha, hb) refl
+    zeros binary32 (inr ha) (inr hb) = rw (ha, hb) refl
+    zeros binary64 (inl ha) (inl hb) = rw (ha, hb) refl
+    zeros binary64 (inl ha) (inr hb) = rw (ha, hb) refl
+    zeros binary64 (inr ha) (inl hb) = rw (ha, hb) refl
+    zeros binary64 (inr ha) (inr hb) = rw (ha, hb) refl
+
+-- ## Unary and binary float arithmetic
+
+or_right : (b more : Bool) → (b || true || more) ≡ true
+or_right true _ = refl
+or_right false _ = refl
+
+or_first : (b more last : Bool) → (b || true || more || last) ≡ true
+or_first true _ _ = refl
+or_first false _ _ = refl
+
+is_sig_is_nan : (f : Format) (a : ℕ) → is_signaling f a ≡ true → nan_bits f a ≡ true
+is_sig_is_nan f a h = grind_qf
+
+pub settled_unary : (op : Format → Float → Float) (f : Format) (t a : ℕ) → format t ≡ f
+    → ((x : Float) → is_nan x ≡ true → is_nan (op f x) ≡ true)
+    → T (fits f (op f (of_bits f a)))
+    → settled f (unary op t a) ≡ float_bits f (op f (of_bits f a))
+unfolding Option-elim
+settled_unary op f t a ef keeps held = rw ef (by (nan_bits f a) refl)
+  where
+    by : (n : Bool) → nan_bits f a ≡ n
+        → settled f (Option-elim (cond n (some (quieten f a)) none) (to_bits f (op f (of_bits f a))) λ r. r)
+          ≡ float_bits f (op f (of_bits f a))
+    by true is = settled_nan f a (op f (of_bits f a)) is (keeps (of_bits f a) (sym (nan_bits_is f a) ∙ is))
+    by false is = settled_result f (op f (of_bits f a)) held
+
+pub settled_binary : (op : Format → Float → Float → Float) (f : Format) (t a b : ℕ) → format t ≡ f
+    → ((x y : Float) → is_nan x ≡ true → is_nan (op f x y) ≡ true)
+    → ((x y : Float) → is_nan y ≡ true → is_nan (op f x y) ≡ true)
+    → T (fits f (op f (of_bits f a) (of_bits f b)))
+    → settled f (binary op t a b) ≡ float_bits f (op f (of_bits f a) (of_bits f b))
+unfolding Option-elim
+settled_binary op f t a b ef first second held = rw ef (s1 (is_signaling f a) refl)
+  where
+    v : Float
+    v = op f (of_bits f a) (of_bits f b)
+    s4 : (nb : Bool) → nan_bits f b ≡ nb
+        → settled f (Option-elim (cond nb (some b) none) (to_bits f v) λ r. r) ≡ float_bits f v
+    s4 true h = settled_nan_raw f b v h (second _ _ (sym (nan_bits_is f b) ∙ h))
+    s4 false h = settled_result f v held
+    s3 : (na : Bool) → nan_bits f a ≡ na
+        → settled f (Option-elim (cond na (some a) (cond (nan_bits f b) (some b) none)) (to_bits f v) λ r. r)
+          ≡ float_bits f v
+    s3 true h = settled_nan_raw f a v h (first _ _ (sym (nan_bits_is f a) ∙ h))
+    s3 false h = s4 (nan_bits f b) refl
+    s2 : (sb : Bool) → is_signaling f b ≡ sb
+        → settled f (Option-elim (cond sb (some (quieten f b)) (cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none))) (to_bits f v) λ r. r)
+          ≡ float_bits f v
+    s2 true h =
+        let nb : nan_bits f b ≡ true = is_sig_is_nan f b h in
+        settled_nan f b v nb (second _ _ (sym (nan_bits_is f b) ∙ nb))
+    s2 false h = s3 (nan_bits f a) refl
+    s1 : (sa : Bool) → is_signaling f a ≡ sa
+        → settled f (Option-elim (cond sa (some (quieten f a)) (cond (is_signaling f b) (some (quieten f b)) (cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none)))) (to_bits f v) λ r. r)
+          ≡ float_bits f v
+    s1 true h =
+        let na : nan_bits f a ≡ true = is_sig_is_nan f a h in
+        settled_nan f a v na (first _ _ (sym (nan_bits_is f a) ∙ na))
+    s1 false h = s2 (is_signaling f b) refl
+
+abbrev pub fmin : Format → (a b : ℕ) → ℕ
+fmin f a b =
+    let x = of_bits f a in
+    let y = of_bits f b in
+    cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) a (cond (lt y x) b (cond (ltb a (top f)) b a)))
+
+abbrev pub fmax : Format → (a b : ℕ) → ℕ
+fmax f a b =
+    let x = of_bits f a in
+    let y = of_bits f b in
+    cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) b (cond (lt y x) a (cond (ltb a (top f)) a b)))
+
+two_top_eq : (double : Bool) → 2 * top (format (one double)) ≡ 2 ^ width (one double)
+two_top_eq true = refl
+two_top_eq false = refl
+
+pub settled_max : (double : Bool) (a b : ℕ)
+    → a < 2 ^ width (one double) → b < 2 ^ width (one double)
+    → settled (format (one double)) (ArmThread.Floats.maximum (one double) a b)
+      ≡ fmax (format (one double)) a b
+unfolding Option-elim
+settled_max double a b small few =
+    let f = format (one double) in
+    let x = of_bits f a in
+    let y = of_bits f b in
+    let a_lt : a < 2 * top f = rw (two_top_eq double) small in
+    let b_lt : b < 2 * top f = rw (two_top_eq double) few in
+    s1 f x y refl refl a_lt b_lt (is_signaling f a) refl
+  where
+    s4 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → nan_bits f a ≡ false
+        → (nb : Bool) → nan_bits f b ≡ nb
+        → settled f (Option-elim (cond nb (some b) none)
+            (cond (lt y x) a (cond (eq x y) (bit_and a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) b (cond (lt y x) a (cond (ltb a (top f)) a b)))
+    s4 f x y ex ey _ _ _ true hb =
+        let iy : is_nan y ≡ true = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+        rw (hb, iy, or_true (is_nan x)) refl
+      where
+        or_true : (b : Bool) → (b || true) ≡ true
+        or_true true = refl
+        or_true false = refl
+    s4 f x y ex ey a_lt b_lt ha false hb =
+        let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+        let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+        let no_nan : (is_nan x || is_nan y) ≡ false = rw (ix, iy) refl in
+        let ow = one_way x y no_nan in
+        rw no_nan (by_yx (lt y x) refl)
+      where
+        by_yx : (yx : Bool) → lt y x ≡ yx
+            → settled f (cond yx a (cond (eq x y) (bit_and a b) b))
+              ≡ cond (lt x y) b (cond yx a (cond (ltb a (top f)) a b))
+        by_yx true hyx =
+            let xy : lt x y ≡ false = by_contra (lt x y) refl in
+            rw (ha, xy) refl
+          where
+            by_contra : (c : Bool) → lt x y ≡ c → c ≡ false
+            by_contra false _ = refl
+            by_contra true hxy =
+                let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+                let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+                absurd (cc (sym hyx ∙ (one_way x y (rw (ix, iy) refl)).3 hxy))
+        by_yx false hyx = by_eq (eq x y) refl
+          where
+            by_eq : (exy : Bool) → eq x y ≡ exy
+                → settled f (cond exy (bit_and a b) b)
+                  ≡ cond (lt x y) b (cond (ltb a (top f)) a b)
+            by_eq true hexy =
+                let xy : lt x y ≡ false = by_lt (lt x y) refl in
+                let ba : bit_and a b ≡ cond (ltb a (top f)) a b =
+                  eq_bit_and f a b a_lt b_lt (rw (sym ex, sym ey) hexy) in
+                let n_ba : nan_bits f (bit_and a b) ≡ false =
+                  rw ba (by_top (ltb a (top f))) in
+                rw (n_ba, xy) ba
+              where
+                by_lt : (c : Bool) → lt x y ≡ c → c ≡ false
+                by_lt false _ = refl
+                by_lt true hl =
+                    let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+                    let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+                    absurd (cc (sym hl ∙ (one_way x y (rw (ix, iy) refl)).1 hexy))
+                by_top : (c : Bool) → nan_bits f (cond c a b) ≡ false
+                by_top true = ha
+                by_top false = hb
+            by_eq false hexy = by_lt (lt x y) refl
+              where
+                by_lt : (c : Bool) → lt x y ≡ c
+                    → settled f b ≡ cond c b (cond (ltb a (top f)) a b)
+                by_lt true _ = rw hb refl
+                by_lt false hl =
+                    let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+                    let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+                    absurd (cc (sym hyx ∙ (one_way x y (rw (ix, iy) refl)).0 hl hexy))
+    s3 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → (na : Bool) → nan_bits f a ≡ na
+        → settled f (Option-elim (cond na (some a) (cond (nan_bits f b) (some b) none))
+            (cond (lt y x) a (cond (eq x y) (bit_and a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) b (cond (lt y x) a (cond (ltb a (top f)) a b)))
+    s3 f x y ex ey _ _ true ha =
+        let ix : is_nan x ≡ true = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+        rw (ha, ix) refl
+    s3 f x y ex ey a_lt b_lt false ha = s4 f x y ex ey a_lt b_lt ha (nan_bits f b) refl
+    s2 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → (sb : Bool) → is_signaling f b ≡ sb
+        → settled f (Option-elim (cond sb (some (quieten f b)) (cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none)))
+            (cond (lt y x) a (cond (eq x y) (bit_and a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) b (cond (lt y x) a (cond (ltb a (top f)) a b)))
+    s2 f x y ex ey _ _ true hsb =
+        let nb : nan_bits f b ≡ true = is_sig_is_nan f b hsb in
+        let iy : is_nan y ≡ true = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ nb in
+        rw (quieten_is_nan f b nb, iy, or_true (is_nan x)) refl
+      where
+        or_true : (c : Bool) → (c || true) ≡ true
+        or_true true = refl
+        or_true false = refl
+    s2 f x y ex ey a_lt b_lt false _ = s3 f x y ex ey a_lt b_lt (nan_bits f a) refl
+    s1 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → (sa : Bool) → is_signaling f a ≡ sa
+        → settled f (Option-elim (cond sa (some (quieten f a)) (cond (is_signaling f b) (some (quieten f b)) (cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none))))
+            (cond (lt y x) a (cond (eq x y) (bit_and a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) b (cond (lt y x) a (cond (ltb a (top f)) a b)))
+    s1 f x y ex ey _ _ true hsa =
+        let na : nan_bits f a ≡ true = is_sig_is_nan f a hsa in
+        let ix : is_nan x ≡ true = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ na in
+        rw (quieten_is_nan f a na, ix) refl
+    s1 f x y ex ey a_lt b_lt false _ = s2 f x y ex ey a_lt b_lt (is_signaling f b) refl
+
+pub settled_min : (double : Bool) (a b : ℕ)
+    → a < 2 ^ width (one double) → b < 2 ^ width (one double)
+    → settled (format (one double)) (ArmThread.Floats.minimum (one double) a b)
+      ≡ fmin (format (one double)) a b
+unfolding Option-elim
+settled_min double a b small few =
+    let f = format (one double) in
+    let x = of_bits f a in
+    let y = of_bits f b in
+    let a_lt : a < 2 * top f = rw (two_top_eq double) small in
+    let b_lt : b < 2 * top f = rw (two_top_eq double) few in
+    s1 f x y refl refl a_lt b_lt (is_signaling f a) refl
+  where
+    s4 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → nan_bits f a ≡ false
+        → (nb : Bool) → nan_bits f b ≡ nb
+        → settled f (Option-elim (cond nb (some b) none)
+            (cond (lt x y) a (cond (eq x y) (bit_or a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) a (cond (lt y x) b (cond (ltb a (top f)) b a)))
+    s4 f x y ex ey _ _ _ true hb =
+        let iy : is_nan y ≡ true = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+        rw (hb, iy, or_true (is_nan x)) refl
+      where
+        or_true : (b : Bool) → (b || true) ≡ true
+        or_true true = refl
+        or_true false = refl
+    s4 f x y ex ey a_lt b_lt ha false hb =
+        let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+        let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+        let no_nan : (is_nan x || is_nan y) ≡ false = rw (ix, iy) refl in
+        let ow = one_way x y no_nan in
+        rw no_nan (by_xy (lt x y) refl)
+      where
+        by_xy : (xy : Bool) → lt x y ≡ xy
+            → settled f (cond xy a (cond (eq x y) (bit_or a b) b))
+              ≡ cond xy a (cond (lt y x) b (cond (ltb a (top f)) b a))
+        by_xy true hxy = rw ha refl
+        by_xy false hxy = by_eq (eq x y) refl
+          where
+            by_eq : (exy : Bool) → eq x y ≡ exy
+                → settled f (cond exy (bit_or a b) b)
+                  ≡ cond (lt y x) b (cond (ltb a (top f)) b a)
+            by_eq true hexy =
+                let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+                let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+                let ow = one_way x y (rw (ix, iy) refl) in
+                let yx : lt y x ≡ false = ow.2 hexy in
+                let bo : bit_or a b ≡ cond (ltb a (top f)) b a =
+                  eq_bit_or f a b a_lt b_lt (rw (sym ex, sym ey) hexy) in
+                let n_bo : nan_bits f (bit_or a b) ≡ false =
+                  rw bo (by_top (ltb a (top f))) in
+                rw (n_bo, yx) bo
+              where
+                by_top : (c : Bool) → nan_bits f (cond c b a) ≡ false
+                by_top true = hb
+                by_top false = ha
+            by_eq false hexy =
+                let ix : is_nan x ≡ false = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+                let iy : is_nan y ≡ false = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ hb in
+                let yx : lt y x ≡ true = (one_way x y (rw (ix, iy) refl)).0 hxy hexy in
+                rw (hb, yx) refl
+    s3 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → (na : Bool) → nan_bits f a ≡ na
+        → settled f (Option-elim (cond na (some a) (cond (nan_bits f b) (some b) none))
+            (cond (lt x y) a (cond (eq x y) (bit_or a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) a (cond (lt y x) b (cond (ltb a (top f)) b a)))
+    s3 f x y ex ey _ _ true ha =
+        let ix : is_nan x ≡ true = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ ha in
+        rw (ha, ix) refl
+    s3 f x y ex ey a_lt b_lt false ha = s4 f x y ex ey a_lt b_lt ha (nan_bits f b) refl
+    s2 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → (sb : Bool) → is_signaling f b ≡ sb
+        → settled f (Option-elim (cond sb (some (quieten f b)) (cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none)))
+            (cond (lt x y) a (cond (eq x y) (bit_or a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) a (cond (lt y x) b (cond (ltb a (top f)) b a)))
+    s2 f x y ex ey _ _ true hsb =
+        let nb : nan_bits f b ≡ true = is_sig_is_nan f b hsb in
+        let iy : is_nan y ≡ true = ap is_nan ey ∙ sym (nan_bits_is f b) ∙ nb in
+        rw (quieten_is_nan f b nb, iy, or_true (is_nan x)) refl
+      where
+        or_true : (c : Bool) → (c || true) ≡ true
+        or_true true = refl
+        or_true false = refl
+    s2 f x y ex ey a_lt b_lt false _ = s3 f x y ex ey a_lt b_lt (nan_bits f a) refl
+    s1 : (f : Format) (x y : Float) → x ≡ of_bits f a → y ≡ of_bits f b
+        → a < 2 * top f → b < 2 * top f
+        → (sa : Bool) → is_signaling f a ≡ sa
+        → settled f (Option-elim (cond sa (some (quieten f a)) (cond (is_signaling f b) (some (quieten f b)) (cond (nan_bits f a) (some a) (cond (nan_bits f b) (some b) none))))
+            (cond (lt x y) a (cond (eq x y) (bit_or a b) b)) λ r. r)
+          ≡ cond (is_nan x || is_nan y) (one_nan f) (cond (lt x y) a (cond (lt y x) b (cond (ltb a (top f)) b a)))
+    s1 f x y ex _ _ _ true hsa =
+        let na : nan_bits f a ≡ true = is_sig_is_nan f a hsa in
+        let ix : is_nan x ≡ true = ap is_nan ex ∙ sym (nan_bits_is f a) ∙ na in
+        rw (quieten_is_nan f a na, ix) refl
+    s1 f x y ex ey a_lt b_lt false _ = s2 f x y ex ey a_lt b_lt (is_signaling f b) refl
+
+abbrev pub float_two_spec : FloatOp → Format → (a b : ℕ) → ℕ
+float_two_spec FloatOp.Add f a b = float_bits f (add f (of_bits f a) (of_bits f b))
+float_two_spec FloatOp.Sub f a b = float_bits f (sub f (of_bits f a) (of_bits f b))
+float_two_spec FloatOp.Mul f a b = float_bits f (mul f (of_bits f a) (of_bits f b))
+float_two_spec FloatOp.Div f a b = float_bits f (div f (of_bits f a) (of_bits f b))
+float_two_spec FloatOp.Max f a b = fmax f a b
+float_two_spec FloatOp.Min f a b = fmin f a b
+
+pub settled_float_two : (op : FloatOp) (double : Bool) (a b : ℕ)
+    → a < 2 ^ width (one double) → b < 2 ^ width (one double)
+    → settled (format (one double)) (two (float_opcode op) (one double) a b)
+      ≡ float_two_spec op (format (one double)) a b
+settled_float_two FloatOp.Mul double a b _ _ =
+    settled_binary mul (format (one double)) (one double) a b refl
+      (λ x y is. is_nan-mul _ x y ∙ rw is refl)
+      (λ x y is. is_nan-mul _ x y ∙ rw is (or_first (is_nan x) _ _))
+      (mul-fits (format (one double)) (of_bits (format (one double)) a) (of_bits (format (one double)) b))
+settled_float_two FloatOp.Div double a b _ _ =
+    settled_binary div (format (one double)) (one double) a b refl
+      (λ x y is. is_nan-div _ x y ∙ rw is refl)
+      (λ x y is. is_nan-div _ x y ∙ rw is (or_first (is_nan x) _ _))
+      (div-fits (format (one double)) (of_bits (format (one double)) a) (of_bits (format (one double)) b))
+settled_float_two FloatOp.Add double a b _ _ =
+    settled_binary add (format (one double)) (one double) a b refl
+      (λ x y is. is_nan-add _ x y ∙ rw is refl)
+      (λ x y is. is_nan-add _ x y ∙ rw is (or_right (is_nan x) _))
+      (add-fits (format (one double)) (of_bits (format (one double)) a) (of_bits (format (one double)) b))
+settled_float_two FloatOp.Sub double a b _ _ =
+    settled_binary sub (format (one double)) (one double) a b refl
+      (λ x y is. is_nan-sub _ x y ∙ rw is refl)
+      (λ x y is. is_nan-sub _ x y ∙ rw is (or_right (is_nan x) _))
+      (sub-fits (format (one double)) (of_bits (format (one double)) a) (of_bits (format (one double)) b))
+settled_float_two FloatOp.Max double a b small few = settled_max double a b small few
+settled_float_two FloatOp.Min double a b small few = settled_min double a b small few
+
+abbrev pub float_un_spec : FloatUn → Format → (a : ℕ) → ℕ
+float_un_spec FloatUn.Sqrt f a = float_bits f (sqrt f (of_bits f a))
+float_un_spec FloatUn.Near f a = float_bits f (to_whole Rounding.ties_even f (of_bits f a))
+float_un_spec FloatUn.Up f a = float_bits f (to_whole Rounding.toward_positive f (of_bits f a))
+float_un_spec FloatUn.Down f a = float_bits f (to_whole Rounding.toward_negative f (of_bits f a))
+float_un_spec FloatUn.Cut f a = float_bits f (to_whole Rounding.toward_zero f (of_bits f a))
+
+pub settled_float_one : (op : FloatUn) (double : Bool) (a : ℕ)
+    → settled (format (one double))
+        (cond (eqb (float_one_opcode op) 3) (unary sqrt (one double) a)
+          (round_whole (float_one_opcode op) (one double) a))
+      ≡ float_un_spec op (format (one double)) a
+settled_float_one FloatUn.Sqrt double a =
+    settled_unary sqrt (format (one double)) (one double) a refl
+      (λ x is. is_nan-sqrt _ x ∙ rw is refl) (sqrt-fits _ _)
+settled_float_one FloatUn.Near double a =
+    settled_unary (to_whole Rounding.ties_even) (format (one double)) (one double) a refl
+      (λ x is. is_nan-to_whole Rounding.ties_even _ x ∙ is) (to_whole-fits Rounding.ties_even _ _)
+settled_float_one FloatUn.Up double a =
+    settled_unary (to_whole Rounding.toward_positive) (format (one double)) (one double) a refl
+      (λ x is. is_nan-to_whole Rounding.toward_positive _ x ∙ is) (to_whole-fits Rounding.toward_positive _ _)
+settled_float_one FloatUn.Down double a =
+    settled_unary (to_whole Rounding.toward_negative) (format (one double)) (one double) a refl
+      (λ x is. is_nan-to_whole Rounding.toward_negative _ x ∙ is) (to_whole-fits Rounding.toward_negative _ _)
+settled_float_one FloatUn.Cut double a =
+    settled_unary (to_whole Rounding.toward_zero) (format (one double)) (one double) a refl
+      (λ x is. is_nan-to_whole Rounding.toward_zero _ x ∙ is) (to_whole-fits Rounding.toward_zero _ _)
+
+-- ## Float comparisons (`Fcmp`)
+
+pub fcmp_holds_eq : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Eq) (compare (one double) a b)
+      ≡ eq (of_bits (format (one double)) a) (of_bits (format (one double)) b)
+fcmp_holds_eq double a b = by (nan_bits f a || nan_bits f b) refl
+  where
+    f : Format
+    f = format (one double)
+    x : Float
+    x = of_bits f a
+    y : Float
+    y = of_bits f b
+    en : (nan_bits f a || nan_bits f b) ≡ (is_nan x || is_nan y)
+    en = rw (nan_bits_is f a, nan_bits_is f b) refl
+    by : (u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → holds 0 (cond u (ArmThread.Numbers.flags false false true true)
+            (cond (eq x y) (ArmThread.Numbers.flags false true true false)
+              (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                (ArmThread.Numbers.flags false false true false)))) ≡ eq x y
+    by true hu = sym (nan_first x y (sym en ∙ hu)).1
+    by false hu = grind_qf
+
+pub fcmp_holds_ne : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Ne) (compare (one double) a b)
+      ≡ ne (of_bits (format (one double)) a) (of_bits (format (one double)) b)
+fcmp_holds_ne double a b = by (nan_bits f a || nan_bits f b) refl
+  where
+    f : Format
+    f = format (one double)
+    x : Float
+    x = of_bits f a
+    y : Float
+    y = of_bits f b
+    en : (nan_bits f a || nan_bits f b) ≡ (is_nan x || is_nan y)
+    en = rw (nan_bits_is f a, nan_bits_is f b) refl
+    by : (u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → holds 1 (cond u (ArmThread.Numbers.flags false false true true)
+            (cond (eq x y) (ArmThread.Numbers.flags false true true false)
+              (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                (ArmThread.Numbers.flags false false true false)))) ≡ ne x y
+    by true hu = rw (nan_first x y (sym en ∙ hu)).1 refl
+    by false hu = grind_qf
+
+pub fcmp_holds_mi : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Mi) (compare (one double) a b)
+      ≡ lt (of_bits (format (one double)) a) (of_bits (format (one double)) b)
+fcmp_holds_mi double a b = by (nan_bits f a || nan_bits f b) refl
+  where
+    f : Format
+    f = format (one double)
+    x : Float
+    x = of_bits f a
+    y : Float
+    y = of_bits f b
+    en : (nan_bits f a || nan_bits f b) ≡ (is_nan x || is_nan y)
+    en = rw (nan_bits_is f a, nan_bits_is f b) refl
+    by : (u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → holds 4 (cond u (ArmThread.Numbers.flags false false true true)
+            (cond (eq x y) (ArmThread.Numbers.flags false true true false)
+              (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                (ArmThread.Numbers.flags false false true false)))) ≡ lt x y
+    by true hu = sym (nan_first x y (sym en ∙ hu)).0
+    by false hu =
+        let ow = one_way x y (sym en ∙ hu) in
+        by_eq (eq x y) refl
+      where
+        by_eq : (e : Bool) → eq x y ≡ e
+            → holds 4 (cond e (ArmThread.Numbers.flags false true true false)
+                (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                  (ArmThread.Numbers.flags false false true false))) ≡ lt x y
+        by_eq true he = sym ((one_way x y (sym en ∙ hu)).1 he)
+        by_eq false _ = grind_qf
+
+pub fcmp_holds_gt : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Gt) (compare (one double) a b)
+      ≡ lt (of_bits (format (one double)) b) (of_bits (format (one double)) a)
+fcmp_holds_gt double a b = by (nan_bits f a || nan_bits f b) refl
+  where
+    f : Format
+    f = format (one double)
+    x : Float
+    x = of_bits f a
+    y : Float
+    y = of_bits f b
+    en : (nan_bits f a || nan_bits f b) ≡ (is_nan x || is_nan y)
+    en = rw (nan_bits_is f a, nan_bits_is f b) refl
+    by : (u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → holds 12 (cond u (ArmThread.Numbers.flags false false true true)
+            (cond (eq x y) (ArmThread.Numbers.flags false true true false)
+              (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                (ArmThread.Numbers.flags false false true false)))) ≡ lt y x
+    by true hu =
+        let swap : (is_nan y || is_nan x) ≡ true = grind_qf in
+        sym (nan_first y x swap).0
+    by false hu =
+        let ow = one_way x y (sym en ∙ hu) in
+        by_eq (eq x y) refl
+      where
+        by_eq : (e : Bool) → eq x y ≡ e
+            → holds 12 (cond e (ArmThread.Numbers.flags false true true false)
+                (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                  (ArmThread.Numbers.flags false false true false))) ≡ lt y x
+        by_eq true he = sym ((one_way x y (sym en ∙ hu)).2 he)
+        by_eq false he = by_lt (lt x y) refl
+          where
+            by_lt : (l : Bool) → lt x y ≡ l
+                → holds 12 (cond l (ArmThread.Numbers.flags true false false false)
+                    (ArmThread.Numbers.flags false false true false)) ≡ lt y x
+            by_lt true hl = sym ((one_way x y (sym en ∙ hu)).3 hl)
+            by_lt false hl = sym ((one_way x y (sym en ∙ hu)).0 hl he)
+
+pub fcmp_holds_ls : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Ls) (compare (one double) a b)
+      ≡ le (of_bits (format (one double)) a) (of_bits (format (one double)) b)
+fcmp_holds_ls double a b = by (nan_bits f a || nan_bits f b) refl
+  where
+    f : Format
+    f = format (one double)
+    x : Float
+    x = of_bits f a
+    y : Float
+    y = of_bits f b
+    en : (nan_bits f a || nan_bits f b) ≡ (is_nan x || is_nan y)
+    en = rw (nan_bits_is f a, nan_bits_is f b) refl
+    by : (u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → holds 9 (cond u (ArmThread.Numbers.flags false false true true)
+            (cond (eq x y) (ArmThread.Numbers.flags false true true false)
+              (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                (ArmThread.Numbers.flags false false true false)))) ≡ le x y
+    by true hu =
+        let (nl, ne_) = nan_first x y (sym en ∙ hu) in
+        rw (nl, ne_) refl
+    by false hu = grind_qf
+
+pub fcmp_holds_ge : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Ge) (compare (one double) a b)
+      ≡ le (of_bits (format (one double)) b) (of_bits (format (one double)) a)
+fcmp_holds_ge double a b = by (nan_bits f a || nan_bits f b) refl
+  where
+    f : Format
+    f = format (one double)
+    x : Float
+    x = of_bits f a
+    y : Float
+    y = of_bits f b
+    en : (nan_bits f a || nan_bits f b) ≡ (is_nan x || is_nan y)
+    en = rw (nan_bits_is f a, nan_bits_is f b) refl
+    by : (u : Bool) → (nan_bits f a || nan_bits f b) ≡ u
+        → holds 10 (cond u (ArmThread.Numbers.flags false false true true)
+            (cond (eq x y) (ArmThread.Numbers.flags false true true false)
+              (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                (ArmThread.Numbers.flags false false true false)))) ≡ le y x
+    by true hu =
+        let swap : (is_nan y || is_nan x) ≡ true = grind_qf in
+        let (nl, ne_) = nan_first y x swap in
+        rw (nl, ne_) refl
+    by false hu =
+        let ow = one_way x y (sym en ∙ hu) in
+        by_eq (eq x y) refl
+      where
+        eq_sym : eq x y ≡ true → eq y x ≡ true
+        eq_sym h = by_pair x y h
+          where
+            by_pair : (p q : Float) → eq p q ≡ true → eq q p ≡ true
+            by_pair (fin _ _ _) (fin _ _ _) h = grind_qf
+            by_pair (inf _) (inf _) h = grind_qf
+            by_pair (nan _ _ _) _ h = absurd (cc h)
+            by_pair (inf _) (nan _ _ _) h = absurd (cc h)
+            by_pair (fin _ _ _) (nan _ _ _) h = absurd (cc h)
+            by_pair (inf _) (fin _ _ _) h = absurd (cc h)
+            by_pair (fin _ _ _) (inf _) h = absurd (cc h)
+        eq_nsym : eq x y ≡ false → eq y x ≡ false
+        eq_nsym h = by_pair x y h
+          where
+            by_pair : (p q : Float) → eq p q ≡ false → eq q p ≡ false
+            by_pair (fin _ _ _) (fin _ _ _) h = grind_qf
+            by_pair (inf _) (inf _) h = grind_qf
+            by_pair (fin _ _ _) (inf _) _ = refl
+            by_pair (inf _) (fin _ _ _) _ = refl
+            by_pair (nan _ _ _) (nan _ _ _) _ = refl
+            by_pair (nan _ _ _) (inf _) _ = refl
+            by_pair (nan _ _ _) (fin _ _ _) _ = refl
+            by_pair _ (nan _ _ _) _ = refl
+        by_eq : (e : Bool) → eq x y ≡ e
+            → holds 10 (cond e (ArmThread.Numbers.flags false true true false)
+                (cond (lt x y) (ArmThread.Numbers.flags true false false false)
+                  (ArmThread.Numbers.flags false false true false))) ≡ (lt y x || eq y x)
+        by_eq true he = rw (eq_sym he, (one_way x y (sym en ∙ hu)).2 he) refl
+        by_eq false he = by_lt (lt x y) refl
+          where
+            by_lt : (l : Bool) → lt x y ≡ l
+                → holds 10 (cond l (ArmThread.Numbers.flags true false false false)
+                    (ArmThread.Numbers.flags false false true false)) ≡ (lt y x || eq y x)
+            by_lt true hl = rw ((one_way x y (sym en ∙ hu)).3 hl, eq_nsym he) refl
+            by_lt false hl = rw ((one_way x y (sym en ∙ hu)).0 hl he) refl
+
+pub fcmp_holds_vs : (double : Bool) (a b : ℕ)
+    → holds (cond_bits Cond.Vs) (compare (one double) a b)
+      ≡ (nan_bits (format (one double)) a || nan_bits (format (one double)) b)
+fcmp_holds_vs double a b = grind_qf
+
+-- ## Conversions (`OfInt`, `Widen`, `Narrow`, `ToInt`)
+
+signed_same_64 : (a : ℕ) → a < 2 ^ 64 → ArmThread.Floats.signed 64 a ≡ signed 64 a
+signed_same_64 a small = grind_qf
+
+signed_same_32 : (a : ℕ) → a < 2 ^ 32 → ArmThread.Floats.signed 32 a ≡ signed 32 a
+signed_same_32 a small = grind_qf
+
+pub of_signed_is : (wide double : Bool) (a : ℕ) → a < 2 ^ size (one wide)
+    → of_signed (size (one wide)) (one double) a
+      ≡ float_bits (format (one double)) (of_int (format (one double)) (signed (size (one wide)) a))
+of_signed_is true double a small =
+    rw (signed_same_64 a small, is_nan-of_int (format (one double)) (signed 64 a)) refl
+of_signed_is false double a small =
+    rw (signed_same_32 a small, is_nan-of_int (format (one double)) (signed 32 a)) refl
+
+pub of_unsigned_is : (wide double : Bool) (a : ℕ) → a < 2 ^ size (one wide)
+    → of_unsigned (size (one wide)) (one double) a
+      ≡ float_bits (format (one double)) (of_int (format (one double)) (pos a))
+of_unsigned_is true double a small =
+    rw (mod-eq_of_lt small, is_nan-of_int (format (one double)) (pos a)) refl
+of_unsigned_is false double a small =
+    rw (mod-eq_of_lt small, is_nan-of_int (format (one double)) (pos a)) refl
+
+abbrev pub fpromote : ℕ → ℕ
+fpromote a = cond (nan_bits binary32 a)
+    (a / 2147483648 * 9223372036854775808 + 9221120237041090560 + a % 4194304 * 536870912)
+    (to_bits binary64 (rounded binary64 (of_bits binary32 a)))
+
+abbrev pub fdemote : ℕ → ℕ
+fdemote a = cond (nan_bits binary64 a)
+    (a / 9223372036854775808 * 2147483648 + 2143289344 + a % 2251799813685248 / 536870912)
+    (to_bits binary32 (rounded binary32 (of_bits binary64 a)))
+
+pub widen_is : (a : ℕ) → a < 2 ^ 32 → widen a ≡ fpromote a
+widen_is a small = grind_qf
+
+pub narrow_is : (a : ℕ) → a < 2 ^ 64 → narrow a ≡ fdemote a
+narrow_is a small = grind_qf
+
+abbrev pub itrunc_u : (N : ℕ) → Float → Option ℕ
+itrunc_u N (nan _ _ _) = none
+itrunc_u N (inf _) = none
+itrunc_u N (fin s m e) =
+    let t = m * up e / down e in cond (cond s (eqb t 0) (ltb t (2 ^ N))) (some t) none
+
+abbrev pub itrunc_s : (N : ℕ) → Float → Option ℕ
+itrunc_s N (nan _ _ _) = none
+itrunc_s N (inf _) = none
+itrunc_s N (fin s m e) =
+    let t = m * up e / down e in
+    cond s (cond (ltb (2 ^ (N - 1)) t) none (some ((2 ^ N - t) % 2 ^ N))) (cond (ltb t (2 ^ (N - 1))) (some t) none)
+
+abbrev pub itrunc_sat_u : (N : ℕ) → Float → ℕ
+itrunc_sat_u N (nan _ _ _) = 0
+itrunc_sat_u N (inf s) = cond s 0 (2 ^ N - 1)
+itrunc_sat_u N (fin s m e) = cond s 0 (min (m * up e / down e) (2 ^ N - 1))
+
+abbrev pub itrunc_sat_s : (N : ℕ) → Float → ℕ
+itrunc_sat_s N (nan _ _ _) = 0
+itrunc_sat_s N (inf s) = cond s (2 ^ (N - 1)) (2 ^ (N - 1) - 1)
+itrunc_sat_s N (fin s m e) =
+    let t = m * up e / down e in cond s ((2 ^ N - min t (2 ^ (N - 1))) % 2 ^ N) (min t (2 ^ (N - 1) - 1))
+
+pub to_unsigned_bits_is : (wide double : Bool) (a : ℕ)
+    → to_unsigned_bits (size (one wide)) (one double) a
+      ≡ itrunc_sat_u (size (one wide)) (of_bits (format (one double)) a)
+to_unsigned_bits_is true double a = refl
+to_unsigned_bits_is false double a = refl
+
+twos_neg_64 : (t : ℕ) → t ≤ 2 ^ 63 → ArmThread.Floats.twos 64 (neg_ℤ (pos t)) ≡ (2 ^ 64 - t) % 2 ^ 64
+twos_neg_64 zero _ = omega
+twos_neg_64 (suc t) le = omega le
+
+twos_neg_32 : (t : ℕ) → t ≤ 2 ^ 31 → ArmThread.Floats.twos 32 (neg_ℤ (pos t)) ≡ (2 ^ 32 - t) % 2 ^ 32
+twos_neg_32 zero _ = omega
+twos_neg_32 (suc t) le = omega le
+
+pub to_signed_bits_is : (wide double : Bool) (a : ℕ)
+    → to_signed_bits (size (one wide)) (one double) a
+      ≡ itrunc_sat_s (size (one wide)) (of_bits (format (one double)) a)
+to_signed_bits_is true double a = by (of_bits (format (one double)) a)
+  where
+    by : (v : Float) → ArmThread.Floats.twos 64 (RattleIeee.Convert.to_signed 63 v) ≡ itrunc_sat_s 64 v
+    by (nan _ _ _) = refl
+    by (inf true) = omega
+    by (inf false) = omega
+    by (fin true m e) = twos_neg_64 (min (m * up e / down e) (2 ^ 63)) omega
+    by (fin false m e) = omega
+to_signed_bits_is false double a = by (of_bits (format (one double)) a)
+  where
+    by : (v : Float) → ArmThread.Floats.twos 32 (RattleIeee.Convert.to_signed 31 v) ≡ itrunc_sat_s 32 v
+    by (nan _ _ _) = refl
+    by (inf true) = omega
+    by (inf false) = omega
+    by (fin true m e) = twos_neg_32 (min (m * up e / down e) (2 ^ 31)) omega
+    by (fin false m e) = omega
+
+-- ## Trapping `ToInt` bounds (matching `pieces.rt`)
+
+abbrev pub cast_low : (from_double signed to_wide : Bool) → ℕ
+cast_low false false false = 3212836864
+cast_low true false false = 13830554455654793216
+cast_low false true false = 3472883712
+cast_low true true false = 13970166044105375744
+cast_low false false true = 3212836864
+cast_low true false true = 13830554455654793216
+cast_low false true true = 3741319168
+cast_low true true true = 14114281232179134464
+
+abbrev pub cast_strict : (from_double signed to_wide : Bool) → Bool
+cast_strict false false false = true
+cast_strict true false false = true
+cast_strict false true false = false
+cast_strict true true false = true
+cast_strict false false true = true
+cast_strict true false true = true
+cast_strict false true true = false
+cast_strict true true true = false
+
+abbrev pub cast_high : (from_double signed to_wide : Bool) → ℕ
+cast_high false false false = 1333788672
+cast_high true false false = 4751297606875873280
+cast_high false true false = 1325400064
+cast_high true true false = 4746794007248502784
+cast_high false false true = 1602224128
+cast_high true false true = 4895412794951729152
+cast_high false true true = 1593835520
+cast_high true true true = 4890909195324358656
+
+-- A float large enough has no fractional part.
+no_fraction : (f : Format) (s : Bool) (m : ℕ) (e : ℤ) → T (fits f (fin s m e))
+    → 2 ^ prec f * down e ≤ m * up e → down e ≡ 1
+no_fraction f s m (pos k) _ _ = refl
+no_fraction f s zero (negsuc k) _ large =
+    absurd (omega (mul-pos {m = 2 ^ prec f} {n = 2 ^ suc k} (RattleSep.Proofs.Ieee.Numbers.pow_pos (prec f)) (RattleSep.Proofs.Ieee.Numbers.pow_pos (suc k)), large))
+no_fraction f s (suc m) (negsuc k) fine large =
+    let small : suc m < 2 ^ prec f = (RattleSep.Proofs.Ieee.Class.fits→Proper f s m (negsuc k) fine).1 in
+    let one_there : 2 ^ prec f * 1 ≤ 2 ^ prec f * 2 ^ suc k = native.Nat.mul-le-mul_left (2 ^ prec f) (RattleSep.Proofs.Ieee.Numbers.pow_pos (suc k)) in
+    absurd (omega (small, one_there, large))
+
+below_is : (a b k : ℕ) → 0 < b → ltb (a / b) k ≡ ltb a (k * b)
+below_is a b k pos_ = let (to, back) = div-lt_iff_lt-mul {k = b} {x = a} {y = k} pos_ in grind_qf only (to, back)
+
+high_ok_fin : (a b k : ℕ) (s : Bool) → 0 < b → 0 < k
+    → below s (a * 1) false (k * b) ≡ (s || ltb (a / b) k)
+high_ok_fin a b k false pos_ enough = rw (mul-one a) (sym (below_is a b k pos_))
+high_ok_fin a b k true pos_ enough = let large : 0 < k * b = mul-pos enough pos_ in grind_qf only large
+
+low_strict_fin : (a b k : ℕ) (s : Bool) → 0 < b → 0 < k
+    → below true (k * b) s (a * 1) ≡ (not s || ltb (a / b) k)
+low_strict_fin a b k false pos_ enough = let large : 0 < k * b = mul-pos enough pos_ in grind_qf only large
+low_strict_fin a b k true pos_ enough =
+    let b_lt : ltb (a / b) k ≡ ltb a (k * b) = below_is a b k pos_ in
+    rw (mul-one a, b_lt) grind_qf
+
+low_weak_fin : (a b k p : ℕ) (s : Bool) → 0 < b → (p * b ≤ a → b ≡ 1) → p ≤ k → 0 < k
+    → (below true (k * b) s (a * 1) || eq (fin true (k * b) (pos 0)) (fin s a (pos 0))) ≡ (not s || ltb (a / b) (suc k))
+low_weak_fin a b k p false pos_ _ _ k_pos =
+    let large : 0 < k * b = mul-pos k_pos pos_ in grind_qf only large
+low_weak_fin a b k p true pos_ whole enough _ =
+    let k1 : k * b * 1 * 1 ≡ k * b = omega in
+    let a1 : a * 1 ≡ a = mul-one a in
+    rw (a1, a1, k1) (by (leb (p * b) a) refl)
+  where
+    by : (large : Bool) → leb (p * b) a ≡ large
+        → (ltb a (k * b) || (eqb (k * b) a && true)) ≡ ltb (a / b) (suc k)
+    by true large = rw (whole (grind_qf only large)) (rw (div-one a, mul-one k) grind_qf)
+    by false small =
+        let less : a < p * b = grind_qf only small in
+        let under : p * b ≤ k * b = mul-le-mul_right b enough in
+        let part_less : a / b < p = (div-lt_iff_lt-mul pos_).1 less in
+        grind_qf only (less, under, part_less, enough)
+
+pub trunc_bounds_is : (from_double signed to_wide : Bool) (a : ℕ)
+    → let f = format (one from_double) in
+      let n = size (one to_wide) in
+      let v = of_bits f a in
+      let low_c = cond (cast_strict from_double signed to_wide) Cond.Gt Cond.Ge in
+      let low_ok = holds (cond_bits low_c) (compare (one from_double) a (cast_low from_double signed to_wide)) in
+      let high_ok = holds (cond_bits Cond.Mi) (compare (one from_double) a (cast_high from_double signed to_wide)) in
+      cond (low_ok && high_ok)
+        (some (cond signed (to_signed_bits n (one from_double) a) (to_unsigned_bits n (one from_double) a)))
+        none
+      ≡ cond signed (itrunc_s n v) (itrunc_u n v)
+trunc_bounds_is from_double signed to_wide a =
+    let f = format (one from_double) in
+    let n = size (one to_wide) in
+    let v = of_bits f a in
+    let lo_b = of_bits f (cast_low from_double signed to_wide) in
+    let hi_b = of_bits f (cast_high from_double signed to_wide) in
+    let hlo : holds (cond_bits (cond (cast_strict from_double signed to_wide) Cond.Gt Cond.Ge))
+        (compare (one from_double) a (cast_low from_double signed to_wide))
+        ≡ cond (cast_strict from_double signed to_wide) (lt lo_b v) (le lo_b v) =
+      by_strict (cast_strict from_double signed to_wide) in
+    let hhi : holds (cond_bits Cond.Mi) (compare (one from_double) a (cast_high from_double signed to_wide))
+        ≡ lt v hi_b = fcmp_holds_mi from_double a (cast_high from_double signed to_wide) in
+    let ts = to_signed_bits_is to_wide from_double a in
+    let tu = to_unsigned_bits_is to_wide from_double a in
+    rw (hlo, hhi, ts, tu) (by_val from_double signed to_wide v refl)
+  where
+    by_strict : (st : Bool)
+        → holds (cond_bits (cond st Cond.Gt Cond.Ge)) (compare (one from_double) a (cast_low from_double signed to_wide))
+          ≡ cond st (lt (of_bits (format (one from_double)) (cast_low from_double signed to_wide)) (of_bits (format (one from_double)) a))
+              (le (of_bits (format (one from_double)) (cast_low from_double signed to_wide)) (of_bits (format (one from_double)) a))
+    by_strict true = fcmp_holds_gt from_double a (cast_low from_double signed to_wide)
+    by_strict false = fcmp_holds_ge from_double a (cast_low from_double signed to_wide)
+    by_val : (fd sg tw : Bool) (v : Float) → of_bits (format (one fd)) a ≡ v
+        → cond (cond (cast_strict fd sg tw) (lt (of_bits (format (one fd)) (cast_low fd sg tw)) v) (le (of_bits (format (one fd)) (cast_low fd sg tw)) v)
+                && lt v (of_bits (format (one fd)) (cast_high fd sg tw)))
+            (some (cond sg (itrunc_sat_s (size (one tw)) v) (itrunc_sat_u (size (one tw)) v)))
+            none
+          ≡ cond sg (itrunc_s (size (one tw)) v) (itrunc_u (size (one tw)) v)
+    by_val false false false (nan _ _ _) _ = refl
+    by_val true false false (nan _ _ _) _ = refl
+    by_val false true false (nan _ _ _) _ = refl
+    by_val true true false (nan _ _ _) _ = refl
+    by_val false false true (nan _ _ _) _ = refl
+    by_val true false true (nan _ _ _) _ = refl
+    by_val false true true (nan _ _ _) _ = refl
+    by_val true true true (nan _ _ _) _ = refl
+    by_val false false false (inf true) _ = refl
+    by_val false false false (inf false) _ = refl
+    by_val true false false (inf true) _ = refl
+    by_val true false false (inf false) _ = refl
+    by_val false true false (inf true) _ = refl
+    by_val false true false (inf false) _ = refl
+    by_val true true false (inf true) _ = refl
+    by_val true true false (inf false) _ = refl
+    by_val false false true (inf true) _ = refl
+    by_val false false true (inf false) _ = refl
+    by_val true false true (inf true) _ = refl
+    by_val true false true (inf false) _ = refl
+    by_val false true true (inf true) _ = refl
+    by_val false true true (inf false) _ = refl
+    by_val true true true (inf true) _ = refl
+    by_val true true true (inf false) _ = refl
+    by_val false false false (fin s m e) ev =
+        let whole = no_fraction binary32 s m e (subst (λ w. T (fits binary32 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary32 a)) in
+        let l1 = low_strict_fin (m * up e) (down e) 1 s (down_pos e) omega in
+        let h1 = high_ok_fin (m * up e) (down e) 4294967296 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val true false false (fin s m e) ev =
+        let whole = no_fraction binary64 s m e (subst (λ w. T (fits binary64 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary64 a)) in
+        let l1 = low_strict_fin (m * up e) (down e) 1 s (down_pos e) omega in
+        let h1 = high_ok_fin (m * up e) (down e) 4294967296 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val false true false (fin s m e) ev =
+        let whole = no_fraction binary32 s m e (subst (λ w. T (fits binary32 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary32 a)) in
+        let l1 = low_weak_fin (m * up e) (down e) 2147483648 16777216 s (down_pos e) whole omega omega in
+        let h1 = high_ok_fin (m * up e) (down e) 2147483648 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val true true false (fin s m e) ev =
+        let whole = no_fraction binary64 s m e (subst (λ w. T (fits binary64 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary64 a)) in
+        let l1 = low_strict_fin (m * up e) (down e) 2147483649 s (down_pos e) omega in
+        let h1 = high_ok_fin (m * up e) (down e) 2147483648 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val false false true (fin s m e) ev =
+        let whole = no_fraction binary32 s m e (subst (λ w. T (fits binary32 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary32 a)) in
+        let l1 = low_strict_fin (m * up e) (down e) 1 s (down_pos e) omega in
+        let h1 = high_ok_fin (m * up e) (down e) 18446744073709551616 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val true false true (fin s m e) ev =
+        let whole = no_fraction binary64 s m e (subst (λ w. T (fits binary64 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary64 a)) in
+        let l1 = low_strict_fin (m * up e) (down e) 1 s (down_pos e) omega in
+        let h1 = high_ok_fin (m * up e) (down e) 18446744073709551616 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val false true true (fin s m e) ev =
+        let whole = no_fraction binary32 s m e (subst (λ w. T (fits binary32 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary32 a)) in
+        let l1 = low_weak_fin (m * up e) (down e) 9223372036854775808 16777216 s (down_pos e) whole omega omega in
+        let h1 = high_ok_fin (m * up e) (down e) 9223372036854775808 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+    by_val true true true (fin s m e) ev =
+        let whole = no_fraction binary64 s m e (subst (λ w. T (fits binary64 w)) ev (RattleSep.Proofs.Ieee.Bits.of_bits-fits binary64 a)) in
+        let l1 = low_weak_fin (m * up e) (down e) 9223372036854775808 9007199254740992 s (down_pos e) whole omega omega in
+        let h1 = high_ok_fin (m * up e) (down e) 9223372036854775808 s (down_pos e) omega in
+        grind_qf only (l1, h1, whole)
+
+-- ## Sign-bit operations (`fabs`, `fneg`, `fcopysign`)
+
+pub fabs_bits : (n a : ℕ) → bit_and a (2 ^ (n - 1) - 1) ≡ a % 2 ^ (n - 1)
+fabs_bits n a = bit_and-two-pow-sub-one (n - 1) a
+
+bit_xor_pow2 : (k a : ℕ) → a < 2 ^ suc k → bit_xor a (2 ^ k) ≡ (a + 2 ^ k) % 2 ^ suc k
+bit_xor_pow2 zero zero _ = refl
+bit_xor_pow2 zero (suc zero) _ = refl
+bit_xor_pow2 zero (suc (suc a)) small = absurd omega
+bit_xor_pow2 (suc k) a small =
+    let p_step : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+    let step = bit_xor_step a (2 ^ suc k) in
+    let half_lt : a / 2 < 2 ^ suc k = omega (pow-suc 2 (suc k), small) in
+    let ih = bit_xor_pow2 k (a / 2) half_lt in
+    let rhs_div : 2 ^ suc k / 2 ≡ 2 ^ k = omega p_step in
+    let rhs_mod : 2 ^ suc k % 2 ≡ 0 = omega p_step in
+    let step1 = rw (rhs_div, rhs_mod) at step in
+    let step2 = rw ih at step1 in
+    let p_suc : 2 ^ suc (suc k) ≡ 2 ^ suc k * 2 = pow-suc 2 (suc k) in
+    let lo_hi : (a / 2 + 2 ^ k) % 2 ^ suc k * 2 + a % 2 ≡ (a + 2 ^ suc k) % 2 ^ suc (suc k) =
+      RattleLemmas.Proofs.Tests.by_order (a / 2) (2 ^ k)
+        (λ lo.
+          let h1 : (a / 2 + 2 ^ k) % 2 ^ suc k ≡ a / 2 + 2 ^ k = mod-eq_of_lt (omega (p_step, lo)) in
+          let h2 : (a + 2 ^ suc k) % 2 ^ suc (suc k) ≡ a + 2 ^ suc k = mod-eq_of_lt (omega (p_suc, p_step, lo)) in
+          rw (h1, h2) (omega p_step))
+        (λ hi.
+          let s1 : a / 2 + 2 ^ k ≡ (a / 2 - 2 ^ k) + 2 ^ suc k * 1 = omega p_step in
+          let h1 : (a / 2 + 2 ^ k) % 2 ^ suc k ≡ a / 2 - 2 ^ k =
+            ap (λ u. u % 2 ^ suc k) s1 ∙ native.Nat.add-mul-mod_self_left _ _ 1 ∙ mod-eq_of_lt (omega (p_suc, p_step, small)) in
+          let s2 : a + 2 ^ suc k ≡ (a - 2 ^ suc k) + 2 ^ suc (suc k) * 1 = omega (p_suc, p_step, hi) in
+          let h2 : (a + 2 ^ suc k) % 2 ^ suc (suc k) ≡ a - 2 ^ suc k =
+            ap (λ u. u % 2 ^ suc (suc k)) s2 ∙ native.Nat.add-mul-mod_self_left _ _ 1 ∙ mod-eq_of_lt (omega (p_suc, p_step, small)) in
+          rw (h1, h2) (omega p_step)) in
+    step2 ∙ omega (lo_hi)
+
+pub fneg_64 : (a : ℕ) → a < 2 ^ 64 → bit_xor a (2 ^ 63) ≡ (a + 2 ^ 63) % 2 ^ 64
+fneg_64 = bit_xor_pow2 63
+
+pub fneg_32 : (a : ℕ) → a < 2 ^ 32 → bit_xor a (2 ^ 31) ≡ (a + 2 ^ 31) % 2 ^ 32
+fneg_32 = bit_xor_pow2 31
+
+bit_and_pow2 : (k b : ℕ) → b < 2 ^ suc k → bit_and b (2 ^ k) ≡ b / 2 ^ k * 2 ^ k
+bit_and_pow2 zero zero _ = refl
+bit_and_pow2 zero (suc zero) _ = refl
+bit_and_pow2 zero (suc (suc b)) small = absurd omega
+bit_and_pow2 (suc k) b small =
+    let p_step : 2 ^ suc k ≡ 2 ^ k * 2 = pow-suc 2 k in
+    let step = bit_and_step b (2 ^ suc k) in
+    let half_lt : b / 2 < 2 ^ suc k = omega (pow-suc 2 (suc k), small) in
+    let ih = bit_and_pow2 k (b / 2) half_lt in
+    let rhs_div : 2 ^ suc k / 2 ≡ 2 ^ k = omega p_step in
+    let rhs_mod : 2 ^ suc k % 2 ≡ 0 = omega p_step in
+    let step1 = rw (rhs_div, rhs_mod) at step in
+    let step2 = rw ih at step1 in
+    let d_eq : b / 2 / 2 ^ k ≡ b / 2 ^ suc k =
+      native.Nat.div-div-eq-div-mul b 2 (2 ^ k) ∙ ap (λ d. b / d) (omega p_step) in
+    step2 ∙ rw d_eq (omega p_step)
+
+pub fcopysign_64 : (a b : ℕ) → b < 2 ^ 64
+    → bit_or (bit_and a (2 ^ 63 - 1)) (bit_and b (2 ^ 63)) ≡ a % 2 ^ 63 + b / 2 ^ 63 * 2 ^ 63
+fcopysign_64 a b small =
+    rw (bit_and-two-pow-sub-one 63 a, bit_and_pow2 63 b small)
+      (bit_or_comm (a % 2 ^ 63) (b / 2 ^ 63 * 2 ^ 63)
+      ∙ mul-two-pow-bit_or 63 (b / 2 ^ 63) (a % 2 ^ 63) (mod-lt a omega)
+      ∙ omega)
+
+pub fcopysign_32 : (a b : ℕ) → b < 2 ^ 32
+    → bit_or (bit_and a (2 ^ 31 - 1)) (bit_and b (2 ^ 31)) ≡ a % 2 ^ 31 + b / 2 ^ 31 * 2 ^ 31
+fcopysign_32 a b small =
+    rw (bit_and-two-pow-sub-one 31 a, bit_and_pow2 31 b small)
+      (bit_or_comm (a % 2 ^ 31) (b / 2 ^ 31 * 2 ^ 31)
+      ∙ mul-two-pow-bit_or 31 (b / 2 ^ 31) (a % 2 ^ 31) (mod-lt a omega)
+      ∙ omega)
+
+-- ## Single-instruction `does` rules
+
+pub to_float_does : (p : Permissions) (double : Bool) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.ToFloat double rd rn)) s ≡ some (put_v s rd (read s rn (width (one double))))
+to_float_does p true rd rn s = refl
+to_float_does p false rd rn s = refl
+
+pub from_float_does : (p : Permissions) (double : Bool) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.FromFloat double rd rn)) s ≡ some (put s rd (read_v s rn (width (one double))))
+from_float_does p true rd rn s = refl
+from_float_does p false rd rn s = refl
+
+pub fcmp_does : (p : Permissions) (double : Bool) (rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Fcmp double rn rm)) s
+      ≡ some (flagged s (compare (one double) (read_v s rn (width (one double))) (read_v s rm (width (one double)))))
+fcmp_does p true rn rm s = refl
+fcmp_does p false rn rm s = refl
+
+pub float_two_does : (p : Permissions) (op : FloatOp) (double : Bool) (rd rn rm : ℕ) (s : State)
+    → does p (meaning (Inst.Float op double rd rn rm)) s
+      ≡ some (put_v s rd (two (float_opcode op) (one double) (read_v s rn (width (one double))) (read_v s rm (width (one double)))))
+float_two_does p op true rd rn rm s = refl
+float_two_does p op false rd rn rm s = refl
+
+pub float_one_does : (p : Permissions) (op : FloatUn) (double : Bool) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.FloatOne op double rd rn)) s
+      ≡ some (put_v s rd (cond (eqb (float_one_opcode op) 3)
+          (unary sqrt (one double) (read_v s rn (width (one double))))
+          (round_whole (float_one_opcode op) (one double) (read_v s rn (width (one double))))))
+float_one_does p FloatUn.Sqrt true rd rn s = refl
+float_one_does p FloatUn.Sqrt false rd rn s = refl
+float_one_does p FloatUn.Near true rd rn s = refl
+float_one_does p FloatUn.Near false rd rn s = refl
+float_one_does p FloatUn.Up true rd rn s = refl
+float_one_does p FloatUn.Up false rd rn s = refl
+float_one_does p FloatUn.Down true rd rn s = refl
+float_one_does p FloatUn.Down false rd rn s = refl
+float_one_does p FloatUn.Cut true rd rn s = refl
+float_one_does p FloatUn.Cut false rd rn s = refl
+
+pub widen_does : (p : Permissions) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.Widen rd rn)) s ≡ some (put_v s rd (widen (read_v s rn 32)))
+widen_does p rd rn s = refl
+
+pub narrow_does : (p : Permissions) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.Narrow rd rn)) s ≡ some (put_v s rd (narrow (read_v s rn 64)))
+narrow_does p rd rn s = refl
+
+pub of_int_does : (p : Permissions) (sg wide double : Bool) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.OfInt sg wide double rd rn)) s
+      ≡ some (put_v s rd (cond sg
+          (of_signed (size (one wide)) (one double) (read s rn (size (one wide))))
+          (of_unsigned (size (one wide)) (one double) (read s rn (size (one wide))))))
+of_int_does p true wide double rd rn s = refl
+of_int_does p false wide double rd rn s = refl
+
+pub to_int_does : (p : Permissions) (sg wide double : Bool) (rd rn : ℕ) (s : State)
+    → does p (meaning (Inst.ToInt sg wide double rd rn)) s
+      ≡ some (put s rd (cond sg
+          (to_signed_bits (size (one wide)) (one double) (read_v s rn (width (one double))))
+          (to_unsigned_bits (size (one wide)) (one double) (read_v s rn (width (one double))))))
+to_int_does p true wide double rd rn s = refl
+to_int_does p false wide double rd rn s = refl
+
+-- ## Multi-instruction `all` rules (matching `pieces.rt`)
+
+pub settle_all : (x : Program) (double : Bool) (rd tmp vd : ℕ) (s : State) → Fits s
+    → rd < 31 → tmp < 31 → tmp ≢ rd
+    → all x ([ Inst.Fcmp double vd vd, Inst.FromFloat double rd vd ]
+              ++ loading tmp (one_nan (format (one double)))
+              ++ [ Inst.Csel true rd tmp rd Cond.Vs ]) s
+      ≡ some (put (put (flagged s (compare (one double) (read_v s vd (width (one double))) (read_v s vd (width (one double)))))
+          tmp (one_nan (format (one double))))
+          rd (settled (format (one double)) (read_v s vd (width (one double)))))
+settle_all x double rd tmp vd s fits rd_lt tmp_lt ne =
+    let f = format (one double) in
+    let w = width (one double) in
+    let a = read_v s vd w in
+    let fl = compare (one double) a a in
+    let s1 = flagged s fl in
+    let s2 = put s1 rd a in
+    let nan_val = one_nan f in
+    let nan_lt : nan_val < 2 ^ 64 = by_nan_lt double in
+    let s3 = put s2 tmp nan_val in
+    let d1 : does x.permissions (meaning (Inst.Fcmp double vd vd)) s ≡ some s1 = fcmp_does x.permissions double vd vd s in
+    let d2 : does x.permissions (meaning (Inst.FromFloat double rd vd)) s1 ≡ some s2 = from_float_does x.permissions double rd vd s1 in
+    let f2 : Fits s2 = put_fits s1 (record { zero = fits.zero; registers = fits.registers; vectors = fits.vectors; bytes = fits.bytes }) rd a in
+    let ld : all x (loading tmp nan_val) s2 ≡ some s3 = loading_does x tmp nan_val s2 f2 tmp_lt nan_lt in
+    let d4 = csel_does x.permissions true rd tmp rd Cond.Vs s3 in
+    let r_tmp : read s3 tmp 64 ≡ nan_val =
+      ap (λ v. v % 2 ^ 64) (put_same s2 tmp nan_val tmp_lt) ∙ omega nan_lt in
+    let a_lt : a < 2 ^ 64 = by_a_lt double in
+    let r_rd : read s3 rd 64 ≡ a =
+      ap (λ v. v % 2 ^ 64) (put_other s2 tmp rd nan_val (λ e. ne (sym e)) ∙ put_same s1 rd a rd_lt) ∙ omega a_lt in
+    let hv : holds (cond_bits Cond.Vs) (State.flags s3) ≡ nan_bits f a =
+      ap (holds (cond_bits Cond.Vs)) (flags_put s2 tmp nan_val ∙ flags_put s1 rd a) ∙ fcmp_self_vs double a in
+    let d4' : does x.permissions (meaning (Inst.Csel true rd tmp rd Cond.Vs)) s3 ≡ some (put s3 rd (cond (nan_bits f a) nan_val a)) =
+      d4 ∙ ap (λ v. some (put s3 rd v)) (rw (hv, r_tmp, r_rd) refl) in
+    let pre : all x [ Inst.Fcmp double vd vd, Inst.FromFloat double rd vd ] s ≡ some s2 =
+      all_step x (Inst.Fcmp double vd vd) [ Inst.FromFloat double rd vd ] s s1 _ d1
+        (all_step x (Inst.FromFloat double rd vd) [] s1 s2 _ d2 refl) in
+    let swap_put : put (put s1 rd a) tmp nan_val ≡ put (put s1 tmp nan_val) rd a =
+      let fr : eqb rd 31 ≡ false = (native.Bool.eqb-eq-false_iff rd 31).1 omega in
+      let ft : eqb tmp 31 ≡ false = (native.Bool.eqb-eq-false_iff tmp 31).1 omega in
+      rw (fr, ft) (ap (λ mx. record s1 { x = mx }) (std.Path.fun_ext λ k. entry nan_val a k (eqb k rd) (eqb k tmp) refl refl)) in
+    all_append x [ Inst.Fcmp double vd vd, Inst.FromFloat double rd vd ]
+      (loading tmp nan_val ++ [ Inst.Csel true rd tmp rd Cond.Vs ]) s s2 pre
+    ∙ all_append x (loading tmp nan_val) [ Inst.Csel true rd tmp rd Cond.Vs ] s2 s3 ld
+    ∙ all_step x (Inst.Csel true rd tmp rd Cond.Vs) [] s3 _ _ d4'
+      (ap (λ t. some (put t rd (cond (nan_bits f a) nan_val a))) swap_put
+      ∙ ap some (put_put_same (put s1 tmp nan_val) rd a (cond (nan_bits f a) nan_val a)))
+  where
+    by_nan_lt : (d : Bool) → one_nan (format (one d)) < 2 ^ 64
+    by_nan_lt true = omega
+    by_nan_lt false = omega
+    flags_put : (t : State) (r v : ℕ) → State.flags (put t r v) ≡ State.flags t
+    flags_put t r v = by_z (eqb r 31)
+      where
+        by_z : (b : Bool) → State.flags (cond b t (record t { x = λ k. cond (eqb k r) (v % 2 ^ 64) (State.x t k) })) ≡ State.flags t
+        by_z true = refl
+        by_z false = refl
+    by_a_lt : (d : Bool) → read_v s vd (width (one d)) < 2 ^ 64
+    by_a_lt true = mod-lt (State.v s vd) (RattleSep.Proofs.Ieee.Numbers.pow_pos 64)
+    by_a_lt false = omega (mod-lt (State.v s vd) (RattleSep.Proofs.Ieee.Numbers.pow_pos 32))
+    entry : (nv av k : ℕ) (b1 b2 : Bool) → eqb k rd ≡ b1 → eqb k tmp ≡ b2
+        → cond b2 (nv % 2 ^ 64) (cond b1 (av % 2 ^ 64) (State.x s k))
+          ≡ cond b1 (av % 2 ^ 64) (cond b2 (nv % 2 ^ 64) (State.x s k))
+    entry nv av k true true e1 e2 =
+        let same : tmp ≡ rd = sym ((native.Bool.eqb-eq-true_iff k tmp).0 e2) ∙ (native.Bool.eqb-eq-true_iff k rd).0 e1 in
+        absurd (ne same)
+    entry nv av k true false _ _ = refl
+    entry nv av k false true _ _ = refl
+    entry nv av k false false _ _ = refl
+
+pub float_binop_all : (x : Program) (op : FloatOp) (double : Bool) (r0 r1 tmp v0 v1 : ℕ) (s : State)
+    → Fits s → r0 < 31 → tmp < 31 → tmp ≢ r0 → v0 ≢ v1
+    → all x ([ Inst.ToFloat double v0 r0, Inst.ToFloat double v1 r1, Inst.Float op double v0 v0 v1 ]
+              ++ [ Inst.Fcmp double v0 v0, Inst.FromFloat double r0 v0 ]
+              ++ loading tmp (one_nan (format (one double)))
+              ++ [ Inst.Csel true r0 tmp r0 Cond.Vs ]) s
+      ≡ some (let f = format (one double) in
+              let w = width (one double) in
+              let a = read s r0 w in
+              let b = read s r1 w in
+              let raw = two (float_opcode op) (one double) a b in
+              put (put (flagged (put_v (put_v s v1 b) v0 raw) (compare (one double) raw raw))
+                  tmp (one_nan f))
+                r0 (float_two_spec op f a b))
+unfolding Option-elim
+float_binop_all x op double r0 r1 tmp v0 v1 s fits r0_lt tmp_lt ne vne =
+    let f = format (one double) in
+    let w = width (one double) in
+    let a = read s r0 w in
+    let b = read s r1 w in
+    let raw = two (float_opcode op) (one double) a b in
+    let s1 = put_v s v0 a in
+    let s2 = put_v s1 v1 b in
+    let s3 = put_v s2 v0 raw in
+    let d1 = to_float_does x.permissions double v0 r0 s in
+    let d2 = to_float_does x.permissions double v1 r1 s1 in
+    let rv0 : read_v s2 v0 w ≡ a =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_other s1 v1 v0 b vne ∙ ArmThread.Proofs.Straight.put_v_same s v0 a) ∙ mod_w double a ∙ mod-eq_of_lt (read_lt s r0 w) in
+    let rv1 : read_v s2 v1 w ≡ b =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s1 v1 b) ∙ mod_w double b ∙ mod-eq_of_lt (read_lt s r1 w) in
+    let d3 = float_two_does x.permissions op double v0 v0 v1 s2 in
+    let d3' : does x.permissions (meaning (Inst.Float op double v0 v0 v1)) s2 ≡ some s3 =
+      d3
+      ∙ ap (λ t. some (put_v s2 v0 t))
+          (ap (λ u. two (float_opcode op) (one double) u (read_v s2 v1 w)) rv0
+          ∙ ap (two (float_opcode op) (one double) a) rv1) in
+    let f3 = put_v_fits s2 (put_v_fits s1 (put_v_fits s fits v0 a) v1 b) v0 raw in
+    let raw_lt : raw < 2 ^ w = by_raw_lt double in
+    let rv3 : read_v s3 v0 w ≡ raw =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s2 v0 raw) ∙ mod_w double raw ∙ mod-eq_of_lt raw_lt in
+    let swap_v : put_v (put_v s v0 a) v1 b ≡ put_v (put_v s v1 b) v0 a =
+      ap (λ mv. record s { v = mv }) (std.Path.fun_ext λ k. ventry a b k (eqb k v0) (eqb k v1) refl refl) in
+    let collapse : s3 ≡ put_v (put_v s v1 b) v0 raw =
+      ap (λ t. put_v t v0 raw) swap_v ∙ put_v_put_v_same (put_v s v1 b) v0 a raw in
+    let pre : all x [ Inst.ToFloat double v0 r0, Inst.ToFloat double v1 r1, Inst.Float op double v0 v0 v1 ] s ≡ some s3 =
+      all_step x (Inst.ToFloat double v0 r0) [ Inst.ToFloat double v1 r1, Inst.Float op double v0 v0 v1 ] s s1 _ d1
+        (all_step x (Inst.ToFloat double v1 r1) [ Inst.Float op double v0 v0 v1 ] s1 s2 _ d2
+          (all_step x (Inst.Float op double v0 v0 v1) [] s2 s3 _ d3' refl)) in
+    all_append x [ Inst.ToFloat double v0 r0, Inst.ToFloat double v1 r1, Inst.Float op double v0 v0 v1 ]
+      ([ Inst.Fcmp double v0 v0, Inst.FromFloat double r0 v0 ] ++ loading tmp (one_nan f) ++ [ Inst.Csel true r0 tmp r0 Cond.Vs ])
+      s s3 pre
+    ∙ settle_all x double r0 tmp v0 s3 f3 r0_lt tmp_lt ne
+    ∙ rw (rv3, collapse, settled_float_two op double a b (read_lt s r0 w) (read_lt s r1 w)) refl
+  where
+    mod_w : (d : Bool) (u : ℕ) → u % 2 ^ 128 % 2 ^ width (one d) ≡ u % 2 ^ width (one d)
+    mod_w true u = omega
+    mod_w false u = omega
+    two_lt_helper : (fn : Format → Float → Float → Float) (d : Bool) (hf : T (RattleSep.Proofs.Ieee.Class.fits (format (one d)) (fn (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d)))))))
+        → binary fn (one d) (read s r0 (width (one d))) (read s r1 (width (one d))) < 2 ^ width (one d)
+    two_lt_helper fn d hf =
+        let ff = format (one d) in
+        let aa = read s r0 (width (one d)) in
+        let bb = read s r1 (width (one d)) in
+        let aa_lt : aa < 2 * top ff = rw (two_top_eq d) (read_lt s r0 (width (one d))) in
+        let bb_lt : bb < 2 * top ff = rw (two_top_eq d) (read_lt s r1 (width (one d))) in
+        let tb_lt : to_bits ff (fn ff (of_bits ff aa) (of_bits ff bb)) < 2 * top ff =
+          to_bits-lt ff _ hf in
+        subst (λ M. Option-elim (process_nans ff aa bb) (to_bits ff (fn ff (of_bits ff aa) (of_bits ff bb))) (λ r. r) < M)
+          (two_top_eq d) (pn_lt (process_nans ff aa bb) refl aa_lt bb_lt tb_lt)
+      where
+        pn_lt : (o : Option ℕ) → process_nans (format (one d)) (read s r0 (width (one d))) (read s r1 (width (one d))) ≡ o
+            → read s r0 (width (one d)) < 2 * top (format (one d))
+            → read s r1 (width (one d)) < 2 * top (format (one d))
+            → to_bits (format (one d)) (fn (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d))))) < 2 * top (format (one d))
+            → Option-elim o (to_bits (format (one d)) (fn (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d)))))) (λ r. r) < 2 * top (format (one d))
+        pn_lt none _ _ _ t = t
+        pn_lt (some r) h al bl _ =
+            let r_lt : r < 2 * top (format (one d)) = grind_qf only (h, al, bl, quieten_lt (format (one d)) (read s r0 (width (one d))) al, quieten_lt (format (one d)) (read s r1 (width (one d))) bl) in
+            r_lt
+    max_lt_helper : (d : Bool) → ArmThread.Floats.maximum (one d) (read s r0 (width (one d))) (read s r1 (width (one d))) < 2 ^ width (one d)
+    max_lt_helper d =
+        let ff = format (one d) in
+        let aa = read s r0 (width (one d)) in
+        let bb = read s r1 (width (one d)) in
+        let aa_lt : aa < 2 * top ff = rw (two_top_eq d) (read_lt s r0 (width (one d))) in
+        let bb_lt : bb < 2 * top ff = rw (two_top_eq d) (read_lt s r1 (width (one d))) in
+        let def_lt : cond (lt (of_bits ff bb) (of_bits ff aa)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_and aa bb) bb) < 2 * top ff =
+          by_lt ff aa bb aa_lt bb_lt (lt (of_bits ff bb) (of_bits ff aa)) (eq (of_bits ff aa) (of_bits ff bb)) refl in
+        subst (λ M. Option-elim (process_nans ff aa bb) (cond (lt (of_bits ff bb) (of_bits ff aa)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_and aa bb) bb)) (λ r. r) < M)
+          (two_top_eq d) (pn_val ff aa bb (process_nans ff aa bb) refl aa_lt bb_lt def_lt)
+      where
+        by_lt : (ff : Format) (aa bb : ℕ) → aa < 2 * top ff → bb < 2 * top ff → (c1 c2 : Bool) → eq (of_bits ff aa) (of_bits ff bb) ≡ c2
+            → cond c1 aa (cond c2 (bit_and aa bb) bb) < 2 * top ff
+        by_lt ff aa bb al _ true _ _ = al
+        by_lt ff aa bb _ bl false false _ = bl
+        by_lt ff aa bb al bl false true he =
+            let ba = eq_bit_and ff aa bb al bl he in
+            rw ba (by_top (ltb aa (top ff)))
+          where
+            by_top : (c : Bool) → cond c aa bb < 2 * top ff
+            by_top true = al
+            by_top false = bl
+        pn_val : (ff : Format) (aa bb : ℕ) (o : Option ℕ) → process_nans ff aa bb ≡ o → aa < 2 * top ff → bb < 2 * top ff
+            → cond (lt (of_bits ff bb) (of_bits ff aa)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_and aa bb) bb) < 2 * top ff
+            → Option-elim o (cond (lt (of_bits ff bb) (of_bits ff aa)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_and aa bb) bb)) (λ r. r) < 2 * top ff
+        pn_val ff aa bb none _ _ _ t = t
+        pn_val ff aa bb (some r) h al bl _ = grind_qf only (h, al, bl, quieten_lt ff aa al, quieten_lt ff bb bl)
+    min_lt_helper : (d : Bool) → ArmThread.Floats.minimum (one d) (read s r0 (width (one d))) (read s r1 (width (one d))) < 2 ^ width (one d)
+    min_lt_helper d =
+        let ff = format (one d) in
+        let aa = read s r0 (width (one d)) in
+        let bb = read s r1 (width (one d)) in
+        let aa_lt : aa < 2 * top ff = rw (two_top_eq d) (read_lt s r0 (width (one d))) in
+        let bb_lt : bb < 2 * top ff = rw (two_top_eq d) (read_lt s r1 (width (one d))) in
+        let def_lt : cond (lt (of_bits ff aa) (of_bits ff bb)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_or aa bb) bb) < 2 * top ff =
+          by_lt ff aa bb aa_lt bb_lt (lt (of_bits ff aa) (of_bits ff bb)) (eq (of_bits ff aa) (of_bits ff bb)) refl in
+        subst (λ M. Option-elim (process_nans ff aa bb) (cond (lt (of_bits ff aa) (of_bits ff bb)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_or aa bb) bb)) (λ r. r) < M)
+          (two_top_eq d) (pn_val ff aa bb (process_nans ff aa bb) refl aa_lt bb_lt def_lt)
+      where
+        by_lt : (ff : Format) (aa bb : ℕ) → aa < 2 * top ff → bb < 2 * top ff → (c1 c2 : Bool) → eq (of_bits ff aa) (of_bits ff bb) ≡ c2
+            → cond c1 aa (cond c2 (bit_or aa bb) bb) < 2 * top ff
+        by_lt ff aa bb al _ true _ _ = al
+        by_lt ff aa bb _ bl false false _ = bl
+        by_lt ff aa bb al bl false true he =
+            let bo = eq_bit_or ff aa bb al bl he in
+            rw bo (by_top (ltb aa (top ff)))
+          where
+            by_top : (c : Bool) → cond c bb aa < 2 * top ff
+            by_top true = bl
+            by_top false = al
+        pn_val : (ff : Format) (aa bb : ℕ) (o : Option ℕ) → process_nans ff aa bb ≡ o → aa < 2 * top ff → bb < 2 * top ff
+            → cond (lt (of_bits ff aa) (of_bits ff bb)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_or aa bb) bb) < 2 * top ff
+            → Option-elim o (cond (lt (of_bits ff aa) (of_bits ff bb)) aa (cond (eq (of_bits ff aa) (of_bits ff bb)) (bit_or aa bb) bb)) (λ r. r) < 2 * top ff
+        pn_val ff aa bb none _ _ _ t = t
+        pn_val ff aa bb (some r) h al bl _ = grind_qf only (h, al, bl, quieten_lt ff aa al, quieten_lt ff bb bl)
+    by_op : (o : FloatOp) (d : Bool) → two (float_opcode o) (one d) (read s r0 (width (one d))) (read s r1 (width (one d))) < 2 ^ width (one d)
+    by_op FloatOp.Add d = two_lt_helper add d (add-fits (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d)))))
+    by_op FloatOp.Sub d = two_lt_helper sub d (sub-fits (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d)))))
+    by_op FloatOp.Mul d = two_lt_helper mul d (mul-fits (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d)))))
+    by_op FloatOp.Div d = two_lt_helper div d (div-fits (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))) (of_bits (format (one d)) (read s r1 (width (one d)))))
+    by_op FloatOp.Max d = max_lt_helper d
+    by_op FloatOp.Min d = min_lt_helper d
+    by_raw_lt : (d : Bool) → two (float_opcode op) (one d) (read s r0 (width (one d))) (read s r1 (width (one d))) < 2 ^ width (one d)
+    by_raw_lt true = by_op op true
+    by_raw_lt false = by_op op false
+    ventry : (av bv k : ℕ) (b1 b2 : Bool) → eqb k v0 ≡ b1 → eqb k v1 ≡ b2
+        → cond b2 (bv % 2 ^ 128) (cond b1 (av % 2 ^ 128) (State.v s k))
+          ≡ cond b1 (av % 2 ^ 128) (cond b2 (bv % 2 ^ 128) (State.v s k))
+    ventry av bv k true true e1 e2 =
+        let same : v0 ≡ v1 = sym ((native.Bool.eqb-eq-true_iff k v0).0 e1) ∙ (native.Bool.eqb-eq-true_iff k v1).0 e2 in
+        absurd (vne same)
+    ventry av bv k true false _ _ = refl
+    ventry av bv k false true _ _ = refl
+    ventry av bv k false false _ _ = refl
+
+pub float_unop_all : (x : Program) (op : FloatUn) (double : Bool) (r0 tmp v0 : ℕ) (s : State)
+    → Fits s → r0 < 31 → tmp < 31 → tmp ≢ r0
+    → all x ([ Inst.ToFloat double v0 r0, Inst.FloatOne op double v0 v0 ]
+              ++ [ Inst.Fcmp double v0 v0, Inst.FromFloat double r0 v0 ]
+              ++ loading tmp (one_nan (format (one double)))
+              ++ [ Inst.Csel true r0 tmp r0 Cond.Vs ]) s
+      ≡ some (let f = format (one double) in
+              let w = width (one double) in
+              let a = read s r0 w in
+              let raw = cond (eqb (float_one_opcode op) 3)
+                  (unary sqrt (one double) a)
+                  (round_whole (float_one_opcode op) (one double) a) in
+              put (put (flagged (put_v s v0 raw) (compare (one double) raw raw))
+                  tmp (one_nan f))
+                r0 (float_un_spec op f a))
+unfolding Option-elim
+float_unop_all x op double r0 tmp v0 s fits r0_lt tmp_lt ne =
+    let f = format (one double) in
+    let w = width (one double) in
+    let a = read s r0 w in
+    let raw = cond (eqb (float_one_opcode op) 3)
+        (unary sqrt (one double) a)
+        (round_whole (float_one_opcode op) (one double) a) in
+    let s1 = put_v s v0 a in
+    let s2 = put_v s1 v0 raw in
+    let d1 = to_float_does x.permissions double v0 r0 s in
+    let rv0 : read_v s1 v0 w ≡ a =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s v0 a) ∙ mod_w double a ∙ mod-eq_of_lt (read_lt s r0 w) in
+    let d2 = float_one_does x.permissions op double v0 v0 s1 in
+    let d2' : does x.permissions (meaning (Inst.FloatOne op double v0 v0)) s1 ≡ some s2 =
+      d2
+      ∙ ap (λ u. some (put_v s1 v0 (cond (eqb (float_one_opcode op) 3) (unary sqrt (one double) u) (round_whole (float_one_opcode op) (one double) u)))) rv0 in
+    let f2 = put_v_fits s1 (put_v_fits s fits v0 a) v0 raw in
+    let raw_lt : raw < 2 ^ w = by_raw_lt double in
+    let rv2 : read_v s2 v0 w ≡ raw =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s1 v0 raw) ∙ mod_w double raw ∙ mod-eq_of_lt raw_lt in
+    let collapse : s2 ≡ put_v s v0 raw = put_v_put_v_same s v0 a raw in
+    let pre : all x [ Inst.ToFloat double v0 r0, Inst.FloatOne op double v0 v0 ] s ≡ some s2 =
+      all_step x (Inst.ToFloat double v0 r0) [ Inst.FloatOne op double v0 v0 ] s s1 _ d1
+        (all_step x (Inst.FloatOne op double v0 v0) [] s1 s2 _ d2' refl) in
+    all_append x [ Inst.ToFloat double v0 r0, Inst.FloatOne op double v0 v0 ]
+      ([ Inst.Fcmp double v0 v0, Inst.FromFloat double r0 v0 ] ++ loading tmp (one_nan f) ++ [ Inst.Csel true r0 tmp r0 Cond.Vs ])
+      s s2 pre
+    ∙ settle_all x double r0 tmp v0 s2 f2 r0_lt tmp_lt ne
+    ∙ rw (rv2, collapse, settled_float_one op double a) refl
+  where
+    mod_w : (d : Bool) (u : ℕ) → u % 2 ^ 128 % 2 ^ width (one d) ≡ u % 2 ^ width (one d)
+    mod_w true u = omega
+    mod_w false u = omega
+    unary_lt_helper : (fn : Format → Float → Float) (d : Bool) (hf : T (RattleSep.Proofs.Ieee.Class.fits (format (one d)) (fn (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))))
+        → unary fn (one d) (read s r0 (width (one d))) < 2 ^ width (one d)
+    unary_lt_helper fn d hf =
+        let ff = format (one d) in
+        let aa = read s r0 (width (one d)) in
+        let aa_lt : aa < 2 * top ff = rw (two_top_eq d) (read_lt s r0 (width (one d))) in
+        let tb_lt : to_bits ff (fn ff (of_bits ff aa)) < 2 * top ff = to_bits-lt ff _ hf in
+        subst (λ M. Option-elim (process_nan ff aa) (to_bits ff (fn ff (of_bits ff aa))) (λ r. r) < M)
+          (two_top_eq d) (by_nan (nan_bits ff aa) aa_lt tb_lt)
+      where
+        by_nan : (c : Bool) → read s r0 (width (one d)) < 2 * top (format (one d))
+            → to_bits (format (one d)) (fn (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d))))) < 2 * top (format (one d))
+            → Option-elim (cond c (some (quieten (format (one d)) (read s r0 (width (one d))))) none) (to_bits (format (one d)) (fn (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))) (λ r. r) < 2 * top (format (one d))
+        by_nan true al _ = quieten_lt (format (one d)) (read s r0 (width (one d))) al
+        by_nan false _ t = t
+    by_op : (o : FloatUn) (d : Bool)
+        → cond (eqb (float_one_opcode o) 3)
+            (unary sqrt (one d) (read s r0 (width (one d))))
+            (round_whole (float_one_opcode o) (one d) (read s r0 (width (one d))))
+          < 2 ^ width (one d)
+    by_op FloatUn.Sqrt d = unary_lt_helper sqrt d (sqrt-fits (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))
+    by_op FloatUn.Near d = unary_lt_helper (to_whole Rounding.ties_even) d (to_whole-fits Rounding.ties_even (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))
+    by_op FloatUn.Up d = unary_lt_helper (to_whole Rounding.toward_positive) d (to_whole-fits Rounding.toward_positive (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))
+    by_op FloatUn.Down d = unary_lt_helper (to_whole Rounding.toward_negative) d (to_whole-fits Rounding.toward_negative (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))
+    by_op FloatUn.Cut d = unary_lt_helper (to_whole Rounding.toward_zero) d (to_whole-fits Rounding.toward_zero (format (one d)) (of_bits (format (one d)) (read s r0 (width (one d)))))
+    by_raw_lt : (d : Bool)
+        → cond (eqb (float_one_opcode op) 3)
+            (unary sqrt (one d) (read s r0 (width (one d))))
+            (round_whole (float_one_opcode op) (one d) (read s r0 (width (one d))))
+          < 2 ^ width (one d)
+    by_raw_lt true = by_op op true
+    by_raw_lt false = by_op op false
+
+pub float_cmp_all : (x : Program) (double : Bool) (c : Cond) (rd r0 r1 v0 v1 : ℕ) (s : State)
+    → Fits s → v0 ≢ v1
+    → all x [ Inst.ToFloat double v0 r0, Inst.ToFloat double v1 r1, Inst.Fcmp double v0 v1, setting rd c ] s
+      ≡ some (put (flagged (put_v (put_v s v0 (read s r0 (width (one double)))) v1 (read s r1 (width (one double))))
+          (compare (one double) (read s r0 (width (one double))) (read s r1 (width (one double)))))
+          rd (one (holds (cond_bits c) (compare (one double) (read s r0 (width (one double))) (read s r1 (width (one double)))))))
+float_cmp_all x double c rd r0 r1 v0 v1 s fits vne =
+    let w = width (one double) in
+    let a = read s r0 w in
+    let b = read s r1 w in
+    let s1 = put_v s v0 a in
+    let s2 = put_v s1 v1 b in
+    let s3 = flagged s2 (compare (one double) a b) in
+    let d1 = to_float_does x.permissions double v0 r0 s in
+    let d2 = to_float_does x.permissions double v1 r1 s1 in
+    let rv0 : read_v s2 v0 w ≡ a =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_other s1 v1 v0 b vne ∙ ArmThread.Proofs.Straight.put_v_same s v0 a ∙ mod-eq_of_lt (by_128 double a (read_lt s r0 w))) ∙ mod-eq_of_lt (read_lt s r0 w) in
+    let rv1 : read_v s2 v1 w ≡ b =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s1 v1 b ∙ mod-eq_of_lt (by_128 double b (read_lt s r1 w))) ∙ mod-eq_of_lt (read_lt s r1 w) in
+    let d3 : does x.permissions (meaning (Inst.Fcmp double v0 v1)) s2 ≡ some s3 =
+      fcmp_does x.permissions double v0 v1 s2
+      ∙ ap (λ fl. some (flagged s2 fl))
+          (ap (λ u. compare (one double) u (read_v s2 v1 w)) rv0
+          ∙ ap (compare (one double) a) rv1) in
+    let f3 : Fits s3 = ArmThread.Proofs.Straight.flagged_fits s2 (put_v_fits s1 (put_v_fits s fits v0 a) v1 b) _ in
+    let d4 = setting_does x.permissions rd c s3 f3 in
+    all_step x (Inst.ToFloat double v0 r0) [ Inst.ToFloat double v1 r1, Inst.Fcmp double v0 v1, setting rd c ] s s1 _ d1
+      (all_step x (Inst.ToFloat double v1 r1) [ Inst.Fcmp double v0 v1, setting rd c ] s1 s2 _ d2
+        (all_step x (Inst.Fcmp double v0 v1) [ setting rd c ] s2 s3 _ d3
+          (all_step x (setting rd c) [] s3 _ _ d4 refl)))
+  where
+    by_128 : (d : Bool) (u : ℕ) → u < 2 ^ width (one d) → u < 2 ^ 128
+    by_128 true u h = omega h
+    by_128 false u h = omega h
+
+pub of_int_all : (x : Program) (sg wide double : Bool) (r0 v0 : ℕ) (s : State) → Fits s
+    → all x [ Inst.OfInt sg wide double v0 r0, Inst.FromFloat double r0 v0 ] s
+      ≡ some (let f = format (one double) in
+              let n = size (one wide) in
+              let a = read s r0 n in
+              let res = float_bits f (of_int f (cond sg (signed n a) (pos a))) in
+              put (put_v s v0 res) r0 res)
+of_int_all x sg wide double r0 v0 s fits =
+    let f = format (one double) in
+    let n = size (one wide) in
+    let w = width (one double) in
+    let a = read s r0 n in
+    let res = float_bits f (of_int f (cond sg (signed n a) (pos a))) in
+    let raw_eq : cond sg (of_signed n (one double) a) (of_unsigned n (one double) a) ≡ res =
+      by_sg sg in
+    let s1 = put_v s v0 res in
+    let d1 : does x.permissions (meaning (Inst.OfInt sg wide double v0 r0)) s ≡ some s1 =
+      of_int_does x.permissions sg wide double v0 r0 s ∙ ap (λ v. some (put_v s v0 v)) raw_eq in
+    let res_lt : res < 2 ^ w = by_lt sg in
+    let res_128 : res < 2 ^ 128 = by_128 double res res_lt in
+    let rv1 : read_v s1 v0 w ≡ res =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s v0 res ∙ mod-eq_of_lt res_128) ∙ mod-eq_of_lt res_lt in
+    let d2 : does x.permissions (meaning (Inst.FromFloat double r0 v0)) s1 ≡ some (put s1 r0 res) =
+      from_float_does x.permissions double r0 v0 s1 ∙ ap (λ v. some (put s1 r0 v)) rv1 in
+    all_step x (Inst.OfInt sg wide double v0 r0) [ Inst.FromFloat double r0 v0 ] s s1 _ d1
+      (all_step x (Inst.FromFloat double r0 v0) [] s1 _ _ d2 refl)
+  where
+    by_128 : (d : Bool) (u : ℕ) → u < 2 ^ width (one d) → u < 2 ^ 128
+    by_128 true u h = omega h
+    by_128 false u h = omega h
+    by_sg : (b : Bool) → cond b (of_signed (size (one wide)) (one double) (read s r0 (size (one wide))))
+        (of_unsigned (size (one wide)) (one double) (read s r0 (size (one wide))))
+        ≡ float_bits (format (one double)) (of_int (format (one double)) (cond b (signed (size (one wide)) (read s r0 (size (one wide)))) (pos (read s r0 (size (one wide))))))
+    by_sg true = of_signed_is wide double _ (read_lt s r0 _)
+    by_sg false = of_unsigned_is wide double _ (read_lt s r0 _)
+    by_lt : (b : Bool) → float_bits (format (one double)) (of_int (format (one double)) (cond b (signed (size (one wide)) (read s r0 (size (one wide)))) (pos (read s r0 (size (one wide)))))) < 2 ^ width (one double)
+    by_lt b =
+        rw (is_nan-of_int (format (one double)) _) (rw (sym (two_top_eq double)) (to_bits-lt (format (one double)) _ (of_int-fits _ _)))
+
+pub promote_all : (x : Program) (r0 v0 : ℕ) (s : State) → Fits s
+    → all x [ Inst.ToFloat false v0 r0, Inst.Widen v0 v0, Inst.FromFloat true r0 v0 ] s
+      ≡ some (put (put_v s v0 (fpromote (read s r0 32))) r0 (fpromote (read s r0 32)))
+promote_all x r0 v0 s fits =
+    let a = read s r0 32 in
+    let res = fpromote a in
+    let s1 = put_v s v0 a in
+    let s2 = put_v s1 v0 res in
+    let d1 = to_float_does x.permissions false v0 r0 s in
+    let rv1 : read_v s1 v0 32 ≡ a =
+      ap (λ u. u % 2 ^ 32) (ArmThread.Proofs.Straight.put_v_same s v0 a) ∙ omega (read_lt s r0 32) in
+    let d2 : does x.permissions (meaning (Inst.Widen v0 v0)) s1 ≡ some s2 =
+      widen_does x.permissions v0 v0 s1 ∙ ap (λ v. some (put_v s1 v0 v)) (ap widen rv1 ∙ widen_is a (read_lt s r0 32)) in
+    let res_lt : res < 2 ^ 64 =
+      by_nan (nan_bits binary32 a) refl in
+    let rv2 : read_v s2 v0 64 ≡ res =
+      ap (λ u. u % 2 ^ 64) (ArmThread.Proofs.Straight.put_v_same s1 v0 res) ∙ omega res_lt in
+    let d3 : does x.permissions (meaning (Inst.FromFloat true r0 v0)) s2 ≡ some (put s2 r0 res) =
+      from_float_does x.permissions true r0 v0 s2 ∙ ap (λ v. some (put s2 r0 v)) rv2 in
+    all_step x (Inst.ToFloat false v0 r0) [ Inst.Widen v0 v0, Inst.FromFloat true r0 v0 ] s s1 _ d1
+      (all_step x (Inst.Widen v0 v0) [ Inst.FromFloat true r0 v0 ] s1 s2 _ d2
+        (all_step x (Inst.FromFloat true r0 v0) [] s2 _ _ d3
+          (ap (λ t. some (put t r0 res)) (put_v_put_v_same s v0 a res))))
+  where
+    by_nan : (b : Bool) → nan_bits binary32 (read s r0 32) ≡ b → fpromote (read s r0 32) < 2 ^ 64
+    by_nan true hb = rw hb (omega (read_lt s r0 32))
+    by_nan false hb = rw hb (to_bits-lt binary64 (rounded binary64 (of_bits binary32 (read s r0 32))) (rounded-fits binary64 (of_bits binary32 (read s r0 32))))
+
+pub demote_all : (x : Program) (r0 v0 : ℕ) (s : State) → Fits s
+    → all x [ Inst.ToFloat true v0 r0, Inst.Narrow v0 v0, Inst.FromFloat false r0 v0 ] s
+      ≡ some (put (put_v s v0 (fdemote (State.x s r0))) r0 (fdemote (State.x s r0)))
+demote_all x r0 v0 s fits =
+    let a = State.x s r0 in
+    let res = fdemote a in
+    let s1 = put_v s v0 a in
+    let s2 = put_v s1 v0 res in
+    let d1 : does x.permissions (meaning (Inst.ToFloat true v0 r0)) s ≡ some s1 =
+      to_float_does x.permissions true v0 r0 s ∙ ap (λ v. some (put_v s v0 v)) (read_64_fits s fits r0) in
+    let rv1 : read_v s1 v0 64 ≡ a =
+      ap (λ u. u % 2 ^ 64) (ArmThread.Proofs.Straight.put_v_same s v0 a) ∙ omega (fits.registers r0) in
+    let d2 : does x.permissions (meaning (Inst.Narrow v0 v0)) s1 ≡ some s2 =
+      narrow_does x.permissions v0 v0 s1 ∙ ap (λ v. some (put_v s1 v0 v)) (ap narrow rv1 ∙ narrow_is a (fits.registers r0)) in
+    let res_lt : res < 2 ^ 32 =
+      by_nan (nan_bits binary64 a) refl in
+    let rv2 : read_v s2 v0 32 ≡ res =
+      ap (λ u. u % 2 ^ 32) (ArmThread.Proofs.Straight.put_v_same s1 v0 res) ∙ omega res_lt in
+    let d3 : does x.permissions (meaning (Inst.FromFloat false r0 v0)) s2 ≡ some (put s2 r0 res) =
+      from_float_does x.permissions false r0 v0 s2 ∙ ap (λ v. some (put s2 r0 v)) rv2 in
+    all_step x (Inst.ToFloat true v0 r0) [ Inst.Narrow v0 v0, Inst.FromFloat false r0 v0 ] s s1 _ d1
+      (all_step x (Inst.Narrow v0 v0) [ Inst.FromFloat false r0 v0 ] s1 s2 _ d2
+        (all_step x (Inst.FromFloat false r0 v0) [] s2 _ _ d3
+          (ap (λ t. some (put t r0 res)) (put_v_put_v_same s v0 a res))))
+  where
+    by_nan : (b : Bool) → nan_bits binary64 (State.x s r0) ≡ b → fdemote (State.x s r0) < 2 ^ 32
+    by_nan true hb = rw hb (omega (fits.registers r0))
+    by_nan false hb = rw hb (to_bits-lt binary32 (rounded binary32 (of_bits binary64 (State.x s r0))) (rounded-fits binary32 (of_bits binary64 (State.x s r0))))
+
+pub trunc_sat_all : (x : Program) (sg wide double : Bool) (r0 v0 : ℕ) (s : State)
+    → all x [ Inst.ToFloat double v0 r0, Inst.ToInt sg wide double r0 v0 ] s
+      ≡ some (let f = format (one double) in
+              let n = size (one wide) in
+              let w = width (one double) in
+              let a = read s r0 w in
+              put (put_v s v0 a) r0 (cond sg (itrunc_sat_s n (of_bits f a)) (itrunc_sat_u n (of_bits f a))))
+trunc_sat_all x sg wide double r0 v0 s =
+    let f = format (one double) in
+    let n = size (one wide) in
+    let w = width (one double) in
+    let a = read s r0 w in
+    let s1 = put_v s v0 a in
+    let d1 = to_float_does x.permissions double v0 r0 s in
+    let rv1 : read_v s1 v0 w ≡ a =
+      ap (λ u. u % 2 ^ w) (ArmThread.Proofs.Straight.put_v_same s v0 a ∙ mod-eq_of_lt (by_128 double a (read_lt s r0 w))) ∙ mod-eq_of_lt (read_lt s r0 w) in
+    let eq_res : cond sg (to_signed_bits n (one double) a) (to_unsigned_bits n (one double) a)
+        ≡ cond sg (itrunc_sat_s n (of_bits f a)) (itrunc_sat_u n (of_bits f a)) =
+      by_sg sg in
+    let d2 : does x.permissions (meaning (Inst.ToInt sg wide double r0 v0)) s1
+        ≡ some (put s1 r0 (cond sg (itrunc_sat_s n (of_bits f a)) (itrunc_sat_u n (of_bits f a)))) =
+      to_int_does x.permissions sg wide double r0 v0 s1
+      ∙ ap (λ v. some (put s1 r0 v))
+          (ap (λ u. cond sg (to_signed_bits n (one double) u) (to_unsigned_bits n (one double) u)) rv1 ∙ eq_res) in
+    all_step x (Inst.ToFloat double v0 r0) [ Inst.ToInt sg wide double r0 v0 ] s s1 _ d1
+      (all_step x (Inst.ToInt sg wide double r0 v0) [] s1 _ _ d2 refl)
+  where
+    by_128 : (d : Bool) (u : ℕ) → u < 2 ^ width (one d) → u < 2 ^ 128
+    by_128 true u h = omega h
+    by_128 false u h = omega h
+    by_sg : (b : Bool) → cond b (to_signed_bits (size (one wide)) (one double) (read s r0 (width (one double))))
+        (to_unsigned_bits (size (one wide)) (one double) (read s r0 (width (one double))))
+        ≡ cond b (itrunc_sat_s (size (one wide)) (of_bits (format (one double)) (read s r0 (width (one double)))))
+            (itrunc_sat_u (size (one wide)) (of_bits (format (one double)) (read s r0 (width (one double)))))
+    by_sg true = to_signed_bits_is wide double _
+    by_sg false = to_unsigned_bits_is wide double _

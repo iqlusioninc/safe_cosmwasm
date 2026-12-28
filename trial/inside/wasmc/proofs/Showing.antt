@@ -1,0 +1,36 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes in a part of a memory, as a list
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.wasmc.specs.Speech use bytes_from, shown_by
+from Rattle.wasmc.specs.Slots use Slots, far
+from Rattle.wasmc.specs.World use Shows, World
+from Rattle.wasmc.types use slots-Shape as Shape
+from native.List use get_or, length
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub same_bytes : (first second : ℕ → ℕ) (at to n : ℕ) → ((k : ℕ) → k < n → first (at + k) ≡ second (to + k)) → bytes_from first at n ≡ bytes_from second to n
+unfolding bytes_from
+same_bytes first second at to zero same = refl
+same_bytes first second at to (suc n) same =
+    let here : first at ≡ second to =
+      let one : at + 0 ≡ at = omega in let other : to + 0 ≡ to = omega in rw (one, other) at (same 0 omega) in
+    let rest = same_bytes first second (at + 1) (to + 1) n λ k below.
+      let one : at + 1 + k ≡ at + suc k = omega in let other : to + 1 + k ≡ to + suc k = omega in rw (one, other) (same (suc k) omega) in
+    ap (λ b. b ∷ bytes_from first (at + 1) n) here ∙ ap (λ l. second to ∷ l) rest
+
+pub all_bytes : (memory : List ℕ) (bytes : ℕ → ℕ) (at : ℕ) → ((k : ℕ) → k < length memory → get_or memory k 0 ≡ bytes (at + k))
+    → bytes_from bytes at (length memory) ≡ memory
+unfolding bytes_from
+all_bytes [] bytes at same = refl
+all_bytes (b ∷ memory) bytes at same =
+    let here : bytes at ≡ b = let none_on : at + 0 ≡ at = omega in rw none_on at (sym (same 0 omega)) in
+    let rest = all_bytes memory bytes (at + 1) λ k below. let place : at + 1 + k ≡ at + suc k = omega in rw place (same (suc k) omega) in
+    ap (λ c. c ∷ bytes_from bytes (at + 1) (length memory)) here ∙ ap (λ l. b ∷ l) rest
+
+-- What the slots show of the memory is all of the rules' memory.
+pub shown_is : (shape : Shape) (w : World) (e : Slots) → Shows shape w e → shown_by e ≡ w.memory
+shown_is shape w e shows = ap (λ n. bytes_from (far e) 0 n) shows.size_is ∙ all_bytes w.memory (far e) 0 λ k below. let place : 0 + k ≡ k = omega in rw place (shows.bytes k below)

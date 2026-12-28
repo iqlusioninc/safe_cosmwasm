@@ -9,6 +9,7 @@ from Rattle.wasmc.specs.Messages use Bytes
 from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK
 from Rattle.x64.specs.State use Core
 from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.wasmc.specs.Speech use bytes_from
 from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write, load_bytes
 from RattleLemmas.Processor use IsWellFormed
 from WasmThread.Cores use IsCore
@@ -62,8 +63,6 @@ Allows p q = (a : ℕ) → (can_read (p a) ≡ true → can_read (q a) ≡ true)
 
 -- What is fixed while the code runs, also when the host does
 pub record Setting : Type 0 where
-  pub config : UserConfig
-  pub has_baseline : Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]
   pub file : Code
   pub place : Place
   pub sized : place.size ≡ length file
@@ -91,7 +90,8 @@ pub record Rest : Type 0 where
 -- The process's only thread is about to run the instruction at `pc`, with this core, which has only the permissions of the place. The process
 -- may have more, and those are the ones that the machine goes by.
 pub record Stands_at (x : Setting) (rest : Rest) (pc : ℕ) (core : Core) (process : Process) : Type 0 where
-  pub config : rest.setup.config ≡ x.config
+  -- The processor, which may be described otherwise the next time that the host lets the code run
+  pub baseline : Supports rest.setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]
   pub allows : Allows (layout x.place) rest.setup.permissions
   pub fetches : (a : ℕ) → can_fetch (layout x.place a) ≡ true → can_fetch (rest.setup.permissions a) ≡ true
   pub same_perm : core.perm ≡ layout x.place
@@ -115,6 +115,9 @@ pub record Begins (x : Setting) (rest : Rest) (core : Core) (process : Process) 
 -- The bytes of the contract's memory now
 abbrev pub size_of : Setting → Core → ℕ
 size_of x c = load_bytes c.mem 8 (x.place.top + elf-ROOM)
+
+abbrev pub memory_of : Setting → Core → List ℕ
+memory_of x c = bytes_from c.mem x.place.top (size_of x c)
 
 -- The code waits at the host's address. Its question are the 48 bytes at `rsi`.
 pub record Asks (x : Setting) (rest : Rest) (c : Core) (process : Process) : Type 0 where

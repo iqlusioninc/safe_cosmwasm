@@ -24,6 +24,8 @@ from RattleLemmas.Processor use IsWellFormed
 from WasmThread.Cores use IsCore
 from WasmThread.Setup use Process, Setup, Trace
 from WasmThread.Thread use Reaches
+from X86User.Machine.UserConfig use Supports
+use X86.Config.Feature
 from native.List use get_elem?, get_or, length
 from std.Bool use true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -53,7 +55,8 @@ low_of x = x.place.top - elf-STACK
 
 -- What the host owes for each call. The switch is at `sw`.
 pub record Called (x : Setting) (sw : ℕ) (c : Call) (process : Process) : Type 0 where
-  pub config : c.setup.config ≡ x.config
+  -- The processor has at least these.
+  pub baseline : Supports c.setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]
   pub is : IsCore view c.setup c.trace c.core sw process
   pub formed : IsWellFormed c.core
   pub base : c.core.gpr 7 ≡ x.place.top
@@ -143,10 +146,10 @@ Runs_called all w gas file =
         → Ruled_end all w gas log (load_bytes r.mem 8 (x.place.top + STATUS_AT)) → Good log c process)
     → ((log : Log) (c : Call) (r : Core) (process : Process) → Returned x c 1 r process → Asked x r
         → ((bytes text : List ℕ) (d : Call) (next : Process) → Answered x r bytes text d.core → Called x sw d next
-            → Reaches x.config no_calls next (Good (log ++ exchanged (bytes_from r.mem (question x r) 48) bytes text) d))
+            → Reaches d.setup.config no_calls next (Good (log ++ exchanged (bytes_from r.mem (question x r) 48) (bytes_from r.mem x.place.top (bytes_now x r)) bytes text) d))
         → Good log c process)
     → (c : Call) (process : Process) → Called x sw c process → Prepared x c.core
-    → Reaches x.config no_calls process (Good [] c)
+    → Reaches c.setup.config no_calls process (Good [] c)
 
 -- What the compiler promises of a program: both that its code does this in its place, and that a host gets this from calls of the switch.
 abbrev pub Serves_inside : module-Module → (table offers : List ℕ) (w : World) (gas : ℕ) (file : List ℕ) → Type 1

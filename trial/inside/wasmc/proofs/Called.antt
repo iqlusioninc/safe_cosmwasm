@@ -4,13 +4,14 @@
 -- What holds of the code in its place holds of it for a host that calls the switch.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wasmc.crate.proofs.Showing use same_bytes
 from Rattle.wasmc.crate.proofs.Switch use
     Words, begun, begun_base, begun_gas, begun_stack, enters, place_same, rest, returns_end, returns_question
 from Rattle.wasmc.specs.Called use Answered, Asked, Call, Called, Outside, Prepared, Returned, Runs_called, bytes_now, low_of, question
 from Rattle.wasmc.specs.Inside use Ruled_end, Runs_inside
 from Rattle.wasmc.specs.Messages use Log, exchanged
 from Rattle.wasmc.specs.Module use Parts
-from Rattle.wasmc.specs.Place use Answers, Asks, Begins, Came, Leaves, Rest, Setting, Stands_at, size_of
+from Rattle.wasmc.specs.Place use Answers, Asks, Begins, Came, Leaves, Rest, Setting, Stands_at, memory_of, size_of
 from Rattle.wasmc.specs.Process use no_calls
 from Rattle.wasmc.specs.Speech use bytes_from
 from Rattle.wasmc.specs.Switch use END, GAS_AT, HOST_STACK, NEXT_AT, QUESTION_AT, STACK_AT, STATUS_AT
@@ -27,20 +28,11 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-same_bytes : (first second : ℕ → ℕ) (at n : ℕ) → ((k : ℕ) → k < n → first (at + k) ≡ second (at + k)) → bytes_from first at n ≡ bytes_from second at n
-unfolding bytes_from
-same_bytes first second at zero same = refl
-same_bytes first second at (suc n) same =
-    let here : first at ≡ second at = let none_on : at + 0 ≡ at = omega in rw none_on at (same 0 omega) in
-    let rest = same_bytes first second (at + 1) n λ k below.
-      let place : at + 1 + k ≡ at + suc k = omega in rw place (same (suc k) omega) in
-    ap (λ b. b ∷ bytes_from first (at + 1) n) here ∙ ap (λ l. second at ∷ l) rest
-
 mod _ (all : Parts) (w : World) (gas : ℕ) (file : List ℕ) (inside : Runs_inside all w gas file) where
   mod _ (x : Setting) (sw : ℕ) (Good : Log → Call → Process → Type 0) where
     -- At its host's address, the code gets on to where the host called from.
     abbrev Held : Log → Rest → Process → Type 0
-    Held log t p = (c : Call) (from : Process) (called : Called x sw c from) → t ≡ rest x sw c from called → Reaches x.config no_calls p (Good log c)
+    Held log t p = (c : Call) (from : Process) (called : Called x sw c from) → t ≡ rest x sw c from called → Reaches c.setup.config no_calls p (Good log c)
 
     mod _ (k : Core) (at_host : Process) (t : Rest) (asks : Asks x t k at_host) (r : Core)
         (question_is : question x r ≡ k.gpr 6)
@@ -55,7 +47,10 @@ mod _ (all : Parts) (w : World) (gas : ℕ) (file : List ℕ) (inside : Runs_ins
       was_asked = record { above = rw question_is asks.above; below = rw question_is asks.below; sized = rw same_size asks.sized }
 
       said : bytes_from r.mem (question x r) 48 ≡ bytes_from k.mem (k.gpr 6) 48
-      said = rw question_is (same_bytes r.mem k.mem (k.gpr 6) 48 λ j below. same (k.gpr 6 + j) (inl (omega (asks.below))))
+      said = rw question_is (same_bytes r.mem k.mem (k.gpr 6) (k.gpr 6) 48 λ j below. same (k.gpr 6 + j) (inl (omega (asks.below))))
+
+      showed : bytes_from r.mem x.place.top (bytes_now x r) ≡ memory_of x k
+      showed = rw same_size (same_bytes r.mem k.mem x.place.top x.place.top (size_of x k) λ j below. same (x.place.top + j) (inl (omega (below, asks.sized))))
 
       mod _ (bytes text : List ℕ) (d : Call) (next : Process) (answered : Answered x r bytes text d.core) (called : Called x sw d next) where
         own_word : (at : ℕ) → STACK_AT ≤ at → at + 8 ≤ QUESTION_AT
@@ -82,13 +77,13 @@ mod _ (all : Parts) (w : World) (gas : ℕ) (file : List ℕ) (inside : Runs_ins
 
         goes_on : (log : Log)
             → ((d' : Core) (at : Process) → Answers x (rest x sw d next called) k bytes text d' at
-              → Reaches x.config no_calls at (Held (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) bytes text) (rest x sw d next called)))
-            → Reaches x.config no_calls next (Good (log ++ exchanged (bytes_from r.mem (question x r) 48) bytes text) d)
+              → Reaches d.setup.config no_calls at (Held (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) (memory_of x k) bytes text) (rest x sw d next called)))
+            → Reaches d.setup.config no_calls next (Good (log ++ exchanged (bytes_from r.mem (question x r) 48) (bytes_from r.mem x.place.top (bytes_now x r)) bytes text) d)
         goes_on log on =
-            rw said (enters x sw d next called (k.gpr 13) (own_word NEXT_AT omega omega ∙ next_is) (omega (asks.back, x.fits))
-              (Good (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) bytes text) d)
-              λ at stands. then x.config no_calls at (Held (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) bytes text) (rest x sw d next called))
-                (Good (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) bytes text) d) (on (begun x sw d next called) at (record { at = stands; came = came }))
+            rw (said, showed) (enters x sw d next called (k.gpr 13) (own_word NEXT_AT omega omega ∙ next_is) (omega (asks.back, x.fits))
+              (Good (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) (memory_of x k) bytes text) d)
+              λ at stands. then d.setup.config no_calls at (Held (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) (memory_of x k) bytes text) (rest x sw d next called))
+                (Good (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) (memory_of x k) bytes text) d) (on (begun x sw d next called) at (record { at = stands; came = came }))
                 λ end held. held d next called refl)
 
   pub by_calls : Runs_called all w gas file
@@ -107,7 +102,7 @@ mod _ (all : Parts) (w : World) (gas : ℕ) (file : List ℕ) (inside : Runs_ins
             λ r end returned status_is. ended log c r end returned (rw (status_is, left.says) ruled) in
       let asks : (log : Log) (t : Rest) (k : Core) (p : Process) → Asks x t k p
           → ((bytes text : List ℕ) (new : Rest) (d : Core) (next : Process) → Answers x new k bytes text d next
-            → Reaches x.config no_calls next (Held' (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) bytes text) new))
+            → Reaches new.setup.config no_calls next (Held' (log ++ exchanged (bytes_from k.mem (k.gpr 6) 48) (memory_of x k) bytes text) new))
           → Held' log t p =
         λ log t k p asking on c from called same.
           returns_question x sw c from called x.hears k p (subst (λ t. Stands_at x t x.hears k p) same asking.at) asking.base refl (Good log c)
@@ -118,6 +113,6 @@ mod _ (all : Parts) (w : World) (gas : ℕ) (file : List ℕ) (inside : Runs_ins
                   goes_on x sw Good k p t asking r W.question W.stack W.gas W.next W.same bytes text d next answered called' log
                     (λ d' at answers. on bytes text (rest x sw d next called') d' at answers) in
       enters x sw c process called x.place.code prepared.next (omega (x.fits)) (Good [] c)
-        λ at stands. then x.config no_calls at (Held' [] (rest x sw c process called)) (Good [] c)
+        λ at stands. then c.setup.config no_calls at (Held' [] (rest x sw c process called)) (Good [] c)
           (inside x file_is Held' leaves asks (rest x sw c process called) (begun x sw c process called) at (begins at stands))
           λ end held. held c process called refl

@@ -55,7 +55,7 @@ pub record AtCore (x : Setting) (t : Rest) (code : Code) (core : Core) (process 
 -- From this code and core, any process gets to the goal.
 unfoldable pub Runs : (x : Setting) (Goal : Rest → Process → Type 0) → Code → Core → Type 0
 Runs x Goal code core =
-    (start : Process) (t : Rest) → AtCore x t code core start → Reaches x.config no_calls start (Goal t)
+    (start : Process) (t : Rest) → AtCore x t code core start → Reaches t.setup.config no_calls start (Goal t)
 
 pub record Legit (i : Inst) : Type 0 where
   pub fit : Fit i
@@ -64,10 +64,8 @@ pub record Legit (i : Inst) : Type 0 where
   pub legacy : state i ≡ Encoding.legacy
 
 mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Legit i) (rest : Code) where
-  has_needs : (setup : Setup) → setup.config ≡ x.config → (cpu : Fin (suc setup.config.lastCore)) → Needs (setup.config.cfg.cpu cpu) i
-  has_needs setup same cpu =
-      let baseline : Supports setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ] =
-        subst (λ c. Supports c [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]) (sym same) x.has_baseline in
+  has_needs : (setup : Setup) → Supports setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ] → (cpu : Fin (suc setup.config.lastCore)) → Needs (setup.config.cfg.cpu cpu) i
+  has_needs setup baseline cpu =
       elim legit.baseline [
         | inl is ↦ rw is (grind_qf only (baseline cpu))
         | inr is ↦ rw is (baseline cpu)
@@ -76,7 +74,7 @@ mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Leg
   -- One instruction, wherever it goes on, also out of the code.
   pub step_to : (core : Core) (after : State)
       → (EndsWith x (bytes_of i ++ rest) → exec i (address x rest) core ≡ some after)
-      → ((end : Process) (t : Rest) → EndsWith x (bytes_of i ++ rest) → Stands_at x t after.pc after.core end → Reaches x.config no_calls end (Goal t))
+      → ((end : Process) (t : Rest) → EndsWith x (bytes_of i ++ rest) → Stands_at x t after.pc after.core end → Reaches t.setup.config no_calls end (Goal t))
       → Runs x Goal (bytes_of i ++ rest) core
   unfolding Runs
   step_to core after means k start t (record { ends = here; at = at }) =
@@ -92,7 +90,7 @@ mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Leg
         exec_low i _ core after (valid i legit.fit legit.real) ran (address_is_low x rest next) in
       let spelled : IsCode t.setup core.mem (address x (bytes_of i ++ rest)) (instr i) (address x rest) =
         is_code_by x t.setup at.fetches core.mem (bytes_of i) rest at.has_file here
-          λ cpu. (encodes i legit.fit legit.real).0 _ (has_needs t.setup at.config cpu) in
+          λ cpu. (encodes i legit.fit legit.real).0 _ (has_needs t.setup at.baseline cpu) in
       let wider : exec i (address x rest) (wide q core) ≡ some (at_state after.pc (wide q after.core)) =
         exec-Wider q i (address x rest) core after (λ a. let e = ap (λ p. p a) at.same_perm in rw e (at.allows a)) ran in
       let fixed : (a : ℕ) → can_write (layout x.place a) ≡ false → after.core.mem a ≡ core.mem a =
@@ -101,7 +99,6 @@ mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Leg
         λ n inside. load_bytes_alike after.core.mem core.mem 8 (x.place.top + TABLE + n) (x.place.top + TABLE + n) λ offset below.
           let there : x.place.top + TABLE + n + offset ≡ x.place.top + TABLE + (n + offset) = omega in
           fixed _ (rw (there, is_readable x.place x.fits (n + offset) omega) refl) in
-      subst (λ c. Reaches c no_calls start (Goal t)) at.config (
       then _ _ start (IsCore view t.setup t.trace (wide q after.core) after.pc) (Goal t)
         (runs row t.setup {core = wide q dulled} {pc = address x (bytes_of i ++ rest)} {next = address x rest} {after = at_state after.pc (wide q after.core)}
           spelled refl (units_of i legit.real) legit.legacy
@@ -123,8 +120,8 @@ mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Leg
             }, same);
           }))
         λ end arrived.
-          subst (λ c. Reaches c no_calls end (Goal t)) (sym at.config) (k end t here (record {
-            config = at.config;
+          k end t here (record {
+            baseline = at.baseline;
             allows = at.allows;
             fetches = at.fetches;
             same_perm = left.perm ∙ at.same_perm;
@@ -133,7 +130,7 @@ mod _ (x : Setting) (Goal : Rest → Process → Type 0) (i : Inst) (legit : Leg
             has_table = (first word ∙ at.has_table.0, word 8 omega ∙ at.has_table.1);
             outside = λ a locked. fixed a locked ∙ at.outside a locked;
             is = arrived;
-          })))
+          })
     where
       first : {A : ℕ → ℕ} {B : ℕ → ℕ} → ((n : ℕ) → n + 8 ≤ 16 → load_bytes A 8 (x.place.top + TABLE + n) ≡ load_bytes B 8 (x.place.top + TABLE + n))
           → load_bytes A 8 (x.place.top + TABLE) ≡ load_bytes B 8 (x.place.top + TABLE)

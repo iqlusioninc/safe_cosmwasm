@@ -57,7 +57,11 @@ If `wasmc` gives code for a contract, then at any place that fits and that the h
 - asks and ends only by going to the two addresses,
 - runs no system call and doesn't fault,
 - reads and writes nothing outside of its place, and doesn't write its own code or the table,
-- says and ends with what the WebAssembly rules say for the same gas, answers and changes.
+- says and ends with what the WebAssembly rules say for the same gas, answers and changes,
+- and has in the contract's memory, each time that it asks, what the rules say is in it.
+
+The last of these was missing until 28 December 2026. Before that, the theorem said nothing of the memory that a host finds at a question, though a host here reads it directly. So a compiler that
+lost a write just before a host call would have passed. This one didn't lose any: the proof of the stronger theorem went through for the same machine code, byte for byte.
 
 When it goes to its host, Linux's state and all memory that it can't write are also as they were when the host let it run.
 
@@ -100,7 +104,7 @@ The interpreter's results for the first three are those of `cosmwasm-vm` 2.3.7. 
 
 `bugs.py` puts 363 errors into the compiler one at a time, and the proof refused each. 28 of them are in what is new here.
 
-`switch_bugs.py` puts 21 more into the switch and the description of its calls, and the proof refused each. 13 of them change the switch's bytes. The proof goes through the switch one instruction at a time, so it would also refuse a
+`switch_bugs.py` puts 25 more into the switch, the description of its calls and what is said of the memory at a question, and the proof refused each. 13 of them change the switch's bytes. The proof goes through the switch one instruction at a time, so it would also refuse a
 change that does no harm. Put into the prototype host, each of the 13 made a run of argon2 crash, go on forever or give a wrong end. The bytes are those that GNU as gives for the same instructions.
 
 ## Speed

@@ -87,7 +87,7 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
   same_perm = let (_, stands, _) = called.is.seen in stands.perm
 
   has_baseline : Supports c.setup.config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]
-  has_baseline = subst (λ c. Supports c [ Feature.cmov, Feature.sse, Feature.sse2, Feature.sse41 ]) (sym called.config) x.has_baseline
+  has_baseline = called.baseline
 
   -- What the switch may do
   may_push : (s : ℕ) → b ≤ s → s + 8 ≤ b + 48 → allowed can_write P 8 s ≡ true
@@ -281,17 +281,16 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
 
   -- The host's call gets to the code, wherever that goes on.
   pub enters : (v : ℕ) → load_bytes h.mem 8 (top + NEXT_AT) ≡ v → v < 2 ^ 47 → (Goal : Process → Type 0)
-      → ((end : Process) → Stands_at x rest v begun end → Reaches x.config no_calls end Goal)
-      → Reaches x.config no_calls process Goal
+      → ((end : Process) → Stands_at x rest v begun end → Reaches c.setup.config no_calls end Goal)
+      → Reaches c.setup.config no_calls process Goal
   enters v is near Goal on =
       let coded : Coded c.setup c.trace has_baseline h.mem sw (spelling entering_code) =
         rw entering_bytes (λ k byte found. switch_there k byte (get_front ENTER (HEAR ++ LEAVE) k byte found)) in
       let low : sw + length (spelling entering_code) < 2 ^ 47 = rw entering_bytes (omega (called.low)) in
       let ran = walks_in v is near in
-      subst (λ g. Reaches g no_calls process Goal) called.config
         (walks c.setup c.trace has_baseline entering_code legits sw h (at v went) coded low same_perm ran Goal
-          (λ end arrived. subst (λ g. Reaches g no_calls end Goal) (sym called.config) (on end (record {
-            config = called.config;
+          (λ end arrived. (on end (record {
+            baseline = called.baseline;
             allows = called.allows;
             fetches = called.fetches;
             same_perm = refl;
@@ -469,7 +468,7 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
     -- From where the code asks, the host's call returns 1.
     pub returns_question : pc ≡ x.hears → (Goal : Process → Type 0)
         → ((r : Core) (end : Process) → Returned x c 1 r end → Words r → Goal end)
-        → Reaches x.config no_calls at_host Goal
+        → Reaches c.setup.config no_calls at_host Goal
     unfolding update
     returns_question here Goal on =
         let ran = walks_asking in
@@ -481,7 +480,6 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
         let low : pc + length (spelling hearing) < 2 ^ 47 = rw hearing_bytes (omega (there, called.low)) in
         let r = left asking asking_base refl asked_host asked_stack in
         let fits : IsWellFormed w = stands.fits in
-        subst (λ g. Reaches g no_calls at_host Goal) called.config
           (walks c.setup c.trace has_baseline hearing
             (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl,
               (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits)))))
@@ -533,7 +531,7 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
     -- From where the code ends, it returns 0, and the status is in its place.
     pub returns_end : pc ≡ x.leaves → (Goal : Process → Type 0)
         → ((r : Core) (end : Process) → Returned x c 0 r end → load_bytes r.mem 8 (top + STATUS_AT) ≡ k.gpr 7 → Goal end)
-        → Reaches x.config no_calls at_host Goal
+        → Reaches c.setup.config no_calls at_host Goal
     unfolding update
     returns_end here Goal on =
         let ran = walks_done in
@@ -546,7 +544,6 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
         let low : pc + length (spelling ending) < 2 ^ 47 = rw ending_bytes (omega (there, called.low)) in
         let r = left done done_base refl done_host done_stack in
         let fits : IsWellFormed w = stands.fits in
-        subst (λ g. Reaches g no_calls at_host Goal) called.config
           (walks c.setup c.trace has_baseline ending
             (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits))
             pc w (at (back_of c) r) coded low refl ran Goal

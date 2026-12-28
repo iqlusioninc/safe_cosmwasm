@@ -50,7 +50,11 @@ BUGS = [('control', S, '', ''),
  ('the call says that the switch keeps its words', C, 'Outside a (x.place.top + HOST_STACK) (x.place.top + END)', 'Outside a (x.place.top + STACK_AT) (x.place.top + END)'),
  ('the code leaves its own place as it is', P, 'can_write (layout x.place a) ≡ false → core.mem a ≡ rest.others a', 'can_fetch (layout x.place a) ≡ false → core.mem a ≡ rest.others a'),
  ('the memory may begin with other bytes', C, 'pub blank : (a : ℕ) → a < elf-SPACE →', 'pub blank : (a : ℕ) → a < elf-SPACE - 1 →'),
- ('the first call begins further on', C, '(x.place.top + NEXT_AT) ≡ x.place.code', '(x.place.top + NEXT_AT) ≡ x.place.code + 1')]
+ ('the first call begins further on', C, '(x.place.top + NEXT_AT) ≡ x.place.code', '(x.place.top + NEXT_AT) ≡ x.place.code + 1'),
+ ('the processor may be without SSE4.1', C, 'Feature.sse2, Feature.sse41 ]', 'Feature.sse2 ]'),
+ ('the rules show the host no memory', 'specs/Module.antt', 'Line.Shown w.memory ] }', 'Line.Shown [] ] }'),
+ ('the host sees all but the last byte of the memory', P, '(size_of x c)\n', '(size_of x c - 1)\n'),
+ ('the host sees the memory from its second byte on', P, 'bytes_from c.mem x.place.top (size_of', 'bytes_from c.mem (x.place.top + 1) (size_of')]
 todo = [b for b in BUGS if re.search(pattern, b[0])]; free = queue.Queue(); [free.put(i) for i in range(workers)]
 def tried(bug):
     name, file, old, new = bug; i = free.get()

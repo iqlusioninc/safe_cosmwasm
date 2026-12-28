@@ -2,17 +2,54 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Reads signatures to check from standard input, for the tests: 0 for secp256k1 or 1 for secp256r1, the lengths of a hash, a signature and a key, a byte each, and then these.
-//! Writes the code of each. If the key has one byte, it is recovery's parameter, and the key found or the code is written. Only `ecdsa::verify` and what it calls is proved here.
+//! Writes the code of each. If the key has one byte, it is recovery's parameter, and the key found or the code is written.
+//! 2 is for Ed25519, with a message for the hash. 3 is for a batch: the numbers of messages, signatures and keys, a byte each, and then these. There
+//! and for 2 each comes after its length in two bytes. Only what `ecdsa` and `edwards` offer is proved here.
 
 #![targets("x86_64-linux")]
 #![total]
 
 mod ecdsa;
+mod edwards;
 mod field;
 mod point;
+mod sha512;
 mod words;
 
 use std::io::{self, Read};
+
+ghost { from Rattle.sig.specs.Eddsa use AllShort };
+
+/// The bytes at `at` that stand after their length.
+fn item(input: &[u8], at: usize) -> Option<(&[u8], usize)>
+    ensures { elim result [ | None ↦ ⊤ | Some found ↦ length found.0.now < 65536 ] }
+{
+    if at >= input.len() || input.len() - at < 2 {
+        return None;
+    }
+    let start = at + 2;
+    let size = input[at] as usize + input[at + 1] as usize * 256;
+    if input.len() - start < size {
+        return None;
+    }
+    Some((&input[start..start + size], start + size))
+}
+
+/// The next `count` of them.
+fn items(input: &[u8], start: usize, count: u8) -> Option<(Vec<&[u8]>, usize)>
+    ensures { elim result [ | None ↦ ⊤ | Some found ↦ AllShort found.0 ] }
+{
+    let mut list = Vec::new();
+    let mut at = start;
+    let mut n = 0u8;
+    while n < count {
+        let Some((bytes, next)) = item(input, at) else { return None };
+        list.push(bytes);
+        at = next;
+        n += 1;
+    }
+    Some((list, at))
+}
 
 #[partial]
 #[unconfined]
@@ -20,8 +57,22 @@ fn main() {
     let mut input = Vec::new();
     let Ok(_) = io::stdin().read_to_end(&mut input) else { return };
     let curves = [ecdsa::secp256k1(), ecdsa::secp256r1()];
+    let twisted = edwards::ed25519();
     let mut at = 0;
     while input.len().saturating_sub(at) >= 4 {
+        if input[at] >= 2 {
+            let one = input[at] == 2;
+            let Some((messages, next)) = items(&input, at + 4, if one { 1 } else { input[at + 1] }) else { return };
+            let Some((signatures, next)) = items(&input, next, if one { 1 } else { input[at + 2] }) else { return };
+            let Some((keys, next)) = items(&input, next, if one { 1 } else { input[at + 3] }) else { return };
+            if !one {
+                println!("{}", edwards::batch(&twisted, &messages, &signatures, &keys));
+            } else if messages.len() > 0 && signatures.len() > 0 && keys.len() > 0 {
+                println!("{}", edwards::verify(&twisted, messages[0], signatures[0], keys[0]));
+            }
+            at = next;
+            continue;
+        }
         let hash = at + 4;
         let signature = hash + input[at + 1] as usize;
         let key = signature + input[at + 2] as usize;

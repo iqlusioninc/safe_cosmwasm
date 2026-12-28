@@ -1,14 +1,15 @@
 # Checking signatures
 
-`secp256k1_verify`, `secp256k1_recover_pubkey`, `secp256r1_verify` and `secp256r1_recover_pubkey` as `cosmwasm-crypto` 2.3.7 has them, proved from the bytes of a contract's call to
-the group of the curve. No engine here calls them yet: in the interpreter and in compiled contracts a call of any of them still ends the run.
+`secp256k1_verify`, `secp256k1_recover_pubkey`, `secp256r1_verify`, `secp256r1_recover_pubkey`, `ed25519_verify` and `ed25519_batch_verify` as `cosmwasm-crypto` 2.3.7 has them,
+proved from the bytes of a contract's call to the group of the curve. No engine here calls them yet: in the interpreter and in compiled contracts a call of any of them still ends the run.
 
 ## What is proved
 
-There are two proofs. They meet in [`specs/Algorithm.antt`](specs/Algorithm.antt) and [`specs/Recovery.antt`](specs/Recovery.antt), which say on plain numbers what is computed.
+There are two proofs. They meet in [`specs/Algorithm.antt`](specs/Algorithm.antt), [`specs/Recovery.antt`](specs/Recovery.antt) and [`specs/Edwards.antt`](specs/Edwards.antt), which say on plain numbers what is computed.
 
 1. **The program** (`src/`, `proofs/`): for any hash, signature and key, of any lengths, `ecdsa::verify` gives the code that `verdict` in
-   [`specs/Verify.antt`](specs/Verify.antt) says, with the numbers of secp256k1 or secp256r1, and `ecdsa::recover` the key or code that `recovery` says. They end, don't panic and have no undefined behaviour. This is Rattle's proof about the
+   [`specs/Verify.antt`](specs/Verify.antt) says, with the numbers of secp256k1 or secp256r1, and `ecdsa::recover` the key or code that `recovery` says. For Ed25519, `edwards::verify` and `edwards::batch` give what `verdict` and `batch` in
+   [`specs/Eddsa.antt`](specs/Eddsa.antt) say, with SHA-512 as [`specs/Sha512.antt`](specs/Sha512.antt) has it. They end, don't panic and have no undefined behaviour. This is Rattle's proof about the
    machine code, and it adds no axiom.
 2. **The algorithm** (`curves/`): `accepts` is true just if hash/s · G + r/s · Q is a point other than zero whose x is r modulo the group's order. The points, their sum and the
    divisions are those of AnTT's port of Mathlib. `on_curve` is Mathlib's equation of the curve. For a key of 33 bytes, `root` and `with_parity` find the one point with that x and
@@ -19,15 +20,30 @@ There are two proofs. They meet in [`specs/Algorithm.antt`](specs/Algorithm.antt
    Both curves have no point with y = 0, which the parity needs. For secp256r1 [`curves/src/FlatR1.antt`](curves/src/FlatR1.antt) computes that x³ + a x + b has no root.
    This proof rests on two axioms of that library, `Prim.Axiom.lem` (excluded middle) and `coded.Choice.eps` (choice).
 
-The arithmetic and the formulas are proved for any odd modulus and any curve of this shape, and both curves use the same code.
+The arithmetic is proved for any odd modulus, and all three curves use it. The formulas are proved for any curve of their shape.
 
-The codes: 0 valid, 1 not valid, 3 the hash isn't 32 bytes long, 4 the signature isn't 64, 5 the key is of neither form, 10 r or s is 0 or not below the order, or the key is no point
+### Ed25519
+
+Its check is the one of ZIP 215: s is below the order, both R and the key A decode to points of the curve, and 8 s · B = 8 R + 8 k · A, where k is the SHA-512 hash of R, A and the message.
+A y that isn't below the field's order is taken, and so are points of small order. In [`curves/src/Eddsa.antt`](curves/src/Eddsa.antt):
+
+- `accepts_iff`: the program's numbers say yes just if that equation holds in Mathlib's group of the curve v² = u³ + 486662 u² + u, to which the points of -x² + y² = 1 + d x² y² go one to one
+  (`phi_injective`) with their sums (`phi_add`).
+- `decode_some` and `decode_none` in [`curves/src/Decoding.antt`](curves/src/Decoding.antt): 32 bytes give the point with that y and the parity of x, or there is none.
+- `base_order`, `order_is_prime`: B has the order that the check uses, and it is prime.
+
+`ed25519_batch_verify` here checks each signature by itself, so its answer is 0 just if every one is valid. `cosmwasm-crypto` checks one sum of all the equations with random weights
+of 128 bits. If each signature is valid, that sum is right with any weights (`batch`), so what we take it takes too. If one isn't, it could still say yes, by a chance of about 1 in 2^128.
+
+The codes: 0 valid, 1 not valid, 3 the hash isn't 32 bytes long, 4 the signature isn't 64, 5 the key is of neither form, 7 a batch whose numbers of messages, signatures and keys don't match, 10 r or s is 0 or not below the order, or the key is no point
 of the curve. They are checked in this order. As in CosmWasm, a high s is accepted.
-Recovery has 3, 4 and 10 too, with 10 also where there is no key, and 6 for a parameter above 1 with secp256k1, or above 3 with secp256r1.
+Recovery has 3, 4 and 10 too, with 10 also where there is no key, and 6 for a parameter above 1 with secp256k1, or above 3 with secp256r1. Ed25519 has 0, 1, 4 and 5, and 7 for batches. All else that is wrong with a signature is 1.
 
 ## What is not proved
 
-- That these are the rules of `cosmwasm-crypto`. `verdict` and `recovery` were written from its source, and are tested against it.
+- That these are the rules of `cosmwasm-crypto`. `verdict`, `recovery` and `batch` were written from its source, and are tested against it.
+- That `specs/Sha512.antt` is SHA-512. It was written from FIPS 180-4, and is tested against other implementations.
+- The chance of 1 in 2^128 above. Nothing here speaks of random numbers.
 - The two proofs are separate runs of AnTT, with different libraries. Nothing but the shared file joins them, which `try` copies for the second.
 - That the group's order times any point of the curve is zero, which takes counting the points. `secp256k1_recovered_accepts` and `secp256r1_recovered_accepts`, that a recovered key accepts its signature, and
   `secp256k1_normalised`, that -s with the other parity gives the same key, have it for R as a hypothesis. For secp256k1 `cosmwasm-crypto` makes that change to a high s and we don't, so for a
@@ -39,9 +55,12 @@ Recovery has 3, 4 and 10 too, with 10 also where there is no key, and 6 for a pa
 
 - 48,199 calls, 24,060 with secp256k1 and 24,139 with secp256r1: CosmWasm's and Wycheproof's vectors, random signatures, and ones with a changed bit, a wrong length or a number at
   its limit, also some whose x is not below the order. 16,974 of them recover a key. All get the code or key that `cosmwasm-crypto` gives.
-- 54 bugs put into the program one at a time, and 36 errors into the algorithms and the curves' numbers: the proofs refuse all.
+- 3,802 Ed25519 signatures and 1,344 batches: CosmWasm's vectors, random ones, ones with a changed bit, a wrong length or an s at its limit, and all the ways to write points of small
+  order. All get the code that `cosmwasm-crypto` gives.
+- 103 bugs put into the program one at a time, and 53 errors into the algorithms and the curves' numbers: the proofs refuse all.
 - A call that computes takes about 215 µs here on average, and `cosmwasm-crypto` about 340 µs for the same calls of both curves. With secp256k1 alone it is the faster one, with
   about 170 µs. CosmWasm's prices stand for 96 µs to check and 194 µs to recover with secp256k1, and for 279 µs and 592 µs with secp256r1.
+- An Ed25519 signature takes about 120 µs here and 37 µs in `cosmwasm-crypto`, for a price that stands for 35 µs. In a batch it is about 190 µs a signature against 40.
 
 ## Running it
 
@@ -52,6 +71,7 @@ try TOOLCHAIN WORK prove                                   # the program's proof
 ANTT=.../rattle/antt try TOOLCHAIN WORK curves             # the algorithms' proof
 (cd reference && cargo build --release)
 ../tools/signatures.py PROGRAM .../cosmwasm/packages/crypto/testdata REFERENCE 1500
+../tools/eddsa.py PROGRAM .../cosmwasm/packages/crypto/testdata REFERENCE
 ../tools/signature_bugs.py TOOLCHAIN WORK
 ANTT=.../rattle/antt ../tools/curve_bugs.py TOOLCHAIN WORK
 ```

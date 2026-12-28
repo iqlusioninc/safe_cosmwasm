@@ -1,0 +1,109 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas on SHA-512's description.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length
+from native.Nat use div-eq_of_lt, mul-le-mul_right, one-le-pow, pow-add, pow-suc, pow-zero
+from native.Numerals use add-one
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.specs.Sha512 use Hash, block_word, blocks, constants, mix0, mix1, mixed, padded, plus, round, rounds, scheduled, scheduled_in
+
+pub found : (l : List ℕ) (i : ℕ) {x : ℕ} → get_elem? l i ≡ some x → get_or l i 0 ≡ x
+found l i there = grind only (there, get_elem?-eq-get_or, get_elem?-eq-none)
+
+pub length_both : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+length_both [] b = omega only
+length_both (x ∷ a) b = ap suc (length_both a b) ∙ omega only
+
+pub in_front : (a b : List ℕ) (i : ℕ) → i < length a → get_or (a ++ b) i 0 ≡ get_or a i 0
+in_front [] b i small = absurd (omega only small)
+in_front (x ∷ a) b zero small = refl
+in_front (x ∷ a) b (suc i) small = in_front a b i (omega only small)
+
+pub in_back : (a b : List ℕ) (i : ℕ) → length a ≤ i → get_or (a ++ b) i 0 ≡ get_or b (i - length a) 0
+in_back [] b i large = ap (λ k. get_or b k 0) {x = i} {y = i - 0} (omega only)
+in_back (x ∷ a) b zero large = absurd (omega only large)
+in_back (x ∷ a) b (suc i) large = in_back a b i (omega only large) ∙ ap (λ k. get_or b k 0) {x = i - length a} {y = suc i - suc (length a)} (omega only)
+
+pub bytes_power : (n : ℕ) → 2 ^ (8 * n) ≡ 256 ^ n
+bytes_power zero = refl
+bytes_power (suc n) = ap (λ x. 2 ^ x) {x = 8 * suc n} {y = 8 * n + 8} (omega only) ∙ pow-add 2 (8 * n) 8 ∙ ap (λ v. v * 256) (bytes_power n) ∙ sym (pow-suc 256 n)
+
+mod _ (m : List ℕ) (i : ℕ) where
+  pub of_message : i < length m → get_or m i 0 ≡ padded m i
+  unfolding padded
+  of_message small = rw ((ltb-eq-true_iff i (length m)).1 small) refl
+
+  pub the_one : i ≡ length m → 128 ≡ padded m i
+  unfolding padded
+  the_one here = rw ((ltb-eq-false_iff i (length m)).1 (omega only here), (eqb-eq-true_iff i (length m)).1 here) refl
+
+  mod _ (past : length m ≤ i) (other : i ≢ length m) (above : ℕ) (is_above : above ≡ 128 * blocks m - 1 - i) where
+    pub of_length : bit_and ((length m * 8) / 2 ^ (8 * above)) 255 ≡ padded m i
+    unfolding padded
+    of_length = rw ((ltb-eq-false_iff i (length m)).1 past, (eqb-eq-false_iff i (length m)).1 other, ← is_above)
+      (bit_and-two-pow-sub-one 8 ((length m * 8) / 2 ^ (8 * above)) ∙ ap₂ (λ a b. a / b % 256) {x = length m * 8} {y = 8 * length m} (omega only) (bytes_power above))
+
+    pub no_length : 8 ≤ above → length m < 2 ^ 57 → 0 ≡ padded m i
+    unfolding padded
+    no_length large short =
+        let more : 256 ^ 8 ≤ 256 ^ above =
+          let some_power = one-le-pow (above - 8) 256 (omega only) in
+          let split : 256 ^ above ≡ 256 ^ 8 * 256 ^ (above - 8) = ap (λ x. 256 ^ x) {x = above} {y = 8 + (above - 8)} (omega only large) ∙ pow-add 256 8 (above - 8) in
+          omega only (split, some_power) in
+        rw ((ltb-eq-false_iff i (length m)).1 past, (eqb-eq-false_iff i (length m)).1 other, ← is_above)
+          (sym (ap (λ x. x % 256) {x = 8 * length m / 256 ^ above} {y = 0} (div-eq_of_lt (omega only (more, short)))))
+
+mod _ (m : List ℕ) (block : ℕ) where
+  same_steps : (n k t : ℕ) → t < n → t < k → scheduled_in m n block t ≡ scheduled_in m k block t
+  unfolding scheduled_in
+  same_steps zero k t small _ = absurd (omega only small)
+  same_steps (suc n) zero t _ small = absurd (omega only small)
+  same_steps (suc n) (suc k) t one two =
+      by_size (ltb t 16) refl (scheduled_in m n block) (scheduled_in m k block)
+        (λ far j some small. same_steps n k (t - j) (omega only (far, one, some)) (omega only (far, two, some))) where
+    word_of : (ℕ → ℕ) → ℕ
+    word_of f = cond (ltb t 16) (block_word m block t 8) (plus (plus (plus (mix1 (f (t - 2))) (f (t - 7))) (mix0 (f (t - 15)))) (f (t - 16)))
+    by_size : (b : Bool) → ltb t 16 ≡ b → (f g : ℕ → ℕ) → (16 ≤ t → (j : ℕ) → 0 < j → j ≤ 16 → f (t - j) ≡ g (t - j)) → word_of f ≡ word_of g
+    by_size true is f g same = rw is refl
+    by_size false is f g same =
+        let far = (ltb-eq-false_iff t 16).0 is in
+        rw (same far 2 (omega only) (omega only), same far 7 (omega only) (omega only), same far 15 (omega only) (omega only), same far 16 (omega only) (omega only)) refl
+
+  pub first_words : (t : ℕ) → t < 16 → block_word m block t 8 ≡ scheduled m block t
+  unfolding scheduled scheduled_in
+  first_words t small = rw ((ltb-eq-true_iff t 16).1 small) refl
+
+  pub next_word : (t : ℕ) → 16 ≤ t
+      → plus (plus (plus (mix1 (scheduled m block (t - 2))) (scheduled m block (t - 7))) (mix0 (scheduled m block (t - 15)))) (scheduled m block (t - 16)) ≡ scheduled m block t
+  unfolding scheduled scheduled_in
+  next_word t far =
+      rw ((ltb-eq-false_iff t 16).1 far, same_steps t (suc (t - 2)) (t - 2) (omega only far) (omega only), same_steps t (suc (t - 7)) (t - 7) (omega only far) (omega only),
+        same_steps t (suc (t - 15)) (t - 15) (omega only far) (omega only), same_steps t (suc (t - 16)) (t - 16) (omega only far) (omega only)) refl
+
+pub same_rounds : (s : Hash) (f g : ℕ → ℕ) (n : ℕ) → ((t : ℕ) → t < n → f t ≡ g t) → rounds s f n ≡ rounds s g n
+unfolding rounds
+same_rounds s f g zero same = refl
+same_rounds s f g (suc n) same = ap₂ (round (get_or constants n 0)) (same n (omega only)) (same_rounds s f g n (λ t small. same t (omega only small)))
+
+pub same_mixed : (s : Hash) (f g : ℕ → ℕ) → ((t : ℕ) → t < 80 → f t ≡ g t) → mixed s f ≡ mixed s g
+unfolding mixed
+same_mixed s f g same = rw (same_rounds s f g 80 same) refl
+
+pub byte_room : (i word byte : ℕ) → word < 256 ^ i → byte < 256 → word * 256 + byte < 256 ^ (i + 1)
+byte_room i word byte small small_byte = rw (add-one i, pow-suc 256 i) (omega only (mul-le-mul_right 256 small, small_byte))
+
+pub word_room : (i word : ℕ) → i < 8 → word < 256 ^ i → word < 2 ^ 56
+word_room i word small fits =
+    let some_power = one-le-pow (7 - i) 256 (omega only) in
+    let split : 256 ^ 7 ≡ 256 ^ i * 256 ^ (7 - i) = ap (λ x. 256 ^ x) {x = 7} {y = i + (7 - i)} (omega only small) ∙ pow-add 256 i (7 - i) in
+    let more = mul-le-mul_right (256 ^ i) some_power in
+    omega only (split, more, fits)

@@ -1,0 +1,162 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod Sha512 {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.sig.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌*◌, ◌^◌, ◌≤◌
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, set
+from native.Numerals use add-one
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Hashing use byte_room, first_words, found, in_back, in_front, length_both, next_word, no_length, of_length, of_message, same_mixed, the_one, word_room
+from Rattle.sig.specs.Sha512 use Hash, after, block_word, blocks, choice, constants, digest, first_hash, majority, mix0, mix1, mixed, padded, plus, round, rounds, scheduled, sum0, sum1, told, turned
+
+pub sha512-byte-overflow_sub-above-else-i-size : needs.sha512-byte-overflow_sub-above-else-i-size-goal
+unfolding blocks
+sha512-byte-overflow_sub-above-else-i-size known =
+    omega only (known.requires.1, length_both known.args.first.now known.args.message.now, known.ranges.first-length, known.size.is, known.len.ensures.value)
+
+pub sha512-byte-returns : needs.sha512-byte-returns-goal
+unfolding blocks
+sha512-byte-returns known =
+    let a = known.args.first.now in let b = known.args.message.now in let i = known.args.i in let m = a ++ b in
+    let whole : length m ≡ known.size.result = omega only (length_both a b, known.ranges.first-length, known.size.is, known.len.ensures.value) in
+    elim known.if-i-lt64.branch [
+      | inl way ↦ way.value-is ∙ sym (found a i way.element-first.is) ∙ sym (in_front a b i (omega only (way.if-i-lt64.is, known.ranges.first-length)))
+          ∙ of_message m i (omega only (way.if-i-lt64.is, whole, known.size.is))
+      | inr far ↦ far.value-is ∙ elim far.if-i-size.branch [
+        | inl way ↦ way.value-is ∙ sym (found b (i - 64) way.element-message.is) ∙ ap (λ n. get_or b (i - n) 0) (sym known.ranges.first-length)
+            ∙ sym (in_back a b i (omega only (far.if-i-lt64.is, known.ranges.first-length))) ∙ of_message m i (omega only (way.if-i-size.is, whole))
+        | inr past ↦ past.value-is ∙ elim past.if-i-size-else-i-size.branch [
+          | inl way ↦ way.value-is ∙ the_one m i (way.if-i-size-else-i-size.is ∙ sym whole)
+          | inr way ↦ way.value-is ∙
+              let other = λ (e : i ≡ length m). way.if-i-size-else-i-size.is (e ∙ whole) in let behind : length m ≤ i = omega only (whole, past.if-i-size.is) in
+              let above : way.above.result ≡ 128 * blocks m - 1 - i = omega only (way.above.is, whole) in
+              elim way.if-above-lt8.branch [
+                | inl it ↦ it.value-is ∙ rw (sym whole) (of_length m i behind other _ above)
+                | inr it ↦ it.value-is ∙ no_length m i behind other _ above it.if-above-lt8.is (omega only (known.requires.0, whole, known.size.is, known.len.ensures.value)) ] ] ] ]
+
+at_most : (j t : ℕ) → j < t + 1 → (j < t) ⊎ (j ≡ t)
+at_most j t small = omega only small
+
+-- One more word of the list is what it should be.
+one_more : (w : List ℕ) (f : ℕ → ℕ) (t v : ℕ) → t < length w → ((j : ℕ) → j < t → get_or w j 0 ≡ f j) → v ≡ f t → (j : ℕ) → j < t + 1 → get_or (set w t v) j 0 ≡ f j
+one_more w f t v room before is j small = elim (at_most j t small) [
+  | inl earlier ↦ get_or-set-ne w t j v 0 (λ e. absurd (omega only (e, earlier))) ∙ before j earlier
+  | inr here ↦ rw here (get_or-set_same w t v 0 room ∙ is) ]
+
+pub sha512-schedule-loop-t-init : needs.sha512-schedule-loop-t-init-goal
+sha512-schedule-loop-t-init known = (omega only, λ j small. absurd (omega only small))
+
+pub sha512-schedule-loop-i-init : needs.sha512-schedule-loop-i-init-goal
+unfolding block_word
+sha512-schedule-loop-i-init known = (omega only, refl, omega only)
+
+-- How far a block may be in.
+block_room : (a b : List ℕ) (block : ℕ) → length a ≡ 64 → length b < 2 ^ 56 → block < blocks (a ++ b) → 128 * block < 2 ^ 57
+unfolding blocks
+block_room a b block size short small = omega only (length_both a b, size, short, small)
+
+pub sha512-schedule-overflow_mul-word-2 : needs.sha512-schedule-overflow_mul-word-2-goal
+sha512-schedule-overflow_mul-word-2 known =
+    omega only (block_room known.args.first.now known.args.message.now known.args.block known.ranges.first-length known.requires.0 known.requires.1, known.wide_words.address_space, known.loop-t-test.is, known.loop-i-test.is)
+
+pub sha512-schedule-overflow_add-word : needs.sha512-schedule-overflow_add-word-goal
+sha512-schedule-overflow_add-word known =
+    omega only (block_room known.args.first.now known.args.message.now known.args.block known.ranges.first-length known.requires.0 known.requires.1, known.wide_words.address_space, known.loop-t-test.is, known.loop-i-test.is)
+
+pub sha512-schedule-overflow_add-word-2 : needs.sha512-schedule-overflow_add-word-2-goal
+sha512-schedule-overflow_add-word-2 known =
+    omega only (block_room known.args.first.now known.args.message.now known.args.block known.ranges.first-length known.requires.0 known.requires.1, known.wide_words.address_space, known.loop-t-test.is, known.loop-i-test.is)
+
+pub sha512-schedule-byte-requires : needs.sha512-schedule-byte-requires-goal
+sha512-schedule-byte-requires known = (known.requires.0, omega only (known.requires.1, known.loop-t-test.is, known.loop-i-test.is))
+
+pub sha512-schedule-loop-i-preserved : needs.sha512-schedule-loop-i-preserved-goal
+unfolding block_word
+sha512-schedule-loop-i-preserved known =
+    let inv = known.loop-i.invariant in let m = known.args.first.now ++ known.args.message.now in let i = known.loop-i.i in
+    rw known.i.is (omega only known.loop-i-test.is,
+      known.word.is ∙ rw (inv.1, known.byte.ensures.value) refl ∙ ap (block_word m known.args.block known.loop-t.t) (sym (add-one i)),
+      rw known.word.is (byte_room i _ _ inv.2 (omega only known.byte.range)))
+
+pub sha512-schedule-loop-t-preserved : needs.sha512-schedule-loop-t-preserved-goal
+sha512-schedule-loop-t-preserved known =
+    let m = known.args.first.now ++ known.args.message.now in let t = known.loop-t.t in let inv = known.loop-i.invariant in
+    let last : known.loop-i.i ≡ 8 = omega only (inv.0, known.loop-i-test.is) in
+    rw known.t.is (omega only known.loop-t-test.is,
+      one_more known.loop-t.w (scheduled m known.args.block) t known.loop-i.word (omega only (known.loop-t-test.is, known.ranges-loop-t.w-length)) known.loop-t.invariant.1
+        (inv.1 ∙ ap (block_word m known.args.block t) last ∙ first_words m known.args.block t known.loop-t-test.is))
+
+pub sha512-schedule-loop-t-2-init : needs.sha512-schedule-loop-t-2-init-goal
+sha512-schedule-loop-t-2-init known = (known.loop-t-test.is, omega only known.loop-t.invariant.0, known.loop-t.invariant.1)
+
+pub sha512-schedule-loop-t-2-preserved : needs.sha512-schedule-loop-t-2-preserved-goal
+unfolding plus mix0 mix1 turned
+sha512-schedule-loop-t-2-preserved known =
+    let m = known.args.first.now ++ known.args.message.now in let t = known.loop-t-2.t in let inv = known.loop-t-2.invariant in let w = known.loop-t-2.w in
+    let at : (k : ℕ) → 0 < k → k ≤ 16 → (x : ℕ) → get_or w (t - k) 0 ≡ x → scheduled m known.args.block (t - k) ≡ x =
+      λ k some small x is. sym (inv.2 (t - k) (omega only (some, small, inv.0))) ∙ is in
+    let is : known.wrapping_add-w.result ≡ scheduled m known.args.block t =
+      sym (sym (next_word m known.args.block t inv.0)
+        ∙ rw (at 2 (omega only) (omega only) _ (found w _ known.element-w-2.is), at 7 (omega only) (omega only) _ (found w _ known.element-w-3.is),
+            at 15 (omega only) (omega only) _ (found w _ known.element-w.is), at 16 (omega only) (omega only) _ (found w _ known.element-w-4.is),
+            known.wrapping_add-w.ensures.value, known.wrapping_add-2.ensures.value, known.wrapping_add.ensures.value, known.large.is, known.small.is,
+            known.rotate_right.ensures.value, known.rotate_right-2.ensures.value, known.rotate_right-3.ensures.value, known.rotate_right-4.ensures.value) refl) in
+    rw known.t.is (omega only inv.0, omega only known.loop-t-2-test.is,
+      one_more w (scheduled m known.args.block) t _ (omega only (known.loop-t-2-test.is, known.ranges-loop-t-2.w-length)) inv.2 is)
+
+pub sha512-schedule-returns : needs.sha512-schedule-returns-goal
+sha512-schedule-returns known t small = known.loop-t-2.invariant.2 t (omega only (small, known.loop-t-2-test.is))
+
+pub sha512-compress-loop-t-init : needs.sha512-compress-loop-t-init-goal
+unfolding rounds
+sha512-compress-loop-t-init known =
+    let l = known.args.hash.old in
+    (omega only, rw (found l 0 known.element-hash.is, found l 1 known.element-hash-2.is, found l 2 known.element-hash-3.is, found l 3 known.element-hash-4.is,
+      found l 4 known.element-hash-5.is, found l 5 known.element-hash-6.is, found l 6 known.element-hash-7.is, found l 7 known.element-hash-8.is) refl)
+
+pub sha512-compress-loop-t-preserved : needs.sha512-compress-loop-t-preserved-goal
+unfolding rounds round plus sum0 sum1 choice majority turned constants
+sha512-compress-loop-t-preserved known =
+    let t = known.loop-t.t in let words = λ (t : ℕ). get_or known.args.w.now t 0 in let s = told known.args.hash.old in
+    rw known.t.is (omega only known.loop-t-test.is,
+      sym (ap (rounds s words) (add-one t) ∙ rw (← known.loop-t.invariant.1, found constants t known.element-value.is, found known.args.w.now t known.element-w.is,
+        known.wrapping_add-a.ensures.value, known.wrapping_add-e.ensures.value, known.wrapping_add-two.ensures.value, known.wrapping_add-one.ensures.value,
+        known.wrapping_add-3.ensures.value, known.wrapping_add-2.ensures.value, known.wrapping_add.ensures.value, known.large.is, known.choice.is, known.small.is, known.most.is,
+        known.rotate_right.ensures.value, known.rotate_right-2.ensures.value, known.rotate_right-3.ensures.value,
+        known.rotate_right-4.ensures.value, known.rotate_right-5.ensures.value, known.rotate_right-6.ensures.value) refl))
+
+pub sha512-compress-returns : needs.sha512-compress-returns-goal
+unfolding mixed plus
+sha512-compress-returns known =
+    let l = known.args.hash.old in
+    rw (sym (ap (rounds (told l) (λ t. get_or known.args.w.now t 0)) {x = known.loop-t.t} {y = 80} (omega only (known.loop-t.invariant.0, known.loop-t-test.is))), ← known.loop-t.invariant.1,
+      known.end-hash, known.wrapping_add-4.ensures.value, known.wrapping_add-5.ensures.value, known.wrapping_add-6.ensures.value, known.wrapping_add-7.ensures.value,
+      known.wrapping_add-8.ensures.value, known.wrapping_add-9.ensures.value, known.wrapping_add-10.ensures.value, known.wrapping_add-11.ensures.value,
+      found l 0 known.element-hash.is, found l 1 known.element-hash-2.is, found l 2 known.element-hash-3.is, found l 3 known.element-hash-4.is,
+      found l 4 known.element-hash-5.is, found l 5 known.element-hash-6.is, found l 6 known.element-hash-7.is, found l 7 known.element-hash-8.is) refl
+
+pub sha512-sha512-loop-block-init : needs.sha512-sha512-loop-block-init-goal
+unfolding after first_hash
+sha512-sha512-loop-block-init known = (omega only, refl)
+
+pub sha512-sha512-schedule-requires : needs.sha512-sha512-schedule-requires-goal
+unfolding blocks
+sha512-sha512-schedule-requires known =
+    (known.requires, omega only (known.loop-block-test.is, known.count.is, known.len.ensures.value, length_both known.args.first.now known.args.message.now, known.ranges.first-length))
+
+pub sha512-sha512-loop-block-preserved : needs.sha512-sha512-loop-block-preserved-goal
+unfolding after
+sha512-sha512-loop-block-preserved known =
+    let m = known.args.first.now ++ known.args.message.now in let block = known.loop-block.block in
+    rw known.block.is (omega only known.loop-block-test.is,
+      known.compress.ensures.value ∙ rw known.loop-block.invariant.1 (same_mixed _ _ _ known.schedule.ensures.value) ∙ ap (after m) (sym (add-one block)))
+
+pub sha512-sha512-returns : needs.sha512-sha512-returns-goal
+unfolding digest blocks
+sha512-sha512-returns known =
+    let m = known.args.first.now ++ known.args.message.now in
+    known.loop-block.invariant.1 ∙ ap (after m) (omega only (known.loop-block.invariant.0, known.loop-block-test.is, known.count.is, known.len.ensures.value,
+      length_both known.args.first.now known.args.message.now, known.ranges.first-length))

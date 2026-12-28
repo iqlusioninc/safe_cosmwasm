@@ -1,0 +1,262 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checking Ed25519 signatures as `cosmwasm-crypto` does. What is computed stands in `specs/Edwards.antt`, and the contract is `verdict` in
+//! `specs/Eddsa.antt`.
+
+use crate::field::{difference, digit, enter, leave, raise, sum, times, Modulus};
+use crate::sha512::sha512;
+use crate::words::{below, is_zero, same};
+
+ghost { from Rattle.sig.specs.Words use words };
+ghost { from Rattle.sig.specs.Sha512 use told };
+ghost { from Rattle.sig.specs.Edwards use add as added, combine as combined, is_nothing as nothing_is, nothing as none, opposite as opposed, order as the_order };
+ghost { from Rattle.sig.specs.Eddsa use AllShort, Decoded, HasMultiples, IsEdwards, IsExtended, batch as batched, hash_number, little_at, matched, seen, turned, verdict };
+
+/// The point (x / z, y / z), with t = x y / z.
+#[derive(Clone, Copy)]
+pub struct Extended {
+    pub x: [u64; 4],
+    pub y: [u64; 4],
+    pub z: [u64; 4],
+    pub t: [u64; 4],
+}
+
+#[derive(Drop)]
+pub struct Edwards {
+    pub field: Modulus<4>,
+    pub order: Modulus<4>,
+    pub d: [u64; 4],
+    /// 2 d
+    pub twice: [u64; 4],
+    /// A root of -1
+    pub imaginary: [u64; 4],
+    pub base: Extended,
+    /// (p - 5) / 8: a power that gives a root.
+    pub to_root: [u64; 4],
+    ghost good: { IsEdwards field order d twice imaginary base to_root },
+}
+
+pub const VALID: u32 = 0;
+pub const INVALID: u32 = 1;
+pub const SIGNATURE_FORMAT: u32 = 4;
+pub const KEY_FORMAT: u32 = 5;
+pub const BATCH: u32 = 7;
+
+/// The number in 8 bytes, the lowest first.
+fn word_at(bytes: &[u8], start: usize) -> u64
+    requires { start + 8 ≤ length bytes.now }
+    ensures { result ≡ little_at bytes.now start 8 }
+{
+    let mut word = 0u64;
+    let mut i = 8;
+    while i > 0 {
+        i -= 1;
+        word = word * 256 + bytes[start + i] as u64;
+    }
+    word
+}
+
+/// The number in 32 bytes, the lowest first.
+fn number(bytes: &[u8], start: usize) -> [u64; 4]
+    requires { start + 32 ≤ length bytes.now }
+    ensures { words result ≡ little_at bytes.now start 32 }
+{
+    [word_at(bytes, start), word_at(bytes, start + 8), word_at(bytes, start + 16), word_at(bytes, start + 24)]
+}
+
+/// The word with its bytes in the other order.
+fn turn(word: u64) -> u64
+    ensures { result ≡ turned 8 word }
+{
+    let mut rest = word;
+    let mut out = 0u64;
+    let mut i = 0usize;
+    while i < 8 {
+        out = out * 256 + rest % 256;
+        rest /= 256;
+        i += 1;
+    }
+    out
+}
+
+/// The number in the 64 bytes of a hash, the lowest first, modulo the group's order.
+fn scalar(c: &Edwards, hash: &[u64; 8]) -> [u64; 4]
+    ensures { words result ≡ hash_number (told hash.now) % the_order }
+{
+    let low = [turn(hash[0]), turn(hash[1]), turn(hash[2]), turn(hash[3])];
+    let high = [turn(hash[4]), turn(hash[5]), turn(hash[6]), turn(hash[7])];
+    // `square` stands for 2^256.
+    leave(&sum(&enter(&low, &c.order), &times(&enter(&high, &c.order), &c.order.square, &c.order), &c.order), &c.order)
+}
+
+fn nothing(c: &Edwards) -> Extended
+    ensures { IsExtended c.now.field.number result × (seen c.now.field result ≡ none) }
+{
+    Extended { x: [0; 4], y: c.field.one, z: c.field.one, t: [0; 4] }
+}
+
+/// Also for a point and itself.
+fn add(p: &Extended, q: &Extended, c: &Edwards) -> Extended
+    requires { IsExtended c.now.field.number p.now × IsExtended c.now.field.number q.now }
+    ensures { IsExtended c.now.field.number result × (seen c.now.field result ≡ added (seen c.now.field p.now) (seen c.now.field q.now)) }
+{
+    let m = &c.field;
+    let a = times(&difference(&p.y, &p.x, m), &difference(&q.y, &q.x, m), m);
+    let b = times(&sum(&p.y, &p.x, m), &sum(&q.y, &q.x, m), m);
+    let both = times(&times(&p.t, &c.twice, m), &q.t, m);
+    let e = times(&sum(&p.z, &p.z, m), &q.z, m);
+    let f = difference(&b, &a, m);
+    let g = difference(&e, &both, m);
+    let h = sum(&e, &both, m);
+    let i = sum(&b, &a, m);
+    Extended { x: times(&f, &g, m), y: times(&h, &i, m), z: times(&g, &h, m), t: times(&f, &i, m) }
+}
+
+fn opposite(p: &Extended, c: &Edwards) -> Extended
+    requires { IsExtended c.now.field.number p.now }
+    ensures { IsExtended c.now.field.number result × (seen c.now.field result ≡ opposed (seen c.now.field p.now)) }
+{
+    Extended { x: difference(&[0; 4], &p.x, &c.field), y: p.y, z: p.z, t: difference(&[0; 4], &p.t, &c.field) }
+}
+
+/// The multiples of the point by 0 to 15.
+fn multiples(p: &Extended, c: &Edwards) -> [Extended; 16]
+    requires { IsExtended c.now.field.number p.now }
+    ensures { HasMultiples c.now.field (seen c.now.field p.now) result 16 }
+{
+    let mut table = [nothing(c); 16];
+    let mut k = 1;
+    while k < 16 {
+        table[k] = add(&table[k - 1], p, c);
+        k += 1;
+    }
+    table
+}
+
+/// u p + v q
+fn combine(p: &Extended, q: &Extended, u: &[u64; 4], v: &[u64; 4], c: &Edwards) -> Extended
+    requires { IsExtended c.now.field.number p.now × IsExtended c.now.field.number q.now }
+    ensures { IsExtended c.now.field.number result × (seen c.now.field result ≡ combined (seen c.now.field p.now) (seen c.now.field q.now) (words u.now) (words v.now) 64) }
+{
+    let ps = multiples(p, c);
+    let qs = multiples(q, c);
+    let mut result = nothing(c);
+    let mut place = 64;
+    while place > 0 {
+        place -= 1;
+        result = add(&result, &result, c);
+        result = add(&result, &result, c);
+        result = add(&result, &result, c);
+        result = add(&result, &result, c);
+        result = add(&result, &ps[digit(u, place)], c);
+        result = add(&result, &qs[digit(v, place)], c);
+    }
+    result
+}
+
+/// The point that 32 bytes tell, by their number.
+fn decode(c: &Edwards, number: &[u64; 4]) -> Option<Extended>
+    ensures { Decoded c.now.field (words number.now) result }
+{
+    let m = &c.field;
+    let high = number[3];
+    let odd = high / 0x8000000000000000;
+    let y = enter(&[number[0], number[1], number[2], high % 0x8000000000000000], m);
+    let yy = times(&y, &y, m);
+    let u = difference(&yy, &m.one, m);
+    let v = sum(&times(&c.d, &yy, m), &m.one, m);
+    let vv = times(&v, &v, m);
+    let uv3 = times(&u, &times(&vv, &v, m), m);
+    let first = times(&uv3, &raise(&times(&uv3, &times(&vv, &vv, m), m), &c.to_root, m), m);
+    let x = if same(&times(&v, &times(&first, &first, m), m), &u) { first } else { times(&first, &c.imaginary, m) };
+    let x = if leave(&x, m)[0] % 2 == odd { x } else { difference(&[0; 4], &x, m) };
+    if same(&times(&v, &times(&x, &x, m), m), &u) { Some(Extended { x, y, z: m.one, t: times(&x, &y, m) }) } else { None }
+}
+
+fn is_nothing(p: &Extended, c: &Edwards) -> bool
+    requires { IsExtended c.now.field.number p.now }
+    ensures { result ≡ nothing_is (seen c.now.field p.now) }
+{
+    is_zero(&p.x) && same(&p.y, &p.z)
+}
+
+pub fn verify(c: &Edwards, message: &[u8], signature: &[u8], key: &[u8]) -> u32
+    requires { length message.now < 2 ^ 56 }
+    ensures { result ≡ verdict message.now signature.now key.now }
+{
+    if signature.len() != 64 {
+        return SIGNATURE_FORMAT;
+    }
+    if key.len() != 32 {
+        return KEY_FORMAT;
+    }
+    let s = number(signature, 32);
+    if !below(&s, &c.order.number) {
+        return INVALID;
+    }
+    let Some(a) = decode(c, &number(key, 0)) else {
+        return INVALID;
+    };
+    let Some(r) = decode(c, &number(signature, 0)) else {
+        return INVALID;
+    };
+    let mut first = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        first[i] = signature[i];
+        first[32 + i] = key[i];
+        i += 1;
+    }
+    let k = scalar(c, &sha512(&first, message));
+    let w = add(&combine(&c.base, &opposite(&a, c), &s, &k, c), &opposite(&r, c), c);
+    let w = add(&w, &w, c);
+    let w = add(&w, &w, c);
+    let w = add(&w, &w, c);
+    if is_nothing(&w, c) { VALID } else { INVALID }
+}
+
+/// Whether there are as many messages and keys as signatures, or one that stands for all.
+fn matches(messages: usize, signatures: usize, keys: usize) -> bool
+    ensures { result ≡ matched messages signatures keys }
+{
+    (messages == signatures) & (keys == signatures) | (messages == 1) & (keys == signatures) | (keys == 1) & (messages == signatures)
+}
+
+/// Whether all signatures are valid, each by itself. One message or one key may stand for as many as there are signatures.
+pub fn batch(c: &Edwards, messages: &[&[u8]], signatures: &[&[u8]], keys: &[&[u8]]) -> u32
+    requires { AllShort messages.now }
+    ensures { result ≡ batched messages.now signatures.now keys.now }
+{
+    let count = signatures.len();
+    if !matches(messages.len(), count, keys.len()) {
+        return BATCH;
+    }
+    let mut so_far = VALID;
+    let mut i = 0;
+    while i < count {
+        let message = messages[if messages.len() == 1 { 0 } else { i }];
+        let key = keys[if keys.len() == 1 { 0 } else { i }];
+        let code = verify(c, message, signatures[i], key);
+        if code > 1 {
+            return code;
+        }
+        if code == 1 {
+            so_far = INVALID;
+        }
+        i += 1;
+    }
+    so_far
+}
+
+pub fn ed25519() -> Edwards {
+    Edwards {
+        field: Modulus { number: [0xffffffffffffffed, 0xffffffffffffffff, 0xffffffffffffffff, 0x7fffffffffffffff], negated: 0x86bca1af286bca1b, one: [0x26, 0x0, 0x0, 0x0], square: [0x5a4, 0x0, 0x0, 0x0] },
+        order: Modulus { number: [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0x0, 0x1000000000000000], negated: 0xd2b51da312547e1b, one: [0xd6ec31748d98951d, 0xc6ef5bf4737dcf70, 0xfffffffffffffffe, 0xfffffffffffffff], square: [0xa40611e3449c0f01, 0xd00e1ba768859347, 0xceec73d217f5be65, 0x399411b7c309a3d] },
+        d: [0x80ed8bfedf47e9fa, 0x10a18777afc62973, 0xe5939207bc188690, 0x2c822b5a729fc526],
+        twice: [0x1db17fdbe8fd3f4, 0x21430eef5f8c52e7, 0xcb27240f78310d20, 0x590456b4e53f8a4d],
+        imaginary: [0x3b5807d4fe2bdb04, 0x3f590fdb51be9ed, 0x6d6e16bf336202d1, 0x75776b0bd6c71ba8],
+        base: Extended { x: [0xe2cabc553f9da287, 0x9ca598562396e489, 0x9879936bade4b5b7, 0x759e23707e6077d0], y: [0x333333333333334a, 0x3333333333333333, 0x3333333333333333, 0x3333333333333333], z: [0x26, 0x0, 0x0, 0x0], t: [0x4f0896aa994ae86c, 0xe3b7ad11b612506e, 0x46c7a922f183c492, 0x5e181c59feb3930d] },
+        to_root: [0xfffffffffffffffd, 0xffffffffffffffff, 0xffffffffffffffff, 0xfffffffffffffff],
+    }
+}

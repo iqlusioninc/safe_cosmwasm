@@ -1,0 +1,353 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The points of `Edwards` and the functions on them, in the group of the curve v² = u³ + 486662 u² + u over the field with 2^255 - 19 elements.
+
+from Prim.Native.Nat use suc, zero, ◌%◌, ◌+◌ as add_nat, ◌-◌ as sub, ◌/◌, ◌^◌
+from curves.Algorithm use minus, plus, times
+from curves.Certificate use power_mod
+from curves.Edwards use add, combine, d, double, field, imaginary, is_nothing, multiple, nothing, opposite, order
+use curves.Edwards as E
+from curves.Primality use power_mod_is
+from curves.Primes use ed25519_l_prime, ed25519_p_prime
+from curves.Residues use cast_add, minus_fits, minus_is, no_residue, plus_is, same_residue, times_fits, times_is
+from curves.Twisted use Fitting, Image, On, minus_some, montgomery, opposite_image, plus_some, sum_image, sum_on, zero_image, zero_x
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑, #◌, #⟨◌⟩
+from mathlib.Algebra.Group.Basic use mul-pow
+from mathlib.Algebra.Group.Monoid use add-nsmul, mul-one, one-mul, pow-add, succ-nsmul, zero-add, zero-nsmul
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero
+from mathlib.Algebra.GroupWithZero.Defs use zero-mul, mul-inv_cancel₀, mul_right_cancel₀
+from mathlib.Algebra.GroupWithZero.Units.Basic use div-mul_cancel₀
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Add, ap, ap₂, by_em, refl, subst, sym, ℕ, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌•◌, ◌/◌ as over, ◌<◌, ◌≤◌, ◌∙◌, ◌≡◌, ◌⁻¹, ◌^◌ as raised, ◌^ₙ◌
+from mathlib.SolverAdapter.Calls use by_abel, by_default, by_ring, found, in_ring, nat_arith, ring_using, terms, vectors, ◌⨾◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.Logic use ◌↔◌, ◌≢◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.Nat use pow-succ
+  pub from mathlib.Algebra.Arithmetic.NatDiv use div-div-eq-div-mul, div-eq_of_lt
+  pub from mathlib.Base.Nat.Laws.Nat use pow_native
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast_self
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card-sub-one-eq-one
+
+instance pub field_prime : Fact (Primeᵖ field)
+unfolding field
+field_prime = Fact.mk ed25519_p_prime
+
+instance pub order_prime : Fact (Primeᵖ order)
+unfolding order
+order_prime = Fact.mk ed25519_l_prime
+
+-- The numbers modulo 2^255 - 19.
+abbrev pub F : Type 0
+F = ZMod field
+
+pub large : 486664 < field
+unfolding field
+large = omega nat_arith
+
+pub positive : 0 < field
+positive = omega (nat_arith, large)
+
+pub one_fits : 1 < field
+one_fits = omega (nat_arith, large)
+
+abbrev pub d' : F
+d' = ℕ↑ d
+
+abbrev pub a' : F
+a' = ℕ↑ 486662
+
+abbrev pub i' : F
+i' = ℕ↑ imaginary
+
+-- A root of -486664. The other one gives the opposite point for each.
+unfoldable pub turn : ℕ
+turn = 6853475219497561581579357271197624642482790079785650197046958215289687604742
+
+abbrev pub c' : F
+c' = ℕ↑ turn
+
+-- What the kernel computes of these numbers.
+turn_computed : add_nat (times field turn turn) 486664 ≡ field
+unfolding field times turn
+turn_computed = refl
+
+root_computed : add_nat (times field imaginary imaginary) 1 ≡ field
+unfolding field times imaginary
+root_computed = refl
+
+pair_computed : times field 486664 (plus field 1 d) ≡ 4
+unfolding field times plus d
+pair_computed = refl
+
+half : ℕ
+half = 28948022309329048855892746252171976963317496166410141009864396001978282409974
+
+halves : add_nat half half ≡ sub field 1
+unfolding half field
+halves = refl
+
+d_fits : d < field
+unfolding d field
+d_fits = omega nat_arith
+
+d_there : eqb d 0 ≡ false
+unfolding d
+d_there = refl
+
+-- d to the power (field - 1) / 2 isn't 1.
+euler : ℕ
+euler = power_mod 256 d half field 1
+
+euler_fits : ltb euler field ≡ true
+unfolding euler power_mod half d field
+euler_fits = refl
+
+euler_apart : eqb euler 1 ≡ false
+unfolding euler power_mod half d field
+euler_apart = refl
+
+half_short : half < 2 ^ₙ 256
+unfolding half
+half_short = omega nat_arith
+
+less : (n k : ℕ) → add_nat n k ≡ field → ℕ↑ {R = F} n + ℕ↑ k ≡ 𝟘
+less n k e = sym (cast_add field n k) ∙ ap ℕ↑ e ∙ ZMod.nat_cast_self field
+
+two_is : ℕ↑ {R = F} 2 ≡ # 2
+two_is = cast_add field 1 1 ∙ ap₂ ◌+◌ Nat.cast-one Nat.cast-one ∙ by_ring (reify terms) tt
+
+four_is : ℕ↑ {R = F} 4 ≡ # 4
+four_is = cast_add field 2 2 ∙ ap₂ ◌+◌ two_is two_is ∙ by_ring (reify terms) tt
+
+all_is : ℕ↑ {R = F} 486664 ≡ a' + # 2
+all_is = cast_add field 486662 2 ∙ ap (λ t. a' + t) two_is
+
+pub two_some : #⟨ F ⟩ 2 ≢ 𝟘
+two_some z = absurd (omega (nat_arith, no_residue field (omega (nat_arith, large)) (two_is ∙ z)))
+
+d_field : d' ≢ 𝟘
+d_field z = false≢true (sym d_there ∙ (eqb-eq-true_iff _ _).1 (no_residue field d_fits z))
+
+pub no_square : (s t : F) → d' * (t * t) ≡ s * s → t ≡ 𝟘
+unfolding euler
+no_square s t e = by_em (t ≡ 𝟘) (λ z. z) λ n. absurd (never n) where
+  never : t ≢ 𝟘 → ⊥
+  never n = false≢true (sym euler_apart ∙ (eqb-eq-true_iff _ _).1 (same_residue field fits one_fits one)) where
+    fits : euler < field
+    fits = omega (nat_arith, (ltb-eq-true_iff euler field).0 euler_fits)
+    q : F
+    q = s * t ⁻¹
+    q_is : d' ≡ q * q
+    q_is = let k = mul-inv_cancel₀ n in ring_using (in_ring F ⨾ e ⨾ k) (reify terms) found tt
+    q_some : q ≢ 𝟘
+    q_some z = d_field (q_is ∙ ap (λ t. t * t) z ∙ by_ring (reify terms) tt)
+    whole : half + half ≡ field - 1
+    whole = omega (nat_arith, halves)
+    one : ℕ↑ {R = F} euler ≡ ℕ↑ 1
+    one =
+        power_mod_is field 256 d half 1 half_short ∙ ap (λ t. ℕ↑ 1 * raised t half) q_is
+        ∙ ap (λ t. ℕ↑ 1 * t) (mul-pow q q half ∙ sym (pow-add q half half) ∙ ap (λ m. raised q m) whole ∙ ZMod.pow-card-sub-one-eq-one q_some) ∙ mul-one _
+
+pub fitting : Fitting d' a' c' i'
+fitting = record {
+  two = two_some;
+  c_is = (let e = less _ _ turn_computed in let f = times_is field turn turn in ring_using (in_ring F ⨾ e ⨾ f ⨾ all_is) (reify terms) found tt);
+  a_is = (let e = ap (ℕ↑ {R = F}) pair_computed in
+    ap₂ ◌*◌ (sym all_is) (ap (λ t. t + d') (sym Nat.cast-one) ∙ sym (plus_is field 1 d)) ∙ sym (times_is field 486664 (plus field 1 d)) ∙ e ∙ four_is);
+  i_is = (let e = less _ _ root_computed in let f = times_is field imaginary imaginary in let o = Nat.cast-one {R = F} in ring_using (in_ring F ⨾ e ⨾ f ⨾ o) (reify terms) found tt);
+  no_square = no_square }
+
+-- The group. (x, y) goes to it by `to_group` of `Twisted`.
+abbrev pub Points : Type 0
+Points = Point (montgomery a')
+
+-- Four numbers below the field's order stand for a point of the group.
+pub record Is (p : E.Point) (P : Points) : Type 0 where
+  pub x_fits : p.x < field
+  pub y_fits : p.y < field
+  pub z_fits : p.z < field
+  pub t_fits : p.t < field
+  pub x : F
+  pub y : F
+  pub on : On d' x y
+  pub z_some : ℕ↑ {R = F} p.z ≢ 𝟘
+  pub x_is : ℕ↑ p.x ≡ x * ℕ↑ p.z
+  pub y_is : ℕ↑ p.y ≡ y * ℕ↑ p.z
+  pub t_is : ℕ↑ p.t ≡ x * y * ℕ↑ p.z
+  pub image : Image d' a' c' i' fitting x y P
+
+pub nothing_is : Is nothing 𝟘
+unfolding Image On nothing
+nothing_is = record {
+  x_fits = positive; y_fits = one_fits; z_fits = one_fits; t_fits = positive; x = 𝟘; y = 𝟙; on = by_ring (reify terms) tt;
+  z_some = λ e. absurd (omega (nat_arith, no_residue field one_fits e));
+  x_is = simp (Nat.cast-one, Nat.cast-zero) (by_ring (reify terms) tt); y_is = simp (Nat.cast-one, Nat.cast-zero) (by_ring (reify terms) tt);
+  t_is = simp (Nat.cast-one, Nat.cast-zero) (by_ring (reify terms) tt); image = refl }
+
+pub opposite_is : (p : E.Point) (P : Points) → Is p P → Is (opposite p) (- P)
+unfolding opposite On
+opposite_is p P s = record {
+    x_fits = minus_fits field positive _ _; y_fits = s.y_fits; z_fits = s.z_fits; t_fits = minus_fits field positive _ _; x = - s.x; y = s.y;
+    on = (let h = s.on in ring_using (in_ring F ⨾ h) (reify terms) found tt); z_some = s.z_some; x_is = turned p.x s.x_fits s.x s.x_is ∙ by_ring (reify terms) tt; y_is = s.y_is;
+    t_is = turned p.t s.t_fits (s.x * s.y) s.t_is ∙ by_ring (reify terms) tt; image = opposite_image d' a' c' i' fitting s.x s.y P s.image } where
+  turned : (n : ℕ) → n < field → (w : F) → ℕ↑ n ≡ w * ℕ↑ p.z → ℕ↑ (minus field 0 n) ≡ - (w * ℕ↑ p.z)
+  turned n h w e = minus_is field 0 n (omega (nat_arith, h)) ∙ ap₂ ◌-◌ Nat.cast-zero e ∙ by_ring (reify terms) tt
+
+-- The formula's four products, in letters: k is 2 z₁ z₂ and D is d x₁ x₂ y₁ y₂.
+products : (x₁ y₁ z₁ x₂ y₂ z₂ : F)
+    → ((y₁ * z₁ + x₁ * z₁) * (y₂ * z₂ + x₂ * z₂) - (y₁ * z₁ - x₁ * z₁) * (y₂ * z₂ - x₂ * z₂) ≡ # 2 * (z₁ * z₂) * (x₁ * y₂ + x₂ * y₁))
+      × ((y₁ * z₁ + x₁ * z₁) * (y₂ * z₂ + x₂ * z₂) + (y₁ * z₁ - x₁ * z₁) * (y₂ * z₂ - x₂ * z₂) ≡ # 2 * (z₁ * z₂) * (y₁ * y₂ + x₁ * x₂))
+      × ((z₁ + z₁) * z₂ - x₁ * y₁ * z₁ * (d' + d') * (x₂ * y₂ * z₂) ≡ # 2 * (z₁ * z₂) * (𝟙 - d' * (x₁ * x₂ * (y₁ * y₂))))
+      × ((z₁ + z₁) * z₂ + x₁ * y₁ * z₁ * (d' + d') * (x₂ * y₂ * z₂) ≡ # 2 * (z₁ * z₂) * (𝟙 + d' * (x₁ * x₂ * (y₁ * y₂))))
+products x₁ y₁ z₁ x₂ y₂ z₂ = (by_ring (reify terms) tt, by_ring (reify terms) tt, by_ring (reify terms) tt, by_ring (reify terms) tt)
+
+pub add_is : (p q : E.Point) (P Q : Points) → Is p P → Is q Q → Is (add p q) (P + Q)
+unfolding add
+add_is p q P Q s t = record {
+    x_fits = times_fits field positive _ _; y_fits = times_fits field positive _ _; z_fits = times_fits field positive _ _; t_fits = times_fits field positive _ _;
+    x = x₃; y = y₃; on = sum_on d' a' c' i' fitting s.x s.y t.x t.y x₃ y₃ s.on t.on hx hy; z_some = λ e. mul-ne-zero (mul-ne-zero Z_some down) (mul-ne-zero Z_some up) (sym z_new ∙ e);
+    x_is = times_is field _ _ ∙ ap₂ ◌*◌ f_is g_is ∙ by_ring (reify terms) tt ∙ ap (λ w. x₃ * w) (sym z_new);
+    y_is = times_is field _ _ ∙ ap₂ ◌*◌ h_is i_is ∙ by_ring (reify terms) tt ∙ ap (λ w. y₃ * w) (sym z_new);
+    t_is = times_is field _ _ ∙ ap₂ ◌*◌ f_is i_is ∙ by_ring (reify terms) tt ∙ ap (λ w. x₃ * y₃ * w) (sym z_new);
+    image = sum_image d' a' c' i' fitting s.x s.y t.x t.y x₃ y₃ P Q s.on t.on hx hy s.image t.image } where
+  D : F
+  D = d' * (s.x * t.x * (s.y * t.y))
+  up : 𝟙 + D ≢ 𝟘
+  up = plus_some d' a' c' i' fitting s.x s.y t.x t.y s.on t.on
+  down : 𝟙 - D ≢ 𝟘
+  down = minus_some d' a' c' i' fitting s.x s.y t.x t.y s.on t.on
+  x₃ : F
+  x₃ = over (s.x * t.y + t.x * s.y) (𝟙 + D)
+  y₃ : F
+  y₃ = over (s.y * t.y + s.x * t.x) (𝟙 - D)
+  hx : x₃ * (𝟙 + D) ≡ s.x * t.y + t.x * s.y
+  hx = div-mul_cancel₀ _ up
+  hy : y₃ * (𝟙 - D) ≡ s.y * t.y + s.x * t.x
+  hy = div-mul_cancel₀ _ down
+  A : ℕ
+  A = times field (minus field p.y p.x) (minus field q.y q.x)
+  B : ℕ
+  B = times field (plus field p.y p.x) (plus field q.y q.x)
+  C : ℕ
+  C = times field (times field p.t (plus field d d)) q.t
+  G : ℕ
+  G = times field (plus field p.z p.z) q.z
+  Z : F
+  Z = # 2 * (ℕ↑ p.z * ℕ↑ q.z)
+  Z_some : Z ≢ 𝟘
+  Z_some = mul-ne-zero two_some (mul-ne-zero s.z_some t.z_some)
+  A_is : ℕ↑ {R = F} A ≡ (s.y * ℕ↑ p.z - s.x * ℕ↑ p.z) * (t.y * ℕ↑ q.z - t.x * ℕ↑ q.z)
+  A_is = times_is field _ _ ∙ ap₂ ◌*◌ (minus_is field p.y p.x (omega (nat_arith, s.x_fits)) ∙ ap₂ ◌-◌ s.y_is s.x_is)
+    (minus_is field q.y q.x (omega (nat_arith, t.x_fits)) ∙ ap₂ ◌-◌ t.y_is t.x_is)
+  B_is : ℕ↑ {R = F} B ≡ (s.y * ℕ↑ p.z + s.x * ℕ↑ p.z) * (t.y * ℕ↑ q.z + t.x * ℕ↑ q.z)
+  B_is = times_is field _ _ ∙ ap₂ ◌*◌ (plus_is field p.y p.x ∙ ap₂ ◌+◌ s.y_is s.x_is) (plus_is field q.y q.x ∙ ap₂ ◌+◌ t.y_is t.x_is)
+  C_is : ℕ↑ {R = F} C ≡ s.x * s.y * ℕ↑ p.z * (d' + d') * (t.x * t.y * ℕ↑ q.z)
+  C_is = times_is field _ _ ∙ ap₂ ◌*◌ (times_is field _ _ ∙ ap₂ ◌*◌ s.t_is (plus_is field d d)) t.t_is
+  G_is : ℕ↑ {R = F} G ≡ (ℕ↑ p.z + ℕ↑ p.z) * ℕ↑ q.z
+  G_is = times_is field _ _ ∙ ap (λ w. w * ℕ↑ q.z) (plus_is field p.z p.z)
+  fits : (m n : ℕ) → times field m n ≤ field
+  fits m n = omega (nat_arith, times_fits field positive m n)
+  f_is : ℕ↑ {R = F} (minus field B A) ≡ Z * (x₃ * (𝟙 + D))
+  f_is = minus_is field B A (fits _ _) ∙ ap₂ ◌-◌ B_is A_is ∙ (products s.x s.y (ℕ↑ p.z) t.x t.y (ℕ↑ q.z)).0 ∙ ap (λ w. Z * w) (sym hx)
+  i_is : ℕ↑ {R = F} (plus field B A) ≡ Z * (y₃ * (𝟙 - D))
+  i_is = plus_is field B A ∙ ap₂ ◌+◌ B_is A_is ∙ (products s.x s.y (ℕ↑ p.z) t.x t.y (ℕ↑ q.z)).1 ∙ ap (λ w. Z * w) (sym hy)
+  g_is : ℕ↑ {R = F} (minus field G C) ≡ Z * (𝟙 - D)
+  g_is = minus_is field G C (fits _ _) ∙ ap₂ ◌-◌ G_is C_is ∙ (products s.x s.y (ℕ↑ p.z) t.x t.y (ℕ↑ q.z)).2
+  h_is : ℕ↑ {R = F} (plus field G C) ≡ Z * (𝟙 + D)
+  h_is = plus_is field G C ∙ ap₂ ◌+◌ G_is C_is ∙ (products s.x s.y (ℕ↑ p.z) t.x t.y (ℕ↑ q.z)).3
+  z_new : ℕ↑ {R = F} (times field (minus field G C) (plus field G C)) ≡ Z * (𝟙 - D) * (Z * (𝟙 + D))
+  z_new = times_is field _ _ ∙ ap₂ ◌*◌ g_is h_is
+
+pub double_is : (p : E.Point) (P : Points) → Is p P → Is (double p) (P + P)
+unfolding double
+double_is p P s = add_is p p P P s s
+
+pub multiple_is : (p : E.Point) (P : Points) → Is p P → (k : ℕ) → Is (multiple p k) (k • P)
+unfolding multiple
+multiple_is p P is zero = subst (Is nothing) (sym (zero-nsmul P)) nothing_is
+multiple_is p P is (suc k) = subst (Is (multiple p (suc k))) (sym (succ-nsmul P k)) (add_is _ p (k • P) P (multiple_is p P is k) is)
+
+-- 16 n, as four doublings.
+sixteen : {G : Type 0} ⦃gG : Add G⦄ → G → G
+sixteen x = let y = x + x in let z = y + y in let w = z + z in w + w
+
+sixteen_times : (n : ℕ) (P : Points) → sixteen (n • P) ≡ sixteen n • P
+unfolding sixteen
+sixteen_times n P = rw (add-nsmul, add-nsmul, add-nsmul, add-nsmul) refl
+
+-- The first digits of n, and one more.
+next_digits : (n j : ℕ) → n / 16 ^ j ≡ sixteen (n / 16 ^ suc j) + n / 16 ^ j % 16
+unfolding sixteen
+next_digits n j =
+    let place : 16 ^ suc j ≡ 16 ^ j * 16 =
+      sym (Nat.pow_native 16 (suc j)) ∙ Nat.pow-succ 16 j ∙ ap (λ t. t * 16) (Nat.pow_native 16 j) in
+    let shorter : n / 16 ^ suc j ≡ n / 16 ^ j / 16 = ap (λ t. n / t) place ∙ sym (Nat.div-div-eq-div-mul n (16 ^ j) 16) in
+    rw shorter (omega nat_arith)
+
+-- Four doublings and the next digit times P.
+one_more : (n j : ℕ) (P : Points) → sixteen ((n / 16 ^ suc j) • P) + (n / 16 ^ j % 16) • P ≡ (n / 16 ^ j) • P
+one_more n j P =
+    ap (λ x. x + (n / 16 ^ j % 16) • P) (sixteen_times (n / 16 ^ suc j) P)
+    ∙ sym (add-nsmul P (sixteen (n / 16 ^ suc j)) (n / 16 ^ j % 16)) ∙ ap (λ m. m • P) (sym (next_digits n j))
+
+gather : (a b d e : Points) → sixteen (a + b) + d + e ≡ (sixteen a + d) + (sixteen b + e)
+unfolding sixteen
+gather a b d e = by_abel (reify vectors) tt
+
+mod _ (p q : E.Point) (P Q : Points) (s : Is p P) (t : Is q Q) (u v : ℕ) (u_fits : u < 16 ^ 64) (v_fits : v < 16 ^ 64) where
+  digits_are : (k j : ℕ) → k + j ≡ 64 → Is (combine p q u v k) ((u / 16 ^ j) • P + (v / 16 ^ j) • Q)
+  unfolding combine sixteen
+  digits_are zero j e =
+      let place : j ≡ 64 = omega (nat_arith, e) in
+      let none : (n : ℕ) (R : Points) → n < 16 ^ 64 → (n / 16 ^ j) • R ≡ 𝟘 =
+        λ n R h. ap (λ i. (n / 16 ^ i) • R) place ∙ ap (λ m. m • R) (Nat.div-eq_of_lt h) ∙ zero-nsmul R in
+      subst (Is nothing) (sym (ap₂ ◌+◌ (none u P u_fits) (none v Q v_fits) ∙ zero-add 𝟘)) nothing_is
+  digits_are (suc k) j e =
+      let place : sub 63 k ≡ j = omega (nat_arith, e) in
+      let before = digits_are k (suc j) (omega (nat_arith, e)) in
+      let more = add_is _ _ _ _ (add_is _ _ _ _ (twice (twice (twice (twice before)))) (multiple_is p P s (u / 16 ^ j % 16)))
+        (multiple_is q Q t (v / 16 ^ j % 16)) in
+      subst (λ i. Is (add (add (double (double (double (double (combine p q u v k))))) (multiple p (u / 16 ^ i % 16)))
+          (multiple q (v / 16 ^ i % 16))) ((u / 16 ^ j) • P + (v / 16 ^ j) • Q)) (sym place)
+        (subst (Is _) (gather _ _ _ _ ∙ ap₂ ◌+◌ (one_more u j P) (one_more v j Q)) more) where
+    twice : {o : E.Point} {O : Points} → Is o O → Is (double o) (O + O)
+    twice = double_is _ _
+
+  -- The whole sum.
+  pub combine_is : Is (combine p q u v 64) (u • P + v • Q)
+  combine_is = subst (Is (combine p q u v 64)) (ap₂ (λ (a b : ℕ). a • P + b • Q) (whole u) (whole v)) (digits_are 64 0 refl) where
+    whole : (n : ℕ) → n / 16 ^ 0 ≡ n
+    whole n = omega nat_arith
+
+-- The check for zero.
+pub is_nothing_is : (p : E.Point) (P : Points) → Is p P → is_nothing p ≡ true ↔ P ≡ 𝟘
+unfolding is_nothing
+is_nothing_is p P s =
+    let same = zero_image d' a' c' i' fitting s.x s.y P s.image in
+    ((λ h.
+        let e = (eqb-eq-true_iff _ _).0 (both _ _ h).1 in
+        same.1 (mul_right_cancel₀ s.z_some (sym s.y_is ∙ ap ℕ↑ e ∙ sym (one-mul _)))),
+      λ h.
+        let one = same.0 h in
+        let none = zero_x d' a' c' i' fitting s.x s.y s.on one in
+        all _ _
+          ((eqb-eq-true_iff _ _).1 (no_residue field s.x_fits (s.x_is ∙ ap (λ t. t * ℕ↑ p.z) none ∙ zero-mul _)))
+          ((eqb-eq-true_iff _ _).1 (same_residue field s.y_fits s.z_fits (s.y_is ∙ ap (λ t. t * ℕ↑ p.z) one ∙ one-mul _)))) where
+  both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+  both true b h = (refl, h)
+  both false b h = absurd (false≢true h)
+  all : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+  all true b h k = k
+  all false b h k = h

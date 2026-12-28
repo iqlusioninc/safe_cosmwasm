@@ -22,7 +22,7 @@ answers its host calls. Its proof rests on three assumptions about foreign funct
 `host/` is the process that holds the storage and answers a compiled contract's host calls. `joined/` has the theorem on the two together:
 a reply that the host has is one that the contract gave, with that storage and that gas.
 
-`signatures/` checks secp256k1 and secp256r1 signatures and recovers their keys as `cosmwasm-crypto` does, proved down to the curve's group. No engine calls it yet.
+`signatures/` checks secp256k1, secp256r1 and Ed25519 signatures as `cosmwasm-crypto` does, and recovers the keys of the first two, proved down to the curve's group. No engine calls it yet.
 
 ## Storage
 

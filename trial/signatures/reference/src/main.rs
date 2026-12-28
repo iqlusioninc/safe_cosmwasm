@@ -8,6 +8,30 @@ fn main() {
     let mut out = String::new();
     let mut rest = &input[..];
     while let [curve, a, b, c, tail @ ..] = rest {
+        // Ed25519: one signature or a batch, each item after its length in two bytes.
+        if *curve >= 2 {
+            rest = tail;
+            let mut lists = [const { Vec::new() }; 3];
+            for (list, count) in lists.iter_mut().zip(if *curve == 2 { [1, 1, 1] } else { [*a, *b, *c] }) {
+                for _ in 0..count {
+                    let (bytes, tail) = rest[2..].split_at(rest[0] as usize + rest[1] as usize * 256);
+                    list.push(bytes);
+                    rest = tail;
+                }
+            }
+            let answer = if *curve == 2 {
+                cosmwasm_crypto::ed25519_verify(lists[0][0], lists[1][0], lists[2][0])
+            } else {
+                cosmwasm_crypto::ed25519_batch_verify(&mut rand_core::OsRng, &lists[0], &lists[1], &lists[2])
+            };
+            let code = match answer {
+                Ok(true) => 0,
+                Ok(false) => 1,
+                Err(error) => error.code(),
+            };
+            out += &format!("{code}\n");
+            continue;
+        }
         let (hash, tail) = tail.split_at(*a as usize);
         let (signature, tail) = tail.split_at(*b as usize);
         let (key, tail) = tail.split_at(*c as usize);

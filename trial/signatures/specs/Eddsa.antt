@@ -1,0 +1,95 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `ed25519_verify` and `ed25519_batch_verify` answer, from the bytes a contract gives, and what the program's points stand for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.sig.specs.Algorithm use plus
+from Rattle.sig.specs.Edwards use Point, accepts, base, d, decode, field, imaginary, multiple, order
+from Rattle.sig.specs.Field use IsElement, value
+from Rattle.sig.specs.Sha512 use Hash, digest
+from Rattle.sig.specs.Words use words
+from Rattle.sig.types use edwards-Extended as Stored, field-Modulus as Modulus
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The number in `count` bytes, the lowest first.
+unfoldable pub little_at : List ℕ → (start count : ℕ) → ℕ
+little_at bytes start zero = 0
+little_at bytes start (suc i) = little_at bytes (start + 1) i * 256 + get_or bytes start 0
+
+-- A word of `count` bytes with its bytes in the other order.
+unfoldable pub turned : (count word : ℕ) → ℕ
+turned zero word = 0
+turned (suc i) word = word % 256 * 256 ^ i + turned i (word / 256)
+
+-- The number in the 64 bytes of a hash, the lowest first. In the hash itself a word's highest byte is the first.
+unfoldable pub hash_number : Hash → ℕ
+hash_number h =
+    let t = turned 8 in
+    t h.a + 2 ^ 64 * (t h.b + 2 ^ 64 * (t h.c + 2 ^ 64 * (t h.d + 2 ^ 64 * (t h.e + 2 ^ 64 * (t h.f + 2 ^ 64 * (t h.g + 2 ^ 64 * t h.h))))))
+
+-- 0: valid, 1: not valid, 4: the signature hasn't 64 bytes, 5: the key hasn't 32
+unfoldable pub verdict : (message signature key : List ℕ) → ℕ
+verdict message signature key =
+    cond (not (eqb (length signature) 64)) 4
+      (cond (not (eqb (length key) 32)) 5
+        (cond (accepts (hash_number (digest ((take 32 signature ++ key) ++ message))) (little_at signature 0 32) (little_at signature 32 32) (little_at key 0 32)) 0 1))
+
+-- Whether there are as many messages and keys as signatures, or one that stands for all.
+unfoldable pub matched : (messages signatures keys : ℕ) → Bool
+matched messages signatures keys =
+    eqb messages signatures && eqb keys signatures || eqb messages 1 && eqb keys signatures || eqb keys 1 && eqb messages signatures
+
+-- Item i, or no bytes.
+unfoldable pub at : List (RefValue (List ℕ)) → ℕ → List ℕ
+at l i = elim (get_elem? l i) [ none ↦ [] | some bytes ↦ bytes.now ]
+
+mod _ (messages signatures keys : List (RefValue (List ℕ))) where
+  -- The code of signature i.
+  unfoldable pub one_of : ℕ → ℕ
+  one_of i =
+      verdict (at messages (cond (eqb (length messages) 1) 0 i)) (at signatures i) (at keys (cond (eqb (length keys) 1) 0 i))
+
+  -- For the first `count`: the first code above 1, or else 1 if any signature isn't valid, or else 0.
+  unfoldable pub so_far : (count : ℕ) → ℕ
+  so_far zero = 0
+  so_far (suc i) = let before = so_far i in cond (ltb 1 before) before (let code = one_of i in cond (ltb 1 code || eqb code 1) code before)
+
+  -- 0: each signature is valid by itself, 1: not all are, 4 and 5: as above, 7: the numbers of messages, signatures and keys don't match
+  unfoldable pub batch : ℕ
+  batch = cond (not (matched (length messages) (length signatures) (length keys))) 7 (so_far (length signatures))
+
+-- No item is too long to hash.
+abbrev pub AllShort : List (RefValue (List ℕ)) → Type 0
+AllShort l = (i : ℕ) (item : RefValue (List ℕ)) → get_elem? l i ≡ some item → length item.now < 2 ^ 56
+
+abbrev pub IsExtended : List ℕ → Stored → Type 0
+IsExtended number p = IsElement number p.x × IsElement number p.y × IsElement number p.z × IsElement number p.t
+
+abbrev pub seen : Modulus → Stored → Point
+seen m p = let v = value 4 m.number m.negated in record { x = v p.x; y = v p.y; z = v p.z; t = v p.t }
+
+-- Item k of the table is k p, for the first `count`.
+abbrev pub HasMultiples : Modulus → Point → List Stored → ℕ → Type 0
+HasMultiples m p table count = (k : ℕ) (item : Stored) → k < count → get_elem? table k ≡ some item → IsExtended m.number item × (seen m item ≡ multiple p k)
+
+pub record IsEdwards (f o : Modulus) (d_ twice imaginary_ : List ℕ) (base_ : Stored) (to_root : List ℕ) : Type 0 where
+  pub field_is : words f.number ≡ field
+  pub order_is : words o.number ≡ order
+  pub d_is : IsElement f.number d_ × (value 4 f.number f.negated d_ ≡ d)
+  pub twice_is : IsElement f.number twice × (value 4 f.number f.negated twice ≡ plus field d d)
+  pub imaginary_is : IsElement f.number imaginary_ × (value 4 f.number f.negated imaginary_ ≡ imaginary)
+  pub base_is : IsExtended f.number base_ × (seen f base_ ≡ base)
+  pub roots : words to_root ≡ (field - 5) / 8
+
+abbrev pub Decoded : Modulus → ℕ → Option Stored → Type 0
+Decoded m number result =
+    elim result [
+      | none ↦ decode number ≡ none
+      | some p ↦ IsExtended m.number p × (decode number ≡ some (seen m p)) ]

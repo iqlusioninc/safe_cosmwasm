@@ -6,14 +6,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌+◌, ◌<◌, ◌-◌, ◌*◌, ◌^◌, ◌≤◌
 from Rattle.sig.specs.Algorithm use combine, power
+from Rattle.sig.specs.Eddsa use AllShort, HasMultiples as HasSums, IsExtended, little_at, seen, so_far, turned
+from Rattle.sig.specs.Edwards use combine as combined
 from Rattle.sig.specs.Field use HasPowers, IsElement, value, with_bit
 from Rattle.sig.specs.Point use HasMultiples, IsPoint, plane, shown
+from Rattle.sig.specs.Sha512 use Hash, after, block_word, rounds, scheduled, told
 from Rattle.sig.specs.Verify use number_at
 from Rattle.sig.specs.Words use HoldsSame, weight, word, words, words_below
 use Rattle.sig.crate.given {𝓁} as given
 from native.Bool use eqb
 from native.List use get_or, length
 from std.Bool use cond
+from std.List use ◌++◌
 from std.Path use ◌≡◌
 
 abbrev pub words-add_scaled : (generics : _) → given.words-add_scaled-given generics
@@ -99,3 +103,66 @@ ecdsa-put = record {
       (now.i ≤ 32) × (number_at now.out.old now.start now.i ≡ words now.number.now / 16 ^ (64 - 2 * now.i))
         × ((j : ℕ) → j < now.start → get_or now.out.old j 0 ≡ get_or now.out-initial.old j 0);
   loop-i-measure = λ now. 32 - now.i }
+
+abbrev pub sha512-schedule : given.sha512-schedule-given
+sha512-schedule = record {
+  loop-t = λ now.
+      (now.t ≤ 16) × ((j : ℕ) → j < now.t → get_or now.w j 0 ≡ scheduled (now.args.first.now ++ now.args.message.now) now.args.block j);
+  loop-t-measure = λ now. 16 - now.t;
+  loop-i = λ now.
+      (now.i ≤ 8) × (now.word ≡ block_word (now.args.first.now ++ now.args.message.now) now.args.block now.t now.i) × (now.word < 256 ^ now.i);
+  loop-i-measure = λ now. 8 - now.i;
+  loop-t-2 = λ now.
+      (16 ≤ now.t) × (now.t ≤ 80) × ((j : ℕ) → j < now.t → get_or now.w j 0 ≡ scheduled (now.args.first.now ++ now.args.message.now) now.args.block j);
+  loop-t-2-measure = λ now. 80 - now.t }
+
+abbrev pub sha512-compress : given.sha512-compress-given
+sha512-compress = record {
+  loop-t = λ now.
+      let s : Hash = record { a = now.a; b = now.b; c = now.c; d = now.d; e = now.e; f = now.f; g = now.g; h = now.h } in
+      (now.t ≤ 80) × (s ≡ rounds (told now.args.hash.old) (λ t. get_or now.args.w.now t 0) now.t);
+  loop-t-measure = λ now. 80 - now.t }
+
+abbrev pub sha512-sha512 : given.sha512-sha512-given
+sha512-sha512 = record {
+  loop-block = λ now. (now.block ≤ now.count) × (told now.hash ≡ after (now.args.first.now ++ now.args.message.now) now.block);
+  loop-block-measure = λ now. now.count - now.block }
+
+abbrev pub edwards-word_at : given.edwards-word_at-given
+edwards-word_at = record {
+  loop-i = λ now. (now.i ≤ 8) × (now.word ≡ little_at now.args.bytes.now (now.args.start + now.i) (8 - now.i)) × (now.word < 256 ^ (8 - now.i));
+  loop-i-measure = λ now. now.i }
+
+abbrev pub edwards-turn : given.edwards-turn-given
+edwards-turn = record {
+  loop-i = λ now. (now.i ≤ 8) × (now.out * 256 ^ (8 - now.i) + turned (8 - now.i) now.rest ≡ turned 8 now.args.word) × (now.out < 256 ^ now.i);
+  loop-i-measure = λ now. 8 - now.i }
+
+abbrev pub edwards-multiples : given.edwards-multiples-given
+edwards-multiples = record {
+  loop-k = λ now. (1 ≤ now.k) × (now.k ≤ 16) × HasSums now.args.c.now.field (seen now.args.c.now.field now.args.p.now) now.table now.k;
+  loop-k-measure = λ now. 16 - now.k }
+
+abbrev pub edwards-combine : given.edwards-combine-given
+edwards-combine = record {
+  loop-place = λ now.
+      let m = now.args.c.now.field in
+      (now.place ≤ 64) × IsExtended m.number now.result ×
+        (seen m now.result ≡ combined (seen m now.args.p.now) (seen m now.args.q.now) (words now.args.u.now) (words now.args.v.now) (64 - now.place));
+  loop-place-measure = λ now. now.place }
+
+abbrev pub edwards-verify : given.edwards-verify-given
+edwards-verify = record {
+  loop-i = λ now.
+      (now.i ≤ 32) × ((j : ℕ) → j < now.i → get_or now.first j 0 ≡ get_or now.args.signature.now j 0)
+        × ((j : ℕ) → j < now.i → get_or now.first (32 + j) 0 ≡ get_or now.args.key.now j 0);
+  loop-i-measure = λ now. 32 - now.i }
+
+abbrev pub edwards-batch : given.edwards-batch-given
+edwards-batch = record {
+  loop-i = λ now.
+      (now.i ≤ now.count) × (now.so_far ≡ so_far now.args.messages.now now.args.signatures.now now.args.keys.now now.i) × (now.so_far < 2);
+  loop-i-measure = λ now. now.count - now.i }
+
+abbrev pub items : given.items-given
+items = record { loop-n = λ now. AllShort now.list; loop-n-measure = λ now. now.args.count - now.n }

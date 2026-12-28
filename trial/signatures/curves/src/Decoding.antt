@@ -1,0 +1,275 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `decode` of `Edwards` finds: the one point of the curve with the y and the sign that the number gives, if there is one.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌ as add, ◌-◌ as sub, ◌/◌, ◌^◌
+from curves.Algorithm use minus, plus, power, times
+from curves.Edwards use d, decode, field, imaginary
+use curves.Edwards as E
+from curves.Extended use F, a', c', d', fitting, field_prime, i', one_fits, positive
+from curves.Residues use minus_fits, minus_is, no_residue, plus_is, power_is, same_residue, times_fits, times_is
+from curves.Signature use rem_over, rem_small
+from curves.Twisted use On, k_some, two_x
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Basic use mul-pow, sub-eq-zero
+from mathlib.Algebra.Group.DivInvMonoid use neg-zero, zero-sub
+from mathlib.Algebra.Group.Monoid use pow-add, pow-succ
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero
+from mathlib.Algebra.GroupWithZero.Defs use mul-eq-zero
+from mathlib.Algebra.Ring.Defs use neg-mul-neg
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ap₂, by_em, or_elim, or_inl, or_inr, refl, subst, sym, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌ as raised, ◌∙◌, ◌∨₁◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, found, in_ring, nat_arith, ring_using, terms, ◌⨾◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Option use Option, none, some, some_inj
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card-sub-one-eq-one
+
+-- The square root of u / v when the field's order is 5 modulo 8: with q = v⁴ x, u v⁷ is q², and its power (field - 1) / 4 is 1 or -1.
+unfoldable pub eighth : ℕ
+eighth = (field - 5) / 8
+
+exponents : (eighth + eighth + 1) + (eighth + eighth + 1) + ((eighth + eighth + 1) + (eighth + eighth + 1)) ≡ field - 1
+unfolding eighth field
+exponents = omega nat_arith
+
+pub root_or_minus : (U V X : F) → V ≢ 𝟘 → V * (X * X) ≡ U
+    → let f = U * (V * V * V) * raised (U * (V * V * V) * (V * V * (V * V))) eighth in V * (f * f) ≡ U ∨₁ V * (f * f) ≡ - U
+root_or_minus U V X v_some h = by_em (q ≡ 𝟘) none λ n. or_elim (signs n) (λ e. or_inl (key ∙ ap (λ t. U * t) e ∙ by_ring (reify terms) tt)) λ e. or_inr (key ∙ ap (λ t. U * t) e ∙ by_ring (reify terms) tt) where
+  w : F
+  w = U * (V * V * V) * (V * V * (V * V))
+  W : F
+  W = raised w eighth
+  q : F
+  q = V * V * V * V * X
+  w_is : w ≡ q * q
+  w_is = ring_using (in_ring F ⨾ h) (reify terms) found tt
+  key : V * (U * (V * V * V) * W * (U * (V * V * V) * W)) ≡ U * raised w (eighth + eighth + 1)
+  key = by_ring (reify terms) tt ∙ ap (λ t. U * (t * w)) (sym (pow-add w eighth eighth)) ∙ ap (λ t. U * t) (sym (pow-succ w (eighth + eighth)))
+  none : q ≡ 𝟘 → V * (U * (V * V * V) * W * (U * (V * V * V) * W)) ≡ U ∨₁ V * (U * (V * V * V) * W * (U * (V * V * V) * W)) ≡ - U
+  none z =
+      let eight : U * (V * V * V * V * (V * V * V * V)) ≡ 𝟘 = ring_using (in_ring F ⨾ h ⨾ z) (reify terms) found tt in
+      let v4 : V * V * V * V ≢ 𝟘 = mul-ne-zero (mul-ne-zero (mul-ne-zero v_some v_some) v_some) v_some in
+      let u_none : U ≡ 𝟘 = or_elim (mul-eq-zero.0 eight) (λ e. e) λ e. absurd (mul-ne-zero v4 v4 e) in
+      or_inl (ap (λ t. V * (t * (V * V * V) * W * (t * (V * V * V) * W))) u_none ∙ by_ring (reify terms) tt ∙ sym u_none)
+  signs : q ≢ 𝟘 → raised w (eighth + eighth + 1) ≡ 𝟙 ∨₁ raised w (eighth + eighth + 1) ≡ - 𝟙
+  signs n =
+      let s_is : raised w (eighth + eighth + 1) ≡ raised q ((eighth + eighth + 1) + (eighth + eighth + 1)) = ap (λ t. raised t (eighth + eighth + 1)) w_is ∙ mul-pow q q (eighth + eighth + 1) ∙ sym (pow-add q (eighth + eighth + 1) (eighth + eighth + 1)) in
+      let one : raised w (eighth + eighth + 1) * raised w (eighth + eighth + 1) ≡ 𝟙 = ap₂ ◌*◌ s_is s_is ∙ sym (pow-add q ((eighth + eighth + 1) + (eighth + eighth + 1)) ((eighth + eighth + 1) + (eighth + eighth + 1))) ∙ ap (λ m. raised q m) exponents ∙ ZMod.pow-card-sub-one-eq-one n in
+      let s = raised w (eighth + eighth + 1) in
+      or_elim ((mul-eq-zero {a = s - 𝟙} {b = s + 𝟙}).0 (ring_using (in_ring F ⨾ one) (reify terms) found tt))
+        (λ e. or_inl (sub-eq-zero.0 e)) λ e. or_inr (ring_using (in_ring F ⨾ e) (reify terms) found tt)
+
+pub odd : field % 2 ≡ 1
+unfolding field
+odd = refl
+
+eighth_is : sub field 5 / 8 ≡ eighth
+unfolding eighth field mathlib.Prelude.Base.Nat-sub
+eighth_is = refl
+
+minus_f : (y : ℕ) → y < field → ℕ↑ {R = F} (minus field 0 y) ≡ - ℕ↑ y
+minus_f y h = minus_is field 0 y (omega (nat_arith, h)) ∙ ap (λ t. t - ℕ↑ y) Nat.cast-zero ∙ zero-sub _
+
+minus_number : (y : ℕ) → 0 < y → y < field → minus field 0 y ≡ sub field y
+unfolding minus
+minus_number y h k =
+    let e : add 0 (sub field y) ≡ sub field y = omega nat_arith in
+    ap (λ t. t % field) e ∙ rem_small (omega (nat_arith, h, k))
+
+minus_none : minus field 0 0 ≡ 0
+unfolding minus
+minus_none = let e : add 0 (sub field 0) ≡ add 0 field = omega nat_arith in ap (λ t. t % field) e ∙ rem_over positive
+
+-- Two numbers below the field are one if they are one in it.
+same_of : (a b : ℕ) → a < field → b < field → ℕ↑ {R = F} a ≡ ℕ↑ b → eqb a b ≡ true
+same_of a b h k e = (eqb-eq-true_iff _ _).1 (same_residue field h k e)
+
+there : Option E.Point → Bool
+there none = false
+there (some p) = true
+
+none_some : {p : E.Point} → none ≢ some p
+unfolding there
+none_some e = false≢true (ap there e)
+
+point_eq : (p : E.Point) (a b c e : ℕ) → a ≡ p.x → b ≡ p.y → c ≡ p.z → e ≡ p.t → record { x = a; y = b; z = c; t = e } ≡ p
+point_eq p a b c e h₁ h₂ h₃ h₄ = rw (h₁, h₂, h₃, h₄) refl
+
+-- The steps of `decode`, one by one.
+mod _ (number : ℕ) where
+  unfoldable bit : ℕ
+  bit = number / 2 ^ 255
+  unfoldable y_of : ℕ
+  y_of = number % 2 ^ 255 % field
+  unfoldable yy : ℕ
+  yy = times field y_of y_of
+  unfoldable u : ℕ
+  u = minus field yy 1
+  unfoldable v : ℕ
+  v = plus field (times field d yy) 1
+  unfoldable v3 : ℕ
+  v3 = times field (times field v v) v
+  unfoldable first : ℕ
+  first = times field (times field u v3) (power field (times field (times field u v3) (times field (times field v v) (times field v v))) (sub field 5 / 8))
+  unfoldable x1 : ℕ
+  x1 = cond (eqb (times field v (times field first first)) u) first (times field first imaginary)
+  unfoldable x2 : ℕ
+  x2 = cond (eqb (x1 % 2) bit) x1 (minus field 0 x1)
+  unfoldable check : Bool
+  check = eqb (times field v (times field x2 x2)) u
+  unfoldable found_point : E.Point
+  found_point = record { x = x2; y = y_of; z = 1; t = times field x2 y_of }
+
+  unfolded : decode number ≡ cond check (some found_point) none
+  unfolding decode bit y_of yy u v v3 first x1 x2 check found_point
+  unfolded = refl
+
+  abbrev Y : F
+  Y = ℕ↑ y_of
+  abbrev U : F
+  U = ℕ↑ u
+  abbrev V : F
+  V = ℕ↑ v
+
+  u_is : U ≡ Y * Y - 𝟙
+  unfolding u yy
+  u_is = minus_is field yy 1 (omega (nat_arith, one_fits)) ∙ ap₂ ◌-◌ (times_is field y_of y_of) Nat.cast-one
+
+  v_is : V ≡ d' * (Y * Y) + 𝟙
+  unfolding v yy
+  v_is = plus_is field _ 1 ∙ ap₂ ◌+◌ (times_is field d yy ∙ ap (λ t. d' * t) (times_is field y_of y_of)) Nat.cast-one
+
+  v_some : V ≢ 𝟘
+  v_some z = k_some d' a' c' i' fitting Y (by_ring (reify terms) tt ∙ sym v_is ∙ z)
+
+  on_iff : (X : F) → On d' X Y ↔ V * (X * X) ≡ U
+  unfolding On
+  on_iff X = ((λ h. ring_using (in_ring F ⨾ h ⨾ u_is ⨾ v_is) (reify terms) found tt), λ h. ring_using (in_ring F ⨾ h ⨾ u_is ⨾ v_is) (reify terms) found tt)
+
+  first_is : ℕ↑ {R = F} first ≡ U * (V * V * V) * raised (U * (V * V * V) * (V * V * (V * V))) eighth
+  unfolding first v3
+  first_is =
+      let A : ℕ↑ {R = F} (times field u v3) ≡ U * (V * V * V) = times_is field u v3 ∙ ap (λ t. U * t) (times_is field _ v ∙ ap (λ t. t * V) (times_is field v v)) in
+      times_is field _ _ ∙ ap₂ ◌*◌ A
+        (power_is field _ _ ∙ ap₂ raised (times_is field _ _ ∙ ap₂ ◌*◌ A (times_is field _ _ ∙ ap₂ ◌*◌ (times_is field v v) (times_is field v v))) eighth_is)
+
+  x1_fits : x1 < field
+  unfolding x1 first
+  x1_fits = pick (eqb (times field v (times field first first)) u) where
+    pick : (b : Bool) → cond b first (times field first imaginary) < field
+    pick true = times_fits field positive _ _
+    pick false = times_fits field positive _ _
+
+  x2_fits : x2 < field
+  unfolding x2
+  x2_fits = pick (eqb (x1 % 2) bit) where
+    pick : (b : Bool) → cond b x1 (minus field 0 x1) < field
+    pick true = x1_fits
+    pick false = minus_fits field positive 0 x1
+
+  u_fits : u < field
+  unfolding u
+  u_fits = minus_fits field positive _ _
+
+  x1_root : (x : ℕ) → On d' (ℕ↑ x) Y → V * (ℕ↑ x1 * ℕ↑ x1) ≡ U
+  unfolding x1
+  x1_root x h = pick (eqb (times field v (times field first first)) u) refl where
+    cast : ℕ↑ {R = F} (times field v (times field first first)) ≡ V * (ℕ↑ first * ℕ↑ first)
+    cast = times_is field v _ ∙ ap (λ t. V * t) (times_is field first first)
+    roots : V * (ℕ↑ first * ℕ↑ first) ≡ U ∨₁ V * (ℕ↑ first * ℕ↑ first) ≡ - U
+    roots = subst (λ f. V * (f * f) ≡ U ∨₁ V * (f * f) ≡ - U) (sym first_is) (root_or_minus U V (ℕ↑ x) v_some ((on_iff (ℕ↑ x)).0 h))
+    pick : (b : Bool) → eqb (times field v (times field first first)) u ≡ b → V * (ℕ↑ (cond b first (times field first imaginary)) * ℕ↑ (cond b first (times field first imaginary))) ≡ U
+    pick true e = sym cast ∙ ap ℕ↑ ((eqb-eq-true_iff _ _).0 e)
+    pick false e =
+        let apart : V * (ℕ↑ first * ℕ↑ first) ≢ U = λ k. false≢true (sym e ∙ same_of _ _ (times_fits field positive _ _) u_fits (cast ∙ k)) in
+        let minus : V * (ℕ↑ first * ℕ↑ first) ≡ - U =
+          or_elim roots (λ k. absurd (apart k)) λ k. k in
+        let r = fitting.i_is in
+        ap (λ t. V * (t * t)) (times_is field first imaginary) ∙ ring_using (in_ring F ⨾ minus ⨾ r) (reify terms) found tt
+
+  x2_square : ℕ↑ {R = F} x2 * ℕ↑ x2 ≡ ℕ↑ x1 * ℕ↑ x1
+  unfolding x2
+  x2_square = pick (eqb (x1 % 2) bit) where
+    pick : (b : Bool) → ℕ↑ {R = F} (cond b x1 (minus field 0 x1)) * ℕ↑ (cond b x1 (minus field 0 x1)) ≡ ℕ↑ x1 * ℕ↑ x1
+    pick true = refl
+    pick false = let m = minus_f x1 x1_fits in ap₂ ◌*◌ m m ∙ neg-mul-neg _ _
+
+  check_true : (x : ℕ) → On d' (ℕ↑ x) Y → check ≡ true
+  unfolding check
+  check_true x h = same_of _ _ (times_fits field positive _ _) u_fits
+    (times_is field v _ ∙ ap (λ t. V * t) (times_is field x2 x2 ∙ x2_square) ∙ x1_root x h)
+
+  check_gives : check ≡ true → On d' (ℕ↑ x2) Y
+  unfolding check
+  check_gives e = (on_iff (ℕ↑ x2)).1 (sym (times_is field v _ ∙ ap (λ t. V * t) (times_is field x2 x2)) ∙ ap ℕ↑ ((eqb-eq-true_iff _ _).0 e))
+
+  mod _ (small : number < 2 ^ 256) where
+    bit_small : bit < 2
+    unfolding bit
+    bit_small = omega (nat_arith, small)
+
+    x2_sign : x2 ≡ 0 ∨₁ x2 % 2 ≡ bit
+    unfolding x2
+    x2_sign = pick (eqb (x1 % 2) bit) refl where
+      pick : (b : Bool) → eqb (x1 % 2) bit ≡ b → cond b x1 (minus field 0 x1) ≡ 0 ∨₁ cond b x1 (minus field 0 x1) % 2 ≡ bit
+      pick true e = or_inr ((eqb-eq-true_iff _ _).0 e)
+      pick false e = by_em (x1 ≡ 0)
+          (λ z. or_inl (ap (minus field 0) z ∙ minus_none))
+          λ n. let k = (eqb-eq-false_iff _ _).0 e in
+            or_inr (ap (λ t. t % 2) (minus_number x1 (omega (nat_arith, n)) x1_fits) ∙ omega (nat_arith, odd, x1_fits, n, k, bit_small))
+
+    -- Of the two numbers with that square, the sign picks one.
+    unique : (x : ℕ) → x < field → On d' (ℕ↑ x) Y → x ≡ 0 ∨₁ x % 2 ≡ bit → x2 ≡ x
+    unique x x_fits h sign =
+        or_elim (two_x d' a' c' i' fitting (ℕ↑ x2) Y (ℕ↑ x) Y (check_gives (check_true x h)) h refl)
+          (λ e. same_residue field x2_fits x_fits e)
+          λ e. by_em (x ≡ 0)
+            (λ z. no_residue field x2_fits (e ∙ ap (λ t. - ℕ↑ t) z ∙ ap (λ t. - t) Nat.cast-zero ∙ neg-zero) ∙ sym z)
+            λ n.
+              let other : x2 ≡ sub field x = same_residue field x2_fits (omega (nat_arith, n, x_fits)) (e ∙ sym (minus_f x x_fits) ∙ ap ℕ↑ (minus_number x (omega (nat_arith, n)) x_fits)) in
+              let x_sign : x % 2 ≡ bit = or_elim sign (λ z. absurd (n z)) λ k. k in
+              let x2_odd : x2 % 2 ≡ bit = or_elim x2_sign (λ z. absurd (omega (nat_arith, z, other, n, x_fits))) λ k. k in
+              absurd (omega (nat_arith, odd, other, x_sign, x2_odd, n, x_fits))
+
+-- What decoding a number gives: x and y below the field, y from the number's low 255 bits, x with the number's top bit as sign unless x is 0, on the curve.
+pub record Decodes (number : ℕ) (p : E.Point) : Type 0 where
+  pub x_fits : p.x < field
+  pub y_is : p.y ≡ number % 2 ^ 255 % field
+  pub z_is : p.z ≡ 1
+  pub t_is : p.t ≡ times field p.x p.y
+  pub on : On d' (ℕ↑ p.x) (ℕ↑ p.y)
+  pub sign : p.x ≡ 0 ∨₁ p.x % 2 ≡ number / 2 ^ 255
+
+pub decode_some : (number : ℕ) → number < 2 ^ 256 → (p : E.Point) → decode number ≡ some p ↔ Decodes number p
+unfolding found_point y_of bit
+decode_some number small p = (forward, backward) where
+  found_decodes : check number ≡ true → Decodes number (found_point number)
+  found_decodes c = record { x_fits = x2_fits number; y_is = refl; z_is = refl; t_is = refl; on = check_gives number c; sign = x2_sign number small }
+  pick : (b : Bool) → check number ≡ b → cond b (some (found_point number)) none ≡ some p → Decodes number p
+  pick true c e = subst (Decodes number) (some_inj.0 e) (found_decodes c)
+  pick false c e = absurd (none_some e)
+  forward : decode number ≡ some p → Decodes number p
+  forward e = pick (check number) refl (sym (unfolded number) ∙ e)
+  backward : Decodes number p → decode number ≡ some p
+  backward s =
+      let on' : On d' (ℕ↑ p.x) (Y number) = subst (λ y. On d' (ℕ↑ p.x) (ℕ↑ y)) s.y_is s.on in
+      let same : x2 number ≡ p.x = unique number small p.x s.x_fits on' s.sign in
+      unfolded number ∙ ap (λ b. cond b (some (found_point number)) none) (check_true number p.x on')
+      ∙ ap some (point_eq p _ _ _ _ same (sym s.y_is) (sym s.z_is) (ap₂ (times field) same (sym s.y_is) ∙ sym s.t_is))
+
+pub decode_none : (number : ℕ) → decode number ≡ none ↔ ((x : ℕ) → On d' (ℕ↑ x) (ℕ↑ (number % 2 ^ 255 % field)) → ⊥)
+unfolding y_of
+decode_none number = (forward, backward) where
+  forward : decode number ≡ none → (x : ℕ) → On d' (ℕ↑ x) (ℕ↑ (number % 2 ^ 255 % field)) → ⊥
+  forward e x h = none_some (sym e ∙ unfolded number ∙ ap (λ b. cond b (some (found_point number)) none) (check_true number x h))
+  pick : ((x : ℕ) → On d' (ℕ↑ x) (ℕ↑ (number % 2 ^ 255 % field)) → ⊥) → (b : Bool) → check number ≡ b → decode number ≡ none
+  pick n true c = absurd (n (x2 number) (check_gives number c))
+  pick n false c = unfolded number ∙ ap (λ b. cond b (some (found_point number)) none) c
+  backward : ((x : ℕ) → On d' (ℕ↑ x) (ℕ↑ (number % 2 ^ 255 % field)) → ⊥) → decode number ≡ none
+  backward n = pick n (check number) refl

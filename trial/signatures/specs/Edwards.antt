@@ -1,0 +1,94 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program computes to check an Ed25519 signature, on natural numbers. It names no curve or group and uses no axiom.
+-- Two proofs meet here: Rattle's, that the program computes this, and the one in `curves`, on what this means in the curve's group.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.sig.specs.Algorithm use minus, plus, power, times
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.Option use Option, none, some
+
+-- 2^255 - 19, and the order of the group that the base point generates.
+unfoldable pub field : ℕ
+field = 57896044618658097711785492504343953926634992332820282019728792003956564819949
+
+unfoldable pub order : ℕ
+order = 7237005577332262213973186563042994240857116359379907606001950938285454250989
+
+-- The curve is -x² + y² = 1 + d x² y², and `imaginary` is a root of -1.
+unfoldable pub d : ℕ
+d = 37095705934669439343138083508754565189542113879843219016388785533085940283555
+
+unfoldable pub imaginary : ℕ
+imaginary = 19681161376707505956807079304988542015446066515923890162744021073123829784752
+
+-- The point (x / z, y / z), with t = x y / z.
+pub record Point : Type 0 where
+  pub x : ℕ
+  pub y : ℕ
+  pub z : ℕ
+  pub t : ℕ
+
+unfoldable pub nothing : Point
+nothing = record { x = 0; y = 1; z = 1; t = 0 }
+
+unfoldable pub base : Point
+base = record {
+  x = 15112221349535400772501151409588531511454012693041857206046113283949847762202;
+  y = 46316835694926478169428394003475163141307993866256225615783033603165251855960;
+  z = 1;
+  t = 46827403850823179245072216630277197565144205554125654976674165829533817101731 }
+
+-- One formula for all sums, also of a point and itself: Hisil, Wong, Carter and Dawson's for a = -1.
+unfoldable pub add : Point → Point → Point
+add p q =
+    let t = times field in let s = plus field in let m = minus field in
+    let a = t (m p.y p.x) (m q.y q.x) in let b = t (s p.y p.x) (s q.y q.x) in
+    let c = t (t p.t (s d d)) q.t in let e = t (s p.z p.z) q.z in
+    let f = m b a in let g = m e c in let h = s e c in let i = s b a in
+    record { x = t f g; y = t h i; z = t g h; t = t f i }
+
+unfoldable pub opposite : Point → Point
+opposite p = record { x = minus field 0 p.x; y = p.y; z = p.z; t = minus field 0 p.t }
+
+unfoldable pub multiple : Point → ℕ → Point
+multiple p zero = nothing
+multiple p (suc n) = add (multiple p n) p
+
+unfoldable pub double : Point → Point
+double p = add p p
+
+-- u p + v q from the first `count` of 64 digits to the base 16, the highest first.
+unfoldable pub combine : (p q : Point) (u v count : ℕ) → Point
+combine p q u v zero = nothing
+combine p q u v (suc n) =
+    let place = 63 - n in
+    add (add (double (double (double (double (combine p q u v n))))) (multiple p (u / 16 ^ place % 16))) (multiple q (v / 16 ^ place % 16))
+
+-- The point that 32 bytes tell, by their number, the lowest byte first: y in 255 bits, which may be the field's order or more, and in the last bit whether x is
+-- odd. If x is 0, that bit may be either.
+unfoldable pub decode : ℕ → Option Point
+decode number =
+    let t = times field in
+    let y = number % 2 ^ 255 % field in let yy = t y y in
+    let u = minus field yy 1 in let v = plus field (t d yy) 1 in let v3 = t (t v v) v in
+    let first = t (t u v3) (power field (t (t u v3) (t (t v v) (t v v))) ((field - 5) / 8)) in
+    let x = cond (eqb (t v (t first first)) u) first (t first imaginary) in
+    let x = cond (eqb (x % 2) (number / 2 ^ 255)) x (minus field 0 x) in
+    cond (eqb (t v (t x x)) u) (some (record { x = x; y = y; z = 1; t = t x y })) none
+
+unfoldable pub is_nothing : Point → Bool
+is_nothing p = eqb p.x 0 && eqb p.y p.z
+
+-- 8 (s B - k A - R) is zero. s has to be below the order. k is a hash modulo the order.
+unfoldable pub accepts : (hash r_bytes s key_bytes : ℕ) → Bool
+accepts hash r_bytes s key_bytes =
+    elim (decode key_bytes) [
+      | none ↦ false
+      | some a ↦ elim (decode r_bytes) [
+        | none ↦ false
+        | some r ↦
+            let sum = add (combine base (opposite a) s (hash % order) 64) (opposite r) in
+            ltb s order && is_nothing (double (double (double sum))) ] ]

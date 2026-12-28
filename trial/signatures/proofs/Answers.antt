@@ -1,0 +1,135 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `verdict` and `batch` say for Ed25519, by the cases that the program has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_elem?, length, take
+from native.Numerals use add-one
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Verdicts use is, is_not
+from Rattle.sig.specs.Eddsa use at, batch, hash_number, little_at, matched, one_of, so_far, verdict
+from Rattle.sig.specs.Edwards use Point, accepts, add, base, combine, decode, double, is_nothing, opposite, order
+from Rattle.sig.specs.Sha512 use digest
+
+mod _ (message signature key : List ℕ) where
+  pub bad_size : length signature ≢ 64 → 4 ≡ verdict message signature key
+  unfolding verdict
+  bad_size other = rw (is_not other) refl
+
+  mod _ (size : length signature ≡ 64) where
+    pub bad_key_size : length key ≢ 32 → 5 ≡ verdict message signature key
+    unfolding verdict
+    bad_key_size other = rw (is size, is_not other) refl
+
+    mod _ (key_size : length key ≡ 32) where
+      abbrev pub hashed : ℕ
+      hashed = hash_number (digest ((take 32 signature ++ key) ++ message))
+
+      pub answered : (valid : Bool) → accepts hashed (little_at signature 0 32) (little_at signature 32 32) (little_at key 0 32) ≡ valid → cond valid 0 1 ≡ verdict message signature key
+      unfolding verdict
+      answered valid same = rw (is size, is key_size, same) refl
+
+mod _ (h r s k : ℕ) where
+  pub no_key : decode k ≡ none → accepts h r s k ≡ false
+  unfolding accepts
+  no_key nowhere = rw nowhere refl
+
+  mod _ (a : Point) (at_a : decode k ≡ some a) where
+    pub no_nonce : decode r ≡ none → accepts h r s k ≡ false
+    unfolding accepts
+    no_nonce nowhere = rw (at_a, nowhere) refl
+
+    pub accepted : (p : Point) → decode r ≡ some p → ltb s order ≡ true
+        → (let sum = add (combine base (opposite a) s (h % order) 64) (opposite p) in accepts h r s k ≡ is_nothing (double (double (double sum))))
+    unfolding accepts
+    accepted p at_r small = rw (at_a, at_r, small) refl
+
+pub s_large : (h r s k : ℕ) → ltb s order ≡ false → accepts h r s k ≡ false
+unfolding accepts
+s_large h r s k large = by_key (decode k) refl where
+  by_nonce : (a : Point) (o : Option Point) → decode k ≡ some a → decode r ≡ o → accepts h r s k ≡ false
+  by_nonce a none at_a at_r = rw (at_a, at_r) refl
+  by_nonce a (some p) at_a at_r = rw (at_a, at_r, large) refl
+  by_key : (o : Option Point) → decode k ≡ o → accepts h r s k ≡ false
+  by_key none at_a = rw at_a refl
+  by_key (some a) at_a = by_nonce a (decode r) at_a refl
+
+pub at_is : (l : List (RefValue (List ℕ))) (i : ℕ) (item : RefValue (List ℕ)) → get_elem? l i ≡ some item → at l i ≡ item.now
+unfolding at
+at_is l i item there = rw there refl
+
+mod _ (messages signatures keys : List (RefValue (List ℕ))) where
+  pub unmatched : matched (length messages) (length signatures) (length keys) ≡ false → 7 ≡ batch messages signatures keys
+  unfolding batch
+  unmatched not_so = rw not_so refl
+
+  pub matching : matched (length messages) (length signatures) (length keys) ≡ true → so_far messages signatures keys (length signatures) ≡ batch messages signatures keys
+  unfolding batch
+  matching so = rw so refl
+
+  pub is_one_of : (i m k : ℕ) (message signature key : RefValue (List ℕ)) → m ≡ cond (eqb (length messages) 1) 0 i → k ≡ cond (eqb (length keys) 1) 0 i
+      → get_elem? messages m ≡ some message → get_elem? signatures i ≡ some signature → get_elem? keys k ≡ some key
+      → verdict message.now signature.now key.now ≡ one_of messages signatures keys i
+  unfolding one_of
+  is_one_of i m k message signature key is_m is_k at_m at_s at_k =
+      rw (← is_m, ← is_k, at_is messages m message at_m, at_is signatures i signature at_s, at_is keys k key at_k) refl
+
+  pub first_none : so_far messages signatures keys 0 ≡ 0
+  unfolding so_far
+  first_none = refl
+
+  mod _ (i : ℕ) (small : so_far messages signatures keys i < 2) where
+    -- One more signature with a code of 0 or 1.
+    pub next_so_far : (code : ℕ) → code ≡ one_of messages signatures keys i → code ≤ 1
+        → so_far messages signatures keys (i + 1) ≡ cond (eqb code 1) 1 (so_far messages signatures keys i)
+    unfolding so_far
+    next_so_far code is_code low =
+        let before = so_far messages signatures keys i in
+        rw (add-one i, (ltb-eq-false_iff 1 before).1 (omega only small), ← is_code, (ltb-eq-false_iff 1 code).1 (omega only low)) (by_code (eqb code 1) refl) where
+      by_code : (b : Bool) → eqb code 1 ≡ b → cond b code (so_far messages signatures keys i) ≡ cond b 1 (so_far messages signatures keys i)
+      by_code true same = (eqb-eq-true_iff code 1).0 same
+      by_code false _ = refl
+
+    pub ends_so_far : (code : ℕ) → code ≡ one_of messages signatures keys i → 1 < code → so_far messages signatures keys (i + 1) ≡ code
+    unfolding so_far
+    ends_so_far code is_code high =
+        let before = so_far messages signatures keys i in
+        rw (add-one i, (ltb-eq-false_iff 1 before).1 (omega only small), ← is_code, (ltb-eq-true_iff 1 code).1 high) refl
+
+  -- A code above 1 stays.
+  pub stays : (i n code : ℕ) → so_far messages signatures keys i ≡ code → 1 < code → so_far messages signatures keys (i + n) ≡ code
+  unfolding so_far
+  stays i zero code same high = ap (so_far messages signatures keys) {x = i + 0} {y = i} (omega only) ∙ same
+  stays i (suc n) code same high =
+      ap (so_far messages signatures keys) {x = i + suc n} {y = suc (i + n)} (omega only) ∙ rw (stays i n code same high, (ltb-eq-true_iff 1 code).1 high) refl
+
+-- The items that signature i takes are in the lists.
+pub places : (m s k i : ℕ) → matched m s k ≡ true → i < s → (cond (eqb m 1) 0 i < m) × (cond (eqb k 1) 0 i < k)
+unfolding matched
+places m s k i fits small = by_all (eqb m s) (eqb k s) (eqb m 1) (eqb k 1) refl refl refl refl fits where
+  one : (n : ℕ) → eqb n 1 ≡ true → 0 < n
+  one n is = omega only ((eqb-eq-true_iff n 1).0 is)
+  all : (n : ℕ) → eqb n s ≡ true → i < n
+  all n is = omega only ((eqb-eq-true_iff n s).0 is, small)
+  first : (n : ℕ) (c : Bool) → eqb n s ≡ true → eqb n 1 ≡ c → cond c 0 i < n
+  first n true is at = one n at
+  first n false is at = all n is
+  by_all : (a b c d : Bool) → eqb m s ≡ a → eqb k s ≡ b → eqb m 1 ≡ c → eqb k 1 ≡ d → (a && b || c && b || d && a) ≡ true → (cond c 0 i < m) × (cond d 0 i < k)
+  by_all true true c d a b c' d' _ = (first m c a c', first k d b d')
+  by_all true false c true a b c' d' _ = (first m c a c', one k d')
+  by_all false true true d a b c' d' _ = (one m c', first k d b d')
+  by_all true false true false a b c' d' off = absurd cc
+  by_all true false false false a b c' d' off = absurd cc
+  by_all false true false true a b c' d' off = absurd cc
+  by_all false true false false a b c' d' off = absurd cc
+  by_all false false true true a b c' d' off = absurd cc
+  by_all false false true false a b c' d' off = absurd cc
+  by_all false false false true a b c' d' off = absurd cc
+  by_all false false false false a b c' d' off = absurd cc

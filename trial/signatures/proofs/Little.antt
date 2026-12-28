@@ -1,0 +1,96 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers in bytes with the lowest first, words turned round, and lists that are the same item by item.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length, take
+from native.Nat use pow-suc, pow-zero
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Hashing use in_back, in_front, length_both
+from Rattle.sig.crate.proofs.Sums use whole
+from Rattle.sig.specs.Eddsa use hash_number, little_at, turned
+from Rattle.sig.specs.Sha512 use told
+from Rattle.sig.specs.Words use weight, words, words_below
+
+pub byte_below : (bytes : List ℕ) (start i j : ℕ) → j + 1 ≡ i → i ≤ 8
+    → little_at bytes (start + j) (8 - j) ≡ little_at bytes (start + i) (8 - i) * 256 + get_or bytes (start + j) 0
+unfolding little_at
+byte_below bytes start i j is small =
+    ap (little_at bytes (start + j)) {x = 8 - j} {y = suc (8 - i)} (omega only (is, small))
+      ∙ ap (λ k. little_at bytes k (8 - i) * 256 + get_or bytes (start + j) 0) {x = start + j + 1} {y = start + i} (omega only is)
+
+pub little_joined : (bytes : List ℕ) (start i j : ℕ) → little_at bytes start (i + j) ≡ little_at bytes start i + 256 ^ i * little_at bytes (start + i) j
+unfolding little_at
+little_joined bytes start zero j =
+    ap (little_at bytes start) {x = 0 + j} {y = j} (omega only) ∙ ap (λ k. little_at bytes k j) {x = start} {y = start + 0} (omega only) ∙ rw (pow-zero 256) (omega only)
+little_joined bytes start (suc i) j =
+    ap (little_at bytes start) {x = suc i + j} {y = suc (i + j)} (omega only) ∙ ap (λ n. n * 256 + get_or bytes start 0) (little_joined bytes (start + 1) i j)
+      ∙ ap (λ k. (little_at bytes (start + 1) i + 256 ^ i * little_at bytes k j) * 256 + get_or bytes start 0) {x = start + 1 + i} {y = start + suc i} (omega only)
+      ∙ rw (pow-suc 256 i) (grind only)
+
+pub four_little : (bytes : List ℕ) (start a b c d : ℕ)
+    → a ≡ little_at bytes start 8 → b ≡ little_at bytes (start + 8) 8 → c ≡ little_at bytes (start + 16) 8 → d ≡ little_at bytes (start + 24) 8
+    → words (a ∷ b ∷ c ∷ d ∷ []) ≡ little_at bytes start 32
+unfolding weight words_below
+four_little bytes start a b c d is_a is_b is_c is_d =
+    let one = little_joined bytes start 24 8 in let two = little_joined bytes start 16 8 in let three = little_joined bytes start 8 8 in
+    omega only (is_a, is_b, is_c, is_d, one, two, three)
+
+pub turned_one : (out rest i : ℕ) → i < 8 → (out * 256 + rest % 256) * 256 ^ (8 - (i + 1)) + turned (8 - (i + 1)) (rest / 256) ≡ out * 256 ^ (8 - i) + turned (8 - i) rest
+unfolding turned
+turned_one out rest i small = by_left (8 - (i + 1)) (8 - i) (omega only small) where
+  by_left : (k n : ℕ) → n ≡ suc k → (out * 256 + rest % 256) * 256 ^ k + turned k (rest / 256) ≡ out * 256 ^ n + turned n rest
+  by_left k n is = rw (is, pow-suc 256 k) (grind only)
+
+-- The hash's eight words, turned, as two numbers of four.
+pub hash_words : (h : List ℕ) (a b c d e f g k : ℕ)
+    → a ≡ turned 8 (get_or h 0 0) → b ≡ turned 8 (get_or h 1 0) → c ≡ turned 8 (get_or h 2 0) → d ≡ turned 8 (get_or h 3 0)
+    → e ≡ turned 8 (get_or h 4 0) → f ≡ turned 8 (get_or h 5 0) → g ≡ turned 8 (get_or h 6 0) → k ≡ turned 8 (get_or h 7 0)
+    → words (a ∷ b ∷ c ∷ d ∷ []) + words (e ∷ f ∷ g ∷ k ∷ []) * 2 ^ 256 ≡ hash_number (told h)
+unfolding hash_number weight words_below
+hash_words h a b c d e f g k is_a is_b is_c is_d is_e is_f is_g is_k = rw (← is_a, ← is_b, ← is_c, ← is_d, ← is_e, ← is_f, ← is_g, ← is_k) (omega only)
+
+pub same_items : (a b : List ℕ) → length a ≡ length b → ((i : ℕ) → i < length a → get_or a i 0 ≡ get_or b i 0) → a ≡ b
+same_items [] [] _ _ = refl
+same_items [] (y ∷ b) size _ = absurd (omega only size)
+same_items (x ∷ a) [] size _ = absurd (omega only size)
+same_items (x ∷ a) (y ∷ b) size same =
+    ap₂ (λ x a. x ∷ a) (same 0 (omega only)) (same_items a b (omega only size) (λ i small. same (suc i) (omega only small)))
+
+taken : (a : List ℕ) (n i : ℕ) → i < n → get_or (take n a) i 0 ≡ get_or a i 0
+taken a zero i small = absurd (omega only small)
+taken [] (suc n) i small = refl
+taken (x ∷ a) (suc n) zero small = refl
+taken (x ∷ a) (suc n) (suc i) small = taken a n i (omega only small)
+
+take_size : (a : List ℕ) (n : ℕ) → n ≤ length a → length (take n a) ≡ n
+take_size a zero small = refl
+take_size [] (suc n) small = absurd (omega only small)
+take_size (x ∷ a) (suc n) small = ap suc (take_size a n (omega only small)) ∙ omega only
+
+-- What is hashed before the message.
+pub is_front : (first signature key : List ℕ) → length first ≡ 64 → length signature ≡ 64 → length key ≡ 32
+    → ((j : ℕ) → j < 32 → get_or first j 0 ≡ get_or signature j 0) → ((j : ℕ) → j < 32 → get_or first (32 + j) 0 ≡ get_or key j 0) → first ≡ take 32 signature ++ key
+is_front first signature key size size_s size_k low high =
+    let half = take_size signature 32 (omega only size_s) in
+    same_items first (take 32 signature ++ key) (omega only (length_both (take 32 signature) key, half, size, size_k)) (λ i small. by_place i (ltb i 32) refl (omega only (small, size)) half) where
+  by_place : (i : ℕ) (b : Bool) → ltb i 32 ≡ b → i < 64 → length (take 32 signature) ≡ 32 → get_or first i 0 ≡ get_or (take 32 signature ++ key) i 0
+  by_place i true is _ half =
+      let small = (ltb-eq-true_iff i 32).0 is in low i small ∙ sym (in_front (take 32 signature) key i (omega only (small, half)) ∙ taken signature 32 i small)
+  by_place i false is small half =
+      let large = (ltb-eq-false_iff i 32).0 is in
+      ap (λ k. get_or first k 0) {x = i} {y = 32 + (i - 32)} (omega only large) ∙ high (i - 32) (omega only (large, small))
+        ∙ sym (in_back (take 32 signature) key i (omega only (large, half)) ∙ ap (λ k. get_or key k 0) (omega only half))
+
+-- The number without its highest bit, and that bit.
+pub top_bit : (xs : List ℕ) (a b c h : ℕ) → length xs ≡ 4 → get_or xs 0 0 ≡ a → get_or xs 1 0 ≡ b → get_or xs 2 0 ≡ c → get_or xs 3 0 ≡ h
+    → a < 2 ^ 64 → b < 2 ^ 64 → c < 2 ^ 64 → (words (a ∷ b ∷ c ∷ h % 2 ^ 63 ∷ []) ≡ words xs % 2 ^ 255) × (h / 2 ^ 63 ≡ words xs / 2 ^ 255)
+unfolding weight words_below
+top_bit xs a b c h size is_a is_b is_c is_h small_a small_b small_c =
+    let all = whole xs {n = 4} {i = 4} size refl in
+    let is : words xs ≡ a + b * 2 ^ 64 + c * 2 ^ 128 + h * 2 ^ 192 = all ∙ rw (is_a, is_b, is_c, is_h) (omega only) in
+    (omega only (is, small_a, small_b, small_c), omega only (is, small_a, small_b, small_c))

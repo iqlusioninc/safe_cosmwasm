@@ -1,0 +1,283 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `accepts` of `Edwards` means, in a group that Mathlib defines.
+--
+-- The group is that of the points of the Weierstrass curve v² = u³ + 486662 u² + u over ZMod field (Curve25519's Montgomery form), and the
+-- points (x, y) of -x² + y² = 1 + d x² y² go to it by φ(x, y) = ((1 + y) / (1 - y), c (1 + y) / ((1 - y) x)) with c² = -486664, φ(0, 1) = 𝟘
+-- and φ(0, -1) = (0, 0) (`point` below; `to_group` in `Twisted`).
+--
+-- Proved here and in the files it names, with no hole and no axiom but `lem` and `eps`:
+--   1. d is no square and `imaginary`² = -1 in the field, by computation, so the denominators 1 ± d x₁x₂y₁y₂ are not zero on the curve.
+--   2. φ is one to one on the curve, and the unified affine sum goes to the sum in the group, in every case (`phi_injective`, `phi_add`).
+--   3. `Is p P` between the program's extended points and points of the group is kept by `add`, `opposite`, `double`, `multiple` and
+--      `combine` (`Extended`).
+--   4. `is_nothing p ≡ true` just if P ≡ 𝟘.
+--   5. What `decode` gives, and when it gives none (`Decoding`).
+--   6. `accepts` is true just if s < order, both numbers decode, and 8 • (s • B) ≡ 8 • R + 8 • ((hash % order) • A).
+--   7. The base point B has the prime order `order`.
+--   8. Equations of 6 hold for a sum with weights if they hold for each.
+-- Not proved here: that the program computes these functions (that is Rattle's side), that the hash is SHA-512 of R, A and the message,
+-- and anything about A or R having small order: the equation is the cofactored one, so a part of order 8 in A or R is not seen.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from curves.Algorithm use minus, plus, times
+from curves.Decoding use Decodes, decode_some
+from curves.Edwards use accepts, add, multiple, base, combine, d, decode, double, field, is_nothing, nothing, opposite, order
+use curves.Edwards as E
+from curves.Extended use F, Is, Points, a', add_is, c', combine_is, d', double_is, field_prime, fitting, i', is_nothing_is, nothing_is, no_square, one_fits, opposite_is, order_prime, positive
+from curves.Residues use no_residue, plus_is, same_residue, rem_fits, times_fits, times_is
+from curves.Twisted use Image, On, injective, minus_some, one_image, plus_some, zero_image, sum_image, sum_on, to_group, to_group_image
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Basic use neg-nsmul, nsmul-add, sub-eq-zero
+from mathlib.Algebra.Group.Monoid use add-nsmul, mul-nsmul, mul-nsmul', add-zero, mul-one, nsmul-zero, zero-nsmul, zero-add
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group
+from mathlib.GroupTheory.OrderOfElement use add_order_of, add_order_of-eq-Prime
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ap₂, refl, subst, sym, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌•◌, ◌<◌, ◌∙◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_abel, by_default, nat_arith, vectors
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌≢◌
+from std.Option use Option, none, some
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one
+  pub from mathlib.Algebra.Arithmetic.Nat use mul_comm
+
+-- 1. The constants.
+pub d_no_square : (s t : F) → d' * (t * t) ≡ s * s → t ≡ 𝟘
+d_no_square = no_square
+
+pub imaginary_root : i' * i' ≡ - 𝟙
+imaginary_root = fitting.i_is
+
+pub denominators : (x₁ y₁ x₂ y₂ : F) → On d' x₁ y₁ → On d' x₂ y₂
+    → (𝟙 + d' * (x₁ * x₂ * (y₁ * y₂)) ≢ 𝟘) × (𝟙 - d' * (x₁ * x₂ * (y₁ * y₂)) ≢ 𝟘)
+denominators x₁ y₁ x₂ y₂ h₁ h₂ = (plus_some d' a' c' i' fitting x₁ y₁ x₂ y₂ h₁ h₂, minus_some d' a' c' i' fitting x₁ y₁ x₂ y₂ h₁ h₂)
+
+-- 2. φ.
+abbrev pub φ : (x y : F) → On d' x y → Points
+φ x y h = to_group d' a' c' i' fitting x y h
+
+pub phi_injective : (x₁ y₁ x₂ y₂ : F) (h₁ : On d' x₁ y₁) (h₂ : On d' x₂ y₂) → φ x₁ y₁ h₁ ≡ φ x₂ y₂ h₂ → (x₁ ≡ x₂) × (y₁ ≡ y₂)
+phi_injective x₁ y₁ x₂ y₂ h₁ h₂ e =
+    injective d' a' c' i' fitting x₁ y₁ x₂ y₂ _ h₁ h₂ (to_group_image d' a' c' i' fitting x₁ y₁ h₁)
+      (subst (Image d' a' c' i' fitting x₂ y₂) (sym e) (to_group_image d' a' c' i' fitting x₂ y₂ h₂))
+
+-- The unified sum (x₃, y₃) of (x₁, y₁) and (x₂, y₂) is on the curve and goes to the sum of their images.
+pub phi_add : (x₁ y₁ x₂ y₂ x₃ y₃ : F) (h₁ : On d' x₁ y₁) (h₂ : On d' x₂ y₂)
+    → (hx : x₃ * (𝟙 + d' * (x₁ * x₂ * (y₁ * y₂))) ≡ x₁ * y₂ + x₂ * y₁) → (hy : y₃ * (𝟙 - d' * (x₁ * x₂ * (y₁ * y₂))) ≡ y₁ * y₂ + x₁ * x₂)
+    → φ x₃ y₃ (sum_on d' a' c' i' fitting x₁ y₁ x₂ y₂ x₃ y₃ h₁ h₂ hx hy) ≡ φ x₁ y₁ h₁ + φ x₂ y₂ h₂
+phi_add x₁ y₁ x₂ y₂ x₃ y₃ h₁ h₂ hx hy =
+    one_image d' a' c' i' fitting x₃ y₃ _ _ (to_group_image d' a' c' i' fitting x₃ y₃ _)
+      (sum_image d' a' c' i' fitting x₁ y₁ x₂ y₂ x₃ y₃ _ _ h₁ h₂ hx hy (to_group_image d' a' c' i' fitting x₁ y₁ h₁) (to_group_image d' a' c' i' fitting x₂ y₂ h₂))
+
+-- A point with z = 1 and t = x y stands for its image.
+abbrev pub point : (p : E.Point) → On d' (ℕ↑ p.x) (ℕ↑ p.y) → Points
+point p h = φ (ℕ↑ p.x) (ℕ↑ p.y) h
+
+pub affine_is : (p : E.Point) → p.x < field → p.y < field → p.z ≡ 1 → p.t ≡ times field p.x p.y → (h : On d' (ℕ↑ p.x) (ℕ↑ p.y)) → Is p (point p h)
+affine_is p x_fits y_fits z_is t_is h = record {
+    x_fits = x_fits; y_fits = y_fits; z_fits = subst (λ z. z < field) (sym z_is) one_fits; t_fits = subst (λ t. t < field) (sym t_is) (times_fits field positive _ _);
+    x = ℕ↑ p.x; y = ℕ↑ p.y; on = h;
+    z_some = λ e. false≢true (sym (ap (λ z. eqb z 0) z_is) ∙ (eqb-eq-true_iff _ _).1 (no_residue field (subst (λ z. z < field) (sym z_is) one_fits) e));
+    x_is = sym (ap (λ z. ℕ↑ p.x * ℕ↑ z) z_is ∙ ap (λ o. ℕ↑ p.x * o) Nat.cast-one ∙ mul-one _);
+    y_is = sym (ap (λ z. ℕ↑ p.y * ℕ↑ z) z_is ∙ ap (λ o. ℕ↑ p.y * o) Nat.cast-one ∙ mul-one _);
+    t_is = ap ℕ↑ t_is ∙ times_is field _ _ ∙ sym (ap (λ z. ℕ↑ p.x * ℕ↑ p.y * ℕ↑ z) z_is ∙ ap (λ o. ℕ↑ p.x * ℕ↑ p.y * o) Nat.cast-one ∙ mul-one _);
+    image = to_group_image d' a' c' i' fitting _ _ h }
+
+pub decodes_is : (n : ℕ) (p : E.Point) (s : Decodes n p) → Is p (point p s.on)
+decodes_is n p s = affine_is p s.x_fits (subst (λ y. y < field) (sym s.y_is) (rem_fits field positive _)) s.z_is s.t_is s.on
+
+-- The base point is on the curve.
+base_computed : times field base.y base.y ≡ plus field (plus field (times field base.x base.x) 1) (times field d (times field (times field base.x base.x) (times field base.y base.y)))
+unfolding base times plus field d
+base_computed = refl
+
+t_computed : base.t ≡ times field base.x base.y
+unfolding base times field
+t_computed = refl
+
+pub base_on : On d' (ℕ↑ base.x) (ℕ↑ base.y)
+unfolding On
+base_on =
+    sym (times_is field _ _) ∙ ap ℕ↑ base_computed ∙ plus_is field _ _ ∙ ap₂ ◌+◌ (plus_is field _ _ ∙ ap₂ ◌+◌ (times_is field _ _) Nat.cast-one)
+      (times_is field _ _ ∙ ap (λ t. d' * t) (times_is field _ _ ∙ ap₂ ◌*◌ (times_is field _ _) (times_is field _ _)))
+
+abbrev pub B : Points
+B = point base base_on
+
+base_is : Is base B
+unfolding base field
+base_is = affine_is base (omega nat_arith) (omega nat_arith) refl t_computed base_on
+
+-- 4. The check for zero.
+pub is_nothing_iff : (p : E.Point) (P : Points) → Is p P → is_nothing p ≡ true ↔ P ≡ 𝟘
+is_nothing_iff = is_nothing_is
+
+-- 6. The signature check. k is the hash modulo the order.
+abbrev pub cofactor : ℕ
+cofactor = 8
+
+pub record Valid (hash r_bytes s key_bytes : ℕ) : Type 0 where
+  pub s_fits : s < order
+  pub r : E.Point
+  pub r_decodes : Decodes r_bytes r
+  pub a : E.Point
+  pub a_decodes : Decodes key_bytes a
+  pub equation : cofactor • (s • B) ≡ cofactor • point r r_decodes.on + cofactor • ((hash % order) • point a a_decodes.on)
+
+order_digits : order < 16 ^ 64
+unfolding order
+order_digits = omega nat_arith
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (false≢true h)
+
+all : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+all true b h k = k
+all false b h k = h
+
+eight : (X Y Z : Points) → let S = X + - Y + - Z in S + S + (S + S) + (S + S + (S + S)) ≡ cofactor • X - (cofactor • Z + cofactor • Y)
+eight X Y Z = by_abel (reify vectors) tt
+
+mod _ (hash s : ℕ) where
+  k : ℕ
+  k = hash % order
+
+  k_fits : k < 16 ^ 64
+  unfolding k mathlib.Prelude.Base.◌<ᵖ◌ mathlib.Algebra.Arithmetic.NatPrelude.Leᵖ order
+  k_fits = omega (nat_arith, order_digits, rem_fits order (omega (nat_arith, order_digits)) hash)
+
+  body : E.Point → E.Point → Bool
+  body a r = ltb s order && is_nothing (double (double (double (add (combine base (opposite a) s k 64) (opposite r)))))
+
+  accepts_is : (r_bytes key_bytes : ℕ) → accepts hash r_bytes s key_bytes ≡ elim (decode key_bytes) [
+      | none ↦ false
+      | some a ↦ elim (decode r_bytes) [
+        | none ↦ false
+        | some r ↦ body a r ] ]
+  unfolding accepts body k
+  accepts_is r_bytes key_bytes = refl
+
+  body_iff : (a r : E.Point) (A R : Points) → Is a A → Is r R → body a r ≡ true ↔ (s < order) × (cofactor • (s • B) ≡ cofactor • R + cofactor • (k • A))
+  unfolding body
+  body_iff a r A R ia ir = (forward, backward) where
+    sum_is : s < order → Is (double (double (double (add (combine base (opposite a) s k 64) (opposite r))))) ((s • B + k • - A + - R) + (s • B + k • - A + - R) + ((s • B + k • - A + - R) + (s • B + k • - A + - R)) + ((s • B + k • - A + - R) + (s • B + k • - A + - R) + ((s • B + k • - A + - R) + (s • B + k • - A + - R))))
+    sum_is h = double_is _ _ (double_is _ _ (double_is _ _ (add_is _ _ _ _
+        (combine_is base (opposite a) B (- A) base_is (opposite_is a A ia) s k (omega (nat_arith, h, order_digits)) k_fits) (opposite_is r R ir))))
+    meaning : (s • B + k • - A + - R) + (s • B + k • - A + - R) + ((s • B + k • - A + - R) + (s • B + k • - A + - R))
+        + ((s • B + k • - A + - R) + (s • B + k • - A + - R) + ((s • B + k • - A + - R) + (s • B + k • - A + - R))) ≡ 𝟘
+        ↔ cofactor • (s • B) ≡ cofactor • R + cofactor • (k • A)
+    meaning =
+        let e = ap (λ T. T + T + (T + T) + (T + T + (T + T))) (ap (λ t. s • B + t + - R) (neg-nsmul A k)) ∙ eight (s • B) (k • A) R in
+        ((λ z. sub-eq-zero.0 (sym e ∙ z)), λ z. e ∙ sub-eq-zero.1 z)
+    forward : body a r ≡ true → (s < order) × (cofactor • (s • B) ≡ cofactor • R + cofactor • (k • A))
+    forward e =
+        let parts = both _ _ e in let h : s < order = omega (nat_arith, (ltb-eq-true_iff s order).0 parts.0) in
+        (h, meaning.0 ((is_nothing_is _ _ (sum_is h)).0 parts.1))
+    backward : (s < order) × (cofactor • (s • B) ≡ cofactor • R + cofactor • (k • A)) → body a r ≡ true
+    backward v = all _ _ ((ltb-eq-true_iff s order).1 (omega (nat_arith, v.0))) ((is_nothing_is _ _ (sum_is v.0)).1 (meaning.1 v.1))
+
+pub accepts_iff : (hash r_bytes s key_bytes : ℕ) → r_bytes < 2 ^ 256 → key_bytes < 2 ^ 256 → accepts hash r_bytes s key_bytes ≡ true ↔ Valid hash r_bytes s key_bytes
+unfolding k
+accepts_iff hash r_bytes s key_bytes r_small key_small = (forward, backward) where
+  inner : (a : E.Point) → Decodes key_bytes a → (o : Option E.Point) → decode r_bytes ≡ o
+      → elim o [ | none ↦ false | some r ↦ body hash s a r ] ≡ true → Valid hash r_bytes s key_bytes
+  inner a da none e h = absurd (false≢true h)
+  inner a da (some r) e h =
+      let dr = (decode_some r_bytes r_small r).0 e in
+      let v = (body_iff hash s a r _ _ (decodes_is _ _ da) (decodes_is _ _ dr)).0 h in
+      record { s_fits = v.0; r = r; r_decodes = dr; a = a; a_decodes = da; equation = v.1 }
+  outer : (o : Option E.Point) → decode key_bytes ≡ o
+      → elim o [ | none ↦ false | some a ↦ elim (decode r_bytes) [ | none ↦ false | some r ↦ body hash s a r ] ] ≡ true → Valid hash r_bytes s key_bytes
+  outer none e h = absurd (false≢true h)
+  outer (some a) e h = inner a ((decode_some key_bytes key_small a).0 e) (decode r_bytes) refl h
+  forward : accepts hash r_bytes s key_bytes ≡ true → Valid hash r_bytes s key_bytes
+  forward h = outer (decode key_bytes) refl (sym (accepts_is hash s r_bytes key_bytes) ∙ h)
+  backward : Valid hash r_bytes s key_bytes → accepts hash r_bytes s key_bytes ≡ true
+  backward v =
+      let ka = (decode_some key_bytes key_small v.a).1 v.a_decodes in
+      let kr = (decode_some r_bytes r_small v.r).1 v.r_decodes in
+      accepts_is hash s r_bytes key_bytes
+      ∙ rw (ka, kr) ((body_iff hash s v.a v.r _ _ (decodes_is _ _ v.a_decodes) (decodes_is _ _ v.r_decodes)).1 (v.s_fits, v.equation))
+
+-- 7. The base point has the order `order`, which is prime.
+order_computed : is_nothing (combine base nothing order 0 64) ≡ true
+unfolding is_nothing combine base nothing order add double multiple times plus minus field d
+order_computed = refl
+
+y_apart : eqb base.y 1 ≡ false
+unfolding base
+y_apart = refl
+
+y_fits : base.y < field
+unfolding base field
+y_fits = omega nat_arith
+
+base_some : B ≢ 𝟘
+base_some e =
+    let one = (zero_image d' a' c' i' fitting (ℕ↑ base.x) (ℕ↑ base.y) B (to_group_image d' a' c' i' fitting _ _ base_on)).0 e in
+    false≢true (sym y_apart ∙ ap (λ y. eqb y 1) (same_residue field y_fits one_fits (one ∙ sym Nat.cast-one)))
+
+
+pub base_order : add_order_of B ≡ order
+base_order = add_order_of-eq-Prime zero_there base_some where
+  zero_there : order • B ≡ 𝟘
+  zero_there =
+      let is = combine_is base nothing B 𝟘 base_is nothing_is order 0 order_digits (omega nat_arith) in
+      sym (ap (λ t. order • B + t) (zero-nsmul 𝟘) ∙ add-zero _) ∙ (is_nothing_is _ _ is).0 order_computed
+
+pub order_is_prime : Fact (Primeᵖ order)
+order_is_prime = order_prime
+
+-- 8. Batches: equations of 6 that hold one by one hold for their sum with any weights.
+pub record Item : Type 0 where
+  pub weight : ℕ
+  pub s : ℕ
+  pub k : ℕ
+  pub R : Points
+  pub A : Points
+
+abbrev pub Holds : Item → Type 0
+Holds i = cofactor • (i.s • B) ≡ cofactor • i.R + cofactor • (i.k • i.A)
+
+pub AllHold : List Item → Type 0
+AllHold [] = Unit {0}
+AllHold (i ∷ is) = Holds i × AllHold is
+
+-- Σ weight s, Σ weight • R and Σ (weight k) • A.
+unfoldable pub s_sum : List Item → ℕ
+s_sum [] = 0
+s_sum (i ∷ is) = i.weight * i.s + s_sum is
+
+unfoldable pub r_sum : List Item → Points
+r_sum [] = 𝟘
+r_sum (i ∷ is) = i.weight • i.R + r_sum is
+
+unfoldable pub a_sum : List Item → Points
+a_sum [] = 𝟘
+a_sum (i ∷ is) = (i.weight * i.k) • i.A + a_sum is
+
+swap : (m n : ℕ) (X : Points) → m • (n • X) ≡ n • (m • X)
+swap m n X = sym (mul-nsmul' X m n) ∙ mul-nsmul X m n
+
+spread : (a b c d e : Points) → a + b + (c + d) ≡ a + c + (b + d)
+spread a b c d e = by_abel (reify vectors) tt
+
+pub batch : (items : List Item) → AllHold items → cofactor • (s_sum items • B) ≡ cofactor • r_sum items + cofactor • a_sum items
+unfolding s_sum r_sum a_sum AllHold
+batch [] h = ap (λ X. cofactor • X) (zero-nsmul B) ∙ nsmul-zero cofactor ∙ sym (ap₂ ◌+◌ (nsmul-zero cofactor) (nsmul-zero cofactor) ∙ zero-add 𝟘)
+batch (i ∷ is) h =
+    ap (λ X. cofactor • X) (add-nsmul B (i.weight * i.s) (s_sum is)) ∙ nsmul-add _ _ cofactor
+    ∙ ap₂ ◌+◌ one (batch is h.1)
+    ∙ spread _ _ _ _ 𝟘
+    ∙ sym (ap₂ ◌+◌ (nsmul-add _ _ cofactor) (nsmul-add _ _ cofactor)) where
+  one : cofactor • ((i.weight * i.s) • B) ≡ cofactor • (i.weight • i.R) + cofactor • ((i.weight * i.k) • i.A)
+  one =
+      ap (λ X. cofactor • X) (mul-nsmul' B i.weight i.s) ∙ swap cofactor i.weight _ ∙ ap (λ X. i.weight • X) h.0 ∙ nsmul-add _ _ i.weight
+      ∙ ap₂ ◌+◌ (swap i.weight cofactor i.R) (swap i.weight cofactor _ ∙ ap (λ X. cofactor • X) (sym (mul-nsmul' i.A i.weight i.k)))

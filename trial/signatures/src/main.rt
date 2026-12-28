@@ -3,12 +3,13 @@
 
 //! Reads signatures to check from standard input, for the tests: 0 for secp256k1 or 1 for secp256r1, the lengths of a hash, a signature and a key, a byte each, and then these.
 //! Writes the code of each. If the key has one byte, it is recovery's parameter, and the key found or the code is written.
-//! 2 is for Ed25519, with a message for the hash. 3 is for a batch: the numbers of messages, signatures and keys, a byte each, and then these. There
+//! 4 is for a sum of points of G1, which come after their length in three bytes, and gives the sum or the code. 2 is for Ed25519, with a message for the hash. 3 is for a batch: the numbers of messages, signatures and keys, a byte each, and then these. There
 //! and for 2 each comes after its length in two bytes. Only what `ecdsa` and `edwards` offer is proved here.
 
 #![targets("x86_64-linux")]
 #![total]
 
+mod bls;
 mod ecdsa;
 mod edwards;
 mod field;
@@ -58,8 +59,27 @@ fn main() {
     let Ok(_) = io::stdin().read_to_end(&mut input) else { return };
     let curves = [ecdsa::secp256k1(), ecdsa::secp256r1()];
     let twisted = edwards::ed25519();
+    let flat = bls::bls12_381();
     let mut at = 0;
     while input.len().saturating_sub(at) >= 4 {
+        if input[at] == 4 {
+            let start = at + 4;
+            let size = input[at + 1] as usize + input[at + 2] as usize * 256 + input[at + 3] as usize * 65536;
+            if input.len() - start < size {
+                return;
+            }
+            match bls::aggregate_g1(&flat, &input[start..start + size]) {
+                Ok(found) => {
+                    for byte in found {
+                        print!("{:02x}", byte);
+                    }
+                    println!("");
+                }
+                Err(code) => println!("{}", code),
+            }
+            at = start + size;
+            continue;
+        }
         if input[at] >= 2 {
             let one = input[at] == 2;
             let Some((messages, next)) = items(&input, at + 4, if one { 1 } else { input[at + 1] }) else { return };

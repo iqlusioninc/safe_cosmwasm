@@ -1,0 +1,373 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Bls` computes, in Mathlib's group of the points of y² = x³ + 4: its test for the group finds just the points that r times give zero, r being the
+-- group's order.
+
+from Prim.Native.Nat use ◌%◌ as rem, ◌/◌ as quotient, ◌+◌ as add_native, ◌-◌ as sub, ◌*◌ as mul, ◌^◌ as pow
+from curves.Algorithm use minus, nothing, on_curve, times
+use curves.Algorithm as A
+from curves.Bls use beta, climb, g1, in_group, parameter
+from curves.Cyclic use outside_none
+from curves.Formulas use Stands, equation_is, neg_y_is, same_point, same_stands, short, zero_stands
+from curves.Group use Is, Points, add_is, double_is, nothing_is
+from curves.Primality use cast_rem
+from curves.Primes use bls_p_prime, bls_r_prime
+from curves.Residues use cast_add, minus_fits, minus_is, no_residue, plus_fits, rem_fits, same_residue, times_fits, times_is
+from curves.Signature use on_curve_is, on_curve_nonsingular, rem_over, rem_small
+use curves.Turning as T
+from mathlib.Algebra.Arithmetic.NatCast use #◌, #⟨◌⟩, ℕ↑
+from mathlib.Algebra.Group.Basic use neg-nsmul
+from mathlib.Algebra.Group.DivInvMonoid use eq-neg_of_add-eq-zero_left, neg-neg, neg-zero
+from mathlib.Algebra.Group.Semigroup use add_right_cancel
+from mathlib.Algebra.Group.Monoid use add-nsmul, add-zero, mul-nsmul, mul-nsmul', one-nsmul, two-nsmul, zero-add, zero-nsmul
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group, neg-some, some-ne-zero
+from mathlib.Algebra.Ring.Commute use mul_self_eq-mul_self_iff
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ap₂, by_em, or_elim, refl, subst, suc, sym, zero, ℕ, 𝟘, 𝟙, -◌, ◌+◌, ◌*◌, ◌-◌, ◌%◌, ◌•◌, ◌<◌, ◌≡◌, ◌∙◌
+from mathlib.SolverAdapter.Calls use by_abel, by_default, by_ring, found, in_ring, nat_arith, ring_using, terms, vectors, ◌⨾◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.Logic use ◌↔◌, ◌≢◌
+mod Nonsingular where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use «unfold»
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.Nat use pow-succ
+  pub from mathlib.Algebra.Arithmetic.NatDiv use div-div-eq-div-mul
+  pub from mathlib.Base.Nat.Laws.Nat use pow_native
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-add, cast-one, cast-zero
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-ZMod-val, val, val-lt
+
+instance pub field_prime : Fact (Primeᵖ g1.field)
+unfolding g1
+field_prime = Fact.mk bls_p_prime
+
+instance pub order_prime : Fact (Primeᵖ g1.order)
+unfolding g1
+order_prime = Fact.mk bls_r_prime
+
+abbrev pub F : Type 0
+F = ZMod g1.field
+
+pub odd : 2 < g1.field
+unfolding g1
+odd = omega nat_arith
+
+pub positive : 0 < g1.field
+positive = omega (nat_arith, odd)
+
+pub smooth : rem (add_native (mul 4 (mul g1.a (mul g1.a g1.a))) (mul 27 (mul g1.b g1.b))) g1.field ≢ 0
+unfolding g1
+smooth = λ e. absurd (omega (nat_arith, e))
+
+abbrev pub a' : F
+a' = ℕ↑ g1.a
+abbrev pub b' : F
+b' = ℕ↑ g1.b
+abbrev pub beta' : F
+beta' = ℕ↑ beta
+
+pub no_a : a' ≡ 𝟘
+unfolding g1
+no_a = Nat.cast-zero
+
+pub two : #⟨ F ⟩ 2 ≢ 𝟘
+two e = absurd (omega (nat_arith, odd, no_residue g1.field odd e))
+
+big : 3 < g1.field
+unfolding g1
+big = omega nat_arith
+
+pub three : #⟨ F ⟩ 3 ≢ 𝟘
+three e = absurd (omega (nat_arith, no_residue g1.field big e))
+
+pub apart : # 4 * (a' * (a' * a')) + # 27 * (b' * b') ≢ 𝟘
+apart z =
+    smooth (no_residue g1.field (rem_fits g1.field positive _)
+      (cast_rem g1.field _ ∙ cast_add g1.field _ _ ∙ simp Nat.cast-mul z))
+
+cube_by : (m b : ℕ) → rem (add_native (add_native (mul b b) b) 1) m ≡ 0 → ℕ↑ {R = ZMod m} b * ℕ↑ b + ℕ↑ b + 𝟙 ≡ 𝟘
+cube_by m b e =
+    let parts : ℕ↑ {R = ZMod m} (add_native (add_native (mul b b) b) 1) ≡ ℕ↑ b * ℕ↑ b + ℕ↑ b + 𝟙 =
+      cast_add m _ _ ∙ ap₂ ◌+◌ (cast_add m _ _ ∙ ap (λ t. t + ℕ↑ b) (Nat.cast-mul b b)) Nat.cast-one in
+    sym parts ∙ sym (cast_rem m _) ∙ ap ℕ↑ e ∙ Nat.cast-zero
+
+cube_ends : rem (add_native (add_native (mul beta beta) beta) 1) g1.field ≡ 0
+unfolding g1 beta
+cube_ends = refl
+
+pub cube : beta' * beta' + beta' + 𝟙 ≡ 𝟘
+cube = cube_by g1.field beta cube_ends
+
+-- (x, y) ↦ (beta x, y)
+abbrev pub turn : Points g1 → Points g1
+turn = T.turn a' b' beta' no_a two three apart cube
+
+-- A point of the curve, from its coordinates.
+unfoldable pub point : (x y : ℕ) → on_curve g1 x y ≡ true → Points g1
+point x y h = Point.some (ℕ↑ x) (ℕ↑ y) (on_curve_nonsingular g1 odd smooth x y h)
+
+pub point_is : (x y : ℕ) (h : on_curve g1 x y ≡ true) → x < g1.field → y < g1.field → Is g1 (record { x = x; y = y; z = 1 }) (point x y h)
+unfolding Stands point
+point_is x y h fits_x fits_y = record {
+  x_fits = fits_x; y_fits = fits_y; z_fits = omega (nat_arith, odd);
+  stands = ((λ e. absurd (omega (nat_arith, no_residue g1.field (omega (nat_arith, odd)) e))), rw Nat.cast-one (by_ring (reify terms) tt), rw Nat.cast-one (by_ring (reify terms) tt)) }
+
+-- Climbing multiplies.
+mod _ (p : A.Point) (P : Points g1) (is : Is g1 p P) (k : ℕ) (small : k < pow 2 64) where
+  half : (j : ℕ) → quotient k (pow 2 j) ≡ add_native (add_native (quotient k (pow 2 (suc j))) (quotient k (pow 2 (suc j)))) (rem (quotient k (pow 2 j)) 2)
+  half j =
+      let place : pow 2 (suc j) ≡ mul (pow 2 j) 2 = sym (Nat.pow_native 2 (suc j)) ∙ Nat.pow-succ 2 j ∙ ap (λ t. mul t 2) (Nat.pow_native 2 j) in
+      let shorter : quotient k (pow 2 (suc j)) ≡ quotient (quotient k (pow 2 j)) 2 = ap (λ t. quotient k t) place ∙ sym (Nat.div-div-eq-div-mul k (pow 2 j) 2) in
+      rw shorter (omega nat_arith)
+
+  climbs : (i j : ℕ) → add_native i j ≡ 64 → Is g1 (climb p k i) (quotient k (pow 2 j) • P)
+  unfolding climb
+  climbs zero j e =
+      let place : j ≡ 64 = omega (nat_arith, e) in
+      let none : quotient k (pow 2 j) ≡ 0 = ap (λ j. quotient k (pow 2 j)) place ∙ omega (nat_arith, small) in
+      subst (Is g1 nothing) (sym (ap (λ (m : ℕ). m • P) none ∙ zero-nsmul P)) (nothing_is g1 odd)
+  climbs (suc i) j e =
+      let place : sub 63 i ≡ j = omega (nat_arith, e) in
+      let twice = double_is g1 odd _ _ (climbs i (suc j) (omega (nat_arith, e))) in
+      subst (λ s. Is g1 (cond (eqb (rem (quotient k (pow 2 s)) 2) 1) (A.add g1 (A.double g1 (climb p k i)) p) (A.double g1 (climb p k i))) (quotient k (pow 2 j) • P)) (sym place)
+        (by_bit (rem (quotient k (pow 2 j)) 2) (omega nat_arith) (half j) twice) where
+    m : ℕ
+    m = quotient k (pow 2 (suc j))
+    by_bit : (bit : ℕ) → bit < 2 → quotient k (pow 2 j) ≡ add_native (add_native m m) bit → Is g1 (A.double g1 (climb p k i)) (m • P + m • P)
+        → Is g1 (cond (eqb bit 1) (A.add g1 (A.double g1 (climb p k i)) p) (A.double g1 (climb p k i))) (quotient k (pow 2 j) • P)
+    by_bit zero _ e twice = subst (Is g1 _) (sym (add-nsmul P m m) ∙ ap (λ (n : ℕ). n • P) (omega (nat_arith, e))) twice
+    by_bit (suc zero) _ e twice =
+        subst (Is g1 _) (ap₂ ◌+◌ (sym (add-nsmul P m m)) (sym (one-nsmul P)) ∙ sym (add-nsmul P (m + m) 1) ∙ ap (λ (n : ℕ). n • P) (omega (nat_arith, e))) (add_is g1 odd _ _ _ _ twice is)
+    by_bit (suc (suc b)) less _ _ = absurd (omega (nat_arith, less))
+
+  pub climb_is : Is g1 (climb p k 64) (k • P)
+  climb_is = subst {A = ℕ} (λ m. Is g1 (climb p k 64) (m • P)) (omega nat_arith) (climbs 64 0 refl)
+
+-- The square of the curve's parameter
+pub square : ℕ
+square = parameter * parameter
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (false≢true h)
+
+opened : (a b : Bool) → not a && b ≡ true → (a ≡ false) × (b ≡ true)
+opened true b h = absurd (false≢true h)
+opened false b h = (refl, h)
+
+parameter_small : parameter < pow 2 64
+unfolding parameter
+parameter_small = omega nat_arith
+
+-- The numbers of a point, for one Z and for 1
+met : {X Y Z X' Y' : F} (R : Points g1) → Stands X Y Z R → Stands X' Y' 𝟙 R → 𝟙 {α = F} ≢ 𝟘 → (Z ≢ 𝟘) × (X ≡ X' * (Z * Z)) × (Y ≡ Y' * (Z * Z * Z))
+unfolding Stands
+met Point.zero s t some = absurd (some t)
+met (Point.some x y h) s t some = (s.0, rw (s.1, t.1) (by_ring (reify terms) tt), rw (s.2, t.2) (by_ring (reify terms) tt))
+
+minus_stands : (X Y Z : F) (R : Points g1) → Stands X Y Z R → Stands X (- Y) Z (- R)
+unfolding Stands
+minus_stands X Y Z Point.zero s = subst (Stands {a = a'} {b = b'} X (- Y) Z) (sym (neg-zero {G = Points g1})) s
+minus_stands X Y Z (Point.some x y h) s =
+    subst (Stands {a = a'} {b = b'} X (- Y) Z) (sym (neg-some h)) (s.0, s.1, rw (neg_y_is a' b' x y, s.2) (by_ring (reify terms) tt))
+
+mod _ (x y : ℕ) (h : on_curve g1 x y ≡ true) (fits_x : x < g1.field) (fits_y : y < g1.field) where
+  P : Points g1
+  P = point x y h
+
+  q : A.Point
+  q = climb (climb (record { x = x; y = y; z = 1 }) parameter 64) parameter 64
+
+  q_is : Is g1 q (square • P)
+  unfolding q square P
+  q_is =
+      let one = climb_is _ P (point_is x y h fits_x fits_y) parameter parameter_small in
+      subst (Is g1 _) (sym (mul-nsmul P parameter parameter)) (climb_is _ (parameter • P) one parameter parameter_small)
+
+  zz : ℕ
+  zz = times g1.field q.z q.z
+  new_x : ℕ
+  new_x = times g1.field (times g1.field beta x) zz
+  new_y : ℕ
+  new_y = times g1.field (minus g1.field 0 y) (times g1.field zz q.z)
+
+  new_x_is : ℕ↑ {R = F} new_x ≡ beta' * ℕ↑ x * (ℕ↑ q.z * ℕ↑ q.z)
+  unfolding new_x zz
+  new_x_is = simp (times_is g1.field) refl
+
+  new_y_is : ℕ↑ {R = F} new_y ≡ - ℕ↑ y * (ℕ↑ q.z * ℕ↑ q.z * ℕ↑ q.z)
+  unfolding new_y zz
+  new_y_is =
+      simp (times_is g1.field) refl
+        ∙ ap (λ t. t * (ℕ↑ q.z * ℕ↑ q.z * ℕ↑ q.z)) (minus_is g1.field 0 y (omega (nat_arith, fits_y)) ∙ ap (λ t. t - ℕ↑ y) Nat.cast-zero ∙ by_ring (reify terms) tt)
+
+  image : Points g1
+  image = - turn P
+
+  image_stands : Stands (beta' * ℕ↑ x) (- ℕ↑ y) 𝟙 image
+  unfolding image P
+  image_stands =
+      minus_stands _ _ _ _ (T.turned_stands a' b' beta' no_a two three apart cube (ℕ↑ x) (ℕ↑ y) 𝟙 P
+        (subst (λ z. Stands (ℕ↑ x) (ℕ↑ y) z P) Nat.cast-one (point_is x y h fits_x fits_y).stands))
+
+  one_some : 𝟙 {α = F} ≢ 𝟘
+  one_some e = absurd (omega (nat_arith, no_residue g1.field (omega (nat_arith, odd)) (Nat.cast-one ∙ e)))
+
+  test_is : in_group x y ≡ not (eqb q.z 0) && (eqb q.x new_x && eqb q.y new_y)
+  unfolding in_group q new_x new_y zz
+  test_is = refl
+
+  to : in_group x y ≡ true → square • P ≡ image
+  to e =
+      let parts = opened _ _ (sym test_is ∙ e) in let rest = both _ _ parts.1 in
+      let some : ℕ↑ {R = F} q.z ≢ 𝟘 = λ z. (eqb-eq-false_iff _ _).0 parts.0 (no_residue g1.field q_is.z_fits z) in
+      let ex = ap ℕ↑ ((eqb-eq-true_iff _ _).0 rest.0) ∙ new_x_is in let ey = ap ℕ↑ ((eqb-eq-true_iff _ _).0 rest.1) ∙ new_y_is in
+      same_stands {a = a'} {b = b'} (ℕ↑ q.x) (ℕ↑ q.y) (ℕ↑ q.z) (beta' * ℕ↑ x) (- ℕ↑ y) 𝟙 some one_some (square • P) image q_is.stands image_stands
+        (rw ex (by_ring (reify terms) tt)) (rw ey (by_ring (reify terms) tt))
+
+  back : square • P ≡ image → in_group x y ≡ true
+  unfolding new_x new_y
+  back e =
+      let got = met image (subst (Stands (ℕ↑ q.x) (ℕ↑ q.y) (ℕ↑ q.z)) e q_is.stands) image_stands one_some in
+      let far : eqb q.z 0 ≡ false = (eqb-eq-false_iff _ _).1 λ z. got.0 (ap ℕ↑ z ∙ Nat.cast-zero) in
+      let ex : eqb q.x new_x ≡ true = (eqb-eq-true_iff _ _).1 (same_residue g1.field q_is.x_fits (times_fits g1.field positive _ _) (got.1 ∙ sym new_x_is)) in
+      let ey : eqb q.y new_y ≡ true = (eqb-eq-true_iff _ _).1 (same_residue g1.field q_is.y_fits (times_fits g1.field positive _ _) (got.2 ∙ sym new_y_is)) in
+      test_is ∙ rw (far, ex, ey) refl
+
+  pub inside_is : in_group x y ≡ true ↔ square • point x y h ≡ - turn (point x y h)
+  unfolding P image
+  inside_is = (to, back)
+
+order_native : add_native g1.order (mul parameter parameter) ≡ add_native (mul (mul parameter parameter) (mul parameter parameter)) 1
+unfolding g1 parameter
+order_native = refl
+
+by_native : (r p : ℕ) → add_native r (mul p p) ≡ add_native (mul (mul p p) (mul p p)) 1 → r + p * p ≡ (p * p) * (p * p) + 1
+by_native r p e = omega (nat_arith, e)
+
+order_is : g1.order + square ≡ square * square + 1
+unfolding square
+order_is = by_native g1.order parameter order_native
+
+-- The image, as the group's test sees it
+turned_twice : (P : Points g1) → turn (turn P) + P ≡ - turn P
+turned_twice P =
+    let all = T.turns a' b' beta' no_a two three apart cube P in
+    eq-neg_of_add-eq-zero_left (by_abel (reify vectors) tt ∙ all)
+
+square_twice : (P : Points g1) → square • P ≡ - turn P → square • square • P ≡ turn (turn P)
+square_twice P e =
+    let times = T.turn_times a' b' beta' no_a two three apart cube in let minus = T.turn_minus a' b' beta' no_a two three apart cube in
+    ap (λ Q. square • Q) e ∙ neg-nsmul (turn P) square ∙ ap (λ Q. - Q) (sym (times square P) ∙ ap turn e ∙ minus (turn P)) ∙ neg-neg _
+
+pub in_order : (P : Points g1) → square • P ≡ - turn P → g1.order • P ≡ 𝟘
+in_order P e =
+    let all : g1.order • P + square • P ≡ 𝟘 + square • P =
+      sym (add-nsmul P g1.order square) ∙ ap (λ (m : ℕ). m • P) order_is ∙ add-nsmul P (square * square) 1
+        ∙ ap₂ ◌+◌ (mul-nsmul P square square ∙ square_twice P e) (one-nsmul P) ∙ turned_twice P ∙ sym e ∙ sym (zero-add _) in
+    add_right_cancel all
+
+-- A number for each point, below twice the field's order plus 1
+code : Points g1 → ℕ
+code Point.zero = 2 * g1.field
+code (Point.some x y h) = 2 * ZMod.val x + ZMod.val y % 2
+
+room : ℕ
+room = 2 * g1.field + 1
+
+code_fits : (P : Points g1) → code P < room
+unfolding code room
+code_fits Point.zero = omega nat_arith
+code_fits (Point.some x y h) = let small = ZMod.val-lt x in omega (nat_arith, small)
+
+pub odd_field : g1.field % 2 ≡ 1
+unfolding g1
+odd_field = refl
+
+val_same : (x x' : F) → ZMod.val x ≡ ZMod.val x' → x ≡ x'
+val_same x x' e = sym (ZMod.nat_cast-ZMod-val x) ∙ ap ℕ↑ e ∙ ZMod.nat_cast-ZMod-val x'
+
+-- Two numbers that are opposite in the field have different last bits, unless they are 0.
+opposite_bits : (y y' : F) → y ≡ - y' → ZMod.val y % 2 ≡ ZMod.val y' % 2 → y ≡ y'
+opposite_bits y y' e bits =
+    let s = ZMod.val y + ZMod.val y' in let u = ZMod.val-lt y in let v = ZMod.val-lt y' in
+    let none : ℕ↑ {R = F} (rem s g1.field) ≡ 𝟘 =
+      cast_rem g1.field s ∙ Nat.cast-add _ _ ∙ ap₂ ◌+◌ (ZMod.nat_cast-ZMod-val y) (ZMod.nat_cast-ZMod-val y') ∙ rw e (by_ring (reify terms) tt) in
+    let zero = no_residue g1.field (rem_fits g1.field positive s) none in
+    val_same y y' (by_part s (omega (nat_arith, u, v)) zero refl) where
+  by_part : (s : ℕ) → s < 2 * g1.field → rem s g1.field ≡ 0 → s ≡ ZMod.val y + ZMod.val y' → ZMod.val y ≡ ZMod.val y'
+  by_part s small none is =
+      by_em (s < g1.field)
+        (λ less. let gone : s ≡ 0 = sym (rem_small less) ∙ none in omega (nat_arith, gone, is))
+        λ more.
+          let back : add_native (sub s g1.field) g1.field ≡ s = omega (nat_arith, more) in
+          let gone : sub s g1.field ≡ 0 = sym (rem_over (omega (nat_arith, small, more))) ∙ ap (λ s. rem s g1.field) back ∙ none in
+          absurd (omega (nat_arith, gone, more, is, bits, odd_field))
+
+code_apart : (P Q : Points g1) → code P ≡ code Q → P ≡ Q
+unfolding code
+code_apart Point.zero Point.zero e = refl
+code_apart Point.zero (Point.some x y h) e = let small = ZMod.val-lt x in absurd (omega (nat_arith, small, e))
+code_apart (Point.some x y h) Point.zero e = let small = ZMod.val-lt x in absurd (omega (nat_arith, small, e))
+code_apart (Point.some x y h) (Point.some x' y' h') e =
+    let same : x ≡ x' = val_same x x' (omega (nat_arith, e)) in
+    let bits : ZMod.val y % 2 ≡ ZMod.val y' % 2 = omega (nat_arith, e) in
+    let on = (equation_is a' b' x y).0 (Nonsingular.unfold h).0 in let on' = (equation_is a' b' x' y').0 (Nonsingular.unfold h').0 in
+    same_point h h' same
+      (or_elim (mul_self_eq-mul_self_iff.0 (on ∙ ap (λ x. x * (x * x + a') + b') same ∙ sym on')) (λ s. s) λ o. opposite_bits y y' o bits)
+
+g_on : on_curve g1 g1.gx g1.gy ≡ true
+unfolding g1 on_curve times A.plus
+g_on = refl
+
+g_fits : (g1.gx < g1.field) × (g1.gy < g1.field)
+unfolding g1
+g_fits = (omega nat_arith, omega nat_arith)
+
+pub generator : Points g1
+generator = point g1.gx g1.gy g_on
+
+g_inside : in_group g1.gx g1.gy ≡ true
+unfolding g1 in_group climb parameter beta times minus A.plus A.double A.add A.add_apart nothing
+g_inside = refl
+
+g_turned : square • generator ≡ - turn generator
+unfolding generator
+g_turned = (inside_is g1.gx g1.gy g_on g_fits.0 g_fits.1).0 g_inside
+
+g_some : generator ≢ 𝟘
+unfolding generator point
+g_some = some-ne-zero _
+
+square_small : room < g1.order * g1.order
+unfolding room g1
+square_small = omega nat_arith
+
+pub in_order_only : (P : Points g1) → g1.order • P ≡ 𝟘 → square • P ≡ - turn P
+in_order_only P gone =
+    by_em (square • P ≡ - turn P) (λ e. e)
+      λ n. absurd (outside_none g1.order code room code_fits code_apart square_small generator (in_order generator g_turned) g_some P gone
+        λ k e. n (subst (λ P. square • P ≡ - turn P) (sym e) (all k))) where
+  all : (k : ℕ) → square • k • generator ≡ - turn (k • generator)
+  all k =
+      sym (mul-nsmul' generator square k) ∙ mul-nsmul generator square k ∙ ap (λ Q. k • Q) g_turned ∙ neg-nsmul (turn generator) k
+        ∙ ap (λ Q. - Q) (sym (T.turn_times a' b' beta' no_a two three apart cube k generator))
+
+-- The test finds just the points that r times give zero.
+pub in_group_is : (x y : ℕ) (h : on_curve g1 x y ≡ true) → x < g1.field → y < g1.field → in_group x y ≡ true ↔ g1.order • point x y h ≡ 𝟘
+in_group_is x y h fits_x fits_y =
+    let same = inside_is x y h fits_x fits_y in
+    ((λ e. in_order _ (same.0 e)), λ e. same.1 (in_order_only _ e))
+
+-- And these are the multiples of the generator.
+pub only_multiples : (P : Points g1) → g1.order • P ≡ 𝟘 → ((k : ℕ) → P ≢ k • generator) → ⊥
+only_multiples = outside_none g1.order code room code_fits code_apart square_small generator (in_order generator g_turned) g_some

@@ -8,6 +8,17 @@ fn main() {
     let mut out = String::new();
     let mut rest = &input[..];
     while let [curve, a, b, c, tail @ ..] = rest {
+        // A sum of points of BLS12-381's G1
+        if *curve == 4 {
+            let (points, tail) = tail.split_at(*a as usize + *b as usize * 256 + *c as usize * 65536);
+            rest = tail;
+            match cosmwasm_crypto::bls12_381_aggregate_g1(points) {
+                Ok(found) => out.extend(found.iter().map(|byte| format!("{byte:02x}"))),
+                Err(error) => out += &error.code().to_string(),
+            }
+            out += "\n";
+            continue;
+        }
         // Ed25519: one signature or a batch, each item after its length in two bytes.
         if *curve >= 2 {
             rest = tail;

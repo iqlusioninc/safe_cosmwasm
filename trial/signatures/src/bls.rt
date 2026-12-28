@@ -1,0 +1,188 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Points of BLS12-381, as cosmwasm-crypto has them. So far this has G1: y^2 = x^3 + 4 modulo a prime of 381 bits.
+
+use crate::ecdsa::word_at;
+use crate::field::{difference, digit, enter, leave, raise, sum, times, Modulus};
+use crate::point::{add, double, nothing, Point};
+use crate::words::{below, is_zero, same};
+
+ghost { from Rattle.sig.specs.Bls use aggregate, climb as climbed, g1, in_group, told };
+ghost { from Rattle.sig.specs.BlsStored use IsBls, Reads, seen };
+ghost { from Rattle.sig.specs.Point use IsPoint };
+ghost { from Rattle.sig.specs.Verify use number_at };
+ghost { from Rattle.sig.specs.Words use words };
+
+#[derive(Drop)]
+pub struct Bls {
+    pub field: Modulus<6>,
+    /// 4
+    pub b: [u64; 6],
+    /// A cube root of 1
+    pub beta: [u64; 6],
+    /// (field + 1) / 4 and field - 2: powers that give the root and the inverse.
+    pub to_root: [u64; 6],
+    pub to_divide: [u64; 6],
+    /// (field - 1) / 2
+    pub half: [u64; 6],
+    ghost good: { IsBls field.number field.negated b beta to_root to_divide half },
+}
+
+pub const POINT: u32 = 8;
+pub const NONE: u32 = 14;
+pub const NOT_WHOLE: u32 = 15;
+
+/// The curve's parameter, which is negative, without its sign.
+const PARAMETER: u64 = 0xd201_0000_0001_0000;
+
+/// The number in 48 bytes, the highest first.
+fn number(bytes: &[u8], start: usize) -> [u64; 6]
+    requires { start + 48 ≤ length bytes.now }
+    ensures { words result ≡ number_at bytes.now start 48 }
+{
+    [word_at(bytes, start + 40), word_at(bytes, start + 32), word_at(bytes, start + 24), word_at(bytes, start + 16), word_at(bytes, start + 8), word_at(bytes, start)]
+}
+
+/// Takes the three highest bits away, and gives them.
+fn take_form(number: &mut [u64; 6]) -> u64
+    ensures { (result ≡ words number.old / 2 ^ 381) × (words number.new ≡ words number.old % 2 ^ 381) }
+{
+    let top = number[5];
+    number[5] = top % 0x2000_0000_0000_0000;
+    top / 0x2000_0000_0000_0000
+}
+
+/// Puts three bits above the 381 others.
+fn put_form(number: &mut [u64; 6], form: u64)
+    requires { (words number.old < 2 ^ 381) × (form < 8) }
+    ensures { words number.new ≡ form * 2 ^ 381 + words number.old }
+{
+    number[5] = form * 0x2000_0000_0000_0000 + number[5];
+}
+
+/// The 48 bytes of a number, the highest first.
+fn bytes_of(number: &[u64; 6]) -> [u8; 48]
+    ensures { number_at result 0 48 ≡ words number.now }
+{
+    let mut out = [0u8; 48];
+    let mut i = 0;
+    while i < 48 {
+        let place = 2 * (47 - i);
+        out[i] = (digit(number, place + 1) * 16 + digit(number, place)) as u8;
+        i += 1;
+    }
+    out
+}
+
+/// k times the point
+fn climb(p: &Point<6>, k: u64, m: &Modulus<6>) -> Point<6>
+    requires { (words m.now.number ≡ g1.field) × IsPoint m.now.number p.now }
+    ensures { IsPoint m.now.number result × (seen m.now result ≡ climbed (seen m.now p.now) k 64) }
+{
+    let mut result = nothing(m);
+    let mut bit = 64u32;
+    while bit > 0 {
+        bit -= 1;
+        result = double(&result, &[0; 6], m);
+        if (k >> bit) % 2 == 1 {
+            result = add(&result, p, &[0; 6], m);
+        }
+    }
+    result
+}
+
+/// Whether the point, which has z = 1, is in the subgroup: the square of the parameter times it is then -(beta x, y).
+fn in_g1(c: &Bls, p: &Point<6>) -> bool
+    requires { IsPoint c.now.field.number p.now × ((seen c.now.field p.now).z ≡ 1) }
+    ensures { result ≡ in_group (seen c.now.field p.now).x (seen c.now.field p.now).y }
+{
+    let q = climb(&climb(p, PARAMETER, &c.field), PARAMETER, &c.field);
+    if is_zero(&q.z) {
+        return false;
+    }
+    let zz = times(&q.z, &q.z, &c.field);
+    let x = times(&times(&c.beta, &p.x, &c.field), &zz, &c.field);
+    let y = times(&difference(&[0; 6], &p.y, &c.field), &times(&zz, &q.z, &c.field), &c.field);
+    same(&q.x, &x) && same(&q.y, &y)
+}
+
+/// The point of G1 that 48 bytes tell: x, with three bits above it that say that the form is this one, whether the point is zero, and whether y is
+/// the larger of the two. If the point is zero, the rest may be anything, as in CosmWasm 2; CosmWasm 3 refuses all but zeros there.
+pub fn read_g1(c: &Bls, bytes: &[u8], start: usize) -> Option<Point<6>>
+    requires { start + 48 ≤ length bytes.now }
+    ensures { Reads c.now.field (number_at bytes.now start 48) result }
+{
+    let mut x = number(bytes, start);
+    let form = take_form(&mut x);
+    if form == 6 || form == 7 {
+        return Some(nothing(&c.field));
+    }
+    if form != 4 && form != 5 || !below(&x, &c.field.number) {
+        return None;
+    }
+    let x = enter(&x, &c.field);
+    let right = sum(&times(&x, &times(&x, &x, &c.field), &c.field), &c.b, &c.field);
+    let root = raise(&right, &c.to_root, &c.field);
+    if !same(&times(&root, &root, &c.field), &right) {
+        return None;
+    }
+    let large = below(&c.half, &leave(&root, &c.field));
+    let y = if large == (form == 5) { root } else { difference(&[0; 6], &root, &c.field) };
+    let p = Point { x, y, z: c.field.one };
+    if in_g1(c, &p) { Some(p) } else { None }
+}
+
+/// The 48 bytes that tell the point.
+pub fn write_g1(c: &Bls, p: &Point<6>) -> [u8; 48]
+    requires { IsPoint c.now.field.number p.now }
+    ensures { number_at result 0 48 ≡ told (seen c.now.field p.now) }
+{
+    if is_zero(&p.z) {
+        let mut none = [0; 6];
+        put_form(&mut none, 6);
+        return bytes_of(&none);
+    }
+    let by = raise(&p.z, &c.to_divide, &c.field);
+    let square = times(&by, &by, &c.field);
+    let mut x = leave(&times(&p.x, &square, &c.field), &c.field);
+    let y = leave(&times(&p.y, &times(&square, &by, &c.field), &c.field), &c.field);
+    put_form(&mut x, if below(&c.half, &y) { 5 } else { 4 });
+    bytes_of(&x)
+}
+
+/// The sum of points of G1, or the code of what is wrong.
+pub fn aggregate_g1(c: &Bls, points: &[u8]) -> Result<[u8; 48], u32>
+    ensures {
+        elim result [
+          | Ok sum ↦ aggregate points.now ≡ inr (number_at sum 0 48)
+          | Err code ↦ aggregate points.now ≡ inl code ]
+    }
+{
+    if points.len() == 0 {
+        return Err(NONE);
+    }
+    if points.len() % 48 != 0 {
+        return Err(NOT_WHOLE);
+    }
+    let count = points.len() / 48;
+    let mut all = nothing(&c.field);
+    let mut i = 0;
+    while i < count {
+        let Some(p) = read_g1(c, points, 48 * i) else { return Err(POINT) };
+        all = add(&all, &p, &[0; 6], &c.field);
+        i += 1;
+    }
+    Ok(write_g1(c, &all))
+}
+
+pub fn bls12_381() -> Bls {
+    Bls {
+        field: Modulus { number: [0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a], negated: 0x89f3fffcfffcfffd, one: [0x760900000002fffd, 0xebf4000bc40c0002, 0x5f48985753c758ba, 0x77ce585370525745, 0x5c071a97a256ec6d, 0x15f65ec3fa80e493], square: [0xf4df1f341c341746, 0xa76e6a609d104f1, 0x8de5476c4c95b6d5, 0x67eb88a9939d83c0, 0x9a793e85b519952d, 0x11988fe592cae3aa] },
+        b: [0xaa270000000cfff3, 0x53cc0032fc34000a, 0x478fe97a6b0a807f, 0xb1d37ebee6ba24d7, 0x8ec9733bbf78ab2f, 0x9d645513d83de7e],
+        beta: [0x30f1361b798a64e8, 0xf3b8ddab7ece5a2a, 0x16a8ca3ac61577f7, 0xc26a2ff874fd029b, 0x3636b76660701c6e, 0x51ba4ab241b6160],
+        to_root: [0xee7fbfffffffeaab, 0x7aaffffac54ffff, 0xd9cc34a83dac3d89, 0xd91dd2e13ce144af, 0x92c6e9ed90d2eb35, 0x680447a8e5ff9a6],
+        to_divide: [0xb9feffffffffaaa9, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a],
+        half: [0xdcff7fffffffd555, 0xf55ffff58a9ffff, 0xb39869507b587b12, 0xb23ba5c279c2895f, 0x258dd3db21a5d66b, 0xd0088f51cbff34d],
+    }
+}

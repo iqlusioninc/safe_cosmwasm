@@ -1,0 +1,83 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program computes for G1 of BLS12-381, on natural numbers. Like `Algorithm` it uses no axiom, and `BlsG1` in the curves' proof says what it means.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.sig.specs.Algorithm use Curve, Point, add, double, inverse, minus, nothing, on_curve, root, times
+from Rattle.sig.specs.Bytes use number_at
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+unfoldable pub g1 : Curve
+g1 = record {
+  field = 4002409555221667393417789825735904156556882819939007885332058136124031650490837864442687629129015664037894272559787;
+  order = 52435875175126190479447740508185965837690552500527637822603658699938581184513;
+  a = 0;
+  b = 4;
+  gx = 3685416753713387016781088315183077757961620795782546409894578378688607592378376318836054947676345821548104185464507;
+  gy = 1339506544944476473020471379941921221584933875938349620426543736416511423956333506472724655353366534992391756441569 }
+
+-- A cube root of 1 modulo the field's order
+unfoldable pub beta : ℕ
+beta = 793479390729215512621379701633421447060886740281060493010456487427281649075476305620758731620350
+
+-- The curve's parameter without its sign. Its fourth power, less its square, plus 1 is the group's order.
+unfoldable pub parameter : ℕ
+parameter = 15132376222941642752
+
+-- k times the point, for the highest `bits` of 64 bits of k.
+unfoldable pub climb : Point → (k bits : ℕ) → Point
+climb p k zero = nothing
+climb p k (suc i) = let twice = double g1 (climb p k i) in cond (eqb (k / 2 ^ (63 - i) % 2) 1) (add g1 twice p) twice
+
+-- Whether the point (x, y) is in the group: the parameter's square times it is (beta x, -y).
+unfoldable pub in_group : (x y : ℕ) → Bool
+in_group x y =
+    let t = times g1.field in
+    let q = climb (climb (record { x = x; y = y; z = 1 }) parameter 64) parameter 64 in
+    let zz = t q.z q.z in
+    not (eqb q.z 0) && (eqb q.x (t (t beta x) zz) && eqb q.y (t (minus g1.field 0 y) (t zz q.z)))
+
+-- The larger of a number and its opposite
+unfoldable pub large : ℕ → Bool
+large y = ltb ((g1.field - 1) / 2) y
+
+unfoldable pub with_size : ℕ → Bool → ℕ
+with_size y larger = cond (eqb (cond (large y) 1 0) (cond larger 1 0)) y (minus g1.field 0 y)
+
+-- The point that a number of 384 bits tells: three bits, and x. The highest bit says that x is all there is, the next that the point is zero, whatever comes
+-- then, and the third that y is the larger one.
+unfoldable pub point_of : ℕ → Option Point
+point_of n =
+    let form = n / 2 ^ 381 in let x = n % 2 ^ 381 in
+    cond (eqb form 6 || eqb form 7) (some nothing)
+      (cond (not (eqb form 4 || eqb form 5) || not (ltb x g1.field)) none
+        (let y = with_size (root g1 x) (eqb form 5) in
+          cond (on_curve g1 x (root g1 x) && in_group x y) (some (record { x = x; y = y; z = 1 })) none))
+
+-- The number that tells the point.
+unfoldable pub told : Point → ℕ
+told p =
+    let t = times g1.field in let by = inverse g1.field p.z in let square = t by by in
+    let x = t p.x square in let y = t p.y (t square by) in
+    cond (eqb p.z 0) (6 * 2 ^ 381) (cond (large y) 5 4 * 2 ^ 381 + x)
+
+-- The sum of the first `count` points, if all of them are in the group.
+unfoldable pub so_far : List ℕ → (count : ℕ) → Option Point
+so_far bytes zero = some nothing
+so_far bytes (suc i) =
+    elim (so_far bytes i) [
+      | none ↦ none
+      | some sum ↦ elim (point_of (number_at bytes (48 * i) 48)) [ none ↦ none | some p ↦ some (add g1 sum p) ] ]
+
+-- What `bls12_381_aggregate_g1` answers: the sum in 48 bytes, or a code. 8: one of them isn't a point of the group, 14: there is none, 15: the last one is cut.
+unfoldable pub aggregate : List ℕ → ℕ ⊎ ℕ
+aggregate bytes =
+    cond (eqb (length bytes) 0) (inl 14)
+      (cond (not (eqb (length bytes % 48) 0)) (inl 15)
+        (elim (so_far bytes (length bytes / 48)) [ none ↦ inl 8 | some sum ↦ inr (told sum) ]))

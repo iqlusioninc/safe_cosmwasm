@@ -1,0 +1,323 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod Bls {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.sig.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌*◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt, pow-zero
+from native.List use get_or, length, replicate, set
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Digits use no_digits
+from Rattle.sig.crate.proofs.Forms use a_part, a_point, far_off, g1_add, g1_double, in_group_is, new_top, next_climb, no_points, no_y, not_points, on_curve_by, other_form, six_words, sized, so_far_none, so_far_some, stays_none, the_sum, told_point, told_zero, top_word, x_too_far, zero_told
+from Rattle.sig.crate.proofs.Recoveries use byte_put
+from Rattle.sig.crate.proofs.Sums use fits, found
+from Rattle.sig.crate.proofs.Values use one_value, same_values, value_small, zero_shown, zero_value
+from Rattle.sig.specs.Algorithm use Point, add, double, inverse, minus, nothing, on_curve, plus, power, root, times
+from Rattle.sig.specs.BlsStored use Reads, seen
+from Rattle.sig.specs.Bls use beta, climb, g1, large, parameter, point_of, so_far, told, with_size
+from Rattle.sig.specs.Field use IsElement, IsModulus, back, value
+from Rattle.sig.specs.Point use IsPoint, shown
+from Rattle.sig.specs.Verify use number_at
+from Rattle.sig.specs.Words use weight, word, words, words_below
+
+pub bls-number-returns : needs.bls-number-returns-goal
+bls-number-returns known =
+    six_words known.args.bytes.now known.args.start _ _ _ _ _ _ known.word_at.ensures.value known.word_at-2.ensures.value known.word_at-3.ensures.value
+      known.word_at-4.ensures.value known.word_at-5.ensures.value known.word_at-6.ensures.value
+
+pub bls-take_form-returns : needs.bls-take_form-returns-goal
+bls-take_form-returns known =
+    let old = known.args.number.old in let v = known.element-number.value in
+    let top = top_word old known.ranges.number-length known.ranges.number-items in
+    let new = new_top old (v % 2 ^ 61) known.ranges.number-length in let here = found old 5 known.element-number.is in
+    rw known.end-number (omega only (top.0, top.1, here), omega only (top.0, top.1, here, new))
+
+pub bls-put_form-overflow_add-number : needs.bls-put_form-overflow_add-number-goal
+bls-put_form-overflow_add-number known =
+    let old = known.args.number.old in let top = top_word old known.ranges.number-length known.ranges.number-items in
+    omega only (top.0, top.1, found old 5 known.element-number.is, known.requires.0, known.requires.1)
+
+pub bls-put_form-returns : needs.bls-put_form-returns-goal
+bls-put_form-returns known =
+    let old = known.args.number.old in let top = top_word old known.ranges.number-length known.ranges.number-items in
+    let new = new_top old (known.args.form * 2 ^ 61 + known.element-number.value) known.ranges.number-length in
+    rw known.end-number (omega only (top.0, found old 5 known.element-number.is, new))
+
+pub bls-bytes_of-loop-i-init : needs.bls-bytes_of-loop-i-init-goal
+unfolding number_at
+bls-bytes_of-loop-i-init known = (omega only, sym (no_digits known.args.number.now known.ranges.number-length known.ranges.number-items))
+
+pub bls-bytes_of-loop-i-preserved : needs.bls-bytes_of-loop-i-preserved-goal
+bls-bytes_of-loop-i-preserved known =
+    let inv = known.loop-i.invariant in let i = known.loop-i.i in let out = known.loop-i.out in
+    rw known.i.is (omega only known.loop-i-test.is,
+      subst (λ k. number_at (set out k (known.digit.result * 16 + known.digit-2.result)) 0 (i + 1) ≡ words known.args.number.now / 16 ^ (96 - 2 * (i + 1))) {x = 0 + i} {y = i} (omega only)
+        (byte_put 48 out (words known.args.number.now) 0 i known.place.result _ _ (omega only (known.loop-i-test.is, known.ranges-loop-i.out-length)) known.loop-i-test.is known.place.is inv.1
+          known.digit.ensures.value.0 known.digit-2.ensures.value.0))
+
+pub bls-bytes_of-returns : needs.bls-bytes_of-returns-goal
+bls-bytes_of-returns known =
+    let inv = known.loop-i.invariant in let e = words known.args.number.now in
+    let last : known.loop-i.i ≡ 48 = omega only (inv.0, known.loop-i-test.is) in
+    ap (number_at known.loop-i.out 0) (sym last) ∙ inv.1 ∙ ap (λ i. e / 16 ^ (96 - 2 * i)) last ∙ rw (pow-zero 16) (omega only)
+
+-- Six words that are 0
+six : List ℕ
+six = 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+
+no_six : (number : List ℕ) (negated : ℕ) → value 6 number negated six ≡ 0
+unfolding words_below six weight
+no_six number negated = zero_value 6 number negated six refl
+
+some_field : 0 < g1.field
+unfolding g1
+some_field = omega only
+
+six_fits : (number : List ℕ) → words number ≡ g1.field → IsElement number six
+unfolding words_below six
+six_fits number e = omega only (e, some_field)
+
+pub bls-climb-loop-bit-init : needs.bls-climb-loop-bit-init-goal
+unfolding climb
+bls-climb-loop-bit-init known = (omega only, known.nothing-result.ensures.value.0, known.nothing-result.ensures.value.1)
+
+pub bls-climb-double-result-requires : needs.bls-climb-double-result-requires-goal
+unfolding six
+bls-climb-double-result-requires known = (known.loop-bit.invariant.1, six_fits known.args.m.now.number known.requires.0)
+
+pub bls-climb-add-result-requires : needs.bls-climb-add-result-requires-goal
+unfolding six
+bls-climb-add-result-requires known = (known.double-result.ensures.value.0, known.requires.1, six_fits known.args.m.now.number known.requires.0)
+
+pub bls-climb-loop-bit-preserved : needs.bls-climb-loop-bit-preserved-goal
+unfolding six
+bls-climb-loop-bit-preserved known =
+    let m = known.args.m.now in let inv = known.loop-bit.invariant in let k = known.args.k in let place = known.bit.result in
+    let after : place + 1 ≡ known.loop-bit.bit = omega only (known.bit.is, known.loop-bit-test.is) in
+    let next = next_climb (seen m known.args.p.now) k place known.loop-bit.bit after inv.0 in
+    let zero = no_six m.number m.negated in
+    let twice : seen m known.double-result.result ≡ double g1 (climb (seen m known.args.p.now) k (64 - known.loop-bit.bit)) =
+      known.double-result.ensures.value.1 ∙ g1_double _ _ known.requires.0 zero _ ∙ ap (double g1) inv.2 in
+    elim known.if-k-eq1.branch [
+      | inl way ↦
+          let bit : eqb (k / 2 ^ place % 2) 1 ≡ true = (eqb-eq-true_iff _ _).1 way.if-k-eq1.is in
+          rw way.result-is (omega only (after, inv.0), way.add-result.ensures.value.0,
+            way.add-result.ensures.value.1 ∙ g1_add _ _ known.requires.0 zero _ _ ∙ ap (λ q. add g1 q (seen m known.args.p.now)) twice ∙ sym (next ∙ rw bit refl))
+      | inr way ↦
+          let bit : eqb (k / 2 ^ place % 2) 1 ≡ false = (eqb-eq-false_iff _ _).1 way.if-k-eq1.is in
+          rw way.result-is (omega only (after, inv.0), known.double-result.ensures.value.0, twice ∙ sym (next ∙ rw bit refl)) ]
+
+pub bls-bls12_381-invariant_of-result : needs.bls-bls12_381-invariant_of-result-goal
+unfolding weight words_below
+bls-bls12_381-invariant_of-result known = record { good = record { some = omega only; inverts = refl; is_one = refl; is_square = refl } }
+
+pub bls-bls12_381-invariant_of-result-2 : needs.bls-bls12_381-invariant_of-result-2-goal
+unfolding weight words_below value back g1 beta
+bls-bls12_381-invariant_of-result-2 known =
+    record { good = record { field_is = refl; b_is = (omega only, refl); cube_is = (omega only, refl); roots = refl; divides = refl; half_is = refl } }
+
+-- Climbing twice by the curve's parameter, from a point whose z is 1.
+climbed_twice : (p q r : Point) → p.z ≡ 1 → q ≡ climb p 15132376222941642752 64 → r ≡ climb q 15132376222941642752 64
+    → climb (climb (record { x = p.x; y = p.y; z = 1 }) parameter 64) parameter 64 ≡ r
+unfolding parameter
+climbed_twice p q r flat one two =
+    let same : p ≡ record { x = p.x; y = p.y; z = 1 } = ap (λ z. record { x = p.x; y = p.y; z = z }) flat in
+    sym (two ∙ ap (λ q. climb q 15132376222941642752 64) (one ∙ ap (λ p. climb p 15132376222941642752 64) same))
+
+pub bls-in_g1-returns-then-is_zero : needs.bls-in_g1-returns-then-is_zero-goal
+bls-in_g1-returns-then-is_zero known =
+    let m = known.args.c.now.field in let p = seen m known.args.p.now in
+    sym (far_off p.x p.y (seen m known.climb-q.result) (climbed_twice p _ _ known.requires.1 known.climb.ensures.value.1 known.climb-q.ensures.value.1)
+      (zero_shown 6 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good _ known.climb-q.ensures.value.0.2 ∙ sym known.is_zero.ensures.value ∙ known.if-is_zero.is))
+
+pub bls-in_g1-difference-requires : needs.bls-in_g1-difference-requires-goal
+unfolding six
+bls-in_g1-difference-requires known = (six_fits known.args.c.now.field.number known.ranges.c-invariant.good.field_is, known.requires.0.1)
+
+pub bls-in_g1-returns : needs.bls-in_g1-returns-goal
+unfolding six
+bls-in_g1-returns known =
+    let c = known.args.c.now in let m = c.field in let good = known.ranges.c-field-invariant.good in let size = known.ranges.c-field-number-length in
+    let is_f = known.ranges.c-invariant.good.field_is in let p = seen m known.args.p.now in let q = seen m known.climb-q.result in let v = value 6 m.number m.negated in
+    let zz : v known.times-zz.result ≡ times g1.field q.z q.z = known.times-zz.ensures.value.1 ∙ rw is_f refl in
+    let new_x : v known.times-x.result ≡ times g1.field (times g1.field beta p.x) (times g1.field q.z q.z) =
+      known.times-x.ensures.value.1 ∙ rw (known.times.ensures.value.1, known.ranges.c-invariant.good.cube_is.1, zz, is_f) refl in
+    let new_y : v known.times-y.result ≡ times g1.field (minus g1.field 0 p.y) (times g1.field (times g1.field q.z q.z) q.z) =
+      known.times-y.ensures.value.1 ∙ rw (known.difference.ensures.value.1, known.times-2.ensures.value.1, no_six m.number m.negated, zz, is_f) refl in
+    let at = climbed_twice p _ _ known.requires.1 known.climb.ensures.value.1 known.climb-q.ensures.value.1 in
+    let some = zero_shown 6 m.number m.negated size good _ known.climb-q.ensures.value.0.2 ∙ sym known.is_zero.ensures.value ∙ known.if-is_zero.is in
+    let one : eqb q.x (times g1.field (times g1.field beta p.x) (times g1.field q.z q.z)) ≡ known.same.result =
+      ap (eqb q.x) (sym new_x) ∙ same_values 6 m.number m.negated size good _ _ known.climb-q.ensures.value.0.0 known.times-x.ensures.value.0 ∙ sym known.same.ensures.value in
+    let two : eqb q.y (times g1.field (minus g1.field 0 p.y) (times g1.field (times g1.field q.z q.z) q.z)) ≡ eqb (words known.climb-q.result.y) (words known.times-y.result) =
+      ap (eqb q.y) (sym new_y) ∙ same_values 6 m.number m.negated size good _ _ known.climb-q.ensures.value.0.1 known.times-y.ensures.value.0 in
+    let all = in_group_is p.x p.y q at _ _ some one two in
+    elim known.after-if-same.branch [
+      | inl way ↦ way.value-is ∙ sym (all ∙ rw (way.if-same.is, sym way.same-then-same.ensures.value ∙ way.if-same-then-same.is) refl)
+      | inr way ↦ way.value-is ∙ sym (all ∙ elim way.not-then-same.branch [
+        | inl it ↦ rw it.if-same.is refl
+        | inr it ↦ rw (it.if-same.is, sym it.same-then-same.ensures.value ∙ it.if-same-then-same.is) refl ]) ]
+
+pub bls-read_g1-returns-then-form-eq7 : needs.bls-read_g1-returns-then-form-eq7-goal
+bls-read_g1-returns-then-form-eq7 known =
+    let n = known.number-x.ensures.value in let form = sym (known.take_form-form.ensures.value.0 ∙ ap (λ n. n / 2 ^ 381) n) in
+    (known.nothing.ensures.value.0,
+      zero_told _ (elim known.after-if-form-eq6-2.branch [ | inl way ↦ inl (form ∙ way.if-form-eq6.is) | inr way ↦ inr (form ∙ way.if-form-eq7.is) ]) ∙ ap some (sym known.nothing.ensures.value.1))
+
+pub bls-read_g1-returns-then-not-below : needs.bls-read_g1-returns-then-not-below-goal
+bls-read_g1-returns-then-not-below known =
+    let n = known.number-x.ensures.value in let form = known.take_form-form.ensures.value.0 ∙ ap (λ n. n / 2 ^ 381) n in
+    let rest = known.take_form-form.ensures.value.1 ∙ ap (λ n. n % 2 ^ 381) n in
+    elim known.after-if-form-ne4-2.branch [
+      | inl way ↦ other_form _ (λ e. known.if-form-eq6.is (form ∙ e)) (λ e. known.if-form-eq7.is (form ∙ e)) (λ e. way.if-form-ne4.is (form ∙ e)) (λ e. way.if-form-ne5.is (form ∙ e))
+      | inr way ↦ x_too_far _ (λ e. known.if-form-eq6.is (form ∙ e)) (λ e. known.if-form-eq7.is (form ∙ e)) (elim way.not-then-form-ne4.branch [ | inl it ↦ inl (sym form ∙ it.if-form-ne4.is) | inr it ↦ inr (sym form ∙ it.if-form-ne5.is) ])
+          (rw (← rest, ← known.ranges.c-invariant.good.field_is) (sym way.below.ensures.value ∙ way.if-not-below.is)) ]
+
+-- What the program has when it has looked for a root of x: `right` is x³ + 4, `r` the root and `square` its square.
+mod _ (number : List ℕ) (negated : ℕ) {one square : List ℕ} (size : length number ≡ 6) (good : IsModulus 6 number negated one square) (is_f : words number ≡ g1.field) where
+  abbrev v : List ℕ → ℕ
+  v = value 6 number negated
+
+  looked : (n : ℕ) (entered right r squared b power_words : List ℕ) (same : Bool) → n < g1.field → v entered ≡ n % words number → v b ≡ 4 → words power_words ≡ (g1.field + 1) / 4
+      → v right ≡ plus (words number) (times (words number) (v entered) (times (words number) (v entered) (v entered))) (v b)
+      → v r ≡ power (words number) (v right) (words power_words) → v squared ≡ times (words number) (v r) (v r)
+      → IsElement number squared → IsElement number right → same ≡ eqb (words squared) (words right)
+      → (v entered ≡ n) × (root g1 n ≡ v r) × (on_curve g1 n (root g1 n) ≡ same)
+  looked n entered right r squared b power_words same small is_n is_b is_power is_right is_r is_squared fits fits_right is_same =
+      let x : v entered ≡ n = is_n ∙ ap (λ f. n % f) is_f ∙ mod-eq_of_lt small in
+      let got = on_curve_by n (v right) (v r) (is_right ∙ rw (x, is_b, is_f) refl) (is_r ∙ rw (is_f, is_power) refl) in
+      (x, got.0, got.1 ∙ ap (λ s. eqb s (v right)) (sym (is_squared ∙ rw is_f refl)) ∙ same_values 6 number negated size good _ _ fits fits_right ∙ sym is_same)
+
+near_field : {a b : ℕ} → ltb a b ≡ true → a < b
+near_field e = (ltb-eq-true_iff _ _).0 e
+
+pub bls-read_g1-returns-then-not-same : needs.bls-read_g1-returns-then-not-same-goal
+bls-read_g1-returns-then-not-same known =
+    let c = known.args.c.now in let m = c.field in let nice = known.ranges.c-invariant.good in
+    let n = known.number-x.ensures.value in let form = known.take_form-form.ensures.value.0 ∙ ap (λ n. n / 2 ^ 381) n in
+    let rest = known.take_form-form.ensures.value.1 ∙ ap (λ n. n % 2 ^ 381) n in
+    let near : ltb (number_at known.args.bytes.now known.args.start 48 % 2 ^ 381) g1.field ≡ true = rw (← rest, ← nice.field_is) (sym known.below.ensures.value ∙ known.if-not-below.is) in
+    let got = looked m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good nice.field_is _ known.enter-x.result known.sum-right.result known.raise-root.result
+      known.times-3.result c.b c.to_root known.same.result (near_field near) (known.enter-x.ensures.value.1 ∙ ap (λ n. n % words m.number) rest) nice.b_is.1 nice.roots
+      (known.sum-right.ensures.value.1 ∙ rw (known.times-2.ensures.value.1, known.times.ensures.value.1) refl) known.raise-root.ensures.value.1 known.times-3.ensures.value.1
+      known.times-3.ensures.value.0 known.sum-right.ensures.value.0 known.same.ensures.value in
+    no_y _ (λ e. known.if-form-eq6.is (form ∙ e)) (λ e. known.if-form-eq7.is (form ∙ e))
+      (elim known.not-then-form-ne4.branch [ | inl it ↦ inl (sym form ∙ it.if-form-ne4.is) | inr it ↦ inr (sym form ∙ it.if-form-ne5.is) ]) near (got.2 ∙ known.if-not-same.is)
+
+pub bls-read_g1-difference-y-requires : needs.bls-read_g1-difference-y-requires-goal
+unfolding six
+bls-read_g1-difference-y-requires known = (six_fits known.args.c.now.field.number known.ranges.c-invariant.good.field_is, known.raise-root.ensures.value.0)
+
+pub bls-read_g1-in_g1-requires : needs.bls-read_g1-in_g1-requires-goal
+bls-read_g1-in_g1-requires known =
+    let m = known.args.c.now.field in let one = one_value 6 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good in
+    ((known.enter-x.ensures.value.0, elim known.if-large-form.branch [ | inl way ↦ rw way.y-is known.raise-root.ensures.value.0 | inr way ↦ rw way.y-is way.difference-y.ensures.value.0 ], one.0), one.1)
+
+pub bls-read_g1-returns : needs.bls-read_g1-returns-goal
+unfolding large six
+bls-read_g1-returns known =
+    let c = known.args.c.now in let m = c.field in let nice = known.ranges.c-invariant.good in let v = value 6 m.number m.negated in
+    let n = known.number-x.ensures.value in let form = known.take_form-form.ensures.value.0 ∙ ap (λ n. n / 2 ^ 381) n in
+    let rest = known.take_form-form.ensures.value.1 ∙ ap (λ n. n % 2 ^ 381) n in
+    let near : ltb (number_at known.args.bytes.now known.args.start 48 % 2 ^ 381) g1.field ≡ true = rw (← rest, ← nice.field_is) (sym known.below.ensures.value ∙ known.if-not-below.is) in
+    let one = one_value 6 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good in
+    let got = looked m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good nice.field_is _ known.enter-x.result known.sum-right.result known.raise-root.result
+      known.times-3.result c.b c.to_root known.same.result (near_field near) (known.enter-x.ensures.value.1 ∙ ap (λ n. n % words m.number) rest) nice.b_is.1 nice.roots
+      (known.sum-right.ensures.value.1 ∙ rw (known.times-2.ensures.value.1, known.times.ensures.value.1) refl) known.raise-root.ensures.value.1 known.times-3.ensures.value.1
+      known.times-3.ensures.value.0 known.sum-right.ensures.value.0 known.same.ensures.value in
+    let y = known.if-large-form.y in let r = v known.raise-root.result in
+    let is_large : large r ≡ known.below-large.result = sym (known.below-large.ensures.value ∙ rw (nice.half_is, known.leave.ensures.value) refl) in
+    let test : (t : Bool) → beq known.below-large.result (eqb known.take_form-form.result 5) ≡ t → with_size r (eqb (number_at known.args.bytes.now known.args.start 48 / 2 ^ 381) 5) ≡ cond t r (minus g1.field 0 r) =
+      λ t e. sized r _ t (rw (is_large, ← form) e) in
+    let chosen : (IsElement m.number y) × (with_size r (eqb (number_at known.args.bytes.now known.args.start 48 / 2 ^ 381) 5) ≡ v y) =
+      elim known.if-large-form.branch [
+        | inl way ↦ rw way.y-is (known.raise-root.ensures.value.0, test true way.if-large-form.is)
+        | inr way ↦ rw way.y-is (way.difference-y.ensures.value.0, test false way.if-large-form.is ∙ sym (way.difference-y.ensures.value.1 ∙ rw (no_six m.number m.negated, nice.field_is) refl)) ] in
+    let told_as = a_point _ (λ e. known.if-form-eq6.is (form ∙ e)) (λ e. known.if-form-eq7.is (form ∙ e))
+      (elim known.not-then-form-ne4.branch [ | inl it ↦ inl (sym form ∙ it.if-form-ne4.is) | inr it ↦ inr (sym form ∙ it.if-form-ne5.is) ]) near (v y) known.in_g1.result (got.2 ∙ known.if-not-same.is)
+      (ap (λ r. with_size r (eqb (number_at known.args.bytes.now known.args.start 48 / 2 ^ 381) 5)) got.1 ∙ chosen.1) (rw (← got.0) (sym known.in_g1.ensures.value)) in
+    elim known.if-in_g1.branch [
+      | inl way ↦ rw way.value-is ((known.enter-x.ensures.value.0, chosen.0, one.0), told_as ∙ rw (way.if-in_g1.is, one.1, got.0) refl)
+      | inr way ↦ rw way.value-is (told_as ∙ rw way.if-in_g1.is refl) ]
+
+none_there : words (replicate 6 0) ≡ 0
+unfolding words_below weight replicate
+none_there = refl
+
+pub bls-write_g1-put_form-requires : needs.bls-write_g1-put_form-requires-goal
+bls-write_g1-put_form-requires known = (omega only none_there, omega only)
+
+pub bls-write_g1-returns-then-is_zero : needs.bls-write_g1-returns-then-is_zero-goal
+bls-write_g1-returns-then-is_zero known =
+    let m = known.args.c.now.field in
+    let flat = zero_shown 6 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good _ known.requires.2 ∙ sym known.is_zero.ensures.value ∙ known.if-is_zero.is in
+    known.bytes_of.ensures.value ∙ known.put_form.ensures.value ∙ ap (λ n. 6 * 2 ^ 381 + n) none_there ∙ sym (told_zero (seen m known.args.p.now) flat)
+
+field_room : g1.field < 2 ^ 381
+unfolding g1
+field_room = omega only
+
+pub bls-write_g1-put_form-2-requires : needs.bls-write_g1-put_form-2-requires-goal
+bls-write_g1-put_form-2-requires known =
+    let m = known.args.c.now.field in let small = value_small 6 m.number m.negated known.times.result known.ranges.c-field-invariant.good.some in
+    (omega only (known.leave-x.ensures.value, small, known.ranges.c-invariant.good.field_is, field_room),
+      elim known.if-below.branch [ | inl way ↦ omega only way.value-is | inr way ↦ omega only way.value-is ])
+
+pub bls-write_g1-returns : needs.bls-write_g1-returns-goal
+unfolding inverse large
+bls-write_g1-returns known =
+    let c = known.args.c.now in let m = c.field in let nice = known.ranges.c-invariant.good in let v = value 6 m.number m.negated in let p = seen m known.args.p.now in
+    let far = zero_shown 6 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good _ known.requires.2 ∙ sym known.is_zero.ensures.value ∙ known.if-is_zero.is in
+    let is_x : words known.leave-x.result ≡ times g1.field p.x (v known.times-square.result) = known.leave-x.ensures.value ∙ known.times.ensures.value.1 ∙ rw nice.field_is refl in
+    let is_y : words known.leave-y.result ≡ times g1.field p.y (times g1.field (v known.times-square.result) (v known.raise-by.result)) =
+      known.leave-y.ensures.value ∙ known.times-3.ensures.value.1 ∙ rw (known.times-2.ensures.value.1, nice.field_is) refl in
+    let is_large : large (words known.leave-y.result) ≡ known.below.result = sym (known.below.ensures.value ∙ rw nice.half_is refl) in
+    let form : known.if-below.value ≡ cond (large (words known.leave-y.result)) 5 4 =
+      elim known.if-below.branch [ | inl way ↦ way.value-is ∙ sym (rw (is_large, way.if-below.is) refl) | inr way ↦ way.value-is ∙ sym (rw (is_large, way.if-below.is) refl) ] in
+    known.bytes_of-2.ensures.value ∙ known.put_form-2.ensures.value
+      ∙ sym (told_point p (v known.raise-by.result) (v known.times-square.result) _ _ _ far (known.raise-by.ensures.value.1 ∙ rw (nice.field_is, nice.divides) refl)
+        (known.times-square.ensures.value.1 ∙ rw nice.field_is refl) is_x is_y form)
+
+pub bls-aggregate_g1-returns-then-len-eq0 : needs.bls-aggregate_g1-returns-then-len-eq0-goal
+bls-aggregate_g1-returns-then-len-eq0 known = no_points known.args.points.now (sym known.len.ensures.value ∙ known.if-len-eq0.is)
+
+pub bls-aggregate_g1-returns-then-len-ne0 : needs.bls-aggregate_g1-returns-then-len-ne0-goal
+bls-aggregate_g1-returns-then-len-ne0 known =
+    a_part known.args.points.now (λ e. known.if-len-eq0.is (known.len.ensures.value ∙ e)) (λ e. known.if-len-ne0.is (ap (λ n. n % 48) known.len-2.ensures.value ∙ e))
+
+pub bls-aggregate_g1-loop-i-init : needs.bls-aggregate_g1-loop-i-init-goal
+unfolding so_far
+bls-aggregate_g1-loop-i-init known = (omega only, known.nothing-all.ensures.value.0, ap some (sym known.nothing-all.ensures.value.1))
+
+pub bls-aggregate_g1-returns-else-read_g1 : needs.bls-aggregate_g1-returns-else-read_g1-goal
+bls-aggregate_g1-returns-else-read_g1 known =
+    let bytes = known.args.points.now in let inv = known.loop-i.invariant in let i = known.loop-i.i in
+    let is_none : point_of (number_at bytes (48 * i) 48) ≡ none = subst (λ r. Reads known.args.c.now.field (number_at bytes (48 * i) 48) r) known.in-None.is known.read_g1-p.ensures.value in
+    let count : length bytes / 48 - (i + 1) + (i + 1) ≡ length bytes / 48 = omega only (known.loop-i-test.is, known.count.is, known.len-3.ensures.value) in
+    not_points bytes (λ e. known.if-len-eq0.is (known.len.ensures.value ∙ e)) (ap (λ n. n % 48) (sym known.len-2.ensures.value) ∙ known.if-len-ne0.is)
+      (ap (so_far bytes) (sym count) ∙ stays_none bytes (i + 1) (length bytes / 48 - (i + 1)) (so_far_none bytes i _ inv.2 is_none))
+
+pub bls-aggregate_g1-add-all-requires : needs.bls-aggregate_g1-add-all-requires-goal
+unfolding six
+bls-aggregate_g1-add-all-requires known =
+    let got = subst (λ r. Reads known.args.c.now.field (number_at known.args.points.now (48 * known.loop-i.i) 48) r) known.in-Some.is known.read_g1-p.ensures.value in
+    (known.loop-i.invariant.1, got.0, six_fits known.args.c.now.field.number known.ranges.c-invariant.good.field_is)
+
+pub bls-aggregate_g1-loop-i-preserved : needs.bls-aggregate_g1-loop-i-preserved-goal
+unfolding six
+bls-aggregate_g1-loop-i-preserved known =
+    let m = known.args.c.now.field in let inv = known.loop-i.invariant in let i = known.loop-i.i in
+    let got = subst (λ r. Reads m (number_at known.args.points.now (48 * i) 48) r) known.in-Some.is known.read_g1-p.ensures.value in
+    rw known.i.is (omega only known.loop-i-test.is, known.add-all.ensures.value.0,
+      so_far_some known.args.points.now i _ _ inv.2 got.1 ∙ ap some (sym (known.add-all.ensures.value.1 ∙ g1_add _ _ known.ranges.c-invariant.good.field_is (no_six m.number m.negated) _ _)))
+
+pub bls-aggregate_g1-returns : needs.bls-aggregate_g1-returns-goal
+bls-aggregate_g1-returns known =
+    let bytes = known.args.points.now in let inv = known.loop-i.invariant in
+    let last : known.loop-i.i ≡ length bytes / 48 = omega only (inv.0, known.loop-i-test.is, known.count.is, known.len-3.ensures.value) in
+    the_sum bytes (λ e. known.if-len-eq0.is (known.len.ensures.value ∙ e)) (ap (λ n. n % 48) (sym known.len-2.ensures.value) ∙ known.if-len-ne0.is) _ (ap (so_far bytes) (sym last) ∙ inv.2)
+      ∙ ap inr (sym known.write_g1.ensures.value)

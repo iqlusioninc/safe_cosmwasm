@@ -1,0 +1,183 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- On y² = x³ + b, where beta is a cube root of 1 other than 1, the map (x, y) ↦ (beta x, y) is a homomorphism, and P, its image and the image of that
+-- add up to zero.
+
+from curves.Formulas use Stands, equation_is, neg_y_is, nonsingular_is, opposite_stands, part_h, part_r, part_s, part_u, same_point, same_stands, short, sum_stands, sum_x, sum_y, twice_stands, twice_x, twice_y, twice_z, zero_stands
+from mathlib.Algebra.Arithmetic.NatCast use #◌, #⟨◌⟩
+from mathlib.Algebra.Group.DivInvMonoid use eq-neg_of_add-eq-zero_left
+from mathlib.Algebra.Group.Defs use neg-add_cancel
+from mathlib.Algebra.Group.Monoid use add-zero, succ-nsmul, zero-add, zero-nsmul
+from mathlib.Algebra.GroupWithZero.Basic use mul-ne-zero
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Nonsingular
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group
+from mathlib.Core.Prelude use DecidableEq
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Algebra use Field
+from mathlib.Prelude.Base use Coded, ap, ap₂, by_em, refl, subst, suc, sym, zero, ℕ, 𝟘, 𝟙, -◌, ◌*◌, ◌+◌, ◌-◌, ◌•◌, ◌∙◌, ◌≡◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, found, in_ring, ring_using, terms, ◌⨾◌
+from std.Logic use ◌≢◌
+mod Nonsingular where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use «unfold»
+
+mod _ {F : Type 0} ⦃cF : Coded F⦄ ⦃fF : Field F⦄ ⦃dF : DecidableEq F⦄ (a b beta : F) (no_a : a ≡ 𝟘) (two : #⟨ F ⟩ 2 ≢ 𝟘) (three : #⟨ F ⟩ 3 ≢ 𝟘) (smooth : # 4 * (a * (a * a)) + # 27 * (b * b) ≢ 𝟘)
+    (cube : beta * beta + beta + 𝟙 ≡ 𝟘) where
+  whole : beta * beta * beta ≡ 𝟙
+  whole = ring_using (in_ring F ⨾ cube) (reify terms) found tt
+
+  beta_some : beta ≢ 𝟘
+  beta_some e = absurd (one_some (ring_using (in_ring F ⨾ cube ⨾ e) (reify terms) found tt)) where
+    one_some : ◌≡◌ {A = F} (# 2) 𝟘 → ⊥
+    one_some = two
+
+  still_on : (x y : F) → Nonsingular (short a b) x y → Nonsingular (short a b) (beta * x) y
+  still_on x y h =
+      let e = (equation_is a b x y).0 (Nonsingular.unfold h).0 in
+      nonsingular_is a b (beta * x) y two smooth ((equation_is a b (beta * x) y).1 (ring_using (in_ring F ⨾ e ⨾ whole ⨾ no_a) (reify terms) found tt))
+
+  pub turn : Point (short a b) → Point (short a b)
+  turn Point.zero = Point.zero
+  turn (Point.some x y h) = Point.some (beta * x) y (still_on x y h)
+
+  pub turned_stands : (X Y Z : F) (P : Point (short a b)) → Stands X Y Z P → Stands (beta * X) Y Z (turn P)
+  unfolding Stands turn
+  turned_stands X Y Z Point.zero s = s
+  turned_stands X Y Z (Point.some x y h) s = (s.0, rw s.1 (by_ring (reify terms) tt), s.2)
+
+  -- Numbers that stand for a point and those for its image, with another Z.
+  same_turned : (X Y Z X' Y' Z' : F) (P Q : Point (short a b)) → Stands X Y Z P → Stands X' Y' Z' Q → X' ≡ X → Y' ≡ Y → Z' ≡ beta * Z → turn P ≡ Q
+  unfolding turn
+  same_turned X Y Z X' Y' Z' P Q s t ex ey ez = by_em (Z ≡ 𝟘) none some where
+    none : Z ≡ 𝟘 → turn P ≡ Q
+    none z = ap turn (zero_stands P s z) ∙ sym (zero_stands Q t (ez ∙ rw z (by_ring (reify terms) tt)))
+    some : Z ≢ 𝟘 → turn P ≡ Q
+    some n =
+        same_stands {a = a} {b = b} (beta * X) Y Z X' Y' Z' n (λ z. mul-ne-zero beta_some n (sym ez ∙ z)) (turn P) Q (turned_stands X Y Z P s) t
+          (rw (ex, ez) (ring_using (in_ring F ⨾ whole) (reify terms) found tt)) (rw (ey, ez) (ring_using (in_ring F ⨾ whole) (reify terms) found tt))
+
+  -- The same numbers stand for one point.
+  one_point : (X Y Z X' Y' Z' : F) (P Q : Point (short a b)) → Stands X Y Z P → Stands X' Y' Z' Q → X' ≡ X → Y' ≡ Y → Z' ≡ Z → P ≡ Q
+  one_point X Y Z X' Y' Z' P Q s t ex ey ez = by_em (Z ≡ 𝟘) (λ z. zero_stands P s z ∙ sym (zero_stands Q t (ez ∙ z)))
+    λ n. same_stands {a = a} {b = b} X Y Z X' Y' Z' n (λ z. n (sym ez ∙ z)) P Q s t (rw (ex, ez) (by_ring (reify terms) tt)) (rw (ey, ez) (by_ring (reify terms) tt))
+
+  one_some : 𝟙 {α = F} ≢ 𝟘
+  one_some e = two (ring_using (in_ring F ⨾ e) (reify terms) found tt)
+
+  flat : (x y : F) (h : Nonsingular (short a b) x y) → Stands x y 𝟙 (Point.some x y h)
+  unfolding Stands
+  flat x y h = (one_some, by_ring (reify terms) tt, by_ring (reify terms) tt)
+
+  pub turn_adds : (P Q : Point (short a b)) → turn (P + Q) ≡ turn P + turn Q
+  unfolding turn
+  turn_adds Point.zero Q = ap turn (zero-add Q) ∙ sym (zero-add (turn Q))
+  turn_adds P Point.zero = ap turn (add-zero P) ∙ sym (add-zero (turn P))
+  turn_adds (Point.some x y h) (Point.some x' y' h') = by_em (H ≡ 𝟘) level apart where
+    P : Point (short a b)
+    P = Point.some x y h
+    Q : Point (short a b)
+    Q = Point.some x' y' h'
+    s : Stands x y 𝟙 P
+    s = flat x y h
+    t : Stands x' y' 𝟙 Q
+    t = flat x' y' h'
+    s' : Stands (beta * x) y 𝟙 (turn P)
+    s' = turned_stands x y 𝟙 P s
+    t' : Stands (beta * x') y' 𝟙 (turn Q)
+    t' = turned_stands x' y' 𝟙 Q t
+    H : F
+    H = part_h {a = a} {b = b} x y 𝟙 x' y' 𝟙
+    H' : F
+    H' = part_h {a = a} {b = b} (beta * x) y 𝟙 (beta * x') y' 𝟙
+    R : F
+    R = part_r {a = a} {b = b} x y 𝟙 x' y' 𝟙
+    H_is : H' ≡ beta * H
+    H_is = by_ring (reify terms) tt
+    apart : H ≢ 𝟘 → turn (P + Q) ≡ turn P + turn Q
+    apart n =
+        same_turned _ _ _ _ _ _ (P + Q) (turn P + turn Q) (sum_stands x y 𝟙 x' y' 𝟙 one_some one_some P Q s t n)
+          (sum_stands (beta * x) y 𝟙 (beta * x') y' 𝟙 one_some one_some (turn P) (turn Q) s' t' (λ z. mul-ne-zero beta_some n (sym H_is ∙ z)))
+          (ring_using (in_ring F ⨾ whole) (reify terms) found tt) (ring_using (in_ring F ⨾ whole) (reify terms) found tt) (by_ring (reify terms) tt)
+    twice : P ≡ Q → turn (P + Q) ≡ turn P + turn Q
+    twice e =
+        subst (λ Q. turn (P + Q) ≡ turn P + turn Q) e
+          (one_point _ _ _ _ _ _ (turn (P + P)) (turn P + turn P) (turned_stands _ _ _ (P + P) (twice_stands two x y 𝟙 P s)) (twice_stands two (beta * x) y 𝟙 (turn P) s')
+            (ring_using (in_ring F ⨾ whole ⨾ no_a) (reify terms) found tt) (ring_using (in_ring F ⨾ whole ⨾ no_a) (reify terms) found tt) (by_ring (reify terms) tt))
+    level : H ≡ 𝟘 → turn (P + Q) ≡ turn P + turn Q
+    level z = by_em (R ≡ 𝟘) (λ r. twice (same_stands x y 𝟙 x' y' 𝟙 one_some one_some P Q s t z r))
+      λ r. ap turn (opposite_stands x y 𝟙 x' y' 𝟙 one_some one_some P Q s t z r)
+        ∙ sym (opposite_stands (beta * x) y 𝟙 (beta * x') y' 𝟙 one_some one_some (turn P) (turn Q) s' t' (H_is ∙ rw z (by_ring (reify terms) tt)) r)
+
+  pub turn_zero : turn Point.zero ≡ Point.zero
+  unfolding turn
+  turn_zero = refl
+
+  pub turn_times : (n : ℕ) (P : Point (short a b)) → turn (n • P) ≡ n • turn P
+  turn_times zero P = ap turn (zero-nsmul P) ∙ turn_zero ∙ sym (zero-nsmul (turn P))
+  turn_times (suc n) P = ap turn (succ-nsmul P n) ∙ turn_adds (n • P) P ∙ ap (λ Q. Q + turn P) (turn_times n P) ∙ sym (succ-nsmul (turn P) n)
+
+  pub turn_minus : (P : Point (short a b)) → turn (- P) ≡ - turn P
+  turn_minus P = eq-neg_of_add-eq-zero_left (sym (turn_adds (- P) P) ∙ ap turn (neg-add_cancel P) ∙ turn_zero)
+
+  pub turns : (P : Point (short a b)) → P + turn P + turn (turn P) ≡ Point.zero
+  unfolding turn
+  turns Point.zero = ap (λ Q. Q + Point.zero) (zero-add Point.zero) ∙ zero-add Point.zero
+  turns (Point.some x y h) = by_em (x ≡ 𝟘) central general where
+    P : Point (short a b)
+    P = Point.some x y h
+    Q : Point (short a b)
+    Q = turn P
+    s : Stands x y 𝟙 P
+    s = flat x y h
+    s' : Stands (beta * x) y 𝟙 Q
+    s' = turned_stands x y 𝟙 P s
+    s'' : Stands (beta * (beta * x)) y 𝟙 (turn Q)
+    s'' = turned_stands (beta * x) y 𝟙 Q s'
+    e : y * y ≡ x * (x * x + a) + b
+    e = (equation_is a b x y).0 (Nonsingular.unfold h).0
+    twice_y_some : y ≢ 𝟘 → # 2 * (y * 𝟙) ≢ 𝟘
+    twice_y_some n = mul-ne-zero two (mul-ne-zero n one_some)
+    central : x ≡ 𝟘 → P + Q + turn Q ≡ Point.zero
+    central z =
+        let y_some : y ≢ 𝟘 = λ f. smooth (ring_using (in_ring F ⨾ e ⨾ z ⨾ f ⨾ no_a) (reify terms) found tt) in
+        let still : Q ≡ P = sym (one_point x y 𝟙 (beta * x) y 𝟙 P Q s s' (ring_using (in_ring F ⨾ z) (reify terms) found tt) refl refl) in
+        let n = twice_y_some y_some in
+        let all : P + P + P ≡ Point.zero =
+          opposite_stands {a = a} {b = b} (twice_x a x y 𝟙) (twice_y a x y 𝟙) (twice_z y 𝟙) x y 𝟙 n one_some (P + P) P (twice_stands two x y 𝟙 P s) s
+            (ring_using (in_ring F ⨾ z ⨾ no_a) (reify terms) found tt)
+            (λ f. mul-ne-zero (mul-ne-zero n n) (mul-ne-zero n n) (ring_using (in_ring F ⨾ f ⨾ z ⨾ no_a) (reify terms) found tt)) in
+        ap₂ (λ A B. P + A + B) still (ap turn still ∙ still) ∙ all
+    general : x ≢ 𝟘 → P + Q + turn Q ≡ Point.zero
+    general n =
+        by_em (y ≡ 𝟘)
+          (λ f. ap (λ A. A + turn Q) (same_stands {a = a} {b = b} X Y Z (beta * (beta * x)) y 𝟙 Z_some one_some (P + Q) (turn Q) S s'' level (ring_using (in_ring F ⨾ f) (reify terms) found tt))
+            ∙ zero_stands (turn Q + turn Q) (twice_stands two (beta * (beta * x)) y 𝟙 (turn Q) s'') (rw f (by_ring (reify terms) tt)))
+          λ m. opposite_stands {a = a} {b = b} X Y Z (beta * (beta * x)) y 𝟙 Z_some one_some (P + Q) (turn Q) S s'' level
+            (λ f. mul-ne-zero (mul-ne-zero two m) (mul-ne-zero (mul-ne-zero Z_some Z_some) Z_some) (sym double_y ∙ f)) where
+      h' : F
+      h' = part_h {a = a} {b = b} x y 𝟙 (beta * x) y 𝟙
+      r' : F
+      r' = part_r {a = a} {b = b} x y 𝟙 (beta * x) y 𝟙
+      u' : F
+      u' = part_u {a = a} {b = b} x y 𝟙 (beta * x) y 𝟙
+      v' : F
+      v' = part_s {a = a} {b = b} x y 𝟙 (beta * x) y 𝟙
+      X : F
+      X = sum_x u' h' r'
+      Y : F
+      Y = sum_y u' v' h' r'
+      Z : F
+      Z = h' * (𝟙 * 𝟙)
+      not_one : beta - 𝟙 ≢ 𝟘
+      not_one f = three (ring_using (in_ring F ⨾ cube ⨾ f) (reify terms) found tt)
+      h_some : h' ≢ 𝟘
+      h_some f = mul-ne-zero not_one n (ring_using (in_ring F ⨾ f) (reify terms) found tt)
+      Z_some : Z ≢ 𝟘
+      Z_some f = h_some (ring_using (in_ring F ⨾ f) (reify terms) found tt)
+      S : Stands X Y Z (P + Q)
+      S = sum_stands x y 𝟙 (beta * x) y 𝟙 one_some one_some P Q s s' h_some
+      level : part_h {a = a} {b = b} X Y Z (beta * (beta * x)) y 𝟙 ≡ 𝟘
+      level = ring_using (in_ring F ⨾ cube) (reify terms) found tt
+      double_y : part_r {a = a} {b = b} X Y Z (beta * (beta * x)) y 𝟙 ≡ # 2 * y * (Z * Z * Z)
+      double_y = by_ring (reify terms) tt

@@ -2,11 +2,11 @@
 
 `secp256k1_verify`, `secp256k1_recover_pubkey`, `secp256r1_verify`, `secp256r1_recover_pubkey`, `ed25519_verify` and `ed25519_batch_verify` as `cosmwasm-crypto` 2.3.7 has them,
 proved from the bytes of a contract's call to the group of the curve. The interpreter, the host of compiled contracts and the engine
-call all of them. `scripts/library.py` makes the library that they are proved with.
+call all of them. `bls12_381_aggregate_g1` is written and proved here too, but they don't call it yet. `scripts/library.py` makes the library that they are proved with.
 
 ## What is proved
 
-There are two proofs. They meet in [`specs/Algorithm.antt`](specs/Algorithm.antt), [`specs/Recovery.antt`](specs/Recovery.antt) and [`specs/Edwards.antt`](specs/Edwards.antt), which say on plain numbers what is computed.
+There are two proofs. They meet in [`specs/Algorithm.antt`](specs/Algorithm.antt), [`specs/Recovery.antt`](specs/Recovery.antt), [`specs/Edwards.antt`](specs/Edwards.antt) and [`specs/Bls.antt`](specs/Bls.antt), which say on plain numbers what is computed.
 
 1. **The program** (`src/`, `proofs/`): for any hash, signature and key, of any lengths, `ecdsa::verify` gives the code that `verdict` in
    [`specs/Verify.antt`](specs/Verify.antt) says, with the numbers of secp256k1 or secp256r1, and `ecdsa::recover` the key or code that `recovery` says. For Ed25519, `edwards::verify` and `edwards::batch` give what `verdict` and `batch` in
@@ -21,7 +21,7 @@ There are two proofs. They meet in [`specs/Algorithm.antt`](specs/Algorithm.antt
    Both curves have no point with y = 0, which the parity needs. For secp256r1 [`curves/src/FlatR1.antt`](curves/src/FlatR1.antt) computes that x³ + a x + b has no root.
    This proof rests on two axioms of that library, `Prim.Axiom.lem` (excluded middle) and `coded.Choice.eps` (choice).
 
-The arithmetic is proved for any odd modulus, and all three curves use it. The formulas are proved for any curve of their shape.
+The arithmetic is proved for any odd modulus, and all four curves use it. The formulas are proved for any curve of their shape.
 
 ### Ed25519
 
@@ -35,6 +35,18 @@ A y that isn't below the field's order is taken, and so are points of small orde
 
 `ed25519_batch_verify` here checks each signature by itself, so its answer is 0 just if every one is valid. `cosmwasm-crypto` checks one sum of all the equations with random weights
 of 128 bits. If each signature is valid, that sum is right with any weights (`batch`), so what we take it takes too. If one isn't, it could still say yes, by a chance of about 1 in 2^128.
+
+### BLS12-381
+
+So far this is the sum of points of G1, `bls12_381_aggregate_g1`. `bls::aggregate_g1` gives what `aggregate` in [`specs/Bls.antt`](specs/Bls.antt) says, and `curves/` says what that means in Mathlib's group of
+the points of y² = x³ + 4:
+
+- `in_group_is` in [`curves/src/BlsG1.antt`](curves/src/BlsG1.antt): the quick test for the group, which multiplies twice by the curve's parameter, finds just the points that the group's order times give zero. These are the multiples of the generator (`only_multiples`).
+  One half follows from the map (x, y) ↦ (βx, y), which is additive ([`curves/src/Turning.antt`](curves/src/Turning.antt)). The other half counts: with one more such point the curve would have more points than there are x and y for ([`curves/src/Cyclic.antt`](curves/src/Cyclic.antt)).
+- `aggregate_is` in [`curves/src/BlsBytes.antt`](curves/src/BlsBytes.antt): if there is an answer, each 48 bytes tell a point of the group, and the answer is the one number that tells their sum. `aggregate_not`: code 8 means that some 48 bytes tell no point of the group, 14 that there are none, and
+  15 that the last ones are cut.
+
+Zero is told by the two highest bits. What comes after them may be anything, as in CosmWasm 2, and so in `cosmwasm-vm` 2.3.7. CosmWasm 3 uses a newer library that wants zeros there, and gives code 8 for all else.
 
 The codes: 0 valid, 1 not valid, 3 the hash isn't 32 bytes long, 4 the signature isn't 64, 5 the key is of neither form, 7 a batch whose numbers of messages, signatures and keys don't match, 10 r or s is 0 or not below the order, or the key is no point
 of the curve. They are checked in this order. As in CosmWasm, a high s is accepted.
@@ -58,10 +70,12 @@ Recovery has 3, 4 and 10 too, with 10 also where there is no key, and 6 for a pa
   its limit, also some whose x is not below the order. 16,974 of them recover a key. All get the code or key that `cosmwasm-crypto` gives.
 - 3,802 Ed25519 signatures and 1,344 batches: CosmWasm's vectors, random ones, ones with a changed bit, a wrong length or an s at its limit, and all the ways to write points of small
   order. All get the code that `cosmwasm-crypto` gives.
-- 103 bugs put into the program one at a time, and 53 errors into the algorithms and the curves' numbers: the proofs refuse all.
+- 9,270 sums of points of G1, with damaged ones, points outside the group and all forms of zero. All get the point or code that `cosmwasm-crypto` gives.
+- 135 bugs put into the program one at a time, and 77 errors into the algorithms and the curves' numbers: the proofs refuse all.
 - A call that computes takes about 215 µs here on average, and `cosmwasm-crypto` about 340 µs for the same calls of both curves. With secp256k1 alone it is the faster one, with
   about 170 µs. CosmWasm's prices stand for 96 µs to check and 194 µs to recover with secp256k1, and for 279 µs and 592 µs with secp256r1.
 - An Ed25519 signature takes about 120 µs here and 37 µs in `cosmwasm-crypto`, for a price that stands for 35 µs. In a batch it is about 190 µs a signature against 40.
+- A point of G1 takes about 100 µs to read and add, and about 90 µs in `cosmwasm-crypto`, for a price that stands for 12 µs.
 
 ## Running it
 
@@ -73,6 +87,7 @@ ANTT=.../rattle/antt try TOOLCHAIN WORK curves             # the algorithms' pro
 (cd reference && cargo build --release)
 ../tools/signatures.py PROGRAM .../cosmwasm/packages/crypto/testdata REFERENCE 1500
 ../tools/eddsa.py PROGRAM .../cosmwasm/packages/crypto/testdata REFERENCE
+../tools/bls.py PROGRAM REFERENCE 1500
 ../tools/signature_bugs.py TOOLCHAIN WORK
 ANTT=.../rattle/antt ../tools/curve_bugs.py TOOLCHAIN WORK
 ```

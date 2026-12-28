@@ -1,0 +1,168 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for BLS12-381's points.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from native.List use get_or, get_or-set_same, get_or-set-ne, length, length-set, set
+from native.Nat use mod-mod
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Bytes use joined
+from Rattle.sig.crate.proofs.Sums use AllWords, below_next, below_set, fits_below
+from Rattle.sig.specs.Algorithm use Curve, Point, add, add_apart, double, inverse, minus, nothing, on_curve, plus, power, root, times
+from Rattle.sig.specs.Bls use aggregate, beta, climb, g1, in_group, large, parameter, point_of, so_far, told, with_size
+from Rattle.sig.specs.Point use plane
+from Rattle.sig.specs.Verify use number_at
+from Rattle.sig.specs.Words use weight, word, words, words_below
+
+is : {a b : ℕ} → a ≡ b → eqb a b ≡ true
+is e = (eqb-eq-true_iff _ _).1 e
+
+is_not : {a b : ℕ} → a ≢ b → eqb a b ≡ false
+is_not e = (eqb-eq-false_iff _ _).1 e
+
+pub six_words : (bytes : List ℕ) (start a b c d e f : ℕ)
+    → a ≡ number_at bytes (start + 40) 8 → b ≡ number_at bytes (start + 32) 8 → c ≡ number_at bytes (start + 24) 8
+    → d ≡ number_at bytes (start + 16) 8 → e ≡ number_at bytes (start + 8) 8 → f ≡ number_at bytes start 8
+    → words (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) ≡ number_at bytes start 48
+unfolding weight words_below
+six_words bytes start a b c d e f is_a is_b is_c is_d is_e is_f =
+    let one = joined bytes start 40 8 in let two = joined bytes start 32 8 in let three = joined bytes start 24 8 in
+    let four = joined bytes start 16 8 in let five = joined bytes start 8 8 in
+    omega only (is_a, is_b, is_c, is_d, is_e, is_f, one, two, three, four, five)
+
+-- The highest of six words, above the five others.
+pub top_word : (xs : List ℕ) → length xs ≡ 6 → AllWords xs → (words xs ≡ words_below xs 5 + word xs 5 * 2 ^ 320) × (words_below xs 5 < 2 ^ 320)
+unfolding weight
+top_word xs size every = (ap (words_below xs) size ∙ below_next xs 5, fits_below xs every 5)
+
+pub new_top : (xs : List ℕ) (v : ℕ) → length xs ≡ 6 → words (set xs 5 v) ≡ words_below xs 5 + v * 2 ^ 320
+unfolding weight
+new_top xs v size = ap (words_below (set xs 5 v)) (length-set xs 5 v ∙ size) ∙ below_set xs 5 v (omega only size)
+
+-- What the program adds and doubles with, which has no names for b and the rest, is G1's curve.
+mod _ (f a : ℕ) (field_is : f ≡ g1.field) (none : a ≡ 0) where
+  pub g1_add : (p q : Point) → add (plane f a) p q ≡ add g1 p q
+  unfolding add double add_apart g1
+  g1_add p q = rw (field_is, none) refl
+
+  pub g1_double : (p : Point) → double (plane f a) p ≡ double g1 p
+  unfolding double g1
+  g1_double p = rw (field_is, none) refl
+
+pub next_climb : (p : Point) (k place before : ℕ) → place + 1 ≡ before → before ≤ 64
+    → climb p k (64 - place) ≡ (let twice = double g1 (climb p k (64 - before)) in cond (eqb (k / 2 ^ place % 2) 1) (add g1 twice p) twice)
+unfolding climb
+next_climb p k place before after small = by_bit (64 - before) (omega only (after, small)) (omega only (after, small)) where
+  by_bit : (i : ℕ) → 63 - i ≡ place → 64 - place ≡ suc i
+      → climb p k (64 - place) ≡ (let twice = double g1 (climb p k i) in cond (eqb (k / 2 ^ place % 2) 1) (add g1 twice p) twice)
+  by_bit i at next = rw (next, ← at) refl
+
+mod _ (n : ℕ) where
+  pub zero_told : (n / 2 ^ 381 ≡ 6) ⊎ (n / 2 ^ 381 ≡ 7) → point_of n ≡ some nothing
+  unfolding point_of
+  zero_told (inl six) = rw six refl
+  zero_told (inr seven) = rw seven refl
+
+  mod _ (six : n / 2 ^ 381 ≢ 6) (seven : n / 2 ^ 381 ≢ 7) where
+    pub other_form : n / 2 ^ 381 ≢ 4 → n / 2 ^ 381 ≢ 5 → point_of n ≡ none
+    unfolding point_of
+    other_form four five = rw (is_not six, is_not seven, is_not four, is_not five) refl
+
+    mod _ (form : (n / 2 ^ 381 ≡ 4) ⊎ (n / 2 ^ 381 ≡ 5)) where
+      good_form : (eqb (n / 2 ^ 381) 4 || eqb (n / 2 ^ 381) 5) ≡ true
+      good_form = elim form [ | inl four ↦ rw four refl | inr five ↦ rw five refl ]
+
+      pub x_too_far : ltb (n % 2 ^ 381) g1.field ≡ false → point_of n ≡ none
+      unfolding point_of
+      x_too_far far = rw (is_not six, is_not seven, good_form, far) refl
+
+      mod _ (near : ltb (n % 2 ^ 381) g1.field ≡ true) where
+        pub no_y : on_curve g1 (n % 2 ^ 381) (root g1 (n % 2 ^ 381)) ≡ false → point_of n ≡ none
+        unfolding point_of
+        no_y off = rw (is_not six, is_not seven, good_form, near, off) refl
+
+        pub a_point : (y : ℕ) (inside : Bool) → on_curve g1 (n % 2 ^ 381) (root g1 (n % 2 ^ 381)) ≡ true → with_size (root g1 (n % 2 ^ 381)) (eqb (n / 2 ^ 381) 5) ≡ y
+            → in_group (n % 2 ^ 381) y ≡ inside → point_of n ≡ cond inside (some (record { x = n % 2 ^ 381; y = y; z = 1 })) none
+        unfolding point_of
+        a_point y inside on is_y is_in = rw (is_not six, is_not seven, good_form, near, on, is_y, is_in) refl
+
+same_bits : (a b : Bool) → eqb (cond a 1 0) (cond b 1 0) ≡ beq a b
+same_bits true true = refl
+same_bits true false = refl
+same_bits false true = refl
+same_bits false false = refl
+
+pub sized : (y : ℕ) (larger test : Bool) → beq (large y) larger ≡ test → with_size y larger ≡ cond test y (minus g1.field 0 y)
+unfolding with_size
+sized y larger test e = rw (same_bits (large y) larger, e) refl
+
+mod _ (x y : ℕ) (q : Point) (at : climb (climb (record { x = x; y = y; z = 1 }) parameter 64) parameter 64 ≡ q) where
+  pub far_off : eqb q.z 0 ≡ true → in_group x y ≡ false
+  unfolding in_group
+  far_off flat = rw (at, flat) refl
+
+  pub in_group_is : (one two : Bool) → eqb q.z 0 ≡ false
+      → eqb q.x (times g1.field (times g1.field beta x) (times g1.field q.z q.z)) ≡ one
+      → eqb q.y (times g1.field (minus g1.field 0 y) (times g1.field (times g1.field q.z q.z) q.z)) ≡ two → in_group x y ≡ one && two
+  unfolding in_group
+  in_group_is one two far is_one is_two = rw (at, far, is_one, is_two) refl
+
+mod _ (p : Point) where
+  pub told_zero : eqb p.z 0 ≡ true → told p ≡ 6 * 2 ^ 381
+  unfolding told
+  told_zero flat = rw flat refl
+
+  pub told_point : (by square x y form : ℕ) → eqb p.z 0 ≡ false → by ≡ inverse g1.field p.z → square ≡ times g1.field by by
+      → x ≡ times g1.field p.x square → y ≡ times g1.field p.y (times g1.field square by) → form ≡ cond (large y) 5 4 → told p ≡ form * 2 ^ 381 + x
+  unfolding told
+  told_point by square x y form far is_by is_square is_x is_y is_form = rw (far, is_form, is_y, is_x, is_square, is_by) refl
+
+mod _ (bytes : List ℕ) where
+  pub so_far_none : (i : ℕ) (sum : Point) → so_far bytes i ≡ some sum → point_of (number_at bytes (48 * i) 48) ≡ none → so_far bytes (i + 1) ≡ none
+  unfolding so_far
+  so_far_none i sum before is_none = ap (so_far bytes) {x = i + 1} {y = suc i} (omega only) ∙ rw (before, is_none) refl
+
+  pub so_far_some : (i : ℕ) (sum p : Point) → so_far bytes i ≡ some sum → point_of (number_at bytes (48 * i) 48) ≡ some p → so_far bytes (i + 1) ≡ some (add g1 sum p)
+  unfolding so_far
+  so_far_some i sum p before is_some = ap (so_far bytes) {x = i + 1} {y = suc i} (omega only) ∙ rw (before, is_some) refl
+
+  -- What went wrong once stays wrong.
+  pub stays_none : (i more : ℕ) → so_far bytes i ≡ none → so_far bytes (more + i) ≡ none
+  unfolding so_far
+  stays_none i zero e = ap (so_far bytes) {x = 0 + i} {y = i} (omega only) ∙ e
+  stays_none i (suc more) e = ap (so_far bytes) {x = suc more + i} {y = suc (more + i)} (omega only) ∙ rw (stays_none i more e) refl
+
+  pub no_points : length bytes ≡ 0 → aggregate bytes ≡ inl 14
+  unfolding aggregate
+  no_points e = rw e refl
+
+  mod _ (some_bytes : length bytes ≢ 0) where
+    pub a_part : length bytes % 48 ≢ 0 → aggregate bytes ≡ inl 15
+    unfolding aggregate
+    a_part e = rw (is_not some_bytes, is_not e) refl
+
+    mod _ (whole : length bytes % 48 ≡ 0) where
+      pub not_points : so_far bytes (length bytes / 48) ≡ none → aggregate bytes ≡ inl 8
+      unfolding aggregate
+      not_points e = rw (is_not some_bytes, is whole, e) refl
+
+      pub the_sum : (sum : Point) → so_far bytes (length bytes / 48) ≡ some sum → aggregate bytes ≡ inr (told sum)
+      unfolding aggregate
+      the_sum sum e = rw (is_not some_bytes, is whole, e) refl
+
+-- The test for a root, by what the program has computed: x³ + 4 and its root, and that root's square.
+pub on_curve_by : (x right r : ℕ) → right ≡ plus g1.field (times g1.field x (times g1.field x x)) 4 → r ≡ power g1.field right ((g1.field + 1) / 4)
+    → (root g1 x ≡ r) × (on_curve g1 x (root g1 x) ≡ eqb (times g1.field r r) right)
+unfolding g1 root on_curve plus times power
+on_curve_by x right r is_right is_r =
+    let f = g1.field in
+    let rid : (t : ℕ) → (x * ((t % f + 0) % f) % f + 4) % f ≡ (x * (t % f) % f + 4) % f =
+      λ t. ap (λ z. (x * z % f + 4) % f) (ap (λ z. z % f) {x = t % f + 0} {y = t % f} (omega only) ∙ mod-mod t f) in
+    let whole = rid (x * x) ∙ sym is_right in let is_root = ap (λ z. z ^ ((f + 1) / 4) % f) whole ∙ sym is_r in
+    (is_root, ap (λ z. eqb (z * z % f) ((x * ((x * x % f + 0) % f) % f + 4) % f)) is_root ∙ ap (eqb (r * r % f)) whole)

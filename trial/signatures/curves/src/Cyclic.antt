@@ -1,0 +1,86 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- In a group with fewer than r² elements, r a prime, whatever r times gives zero is a multiple of one such element that isn't zero.
+
+from curves.Residues use no_residue
+from curves.Recovering use same_multiple
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Defs use AddCommGroup
+from mathlib.Algebra.Group.Semigroup use add_right_cancel
+from mathlib.Algebra.Group.Monoid.AddMonoid use add_assoc
+from mathlib.Algebra.GroupWithZero.Defs use mul-inv_cancel₀
+from mathlib.Algebra.Group.Monoid use add-nsmul, mul-nsmul, mul-nsmul', nsmul-zero, one-nsmul, zero-add, zero-nsmul
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Finset.Card.Finset use card-range, le-card_of_InjOn-range
+from mathlib.Data.Finset.Range.Finset use mem-range, range
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.GroupTheory.OrderOfElement use add_order_of
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, ap, ap₂, by_em, or_elim, refl, subst, sym, ℕ, 𝟘, 𝟙, ◌⁻¹, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌•◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∙◌
+from mathlib.SolverAdapter.Calls use nat_arith
+from std.Logic use ◌≢◌
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.Nat use lt_trichotomy, succ-mul, zero-mul
+  pub from mathlib.Algebra.Arithmetic.NatDiv use div-add-mod, div-lt_iff_lt-mul
+  pub from mathlib.Core.Prelude.Nat use mod-lt
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one
+  pub from mathlib.Data.Nat.Prime.Defs.Nat.Prime use one-lt
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-ZMod-val, val
+
+by_order : {x y : ℕ} (a b : ℕ) → (a < b → x ≡ y) → (a ≡ b → x ≡ y) → (b < a → x ≡ y) → x ≡ y
+by_order a b f g h = or_elim (Nat.lt_trichotomy a b) f λ t. or_elim t g h
+
+-- As many numbers don't fit into less room.
+pub no_room : (f : ℕ → ℕ) (n room : ℕ) → ((i : ℕ) → i < n → f i < room) → ((i : ℕ) → i < n → (j : ℕ) → j < n → f i ≡ f j → i ≡ j) → n ≤ room
+no_room f n room fits apart = subst (λ m. n ≤ m) (card-range room) (le-card_of_InjOn-range f (λ i h. mem-range.1 (fits i h)) apart)
+
+mod _ {G : Type 0} ⦃cG : Coded G⦄ ⦃gG : AddCommGroup G⦄ (r : ℕ) ⦃hr : Fact (Primeᵖ r)⦄ (code : G → ℕ) (room : ℕ) (fits : (P : G) → code P < room)
+    (apart : (P Q : G) → code P ≡ code Q → P ≡ Q) (small : room < r * r) (g : G) (end : r • g ≡ 𝟘) (g_some : g ≢ 𝟘) where
+  big : 1 < r
+  big = Nat.one-lt hr.out'
+
+  -- d P is a multiple of g, so P is, for d below r and not 0.
+  divided : (P : G) → r • P ≡ 𝟘 → (d k : ℕ) → 0 < d → d < r → d • P ≡ k • g → P ≡ (k * ZMod.val ((ℕ↑ {R = ZMod r} d) ⁻¹)) • g
+  divided P gone d k some less is =
+      let e = ZMod.val ((ℕ↑ {R = ZMod r} d) ⁻¹) in
+      let n : ℕ↑ {R = ZMod r} d ≢ 𝟘 = λ z. absurd (omega (nat_arith, some, no_residue r less z)) in
+      let one : ℕ↑ {R = ZMod r} (d * e) ≡ ℕ↑ 1 =
+        Nat.cast-mul d e ∙ ap (λ t. ℕ↑ d * t) (ZMod.nat_cast-ZMod-val _) ∙ mul-inv_cancel₀ n ∙ sym Nat.cast-one in
+      sym (one-nsmul P) ∙ sym (same_multiple r P gone (d * e) 1 one) ∙ mul-nsmul P d e ∙ ap (λ X. e • X) is ∙ sym (mul-nsmul g k e)
+
+  -- Two such sums that are equal, with fewer of P in the first
+  less_of : (P : G) → r • P ≡ 𝟘 → ((k : ℕ) → P ≢ k • g) → (a b a' b' : ℕ) → b < b' → b' < r → a • g + b • P ≡ a' • g + b' • P → ⊥
+  less_of P gone outside a b a' b' less fits' same =
+      let d = b' - b in let N = (r - 1) * a' in
+      let parts : d + b ≡ b' = omega (nat_arith, less) in
+      let whole : N + a' ≡ r * a' = sym (Nat.succ-mul (r - 1) a') ∙ ap (λ m. m * a') (omega (nat_arith, big)) in
+      let cut : a • g ≡ a' • g + d • P =
+        add_right_cancel (same ∙ ap (λ m. a' • g + m • P) (sym parts) ∙ ap (λ X. a' • g + X) (add-nsmul P d b) ∙ sym (add_assoc _ _ _)) in
+      let none : N • g + a' • g ≡ 𝟘 = sym (add-nsmul g N a') ∙ ap (λ m. m • g) whole ∙ mul-nsmul g r a' ∙ ap (λ X. a' • X) end ∙ nsmul-zero a' in
+      let is : d • P ≡ (N + a) • g =
+        sym (zero-add _) ∙ ap (λ X. X + d • P) (sym none) ∙ add_assoc _ _ _ ∙ ap (λ X. N • g + X) (sym cut) ∙ sym (add-nsmul g N a) in
+      outside _ (divided P gone d (N + a) (omega (nat_arith, less)) (omega (nat_arith, less, fits')) is)
+
+  -- So there is no other point.
+  pub outside_none : (P : G) → r • P ≡ 𝟘 → ((k : ℕ) → P ≢ k • g) → ⊥
+  outside_none P gone outside = absurd (omega (nat_arith, small, no_room f (r * r) room (λ i _. fits _) same)) where
+    f : ℕ → ℕ
+    f n = code ((n / r) • g + (n % r) • P)
+    same : (i : ℕ) → i < r * r → (j : ℕ) → j < r * r → f i ≡ f j → i ≡ j
+    same i hi j hj e = by_order (i % r) (j % r)
+        (λ l. absurd (less_of P gone outside _ _ _ _ l (Nat.mod-lt j (omega (nat_arith, big))) (apart _ _ e)))
+        (λ m. whole (tops (add_right_cancel (apart _ _ e ∙ ap (λ m. (j / r) • g + m • P) (sym m)))) m)
+        (λ l. absurd (less_of P gone outside _ _ _ _ l (Nat.mod-lt i (omega (nat_arith, big))) (sym (apart _ _ e)))) where
+      whole : i / r ≡ j / r → i % r ≡ j % r → i ≡ j
+      whole p q = sym (Nat.div-add-mod i r) ∙ ap₂ (λ a b. r * a + b) p q ∙ Nat.div-add-mod j r
+      no_less : (a b : ℕ) → a < b → b < r → a • g ≡ b • g → ⊥
+      no_less a b l h e =
+          let parts : (b - a) + a ≡ b = omega (nat_arith, l) in
+          let none : (b - a) • g ≡ 𝟘 = add_right_cancel (sym (add-nsmul g (b - a) a) ∙ ap (λ m. m • g) parts ∙ sym e ∙ sym (zero-add _)) in
+          g_some (divided g end (b - a) 0 (omega (nat_arith, l)) (omega (nat_arith, l, h)) (none ∙ sym (zero-nsmul g)) ∙ ap (λ m. m • g) (Nat.zero-mul _) ∙ zero-nsmul g)
+      tops : (i / r) • g ≡ (j / r) • g → i / r ≡ j / r
+      tops e = by_order (i / r) (j / r) (λ l. absurd (no_less _ _ l ((Nat.div-lt_iff_lt-mul (omega (nat_arith, big))).1 hj) e)) (λ m. m) (λ l. absurd (no_less _ _ l ((Nat.div-lt_iff_lt-mul (omega (nat_arith, big))).1 hi) (sym e)))

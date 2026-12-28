@@ -1,0 +1,492 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Bls` reads and answers: 48 bytes tell a point of the group or are refused, and the answer tells the sum of those that were given.
+
+from Prim.Native.Nat use ◌%◌ as rem, ◌/◌ as quotient, ◌+◌ as add_native, ◌-◌ as sub, ◌*◌ as mul, ◌^◌ as pow
+from curves.Algorithm use inverse, minus, nothing, on_curve, root, times
+use curves.Algorithm as A
+from curves.Bls use aggregate, g1, in_group, large, point_of, so_far, told, with_size
+from curves.BlsG1 use F, field_prime, in_group_is, odd, odd_field, order_prime, point, point_is, positive, smooth, two
+from curves.Bytes use number_at
+from curves.Formulas use Stands, equation_is, short, twice_stands, zero_stands, same_point
+from curves.Group use Is, Points, add_is, nothing_is
+from curves.Primality use same_rem
+from curves.Residues use minus_fits, no_residue, rem_fits, same_residue, times_fits, times_is
+from curves.Signature use inverse_of, minus_field, minus_number, on_curve_field, on_curve_is, root_fits, root_is
+from mathlib.Algebra.Arithmetic.NatCast use #◌, #⟨◌⟩, ℕ↑
+from mathlib.Algebra.Group.DivInvMonoid use neg-zero
+from mathlib.Algebra.Group.Basic use nsmul-add
+from mathlib.Algebra.Group.Monoid use add-nsmul, nsmul-zero, one-nsmul, zero-add
+from mathlib.Algebra.GroupWithZero.Defs use mul-inv_cancel₀
+from mathlib.Algebra.Ring.Commute use mul_self_eq-mul_self_iff
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group, some-ne-zero
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Equation, Nonsingular
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ap₂, by_em, or_elim, refl, subst, suc, sym, zero, ℕ, 𝟘, 𝟙, -◌, ◌⁻¹, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌%◌, ◌•◌, ◌<◌, ◌≤◌, ◌≡◌, ◌∙◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, found, in_ring, nat_arith, ring_using, terms, ◌⨾◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.NatDiv use add-mul-div_right, add-mul-mod_self_right, div-eq_of_lt
+  pub from mathlib.Algebra.Arithmetic.NatDiv use mod-eq_of_lt
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one, cast-zero
+mod Nonsingular where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use «unfold»
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-ZMod-val, val, val-lt
+
+-- That the order times the point is zero
+unfoldable pub Inside : Points g1 → Type 0
+Inside P = g1.order • P ≡ 𝟘
+
+-- That the number of 384 bits tells the point. Zero has the form 6 or 7, whatever comes then. Other points have x after the three bits, and these say which of
+-- the two opposite y it is: 4 for the one that is at most half of the field's order, and 5 for the larger one.
+unfoldable pub Tells : ℕ → Points g1 → Type 0
+Tells n Point.zero = (quotient n (pow 2 381) ≡ 6) ⊎ (quotient n (pow 2 381) ≡ 7)
+Tells n (Point.some x y h) = (quotient n (pow 2 381) ≡ cond (large (ZMod.val y)) 5 4) × (rem n (pow 2 381) ≡ ZMod.val x)
+
+-- Bools and options
+
+none_some : {A : Type 0} {v : A} → none ≡ some v → {B : Type 0} → B
+none_some e = absurd (false≢true (ap (λ (o : Option _). elim o [ none ↦ false | some _ ↦ true ]) e))
+
+some_some : {v w : A.Point} → some v ≡ some w → v ≡ w
+some_some {v} e = ap (λ (o : Option A.Point). elim o [ none ↦ v | some u ↦ u ]) e
+
+shape : (a c g : Bool) (z q p : A.Point) → cond a (some z) (cond c none (cond g (some q) none)) ≡ some p
+    → ((a ≡ true) × (z ≡ p)) ⊎ ((c ≡ false) × (g ≡ true) × (q ≡ p))
+shape true c g z q p e = inl (refl, some_some e)
+shape false true g z q p e = none_some e
+shape false false true z q p e = inr (refl, refl, some_some e)
+shape false false false z q p e = none_some e
+
+shape_none : (a c g : Bool) (z q : A.Point) → cond a (some z) (cond c none (cond g (some q) none)) ≡ none → c ≡ false → g ≡ true → a ≡ false → {B : Type 0} → B
+shape_none true c g z q e _ _ f = absurd (false≢true (sym f))
+shape_none false true g z q e f _ _ = absurd (false≢true (sym f))
+shape_none false false true z q e _ _ _ = none_some (sym e)
+shape_none false false false z q e _ f _ = absurd (false≢true f)
+
+shape_zero : (a : Bool) (z : A.Point) (o : Option A.Point) → cond a (some z) o ≡ none → a ≡ true → {B : Type 0} → B
+shape_zero true z o e _ = none_some (sym e)
+shape_zero false z o e f = absurd (false≢true f)
+
+less : {a b : ℕ} → ltb a b ≡ true → a < b
+less e = let l = (ltb-eq-true_iff _ _).0 e in omega (nat_arith, l)
+
+is_less : {a b : ℕ} → a < b → ltb a b ≡ true
+is_less l = (ltb-eq-true_iff _ _).1 (omega (nat_arith, l))
+
+not_less : {a b : ℕ} → b ≤ a → ltb a b ≡ false
+not_less l = (ltb-eq-false_iff _ _).1 (omega (nat_arith, l))
+
+first : (b : Bool) {u v : ℕ} → b ≡ true → cond b u v ≡ u
+first b {u} {v} e = ap (λ b. cond b u v) e
+
+second : (b : Bool) {u v : ℕ} → b ≡ false → cond b u v ≡ v
+second b {u} {v} e = ap (λ b. cond b u v) e
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b h = absurd (false≢true h)
+
+all : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+all a b e f = ap₂ ◌&&◌ e f
+
+either : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either true b h = inl refl
+either false b h = inr h
+
+opened : (a b : Bool) → not a || not b ≡ false → (a ≡ true) × (b ≡ true)
+opened true true h = (refl, refl)
+opened true false h = absurd (false≢true (sym h))
+opened false b h = absurd (false≢true (sym h))
+
+chosen : (a b : Bool) (u v : ℕ) → a ≡ b → cond (eqb (cond a 1 0) (cond b 1 0)) u v ≡ u
+chosen true true u v e = refl
+chosen false false u v e = refl
+chosen true false u v e = absurd (false≢true (sym e))
+chosen false true u v e = absurd (false≢true e)
+
+refused : (a b : Bool) (u v : ℕ) → a ≡ not b → cond (eqb (cond a 1 0) (cond b 1 0)) u v ≡ v
+refused true false u v e = refl
+refused false true u v e = refl
+refused true true u v e = absurd (false≢true (sym e))
+refused false false u v e = absurd (false≢true e)
+
+same_or_not : (a b : Bool) → (a ≡ b) ⊎ (a ≡ not b)
+same_or_not true true = inl refl
+same_or_not true false = inr refl
+same_or_not false true = inr refl
+same_or_not false false = inl refl
+
+-- The size of y
+
+field_small : g1.field < pow 2 381
+unfolding g1
+field_small = omega nat_arith
+
+opposite_size : (y : ℕ) → 0 < y → y < g1.field → large (minus g1.field 0 y) ≡ not (large y)
+unfolding large
+opposite_size y h k = subst (λ t. ltb (quotient (sub g1.field 1) 2) t ≡ not (ltb (quotient (sub g1.field 1) 2) y)) (sym (minus_number g1 odd y h k)) (by_part (ltb half y) refl) where
+  half : ℕ
+  half = quotient (sub g1.field 1) 2
+  by_part : (b : Bool) → ltb half y ≡ b → ltb half (sub g1.field y) ≡ not b
+  by_part true e = (ltb-eq-false_iff _ _).1 (let l = (ltb-eq-true_iff _ _).0 e in omega (nat_arith, l, k, odd_field, odd))
+  by_part false e = (ltb-eq-true_iff _ _).1 (let l = (ltb-eq-false_iff _ _).0 e in omega (nat_arith, l, h, k, odd_field, odd))
+
+size_fits : (y : ℕ) (b : Bool) → y < g1.field → with_size y b < g1.field
+unfolding with_size
+size_fits y b h = or_else (same_or_not (large y) b) where
+  or_else : (large y ≡ b) ⊎ (large y ≡ not b) → cond (eqb (cond (large y) 1 0) (cond b 1 0)) y (minus g1.field 0 y) < g1.field
+  or_else (inl e) = subst (λ t. t < g1.field) (sym (chosen _ _ _ _ e)) h
+  or_else (inr e) = subst (λ t. t < g1.field) (sym (refused _ _ _ _ e)) (minus_fits g1.field positive 0 y)
+
+not_not : (a b : Bool) → a ≡ not b → not a ≡ b
+not_not a true e = ap not e
+not_not a false e = ap not e
+
+size_is : (y : ℕ) (b : Bool) → 0 < y → y < g1.field → large (with_size y b) ≡ b
+unfolding with_size
+size_is y b h k = or_else (same_or_not (large y) b) where
+  or_else : (large y ≡ b) ⊎ (large y ≡ not b) → large (cond (eqb (cond (large y) 1 0) (cond b 1 0)) y (minus g1.field 0 y)) ≡ b
+  or_else (inl e) = ap large (chosen _ _ _ _ e) ∙ e
+  or_else (inr e) = ap large (refused _ _ _ _ e) ∙ opposite_size y h k ∙ not_not _ _ e
+
+size_on_curve : (x y : ℕ) (b : Bool) → y < g1.field → on_curve g1 x y ≡ true → on_curve g1 x (with_size y b) ≡ true
+unfolding with_size
+size_on_curve x y b k h = or_else (same_or_not (large y) b) where
+  or_else : (large y ≡ b) ⊎ (large y ≡ not b) → on_curve g1 x (cond (eqb (cond (large y) 1 0) (cond b 1 0)) y (minus g1.field 0 y)) ≡ true
+  or_else (inl e) = ap (on_curve g1 x) (chosen _ _ _ _ e) ∙ h
+  or_else (inr e) =
+      let m = minus_field g1 odd y k in
+      ap (on_curve g1 x) (refused _ _ _ _ e)
+        ∙ (on_curve_field g1 odd x (minus g1.field 0 y)).1 (ap₂ ◌*◌ m m ∙ by_ring (reify terms) tt ∙ (on_curve_field g1 odd x y).0 h)
+
+-- Of the numbers whose square is that of z, with_size finds each by its size.
+size_finds : (x y z : ℕ) → y < g1.field → z < g1.field → on_curve g1 x y ≡ true → on_curve g1 x z ≡ true → with_size z (large y) ≡ y
+unfolding with_size
+size_finds x y z y_fits z_fits hy hz =
+    or_elim (mul_self_eq-mul_self_iff.0 ((on_curve_field g1 odd x z).0 hz ∙ sym ((on_curve_field g1 odd x y).0 hy)))
+      (λ e. same (same_residue g1.field z_fits y_fits e))
+      λ e. by_em (y ≡ 0)
+        (λ gone. same (no_residue g1.field z_fits (e ∙ ap (λ t. - ℕ↑ t) gone ∙ ap (λ t. - t) Nat.cast-zero ∙ neg-zero) ∙ sym gone))
+        λ there. other (omega (nat_arith, there)) (same_residue g1.field z_fits (minus_fits g1.field positive 0 y) (e ∙ sym (minus_field g1 odd y y_fits))) where
+  same : z ≡ y → cond (eqb (cond (large z) 1 0) (cond (large y) 1 0)) z (minus g1.field 0 z) ≡ y
+  same e = chosen _ _ _ _ (ap large e) ∙ e
+  other : 0 < y → z ≡ minus g1.field 0 y → cond (eqb (cond (large z) 1 0) (cond (large y) 1 0)) z (minus g1.field 0 z) ≡ y
+  other h e =
+      let place : z ≡ sub g1.field y = e ∙ minus_number g1 odd y h y_fits in
+      refused _ _ _ _ (ap large e ∙ opposite_size y h y_fits) ∙ minus_number g1 odd z (omega (nat_arith, place, y_fits)) z_fits ∙ omega (nat_arith, place, y_fits)
+
+-- Points and their numbers
+
+curve_of : (x y : F) → Nonsingular (short (ℕ↑ {R = F} g1.a) (ℕ↑ g1.b)) x y → on_curve g1 (ZMod.val x) (ZMod.val y) ≡ true
+curve_of x y h =
+    (on_curve_is g1 odd _ _).1
+      (subst (λ (t : F × F). Equation (short (ℕ↑ g1.a) (ℕ↑ g1.b)) t.0 t.1) (ap₂ (λ s t. (s, t)) (sym (ZMod.nat_cast-ZMod-val x)) (sym (ZMod.nat_cast-ZMod-val y))) (Nonsingular.unfold h).0)
+
+point_of_numbers : (x y : F) (h : Nonsingular (short (ℕ↑ {R = F} g1.a) (ℕ↑ g1.b)) x y) → point (ZMod.val x) (ZMod.val y) (curve_of x y h) ≡ Point.some x y h
+unfolding point
+point_of_numbers x y h = same_point _ _ (ZMod.nat_cast-ZMod-val x) (ZMod.nat_cast-ZMod-val y)
+
+val_of : (x : ℕ) → x < g1.field → ZMod.val (ℕ↑ {R = F} x) ≡ x
+val_of x h = same_residue g1.field (ZMod.val-lt _) h (ZMod.nat_cast-ZMod-val _)
+
+half_order : ℕ
+half_order = quotient g1.order 2
+
+odd_native : g1.order ≡ add_native (add_native half_order half_order) 1
+unfolding half_order g1
+odd_native = refl
+
+odd_order : g1.order ≡ half_order + half_order + 1
+odd_order = by_native g1.order half_order odd_native where
+  by_native : (r k : ℕ) → r ≡ add_native (add_native k k) 1 → r ≡ k + k + 1
+  by_native r k e = omega (nat_arith, e)
+
+-- No point but zero is its own opposite and in the group.
+no_half : (P : Points g1) → Inside P → P + P ≡ 𝟘 → P ≡ 𝟘
+unfolding Inside
+no_half P inside twice =
+    let all : (half_order + half_order + 1) • P ≡ half_order • (P + P) + P =
+      add-nsmul P (half_order + half_order) 1 ∙ ap₂ ◌+◌ (add-nsmul P half_order half_order ∙ sym (nsmul-add P P half_order)) (one-nsmul P) in
+    sym (zero-add P) ∙ ap (λ Q. Q + P) (sym (nsmul-zero half_order) ∙ ap (λ Q. half_order • Q) (sym twice)) ∙ sym all ∙ ap (λ (m : ℕ). m • P) (sym odd_order) ∙ inside
+
+y_there : (x y : ℕ) (h : on_curve g1 x y ≡ true) → x < g1.field → y < g1.field → Inside (point x y h) → 0 < y
+unfolding point
+y_there x y h fits_x fits_y inside =
+    by_em (y ≡ 0) (λ gone. absurd (point_some (no_half _ inside
+        (zero_stands _ (twice_stands two _ _ _ _ (point_is x y h fits_x fits_y).stands)
+          (rw (ap ℕ↑ gone ∙ Nat.cast-zero) (by_ring (reify terms) tt))))))
+      λ there. omega (nat_arith, there) where
+  point_some : point x y h ≢ 𝟘
+  point_some = some-ne-zero _
+
+-- The number a t + x, for x below t
+
+cut : (a x t : ℕ) → x < t → (quotient (add_native (mul a t) x) t ≡ a) × (rem (add_native (mul a t) x) t ≡ x)
+cut a x t h =
+    let turned : add_native (mul a t) x ≡ x + a * t = omega nat_arith in
+    let some_t : 0 < t = omega (nat_arith, h) in
+    (ap (λ s. quotient s t) turned ∙ Nat.add-mul-div_right x a some_t ∙ ap (λ q. q + a) (Nat.div-eq_of_lt h) ∙ zero-add a,
+      ap (λ s. rem s t) turned ∙ sym (same_rem _ t) ∙ Nat.add-mul-mod_self_right x a t ∙ Nat.mod-eq_of_lt h)
+
+forms : (b : Bool) (form : ℕ) → form ≡ cond b 5 4
+    → (eqb form 6 || eqb form 7 ≡ false) × (eqb form 4 || eqb form 5 ≡ true) × (eqb form 5 ≡ b)
+forms true form e = subst (λ form. (eqb form 6 || eqb form 7 ≡ false) × (eqb form 4 || eqb form 5 ≡ true) × (eqb form 5 ≡ true)) (sym e) (refl, refl, refl)
+forms false form e = subst (λ form. (eqb form 6 || eqb form 7 ≡ false) × (eqb form 4 || eqb form 5 ≡ true) × (eqb form 5 ≡ false)) (sym e) (refl, refl, refl)
+
+form_of : (form : ℕ) → eqb form 4 || eqb form 5 ≡ true → form ≡ cond (eqb form 5) 5 4
+form_of form h = or_else (either _ _ h) where
+  or_else : (eqb form 4 ≡ true) ⊎ (eqb form 5 ≡ true) → form ≡ cond (eqb form 5) 5 4
+  or_else (inl e) = let is = (eqb-eq-true_iff _ _).0 e in is ∙ ap (λ f. cond (eqb f 5) 5 4) (sym is)
+  or_else (inr e) = (eqb-eq-true_iff _ _).0 e ∙ ap (λ b. cond b 5 4) (sym e)
+
+size_zero : (b : Bool) → with_size 0 b ≡ 0
+unfolding with_size
+size_zero b = or_else (same_or_not (large 0) b) where
+  or_else : (large 0 ≡ b) ⊎ (large 0 ≡ not b) → cond (eqb (cond (large 0) 1 0) (cond b 1 0)) 0 (minus g1.field 0 0) ≡ 0
+  or_else (inl e) = chosen _ _ _ _ e
+  or_else (inr e) =
+      refused _ _ _ _ e ∙ no_residue g1.field (minus_fits g1.field positive 0 0) (minus_field g1 odd 0 positive ∙ ap (λ t. - t) Nat.cast-zero ∙ neg-zero)
+
+quarter : rem g1.field 4 ≡ 3
+unfolding g1
+quarter = refl
+
+zero_told : (n : ℕ) → (eqb (quotient n (pow 2 381)) 6 ≡ true) ⊎ (eqb (quotient n (pow 2 381)) 7 ≡ true) → Tells n Point.zero
+unfolding Tells
+zero_told n (inl e) = inl ((eqb-eq-true_iff _ _).0 e)
+zero_told n (inr e) = inr ((eqb-eq-true_iff _ _).0 e)
+
+zero_form : (n : ℕ) → (quotient n (pow 2 381) ≡ 6) ⊎ (quotient n (pow 2 381) ≡ 7) → eqb (quotient n (pow 2 381)) 6 || eqb (quotient n (pow 2 381)) 7 ≡ true
+zero_form n (inl e) = ap (λ f. eqb f 6 || eqb f 7) e
+zero_form n (inr e) = ap (λ f. eqb f 6 || eqb f 7) e
+
+point_told : (n x y : ℕ) (h : on_curve g1 x y ≡ true) → quotient n (pow 2 381) ≡ cond (large (ZMod.val (ℕ↑ {R = F} y))) 5 4
+    → rem n (pow 2 381) ≡ ZMod.val (ℕ↑ {R = F} x) → Tells n (point x y h)
+unfolding Tells point
+point_told n x y h a b = (a, b)
+
+inside_of : (P : Points g1) → g1.order • P ≡ 𝟘 → Inside P
+unfolding Inside
+inside_of P e = e
+
+inside_is_order : (P : Points g1) → Inside P → g1.order • P ≡ 𝟘
+unfolding Inside
+inside_is_order P e = e
+
+-- What is read is a point of the group, and the number tells it.
+pub reads : (n : ℕ) (p : A.Point) → point_of n ≡ some p → (P : Points g1) × (Tells n P × Inside P × Is g1 p P)
+unfolding point_of
+reads n p e = or_else (shape _ _ _ _ _ p e) where
+  form : ℕ
+  form = quotient n (pow 2 381)
+  x : ℕ
+  x = rem n (pow 2 381)
+  z : ℕ
+  z = root g1 x
+  y : ℕ
+  y = with_size z (eqb form 5)
+  zero_case : (eqb form 6 || eqb form 7 ≡ true) → nothing ≡ p → (P : Points g1) × (Tells n P × Inside P × Is g1 p P)
+  zero_case a is = (Point.zero, (zero_told n (either _ _ a), inside_of Point.zero (nsmul-zero g1.order), subst (λ p. Is g1 p Point.zero) is (nothing_is g1 odd)))
+  point_case : not (eqb form 4 || eqb form 5) || not (ltb x g1.field) ≡ false → on_curve g1 x z && in_group x y ≡ true → record { x = x; y = y; z = 1 } ≡ p
+      → (P : Points g1) × (Tells n P × Inside P × Is g1 p P)
+  point_case c g is =
+      let there = opened _ _ c in let good = both _ _ g in
+      let x_fits = less there.1 in let z_fits = root_fits g1 odd x in let y_fits = size_fits z (eqb form 5) z_fits in
+      let on = size_on_curve x z (eqb form 5) z_fits good.0 in
+      let inside : Inside (point x y on) = inside_of _ ((in_group_is x y on x_fits y_fits).0 good.1) in
+      let y_some = y_there x y on x_fits y_fits inside in
+      let z_some : z ≢ 0 = λ gone. absurd (omega (nat_arith, y_some, ap (λ z. with_size z (eqb form 5)) gone ∙ size_zero (eqb form 5))) in
+      let size = size_is z (eqb form 5) (omega (nat_arith, z_some)) z_fits in
+      (point x y on,
+        (point_told n x y on (form_of form there.0 ∙ ap (λ b. cond b 5 4) (sym size) ∙ ap (λ y. cond (large y) 5 4) (sym (val_of y y_fits))) (sym (val_of x x_fits)),
+        inside, subst (λ p. Is g1 p (point x y on)) is (point_is x y on x_fits y_fits)))
+  or_else : ((eqb form 6 || eqb form 7 ≡ true) × (nothing ≡ p))
+      ⊎ ((not (eqb form 4 || eqb form 5) || not (ltb x g1.field) ≡ false) × (on_curve g1 x z && in_group x y ≡ true) × (record { x = x; y = y; z = 1 } ≡ p))
+      → (P : Points g1) × (Tells n P × Inside P × Is g1 p P)
+  or_else (inl (a, is)) = zero_case a is
+  or_else (inr (c, g, is)) = point_case c g is
+
+-- What is refused tells no point of the group.
+pub refuses : (n : ℕ) → point_of n ≡ none → (P : Points g1) → Tells n P → Inside P → ⊥
+unfolding point_of Tells
+refuses n e Point.zero tells inside = shape_zero _ _ _ e (zero_form n tells)
+refuses n e (Point.some x y h) tells inside =
+    let y0 = ZMod.val y in
+    let is = forms (large y0) _ tells.0 in let on = curve_of x y h in
+    let x_is = tells.1 in
+    let on' : on_curve g1 (rem n (pow 2 381)) y0 ≡ true = ap (λ x. on_curve g1 x y0) x_is ∙ on in
+    let rooted = root_is g1 odd quarter _ _ on' in
+    let y_is : with_size (root g1 (rem n (pow 2 381))) (eqb (quotient n (pow 2 381)) 5) ≡ y0 =
+      ap (with_size _) is.2 ∙ size_finds _ y0 _ (ZMod.val-lt y) (root_fits g1 odd _) on' rooted in
+    let within : in_group (ZMod.val x) y0 ≡ true =
+      (in_group_is _ _ on (ZMod.val-lt x) (ZMod.val-lt y)).1 (inside_is_order _ (subst Inside (sym (point_of_numbers x y h)) inside)) in
+    shape_none _ _ _ _ _ e
+      (ap₂ (λ a b. not a || not b) is.1 (is_less (subst (λ x. x < g1.field) (sym x_is) (ZMod.val-lt x))))
+      (all _ _ rooted (ap₂ in_group x_is y_is ∙ within)) is.0
+
+undo_square : (a w z i : F) → z * i ≡ 𝟙 → a ≡ w * (z * z) → a * (i * i) ≡ w
+undo_square a w z i one e = rw e (ring_using (in_ring F ⨾ one) (reify terms) found tt)
+
+undo_cube : (a w z i : F) → z * i ≡ 𝟙 → a ≡ w * (z * z * z) → a * (i * i * i) ≡ w
+undo_cube a w z i one e = rw e (ring_using (in_ring F ⨾ one) (reify terms) found tt)
+
+-- The number that is written tells the point.
+pub tells_back : (p : A.Point) (P : Points g1) → Is g1 p P → Tells (told p) P
+unfolding told Tells Stands
+tells_back p Point.zero is =
+    let gone : p.z ≡ 0 = no_residue g1.field is.z_fits is.stands in
+    inl (ap (λ n. quotient n (pow 2 381)) (first (eqb p.z 0) ((eqb-eq-true_iff _ _).1 gone)) ∙ refl)
+tells_back p (Point.some x y h) is =
+    let z_some : p.z ≢ 0 = λ e. is.stands.0 (ap ℕ↑ e ∙ Nat.cast-zero) in
+    let by_is = inverse_of g1.field p.z (omega (nat_arith, z_some)) is.z_fits in
+    let one = mul-inv_cancel₀ is.stands.0 in
+    let x_is : x' ≡ ZMod.val x = same_residue g1.field (times_fits g1.field positive _ _) (ZMod.val-lt x) (times_is g1.field _ _ ∙ ap (λ t. ℕ↑ p.x * t) (times_is g1.field _ _ ∙ ap₂ ◌*◌ by_is by_is) ∙ undo_square _ _ _ _ one is.stands.1 ∙ sym (ZMod.nat_cast-ZMod-val x)) in
+    let y_is : y' ≡ ZMod.val y = same_residue g1.field (times_fits g1.field positive _ _) (ZMod.val-lt y) (times_is g1.field _ _ ∙ ap (λ t. ℕ↑ p.y * t) (times_is g1.field _ _ ∙ ap₂ ◌*◌ (times_is g1.field _ _ ∙ ap₂ ◌*◌ by_is by_is) by_is) ∙ undo_cube _ _ _ _ one is.stands.2 ∙ sym (ZMod.nat_cast-ZMod-val y)) in
+    let small : x' < pow 2 381 = omega (nat_arith, times_fits g1.field positive p.x square, field_small) in
+    let parts = cut (cond (large y') 5 4) x' (pow 2 381) small in
+    let is_form : told p ≡ add_native (mul (cond (large y') 5 4) (pow 2 381)) x' = second (eqb p.z 0) ((eqb-eq-false_iff _ _).1 z_some) in
+    (ap (λ n. quotient n (pow 2 381)) is_form ∙ parts.0 ∙ ap (λ y. cond (large y) 5 4) y_is, ap (λ n. rem n (pow 2 381)) is_form ∙ parts.1 ∙ x_is) where
+  by_z : ℕ
+  by_z = inverse g1.field p.z
+  square : ℕ
+  square = times g1.field by_z by_z
+  x' : ℕ
+  x' = times g1.field p.x square
+  y' : ℕ
+  y' = times g1.field p.y (times g1.field square by_z)
+
+-- The sum of the first `count` of these points
+unfoldable pub total : (ℕ → Points g1) → ℕ → Points g1
+total f zero = Point.zero
+total f (suc n) = total f n + f n
+
+-- The i-th 48 bytes, as a number
+unfoldable pub part : List ℕ → ℕ → ℕ
+part bytes i = number_at bytes (mul 48 i) 48
+
+-- Points of the group, one for each 48 bytes, that these tell
+unfoldable pub Given : List ℕ → ℕ → (ℕ → Points g1) → Type 0
+Given bytes count f = (i : ℕ) → i < count → Tells (part bytes i) (f i) × Inside (f i)
+
+with_last : (ℕ → Points g1) → ℕ → Points g1 → ℕ → Points g1
+with_last f n P i = cond (ltb i n) (f i) P
+
+before : (f : ℕ → Points g1) (n : ℕ) (P : Points g1) (i : ℕ) → i < n → with_last f n P i ≡ f i
+unfolding with_last
+before f n P i h = ap (λ b. cond b (f i) P) (is_less h)
+
+at_last : (f : ℕ → Points g1) (n : ℕ) (P : Points g1) → with_last f n P n ≡ P
+unfolding with_last
+at_last f n P = ap (λ b. cond b (f n) P) (not_less (omega nat_arith))
+
+same_total : (f g : ℕ → Points g1) (n : ℕ) → ((i : ℕ) → i < n → f i ≡ g i) → total f n ≡ total g n
+unfolding total
+same_total f g zero h = refl
+same_total f g (suc n) h = ap₂ ◌+◌ (same_total f g n λ i l. h i (omega (nat_arith, l))) (h n (omega nat_arith))
+
+total_inside : (f : ℕ → Points g1) (n : ℕ) → ((i : ℕ) → i < n → Inside (f i)) → Inside (total f n)
+unfolding Inside total
+total_inside f zero h = nsmul-zero g1.order
+total_inside f (suc n) h =
+    nsmul-add _ _ g1.order ∙ ap₂ ◌+◌ (total_inside f n λ i l. h i (omega (nat_arith, l))) (h n (omega nat_arith)) ∙ zero-add 𝟘
+
+step : Option A.Point → Option A.Point → Option A.Point
+step s o = elim s [ none ↦ none | some sum ↦ elim o [ none ↦ none | some p ↦ some (A.add g1 sum p) ] ]
+
+-- All of them are points of the group, and the program's sum is theirs.
+pub sums : (bytes : List ℕ) (count : ℕ) (s : A.Point) → so_far bytes count ≡ some s → (f : ℕ → Points g1) × (Given bytes count f × Is g1 s (total f count))
+unfolding so_far Given part total step
+sums bytes zero s e = ((λ _. Point.zero), ((λ i l. absurd (omega (nat_arith, l))), subst (λ s. Is g1 s Point.zero) (some_some e) (nothing_is g1 odd)))
+sums bytes (suc n) s e = by_sum (so_far bytes n) (point_of (number_at bytes (mul 48 n) 48)) (sums bytes n) refl refl e where
+  Result : Type 0
+  Result = (f : ℕ → Points g1) × (Given bytes (suc n) f × Is g1 s (total f (suc n)))
+  by_sum : (o q : Option A.Point) → ((s : A.Point) → so_far bytes n ≡ some s → (f : ℕ → Points g1) × (Given bytes n f × Is g1 s (total f n)))
+      → so_far bytes n ≡ o → point_of (number_at bytes (mul 48 n) 48) ≡ q → step o q ≡ some s → Result
+  by_sum none q _ _ _ e = none_some e
+  by_sum (some sum) none _ _ _ e = none_some e
+  by_sum (some sum) (some p) earlier so is e =
+      let (f, (given, stands)) = earlier sum so in
+      let (P, (tells, inside, fits)) = reads _ p is in
+      let g = with_last f n P in
+      let old : (i : ℕ) → i < n → g i ≡ f i = before f n P in let new : g n ≡ P = at_last f n P in
+      let all_given : Given bytes (suc n) g = λ i l. by_em (i < n)
+          (λ less. subst (λ Q. Tells (number_at bytes (mul 48 i) 48) Q × Inside Q) (sym (old i less)) (given i less))
+          λ more. let last : n ≡ i = omega (nat_arith, l, more) in
+            subst (λ i. Tells (number_at bytes (mul 48 i) 48) (g i) × Inside (g i)) last (subst (λ Q. Tells (number_at bytes (mul 48 n) 48) Q × Inside Q) (sym new) (tells, inside)) in
+      (g, (all_given, subst (λ s. Is g1 s (total g (suc n))) (some_some e)
+        (subst (Is g1 (A.add g1 sum p)) (ap₂ ◌+◌ (sym (same_total g f n old)) (sym new)) (add_is g1 odd _ _ _ _ stands fits))))
+
+-- One of them is no point of the group.
+pub sums_not : (bytes : List ℕ) (count : ℕ) → so_far bytes count ≡ none → (f : ℕ → Points g1) → Given bytes count f → ⊥
+unfolding so_far Given part step
+sums_not bytes zero e f given = none_some (sym e)
+sums_not bytes (suc n) e f given =
+    by_sum (so_far bytes n) (point_of (number_at bytes (mul 48 n) 48)) (λ so. sums_not bytes n so f λ i l. given i (omega (nat_arith, l))) refl refl e where
+  by_sum : (o q : Option A.Point) → (so_far bytes n ≡ none → ⊥) → so_far bytes n ≡ o → point_of (number_at bytes (mul 48 n) 48) ≡ q → step o q ≡ none → ⊥
+  by_sum none q earlier so _ _ = earlier so
+  by_sum (some sum) none _ _ is _ = let last = given n (omega nat_arith) in refuses _ is (f n) last.0 last.1
+  by_sum (some sum) (some p) _ _ _ e = none_some (sym e)
+
+-- Zero has one number of its own among those that tell it.
+zero_back : (p : A.Point) (P : Points g1) → Is g1 p P → P ≡ 𝟘 → told p ≡ mul 6 (pow 2 381)
+unfolding told Stands
+zero_back p P is e =
+    let stands = subst (Stands (ℕ↑ {R = F} p.x) (ℕ↑ p.y) (ℕ↑ p.z)) e is.stands in
+    first (eqb p.z 0) ((eqb-eq-true_iff _ _).1 (no_residue g1.field is.z_fits stands))
+
+number_of : ℕ ⊎ ℕ → ℕ
+number_of (inl c) = c
+number_of (inr n) = n
+
+left_right : {c n : ℕ} → ◌≡◌ {A = ℕ ⊎ ℕ} (inl c) (inr n) → {B : Type 0} → B
+left_right e = absurd (false≢true (ap (λ (s : ℕ ⊎ ℕ). elim s [ inl _ ↦ false | inr _ ↦ true ]) e))
+
+answer : Bool → Bool → Option A.Point → ℕ ⊎ ℕ
+answer a b o = cond a (inl 14) (cond (not b) (inl 15) (elim o [ none ↦ inl 8 | some sum ↦ inr (told sum) ]))
+
+-- What the program answers with 48 bytes: they tell the sum of points of the group, one for each 48 bytes that it was given. If the sum is zero, all bits after the
+-- first two are 0. So the answer is the only one that there can be.
+pub aggregate_is : (bytes : List ℕ) (n : ℕ) → aggregate bytes ≡ inr n
+    → (0 < length bytes) × (rem (length bytes) 48 ≡ 0)
+      × ((f : ℕ → Points g1) × (Given bytes (quotient (length bytes) 48) f × Tells n (total f (quotient (length bytes) 48)) × Inside (total f (quotient (length bytes) 48))
+        × (total f (quotient (length bytes) 48) ≡ 𝟘 → n ≡ mul 6 (pow 2 381))))
+unfolding aggregate Given answer number_of
+aggregate_is bytes n e = by_case (eqb (length bytes) 0) (eqb (rem (length bytes) 48) 0) (so_far bytes count) refl refl refl e where
+  count : ℕ
+  count = quotient (length bytes) 48
+  by_case : (a b : Bool) (o : Option A.Point) → eqb (length bytes) 0 ≡ a → eqb (rem (length bytes) 48) 0 ≡ b → so_far bytes count ≡ o → answer a b o ≡ inr n
+      → (0 < length bytes) × (rem (length bytes) 48 ≡ 0)
+        × ((f : ℕ → Points g1) × (Given bytes count f × Tells n (total f count) × Inside (total f count) × (total f count ≡ 𝟘 → n ≡ mul 6 (pow 2 381))))
+  by_case true b o _ _ _ e = left_right e
+  by_case false false o _ _ _ e = left_right e
+  by_case false true none _ _ _ e = left_right e
+  by_case false true (some sum) h k so e =
+      let is : told sum ≡ n = ap number_of e in
+      let (f, (given, stands)) = sums bytes count sum so in
+      (omega (nat_arith, (eqb-eq-false_iff _ _).0 h), (eqb-eq-true_iff _ _).0 k,
+        (f, (given, subst (λ n. Tells n (total f count)) is (tells_back sum _ stands), total_inside f count (λ i l. (given i l).1),
+          λ z. sym is ∙ zero_back sum _ stands z)))
+
+-- What its codes say. 14: there are no bytes, 15: the last 48 are cut, 8: one of the 48 bytes tells no point of the group.
+pub aggregate_not : (bytes : List ℕ) (c : ℕ) → aggregate bytes ≡ inl c
+    → ((c ≡ 14) × (length bytes ≡ 0)) ⊎ (((c ≡ 15) × (rem (length bytes) 48 ≢ 0)) ⊎ ((c ≡ 8) × ((f : ℕ → Points g1) → Given bytes (quotient (length bytes) 48) f → ⊥)))
+unfolding aggregate answer number_of
+aggregate_not bytes c e = by_case (eqb (length bytes) 0) (eqb (rem (length bytes) 48) 0) (so_far bytes count) refl refl refl e where
+  count : ℕ
+  count = quotient (length bytes) 48
+  by_case : (a b : Bool) (o : Option A.Point) → eqb (length bytes) 0 ≡ a → eqb (rem (length bytes) 48) 0 ≡ b → so_far bytes count ≡ o → answer a b o ≡ inl c
+      → ((c ≡ 14) × (length bytes ≡ 0)) ⊎ (((c ≡ 15) × (rem (length bytes) 48 ≢ 0)) ⊎ ((c ≡ 8) × ((f : ℕ → Points g1) → Given bytes count f → ⊥)))
+  by_case true b o h _ _ e = inl (sym (ap number_of e), (eqb-eq-true_iff _ _).0 h)
+  by_case false false o _ k _ e = inr (inl (sym (ap number_of e), (eqb-eq-false_iff _ _).0 k))
+  by_case false true none _ _ so e = inr (inr (sym (ap number_of e), sums_not bytes count so))
+  by_case false true (some sum) _ _ _ e = left_right (sym e)

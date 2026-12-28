@@ -1,0 +1,114 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod Pair {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.sig.crate.needs {𝓁} as needs
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use length, replicate
+from native.Nat use div-div-eq-div-mul, pow-add
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Digits use pow_times
+from Rattle.sig.crate.proofs.Sums use no_words
+from Rattle.sig.crate.proofs.Values use one_value, same_values, zero_shown, zero_value
+from Rattle.sig.specs.Field use IsElement, value
+from Rattle.sig.specs.Pairs use Pair, is_zero2, minus2, one2, plus2, power2, same2, times2, zero2
+from Rattle.sig.specs.PairsStored use IsPair, shown2
+from Rattle.sig.specs.Words use words
+
+pub pair-zero2-returns : needs.pair-zero2-returns-goal
+unfolding zero2
+pair-zero2-returns generics known =
+    let m = known.args.m.now in let n = generics.N in let good = known.ranges.m-invariant.good in
+    let none : words (replicate n 0) ≡ 0 = no_words n (length {A = ℕ} (replicate n 0)) in let v = zero_value n m.number m.negated (replicate n 0) none in
+    ((rw none (omega only good.some), rw none (omega only good.some)), rw v refl)
+
+pub pair-one2-returns : needs.pair-one2-returns-goal
+unfolding one2
+pair-one2-returns generics known =
+    let m = known.args.m.now in let n = generics.N in let good = known.ranges.m-invariant.good in
+    let one = one_value n m.number m.negated known.ranges.m-number-length good in
+    let none : words (replicate n 0) ≡ 0 = no_words n (length {A = ℕ} (replicate n 0)) in
+    ((one.0, rw none (omega only good.some)), rw (one.1, zero_value n m.number m.negated (replicate n 0) none) refl)
+
+pub pair-is_zero2-returns : needs.pair-is_zero2-returns-goal
+unfolding is_zero2
+pair-is_zero2-returns generics known =
+    let m = known.args.m.now in let n = generics.N in let z = zero_shown n m.number m.negated known.ranges.m-number-length known.ranges.m-invariant.good in
+    rw (known.is_zero.ensures.value, known.is_zero-2.ensures.value, z _ known.requires.0, z _ known.requires.1) refl
+
+pub pair-same2-returns : needs.pair-same2-returns-goal
+unfolding same2
+pair-same2-returns generics known =
+    let m = known.args.m.now in let n = generics.N in let s = same_values n m.number m.negated known.ranges.m-number-length known.ranges.m-invariant.good in
+    rw (known.same.ensures.value, known.same-2.ensures.value, s _ _ known.requires.0.0 known.requires.1.0, s _ _ known.requires.0.1 known.requires.1.1) refl
+
+pub pair-sum2-returns : needs.pair-sum2-returns-goal
+unfolding plus2
+pair-sum2-returns generics known = ((known.sum.ensures.value.0, known.sum-2.ensures.value.0), rw (known.sum.ensures.value.1, known.sum-2.ensures.value.1) refl)
+
+pub pair-difference2-returns : needs.pair-difference2-returns-goal
+unfolding minus2
+pair-difference2-returns generics known = ((known.difference.ensures.value.0, known.difference-2.ensures.value.0), rw (known.difference.ensures.value.1, known.difference-2.ensures.value.1) refl)
+
+pub pair-times2-returns : needs.pair-times2-returns-goal
+unfolding times2
+pair-times2-returns generics known =
+    ((known.difference.ensures.value.0, known.sum.ensures.value.0),
+      rw (known.difference.ensures.value.1, known.sum.ensures.value.1, known.times-low.ensures.value.1, known.times-high.ensures.value.1, known.times-cross.ensures.value.1, known.times-other.ensures.value.1) refl)
+
+-- A bit of a digit to the base 16 is a bit of the number.
+of_digit : (r m : ℕ) → r < 4 → m % 16 / 2 ^ r % 2 ≡ m / 2 ^ r % 2
+of_digit zero m _ = omega only
+of_digit (suc zero) m _ = omega only
+of_digit (suc (suc zero)) m _ = omega only
+of_digit (suc (suc (suc zero))) m _ = omega only
+of_digit (suc (suc (suc (suc r)))) m l = absurd (omega only l)
+
+bit_is : (n place : ℕ) → n / 16 ^ (place / 4) % 16 / 2 ^ (place % 4) % 2 ≡ n / 2 ^ place % 2
+bit_is n place =
+    let q = place / 4 in let r = place % 4 in
+    let parts : 4 * q + r ≡ place = omega only in
+    let whole : 16 ^ q * 2 ^ r ≡ 2 ^ place = ap (λ x. x * 2 ^ r) (sym (pow_times 2 4 q)) ∙ sym (pow-add 2 (4 * q) r) ∙ ap (λ x. 2 ^ x) parts in
+    of_digit r (n / 16 ^ q) (omega only) ∙ ap (λ x. x % 2) (div-div-eq-div-mul n (16 ^ q) (2 ^ r) ∙ ap (λ x. n / x) whole)
+
+next_power : (m : ℕ) (a : Pair) (n place before : ℕ) → place + 1 ≡ before → before ≤ 384
+    → power2 m a n (384 - place) ≡ (let twice = times2 m (power2 m a n (384 - before)) (power2 m a n (384 - before)) in cond (eqb (n / 2 ^ place % 2) 1) (times2 m twice a) twice)
+unfolding power2
+next_power m a n place before e l =
+    let k = 384 - before in
+    let is : 384 - place ≡ suc k = omega only (e, l) in let at : 383 - k ≡ place = omega only (e, l) in
+    ap (power2 m a n) is ∙ ap (λ p. let twice = times2 m (power2 m a n k) (power2 m a n k) in cond (eqb (n / 2 ^ p % 2) 1) (times2 m twice a) twice) at
+
+pub pair-raise2-loop-place-init : needs.pair-raise2-loop-place-init-goal
+unfolding power2
+pair-raise2-loop-place-init known = (omega only, known.one2-result.ensures.value.0, known.one2-result.ensures.value.1)
+
+pub pair-raise2-digit-requires : needs.pair-raise2-digit-requires-goal
+pair-raise2-digit-requires known = omega only (known.place.is, known.loop-place-test.is, known.loop-place.invariant.0)
+
+pub pair-raise2-loop-place-preserved : needs.pair-raise2-loop-place-preserved-goal
+pair-raise2-loop-place-preserved known =
+    let m = known.args.m.now in let inv = known.loop-place.invariant in let place = known.place.result in let n = words known.args.exponent.now in
+    let f = words m.number in let see = shown2 6 m.number m.negated in let a = see known.args.a.now in
+    let after : place + 1 ≡ known.loop-place.place = omega only (known.place.is, known.loop-place-test.is) in
+    let next = next_power f a n place known.loop-place.place after inv.0 in
+    let twice : see known.times2-result.result ≡ times2 f (power2 f a n (384 - known.loop-place.place)) (power2 f a n (384 - known.loop-place.place)) =
+      known.times2-result.ensures.value.1 ∙ ap (λ x. times2 f x x) inv.2 in
+    let digit : known.digit.result / 2 ^ (place % 4) % 2 ≡ n / 2 ^ place % 2 = ap (λ d. d / 2 ^ (place % 4) % 2) known.digit.ensures.value.0 ∙ bit_is n place in
+    elim known.if-digit-eq1.branch [
+      | inl way ↦
+          let bit : eqb (n / 2 ^ place % 2) 1 ≡ true = (eqb-eq-true_iff _ _).1 (sym digit ∙ way.if-digit-eq1.is) in
+          rw way.result-is (omega only (after, inv.0), way.times2-result-then-digit-eq1.ensures.value.0,
+            way.times2-result-then-digit-eq1.ensures.value.1 ∙ ap (λ x. times2 f x a) twice ∙ sym (next ∙ rw bit refl))
+      | inr way ↦
+          let bit : eqb (n / 2 ^ place % 2) 1 ≡ false = (eqb-eq-false_iff _ _).1 (λ e. way.if-digit-eq1.is (digit ∙ e)) in
+          rw way.result-is (omega only (after, inv.0), known.times2-result.ensures.value.0, twice ∙ sym (next ∙ rw bit refl)) ]
+
+pub pair-raise2-returns : needs.pair-raise2-returns-goal
+pair-raise2-returns known =
+    let inv = known.loop-place.invariant in let m = known.args.m.now in
+    (inv.1, inv.2 ∙ ap (power2 (words m.number) (shown2 6 m.number m.negated known.args.a.now) (words known.args.exponent.now)) (omega only known.loop-place-test.is))

@@ -1,0 +1,53 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Points of y² = x³ + b whose coordinates are pairs, as in `Algorithm` for a = 0. Where that multiplies by 2, 3, 4 and 8, this adds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.sig.specs.Pairs use Pair, is_zero2, minus2, one2, plus2, times2, zero2
+from native.Bool use eqb
+from std.Bool use cond
+
+-- The point (x / z², y / z³), or the group's zero if z is 0.
+pub record Point2 : Type 0 where
+  pub x : Pair
+  pub y : Pair
+  pub z : Pair
+
+unfoldable pub nothing2 : Point2
+nothing2 = record { x = one2; y = one2; z = zero2 }
+
+mod _ (m : ℕ) where
+  unfoldable pub twice2 : Pair → Pair
+  twice2 a = plus2 m a a
+
+  unfoldable pub double2 : Point2 → Point2
+  double2 p =
+      let t = times2 m in
+      let yy = t p.y p.y in
+      let s = twice2 (twice2 (t p.x yy)) in
+      let xx = t p.x p.x in
+      let slope = plus2 m (twice2 xx) xx in
+      let x = minus2 m (t slope slope) (twice2 s) in
+      record { x = x; y = minus2 m (t slope (minus2 m s x)) (twice2 (twice2 (twice2 (t yy yy)))); z = twice2 (t p.y p.z) }
+
+  -- For points that have no zero, where h and r aren't both 0.
+  unfoldable pub add_apart2 : (p q : Point2) (u s h r : Pair) → Point2
+  add_apart2 p q u s h r =
+      let t = times2 m in
+      let hh = t h h in let hhh = t h hh in let v = t u hh in
+      let x = minus2 m (minus2 m (t r r) hhh) (twice2 v) in
+      record { x = x; y = minus2 m (t r (minus2 m v x)) (t s hhh); z = t h (t p.z q.z) }
+
+  unfoldable pub add2 : Point2 → Point2 → Point2
+  add2 p q =
+      let t = times2 m in
+      let pp = t p.z p.z in let qq = t q.z q.z in
+      let u = t p.x qq in let s = t p.y (t qq q.z) in
+      let h = minus2 m (t q.x pp) u in let r = minus2 m (t q.y (t pp p.z)) s in
+      cond (is_zero2 p.z) q (cond (is_zero2 q.z) p (cond (is_zero2 h) (cond (is_zero2 r) (double2 p) nothing2) (add_apart2 p q u s h r)))
+
+  -- k times the point, for the highest `bits` of 64 bits of k.
+  unfoldable pub climb2 : Point2 → (k bits : ℕ) → Point2
+  climb2 p k zero = nothing2
+  climb2 p k (suc i) = let twice = double2 (climb2 p k i) in cond (eqb (k / 2 ^ (63 - i) % 2) 1) (add2 twice p) twice

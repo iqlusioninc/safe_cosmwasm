@@ -1,0 +1,198 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! G2 of BLS12-381, as cosmwasm-crypto has it: y^2 = x^3 + 4 + 4 u, with pairs for coordinates.
+
+use crate::bls::{bytes_of, number, put_form, take_form, NONE, NOT_WHOLE, PARAMETER, POINT};
+use crate::field::{difference, enter, leave, raise, sum, times, Modulus};
+use crate::pair::{difference2, is_zero2, one2, raise2, same2, sum2, times2, zero2, Pair};
+use crate::twist::{add2, climb2, nothing2, Point2};
+use crate::words::{below, is_zero};
+
+ghost { from Rattle.sig.specs.Bls2 use aggregate2, conjugate, in_group2, inverse2, large2, right2, root2, told2 };
+ghost { from Rattle.sig.specs.Bls2Stored use IsBls2, Reads2, shows };
+ghost { from Rattle.sig.specs.Bytes use number_at };
+ghost { from Rattle.sig.specs.Pairs use one2 };
+ghost { from Rattle.sig.specs.PairsStored use IsPair, shown2 };
+ghost { from Rattle.sig.specs.TwistStored use IsPoint2 };
+
+#[derive(Drop)]
+pub struct Bls2 {
+    pub field: Modulus<6>,
+    /// 4 + 4 u
+    pub b: Pair<6>,
+    /// The factors of the map (x, y) -> (turn_x x', turn_y y'), where x' and y' have the other sign before u.
+    pub turn_x: Pair<6>,
+    pub turn_y: Pair<6>,
+    /// (field - 3) / 4 and field - 2
+    pub to_first: [u64; 6],
+    pub to_divide: [u64; 6],
+    /// (field - 1) / 2
+    pub half: [u64; 6],
+    ghost good: { IsBls2 field.number field.negated b turn_x turn_y to_first to_divide half },
+}
+
+fn conjugate(a: &Pair<6>, c: &Bls2) -> Pair<6>
+    requires { IsPair c.now.field.number a.now }
+    ensures { IsPair c.now.field.number result × (shown2 6 c.now.field.number c.now.field.negated result ≡ conjugate (shown2 6 c.now.field.number c.now.field.negated a.now)) }
+{
+    Pair { re: a.re, im: difference(&[0; 6], &a.im, &c.field) }
+}
+
+/// x^3 + b
+fn right2(x: &Pair<6>, c: &Bls2) -> Pair<6>
+    requires { IsPair c.now.field.number x.now }
+    ensures { IsPair c.now.field.number result × (shown2 6 c.now.field.number c.now.field.negated result ≡ right2 (shown2 6 c.now.field.number c.now.field.negated x.now)) }
+{
+    let square = times2(x, x, &c.field);
+    let cube = times2(x, &square, &c.field);
+    sum2(&cube, &c.b, &c.field)
+}
+
+/// The square root of a, if there is any.
+fn root2(a: &Pair<6>, c: &Bls2) -> Pair<6>
+    requires { IsPair c.now.field.number a.now }
+    ensures { IsPair c.now.field.number result × (shown2 6 c.now.field.number c.now.field.negated result ≡ root2 (shown2 6 c.now.field.number c.now.field.negated a.now)) }
+{
+    let first = raise2(a, &c.to_first, &c.field);
+    let near = times2(&first, a, &c.field);
+    let sign = times2(&first, &near, &c.field);
+    let one = one2(&c.field);
+    let off = sum2(&one, &sign, &c.field);
+    if is_zero2(&off, &c.field) {
+        return Pair { re: difference(&[0; 6], &near.im, &c.field), im: near.re };
+    }
+    let by = raise2(&off, &c.half, &c.field);
+    times2(&by, &near, &c.field)
+}
+
+/// Whether the point, which has z = 1, is in the subgroup.
+fn in_g2(p: &Point2<6>, c: &Bls2) -> bool
+    requires { IsPoint2 c.now.field.number p.now × ((shows c.now.field p.now).z ≡ one2) }
+    ensures { result ≡ in_group2 (shows c.now.field p.now).x (shows c.now.field p.now).y }
+{
+    let q = climb2(p, PARAMETER, &c.field);
+    if is_zero2(&q.z, &c.field) {
+        return false;
+    }
+    let zz = times2(&q.z, &q.z, &c.field);
+    let zzz = times2(&zz, &q.z, &c.field);
+    let x = conjugate(&p.x, c);
+    let turned_x = times2(&c.turn_x, &x, &c.field);
+    let want_x = times2(&turned_x, &zz, &c.field);
+    let y = conjugate(&p.y, c);
+    let turned_y = times2(&c.turn_y, &y, &c.field);
+    let zero = zero2(&c.field);
+    let other = difference2(&zero, &turned_y, &c.field);
+    let want_y = times2(&other, &zzz, &c.field);
+    same2(&q.x, &want_x, &c.field) & same2(&q.y, &want_y, &c.field)
+}
+
+fn large2(y: &Pair<6>, c: &Bls2) -> bool
+    requires { IsPair c.now.field.number y.now }
+    ensures { result ≡ large2 (shown2 6 c.now.field.number c.now.field.negated y.now) }
+{
+    if is_zero(&y.im) {
+        let re = leave(&y.re, &c.field);
+        below(&c.half, &re)
+    } else {
+        let im = leave(&y.im, &c.field);
+        below(&c.half, &im)
+    }
+}
+
+/// The point of G2 that 96 bytes tell: the second number of x, with three bits above it as for G1, and the first.
+pub fn read_g2(bytes: &[u8], start: usize, c: &Bls2) -> Option<Point2<6>>
+    requires { start + 96 ≤ length bytes.now }
+    ensures { Reads2 c.now.field (number_at bytes.now start 48) (number_at bytes.now (start + 48) 48) result }
+{
+    let mut im = number(bytes, start);
+    let re = number(bytes, start + 48);
+    let form = take_form(&mut im);
+    if form == 6 || form == 7 {
+        return Some(nothing2(&c.field));
+    }
+    if form != 4 && form != 5 || !below(&im, &c.field.number) || !below(&re, &c.field.number) {
+        return None;
+    }
+    let x = Pair { re: enter(&re, &c.field), im: enter(&im, &c.field) };
+    let right = right2(&x, c);
+    let root = root2(&right, c);
+    let square = times2(&root, &root, &c.field);
+    if !same2(&square, &right, &c.field) {
+        return None;
+    }
+    let y = if large2(&root, c) == (form == 5) { root } else { difference2(&zero2(&c.field), &root, &c.field) };
+    let p = Point2 { x, y, z: one2(&c.field) };
+    if in_g2(&p, c) { Some(p) } else { None }
+}
+
+fn inverse2(a: &Pair<6>, c: &Bls2) -> Pair<6>
+    requires { IsPair c.now.field.number a.now }
+    ensures { IsPair c.now.field.number result × (shown2 6 c.now.field.number c.now.field.negated result ≡ inverse2 (shown2 6 c.now.field.number c.now.field.negated a.now)) }
+{
+    let one = times(&a.re, &a.re, &c.field);
+    let two = times(&a.im, &a.im, &c.field);
+    let size = sum(&one, &two, &c.field);
+    let by = raise(&size, &c.to_divide, &c.field);
+    let minus = difference(&[0; 6], &a.im, &c.field);
+    Pair { re: times(&a.re, &by, &c.field), im: times(&minus, &by, &c.field) }
+}
+
+/// The two halves of the 96 bytes that tell the point.
+pub fn write_g2(p: &Point2<6>, c: &Bls2) -> ([u8; 48], [u8; 48])
+    requires { IsPoint2 c.now.field.number p.now }
+    ensures { record { re = number_at result.0 0 48; im = number_at result.1 0 48 } ≡ told2 (shows c.now.field p.now) }
+{
+    if is_zero2(&p.z, &c.field) {
+        let mut none = [0; 6];
+        put_form(&mut none, 6);
+        return (bytes_of(&none), bytes_of(&[0; 6]));
+    }
+    let by = inverse2(&p.z, c);
+    let square = times2(&by, &by, &c.field);
+    let cube = times2(&square, &by, &c.field);
+    let x = times2(&p.x, &square, &c.field);
+    let y = times2(&p.y, &cube, &c.field);
+    let mut high = leave(&x.im, &c.field);
+    let low = leave(&x.re, &c.field);
+    put_form(&mut high, if large2(&y, c) { 5 } else { 4 });
+    (bytes_of(&high), bytes_of(&low))
+}
+
+/// The sum of points of G2 in two halves, or the code of what is wrong.
+pub fn aggregate_g2(points: &[u8], c: &Bls2) -> Result<([u8; 48], [u8; 48]), u32>
+    ensures {
+        elim result [
+          | Ok sum ↦ aggregate2 points.now ≡ inr (record { re = number_at sum.0 0 48; im = number_at sum.1 0 48 })
+          | Err code ↦ aggregate2 points.now ≡ inl code ]
+    }
+{
+    if points.len() == 0 {
+        return Err(NONE);
+    }
+    if points.len() % 96 != 0 {
+        return Err(NOT_WHOLE);
+    }
+    let count = points.len() / 96;
+    let mut all = nothing2(&c.field);
+    let mut i = 0;
+    while i < count {
+        let Some(p) = read_g2(points, 96 * i, c) else { return Err(POINT) };
+        all = add2(&all, &p, &c.field);
+        i += 1;
+    }
+    Ok(write_g2(&all, c))
+}
+
+pub fn twisted_bls() -> Bls2 {
+    Bls2 {
+        field: Modulus { number: [0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a], negated: 0x89f3fffcfffcfffd, one: [0x760900000002fffd, 0xebf4000bc40c0002, 0x5f48985753c758ba, 0x77ce585370525745, 0x5c071a97a256ec6d, 0x15f65ec3fa80e493], square: [0xf4df1f341c341746, 0xa76e6a609d104f1, 0x8de5476c4c95b6d5, 0x67eb88a9939d83c0, 0x9a793e85b519952d, 0x11988fe592cae3aa] },
+        b: Pair { re: [0xaa270000000cfff3, 0x53cc0032fc34000a, 0x478fe97a6b0a807f, 0xb1d37ebee6ba24d7, 0x8ec9733bbf78ab2f, 0x9d645513d83de7e], im: [0xaa270000000cfff3, 0x53cc0032fc34000a, 0x478fe97a6b0a807f, 0xb1d37ebee6ba24d7, 0x8ec9733bbf78ab2f, 0x9d645513d83de7e] },
+        turn_x: Pair { re: [0x0, 0x0, 0x0, 0x0, 0x0, 0x0], im: [0x890dc9e4867545c3, 0x2af322533285a5d5, 0x50880866309b7e2c, 0xa20d1b8c7e881024, 0x14e4f04fe2db9068, 0x14e56d3f1564853a] },
+        turn_y: Pair { re: [0x3e2f585da55c9ad1, 0x4294213d86c18183, 0x382844c88b623732, 0x92ad2afd19103e18, 0x1d794e4fac7cf0b9, 0xbd592fc7d825ec8], im: [0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1, 0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0xe2b7eedbbfd87d2] },
+        to_first: [0xee7fbfffffffeaaa, 0x7aaffffac54ffff, 0xd9cc34a83dac3d89, 0xd91dd2e13ce144af, 0x92c6e9ed90d2eb35, 0x680447a8e5ff9a6],
+        to_divide: [0xb9feffffffffaaa9, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a],
+        half: [0xdcff7fffffffd555, 0xf55ffff58a9ffff, 0xb39869507b587b12, 0xb23ba5c279c2895f, 0x258dd3db21a5d66b, 0xd0088f51cbff34d],
+    }
+}

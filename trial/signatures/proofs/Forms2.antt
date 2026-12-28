@@ -1,0 +1,118 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for the points of G2.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Forms use is, is_not, same_bits
+from Rattle.sig.specs.Bls use g1, parameter
+from Rattle.sig.specs.Bls2 use aggregate2, conjugate, in_group2, inverse2, large2, on_curve2, point_of2, right2, root2, so_far2, told2, turn_x, turn_y, with_size2
+from Rattle.sig.specs.Bytes use number_at
+from Rattle.sig.specs.Pairs use Pair, is_zero2, one2, opposite2, same2, times2
+from Rattle.sig.specs.Twist use Point2, add2, climb2, nothing2
+
+mod _ (high low : ℕ) where
+  abbrev x : Pair
+  x = record { re = low; im = high % 2 ^ 381 }
+
+  pub zero_told2 : (high / 2 ^ 381 ≡ 6) ⊎ (high / 2 ^ 381 ≡ 7) → point_of2 high low ≡ some nothing2
+  unfolding point_of2
+  zero_told2 (inl six) = rw six refl
+  zero_told2 (inr seven) = rw seven refl
+
+  mod _ (six : high / 2 ^ 381 ≢ 6) (seven : high / 2 ^ 381 ≢ 7) where
+    pub other_form2 : high / 2 ^ 381 ≢ 4 → high / 2 ^ 381 ≢ 5 → point_of2 high low ≡ none
+    unfolding point_of2
+    other_form2 four five = rw (is_not six, is_not seven, is_not four, is_not five) refl
+
+    mod _ (form : (high / 2 ^ 381 ≡ 4) ⊎ (high / 2 ^ 381 ≡ 5)) where
+      good_form : (eqb (high / 2 ^ 381) 4 || eqb (high / 2 ^ 381) 5) ≡ true
+      good_form = elim form [ | inl four ↦ rw four refl | inr five ↦ rw five refl ]
+
+      pub im_too_far : ltb (high % 2 ^ 381) g1.field ≡ false → point_of2 high low ≡ none
+      unfolding point_of2
+      im_too_far far = rw (is_not six, is_not seven, good_form, far) refl
+
+      mod _ (near : ltb (high % 2 ^ 381) g1.field ≡ true) where
+        pub re_too_far : ltb low g1.field ≡ false → point_of2 high low ≡ none
+        unfolding point_of2
+        re_too_far far = rw (is_not six, is_not seven, good_form, near, far) refl
+
+        mod _ (near_re : ltb low g1.field ≡ true) where
+          pub no_y2 : on_curve2 x (root2 (right2 x)) ≡ false → point_of2 high low ≡ none
+          unfolding point_of2
+          no_y2 off = rw (is_not six, is_not seven, good_form, near, near_re, off) refl
+
+          pub a_point2 : (y : Pair) (inside : Bool) → on_curve2 x (root2 (right2 x)) ≡ true → with_size2 (root2 (right2 x)) (eqb (high / 2 ^ 381) 5) ≡ y
+              → in_group2 x y ≡ inside → point_of2 high low ≡ cond inside (some (record { x = x; y = y; z = one2 })) none
+          unfolding point_of2
+          a_point2 y inside on is_y is_in = rw (is_not six, is_not seven, good_form, near, near_re, on, is_y, is_in) refl
+
+pub sized2 : (y : Pair) (larger test : Bool) → beq (large2 y) larger ≡ test → with_size2 y larger ≡ cond test y (opposite2 g1.field y)
+unfolding with_size2
+sized2 y larger test e = rw (same_bits (large2 y) larger, e) refl
+
+mod _ (x y : Pair) (q : Point2) (at : climb2 g1.field (record { x = x; y = y; z = one2 }) parameter 64 ≡ q) where
+  pub far_off2 : is_zero2 q.z ≡ true → in_group2 x y ≡ false
+  unfolding in_group2
+  far_off2 flat = rw (at, flat) refl
+
+  pub in_group2_is : (one two : Bool) → is_zero2 q.z ≡ false
+      → same2 q.x (times2 g1.field (times2 g1.field turn_x (conjugate x)) (times2 g1.field q.z q.z)) ≡ one
+      → same2 q.y (times2 g1.field (opposite2 g1.field (times2 g1.field turn_y (conjugate y))) (times2 g1.field (times2 g1.field q.z q.z) q.z)) ≡ two → in_group2 x y ≡ one && two
+  unfolding in_group2
+  in_group2_is one two far is_one is_two = rw (at, far, is_one, is_two) refl
+
+mod _ (p : Point2) where
+  pub told_zero2 : is_zero2 p.z ≡ true → told2 p ≡ record { re = 6 * 2 ^ 381; im = 0 }
+  unfolding told2
+  told_zero2 flat = rw flat refl
+
+  pub told_point2 : (by square x y : Pair) (form : ℕ) → is_zero2 p.z ≡ false → by ≡ inverse2 p.z → square ≡ times2 g1.field by by
+      → x ≡ times2 g1.field p.x square → y ≡ times2 g1.field p.y (times2 g1.field square by) → form ≡ cond (large2 y) 5 4
+      → told2 p ≡ record { re = form * 2 ^ 381 + x.im; im = x.re }
+  unfolding told2
+  told_point2 by square x y form far is_by is_square is_x is_y is_form = rw (far, is_form, is_y, is_x, is_square, is_by) refl
+
+mod _ (bytes : List ℕ) where
+  abbrev read_at : ℕ → Option Point2
+  read_at i = point_of2 (number_at bytes (96 * i) 48) (number_at bytes (96 * i + 48) 48)
+
+  pub so_far_none2 : (i : ℕ) (sum : Point2) → so_far2 bytes i ≡ some sum → read_at i ≡ none → so_far2 bytes (i + 1) ≡ none
+  unfolding so_far2
+  so_far_none2 i sum before is_none = ap (so_far2 bytes) {x = i + 1} {y = suc i} (omega only) ∙ rw (before, is_none) refl
+
+  pub so_far_some2 : (i : ℕ) (sum p : Point2) → so_far2 bytes i ≡ some sum → read_at i ≡ some p → so_far2 bytes (i + 1) ≡ some (add2 g1.field sum p)
+  unfolding so_far2
+  so_far_some2 i sum p before is_some = ap (so_far2 bytes) {x = i + 1} {y = suc i} (omega only) ∙ rw (before, is_some) refl
+
+  -- What went wrong once stays wrong.
+  pub stays_none2 : (i more : ℕ) → so_far2 bytes i ≡ none → so_far2 bytes (more + i) ≡ none
+  unfolding so_far2
+  stays_none2 i zero e = ap (so_far2 bytes) {x = 0 + i} {y = i} (omega only) ∙ e
+  stays_none2 i (suc more) e = ap (so_far2 bytes) {x = suc more + i} {y = suc (more + i)} (omega only) ∙ rw (stays_none2 i more e) refl
+
+  pub no_points2 : length bytes ≡ 0 → aggregate2 bytes ≡ inl 14
+  unfolding aggregate2
+  no_points2 e = rw e refl
+
+  mod _ (some_bytes : length bytes ≢ 0) where
+    pub a_part2 : length bytes % 96 ≢ 0 → aggregate2 bytes ≡ inl 15
+    unfolding aggregate2
+    a_part2 e = rw (is_not some_bytes, is_not e) refl
+
+    mod _ (whole : length bytes % 96 ≡ 0) where
+      pub not_points2 : so_far2 bytes (length bytes / 96) ≡ none → aggregate2 bytes ≡ inl 8
+      unfolding aggregate2
+      not_points2 e = rw (is_not some_bytes, is whole, e) refl
+
+      pub the_sum2 : (sum : Point2) → so_far2 bytes (length bytes / 96) ≡ some sum → aggregate2 bytes ≡ inr (told2 sum)
+      unfolding aggregate2
+      the_sum2 sum e = rw (is_not some_bytes, is whole, e) refl

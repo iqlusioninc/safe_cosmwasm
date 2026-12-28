@@ -1,0 +1,86 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Numbers re + im u with u^2 = -1, as in `specs/Pairs.antt`.
+
+use crate::field::{difference, digit, sum, times, Modulus};
+use crate::words::{is_zero, same};
+
+ghost { from Rattle.sig.specs.Words use words };
+ghost { from Rattle.sig.specs.Field use IsElement };
+ghost { from Rattle.sig.specs.Pairs use is_zero2, minus2, one2, plus2, power2, same2, times2, zero2 };
+ghost { from Rattle.sig.specs.PairsStored use IsPair, shown2 };
+
+#[derive(Clone, Copy)]
+pub struct Pair<const N: usize> {
+    pub re: [u64; N],
+    pub im: [u64; N],
+}
+
+pub fn zero2<const N: usize>(m: &Modulus<N>) -> Pair<N>
+    ensures { IsPair m.now.number result × (shown2 N m.now.number m.now.negated result ≡ zero2) }
+{
+    Pair { re: [0; N], im: [0; N] }
+}
+
+pub fn one2<const N: usize>(m: &Modulus<N>) -> Pair<N>
+    ensures { IsPair m.now.number result × (shown2 N m.now.number m.now.negated result ≡ one2) }
+{
+    Pair { re: m.one, im: [0; N] }
+}
+
+pub fn is_zero2<const N: usize>(a: &Pair<N>, m: &Modulus<N>) -> bool
+    requires { IsPair m.now.number a.now }
+    ensures { result ≡ is_zero2 (shown2 N m.now.number m.now.negated a.now) }
+{
+    is_zero(&a.re) & is_zero(&a.im)
+}
+
+pub fn same2<const N: usize>(a: &Pair<N>, b: &Pair<N>, m: &Modulus<N>) -> bool
+    requires { IsPair m.now.number a.now × IsPair m.now.number b.now }
+    ensures { result ≡ same2 (shown2 N m.now.number m.now.negated a.now) (shown2 N m.now.number m.now.negated b.now) }
+{
+    same(&a.re, &b.re) & same(&a.im, &b.im)
+}
+
+pub fn sum2<const N: usize>(a: &Pair<N>, b: &Pair<N>, m: &Modulus<N>) -> Pair<N>
+    requires { IsPair m.now.number a.now × IsPair m.now.number b.now }
+    ensures { IsPair m.now.number result × (shown2 N m.now.number m.now.negated result ≡ plus2 (words m.now.number) (shown2 N m.now.number m.now.negated a.now) (shown2 N m.now.number m.now.negated b.now)) }
+{
+    Pair { re: sum(&a.re, &b.re, m), im: sum(&a.im, &b.im, m) }
+}
+
+pub fn difference2<const N: usize>(a: &Pair<N>, b: &Pair<N>, m: &Modulus<N>) -> Pair<N>
+    requires { IsPair m.now.number a.now × IsPair m.now.number b.now }
+    ensures { IsPair m.now.number result × (shown2 N m.now.number m.now.negated result ≡ minus2 (words m.now.number) (shown2 N m.now.number m.now.negated a.now) (shown2 N m.now.number m.now.negated b.now)) }
+{
+    Pair { re: difference(&a.re, &b.re, m), im: difference(&a.im, &b.im, m) }
+}
+
+pub fn times2<const N: usize>(a: &Pair<N>, b: &Pair<N>, m: &Modulus<N>) -> Pair<N>
+    requires { IsPair m.now.number a.now × IsPair m.now.number b.now }
+    ensures { IsPair m.now.number result × (shown2 N m.now.number m.now.negated result ≡ times2 (words m.now.number) (shown2 N m.now.number m.now.negated a.now) (shown2 N m.now.number m.now.negated b.now)) }
+{
+    let low = times(&a.re, &b.re, m);
+    let high = times(&a.im, &b.im, m);
+    let cross = times(&a.re, &b.im, m);
+    let other = times(&a.im, &b.re, m);
+    Pair { re: difference(&low, &high, m), im: sum(&cross, &other, m) }
+}
+
+/// a to the power `exponent`, bit by bit
+pub fn raise2(a: &Pair<6>, exponent: &[u64; 6], m: &Modulus<6>) -> Pair<6>
+    requires { IsPair m.now.number a.now }
+    ensures { IsPair m.now.number result × (shown2 6 m.now.number m.now.negated result ≡ power2 (words m.now.number) (shown2 6 m.now.number m.now.negated a.now) (words exponent.now) 384) }
+{
+    let mut result = one2(m);
+    let mut place = 384usize;
+    while place > 0 {
+        place -= 1;
+        result = times2(&result, &result, m);
+        if (digit(exponent, place / 4) >> (place % 4) as u32) % 2 == 1 {
+            result = times2(&result, a, m);
+        }
+    }
+    result
+}

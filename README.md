@@ -46,7 +46,7 @@ The READMEs of the parts have the exact statements and all the limits.
 
 ## What is missing
 
-- The functions for BLS12-381, and `abort`. A call that reaches one ends the run. Of the first, `bls12_381_aggregate_g1` is written and proved, but not connected.
+- The functions for BLS12-381, and `abort`. A call that reaches one ends the run. Of the first, `bls12_381_aggregate_g1` and `bls12_381_aggregate_g2` are written and proved, but not connected. The pairing will call `cosmwasm-crypto` from the host.
 - The gas and the limit of `ed25519_batch_verify` for a message that signatures share are those of [CosmWasm's pull request 2728](https://github.com/CosmWasm/cosmwasm/pull/2728), which isn't merged. Until it is, such a call takes more gas here than in `cosmwasm-vm`.
 - Anything but x86-64 Linux.
 - A way to use it from a chain.

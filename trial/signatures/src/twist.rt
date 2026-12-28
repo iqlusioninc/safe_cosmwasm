@@ -1,0 +1,107 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Points of a curve y^2 = x^3 + b with pairs for coordinates, as in `specs/Twist.antt`.
+
+use crate::field::Modulus;
+use crate::pair::{difference2, is_zero2, one2, sum2, times2, zero2, Pair};
+
+ghost { from Rattle.sig.specs.Words use words };
+ghost { from Rattle.sig.specs.Twist use add2 as added, climb2 as climbed, double2 as doubled, nothing2 as none };
+ghost { from Rattle.sig.specs.TwistStored use IsPoint2, seen2 };
+
+#[derive(Clone, Copy)]
+pub struct Point2<const N: usize> {
+    pub x: Pair<N>,
+    pub y: Pair<N>,
+    pub z: Pair<N>,
+}
+
+pub fn nothing2<const N: usize>(m: &Modulus<N>) -> Point2<N>
+    ensures { IsPoint2 m.now.number result × (seen2 N m.now.number m.now.negated result ≡ none) }
+{
+    let one = one2(m);
+    Point2 { x: one, y: one, z: zero2(m) }
+}
+
+pub fn double2<const N: usize>(p: &Point2<N>, m: &Modulus<N>) -> Point2<N>
+    requires { IsPoint2 m.now.number p.now }
+    ensures { IsPoint2 m.now.number result × (seen2 N m.now.number m.now.negated result ≡ doubled (words m.now.number) (seen2 N m.now.number m.now.negated p.now)) }
+{
+    let yy = times2(&p.y, &p.y, m);
+    let first = times2(&p.x, &yy, m);
+    let half = sum2(&first, &first, m);
+    let s = sum2(&half, &half, m);
+    let xx = times2(&p.x, &p.x, m);
+    let two_xx = sum2(&xx, &xx, m);
+    let slope = sum2(&two_xx, &xx, m);
+    let square = times2(&slope, &slope, m);
+    let two_s = sum2(&s, &s, m);
+    let x = difference2(&square, &two_s, m);
+    let fourth = times2(&yy, &yy, m);
+    let two = sum2(&fourth, &fourth, m);
+    let four = sum2(&two, &two, m);
+    let eight = sum2(&four, &four, m);
+    let rest = difference2(&s, &x, m);
+    let high = times2(&slope, &rest, m);
+    let y = difference2(&high, &eight, m);
+    let yz = times2(&p.y, &p.z, m);
+    let z = sum2(&yz, &yz, m);
+    Point2 { x, y, z }
+}
+
+pub fn add2<const N: usize>(p: &Point2<N>, q: &Point2<N>, m: &Modulus<N>) -> Point2<N>
+    requires { IsPoint2 m.now.number p.now × IsPoint2 m.now.number q.now }
+    ensures { IsPoint2 m.now.number result × (seen2 N m.now.number m.now.negated result ≡ added (words m.now.number) (seen2 N m.now.number m.now.negated p.now) (seen2 N m.now.number m.now.negated q.now)) }
+{
+    if is_zero2(&p.z, m) {
+        return *q;
+    }
+    if is_zero2(&q.z, m) {
+        return *p;
+    }
+    let pp = times2(&p.z, &p.z, m);
+    let qq = times2(&q.z, &q.z, m);
+    let u = times2(&p.x, &qq, m);
+    let qqq = times2(&qq, &q.z, m);
+    let s = times2(&p.y, &qqq, m);
+    let other_u = times2(&q.x, &pp, m);
+    let h = difference2(&other_u, &u, m);
+    let ppp = times2(&pp, &p.z, m);
+    let other_s = times2(&q.y, &ppp, m);
+    let r = difference2(&other_s, &s, m);
+    if is_zero2(&h, m) {
+        return if is_zero2(&r, m) { double2(p, m) } else { nothing2(m) };
+    }
+    let hh = times2(&h, &h, m);
+    let hhh = times2(&h, &hh, m);
+    let v = times2(&u, &hh, m);
+    let rr = times2(&r, &r, m);
+    let less = difference2(&rr, &hhh, m);
+    let two_v = sum2(&v, &v, m);
+    let x = difference2(&less, &two_v, m);
+    let rest = difference2(&v, &x, m);
+    let high = times2(&r, &rest, m);
+    let low = times2(&s, &hhh, m);
+    let y = difference2(&high, &low, m);
+    let zz = times2(&p.z, &q.z, m);
+    let z = times2(&h, &zz, m);
+    Point2 { x, y, z }
+}
+
+/// k times the point
+pub fn climb2(p: &Point2<6>, k: u64, m: &Modulus<6>) -> Point2<6>
+    requires { IsPoint2 m.now.number p.now }
+    ensures { IsPoint2 m.now.number result × (seen2 6 m.now.number m.now.negated result ≡ climbed (words m.now.number) (seen2 6 m.now.number m.now.negated p.now) k 64) }
+{
+    let mut result = nothing2(m);
+    let mut bit = 64u32;
+    while bit > 0 {
+        bit -= 1;
+        result = double2(&result, m);
+        if (k >> bit) % 2 == 1 {
+            result = add2(&result, p, m);
+        }
+    }
+    result
+}

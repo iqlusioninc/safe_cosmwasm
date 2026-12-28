@@ -10,11 +10,14 @@
 #![total]
 
 mod bls;
+mod bls2;
 mod ecdsa;
 mod edwards;
 mod field;
+mod pair;
 mod point;
 mod sha512;
+mod twist;
 mod words;
 
 use std::io::{self, Read};
@@ -60,22 +63,38 @@ fn main() {
     let curves = [ecdsa::secp256k1(), ecdsa::secp256r1()];
     let twisted = edwards::ed25519();
     let flat = bls::bls12_381();
+    let twist = bls2::twisted_bls();
     let mut at = 0;
     while input.len().saturating_sub(at) >= 4 {
-        if input[at] == 4 {
+        if input[at] >= 4 {
             let start = at + 4;
             let size = input[at + 1] as usize + input[at + 2] as usize * 256 + input[at + 3] as usize * 65536;
             if input.len() - start < size {
                 return;
             }
-            match bls::aggregate_g1(&flat, &input[start..start + size]) {
-                Ok(found) => {
-                    for byte in found {
-                        print!("{:02x}", byte);
+            if input[at] == 5 {
+                match bls2::aggregate_g2(&input[start..start + size], &twist) {
+                    Ok((high, low)) => {
+                        for byte in high {
+                            print!("{:02x}", byte);
+                        }
+                        for byte in low {
+                            print!("{:02x}", byte);
+                        }
+                        println!("");
                     }
-                    println!("");
+                    Err(code) => println!("{}", code),
                 }
-                Err(code) => println!("{}", code),
+            } else {
+                match bls::aggregate_g1(&flat, &input[start..start + size]) {
+                    Ok(found) => {
+                        for byte in found {
+                            print!("{:02x}", byte);
+                        }
+                        println!("");
+                    }
+                    Err(code) => println!("{}", code),
+                }
             }
             at = start + size;
             continue;

@@ -15,7 +15,7 @@ The work is in [`trial/`](trial). The Cargo workspace in `crates/` is still empt
 | [`trial/inside`](trial/inside) | A copy of `wasmc` whose code runs in its host's own process. Its proof is done, and so is that of the switch between host and contract, but there is no whole host for it here yet |
 | [`trial/host`](trial/host) | The process that holds the storage and answers a compiled contract's host calls |
 | [`trial/joined`](trial/joined) | The theorem about a compiled contract and its host together |
-| [`trial/signatures`](trial/signatures) | The check of secp256k1 signatures. No engine calls it yet |
+| [`trial/signatures`](trial/signatures) | Checks secp256k1 signatures and recovers their keys. No engine calls it yet |
 | [`trial/tools`](trial/tools), [`trial/harness`](trial/harness) | Comparisons with `cosmwasm-vm`, and deliberate bugs that the proofs have to refuse |
 
 All of these programs are written in Rattle, with contracts and proofs that Rattle's proof assistant, AnTT, checks. A contract that `trial/compiler` compiled and its host are two separate processes that talk over a socket.
@@ -27,7 +27,7 @@ All of these programs are written in Rattle, with contracts and proofs that Ratt
 - **The compiler for code in the host's process**: the code touches nothing outside of the place that its host gives it, runs no system call, and does what the rules say. A host gets into the code and back through 124 bytes of machine code, which are proved too: each call returns to the host with its stack and registers as they were, and changes no memory but the place and 48 bytes of the host's stack. This takes for granted that the host prepares the place and answers as described. No host is proved to do that.
 - **The host** makes only the system calls it should, and its host functions give what the interpreter's give, or it ends the run with the storage as it was.
 - **The two together**: if the host has a reply, then the contract gave it, by rules that know nothing of messages or processes, and the storage and gas are as the contract left them. If the contract failed, the storage has what it wrote until then. This assumes that a Linux socket pair delivers in order.
-- **The check of secp256k1 signatures** gives exactly what our written rules say for any bytes, and a second proof shows that these rules are ECDSA on the curve's group as Mathlib defines it. The second one rests on excluded middle and choice.
+- **The check of secp256k1 signatures and the recovery of their keys** give exactly what our written rules say for any bytes, and a second proof shows that these rules are ECDSA on the curve's group as Mathlib defines it. The second one rests on excluded middle and choice.
 
 ## What is not proved
 
@@ -46,7 +46,7 @@ The READMEs of the parts have the exact statements and all the limits.
 
 ## What is missing
 
-- The functions that check signatures (secp256k1, secp256r1, ed25519, BLS12-381), and `abort`. Many contracts import some of these. A call that reaches one ends the run. `secp256k1_verify` is written and proved, but not connected.
+- The functions that check signatures (secp256k1, secp256r1, ed25519, BLS12-381), and `abort`. Many contracts import some of these. A call that reaches one ends the run. `secp256k1_verify` and `secp256k1_recover_pubkey` are written and proved, but not connected.
 - Anything but x86-64 Linux.
 - A way to use it from a chain.
 

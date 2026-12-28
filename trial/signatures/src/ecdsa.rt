@@ -3,15 +3,15 @@
 
 //! Checking ECDSA signatures as `cosmwasm-crypto` does. The contract is `verdict`, in `specs/Verify.antt`.
 
-use crate::field::{difference, enter, leave, raise, sum, times, Modulus};
+use crate::field::{difference, digit, enter, leave, raise, sum, times, Modulus};
 use crate::point::{combine, Point};
 use crate::words::{add, is_zero, take};
 
 ghost { from Rattle.sig.specs.Words use words };
 ghost { from Rattle.sig.specs.Field use IsElement, value };
 ghost { from Rattle.sig.specs.Point use IsPoint, shown };
-ghost { from Rattle.sig.specs.Algorithm use on_curve, plus, secp256k1 as the_curve, times as product, x_is as has_x };
-ghost { from Rattle.sig.specs.Verify use IsCurve, KeyIs, curve, inside, key_known, key_point as told, number_at, right_side as cubic, verdict };
+ghost { from Rattle.sig.specs.Algorithm use on_curve, plus, root, secp256k1 as the_curve, times as product, x_is as has_x };
+ghost { from Rattle.sig.specs.Verify use IsCurve, KeyIs, Lifted, Recovered, Written, curve, inside, key_known, key_point as told, number_at, recovery, right_side as cubic, verdict };
 
 #[derive(Drop)]
 pub struct Curve {
@@ -23,7 +23,9 @@ pub struct Curve {
     /// The order less 2, and a quarter of the field's order plus 1: powers that give the inverse and the root.
     pub to_invert: [u64; 4],
     pub to_root: [u64; 4],
-    ghost good: { IsCurve field order a b g to_invert to_root },
+    /// The field's order less 2.
+    pub to_divide: [u64; 4],
+    ghost good: { IsCurve field order a b g to_invert to_root to_divide },
 }
 
 pub const VALID: u32 = 0;
@@ -31,6 +33,7 @@ pub const INVALID: u32 = 1;
 pub const HASH_FORMAT: u32 = 3;
 pub const SIGNATURE_FORMAT: u32 = 4;
 pub const KEY_FORMAT: u32 = 5;
+pub const PARAMETER: u32 = 6;
 pub const OTHER: u32 = 10;
 
 /// The number in 8 bytes, the highest first.
@@ -165,6 +168,75 @@ pub fn verify(c: &Curve, hash: &[u8], signature: &[u8], key: &[u8]) -> u32
     if x_is(c, &combine(&c.g, &q, &u, &v, &c.a, &c.field), &r) { VALID } else { INVALID }
 }
 
+/// The point with this x whose y is odd or even as told.
+fn lift(c: &Curve, plain: &[u64; 4], odd: bool) -> Option<Point<4>>
+    requires { words plain.now < words c.now.field.number }
+    ensures { Lifted c.now (words plain.now) odd result }
+{
+    let x = enter(plain, &c.field);
+    let right = right_side(c, &x);
+    let root = raise(&right, &c.to_root, &c.field);
+    let y = if (leave(&root, &c.field)[0] % 2 == 1) == odd { root } else { difference(&[0; 4], &root, &c.field) };
+    if same(&times(&y, &y, &c.field), &right) { Some(Point { x, y, z: c.field.one }) } else { None }
+}
+
+/// Writes a number in 32 bytes, the highest first.
+fn put(out: &mut [u8; 65], start: usize, number: &[u64; 4])
+    requires { start + 32 ≤ 65 }
+    ensures { Written out.old out.new start (words number.now) }
+{
+    let mut i = 0;
+    while i < 32 {
+        let place = 2 * (31 - i);
+        out[start + i] = (digit(number, place + 1) * 16 + digit(number, place)) as u8;
+        i += 1;
+    }
+}
+
+/// The key of 65 bytes whose signature this is, if y of the point that made it is odd just if `parameter` is 1.
+pub fn recover(c: &Curve, hash: &[u8], signature: &[u8], parameter: u32) -> Result<[u8; 65], u32>
+    ensures {
+        elim result [
+          | Ok key ↦ Recovered (curve c.now) hash.now signature.now parameter key
+          | Err code ↦ recovery (curve c.now) hash.now signature.now parameter ≡ inl code ]
+    }
+{
+    if hash.len() != 32 {
+        return Err(HASH_FORMAT);
+    }
+    if signature.len() != 64 {
+        return Err(SIGNATURE_FORMAT);
+    }
+    if parameter > 1 {
+        return Err(PARAMETER);
+    }
+    let r = number(signature, 0);
+    let s = number(signature, 32);
+    if !in_range(&r, &c.order.number) || !in_range(&s, &c.order.number) {
+        return Err(OTHER);
+    }
+    let Some(from) = lift(c, &r, parameter == 1) else {
+        return Err(OTHER);
+    };
+    let w = raise(&enter(&r, &c.order), &c.to_invert, &c.order);
+    let less = difference(&[0; 4], &enter(&number(hash, 0), &c.order), &c.order);
+    let u = leave(&times(&less, &w, &c.order), &c.order);
+    let v = leave(&times(&enter(&s, &c.order), &w, &c.order), &c.order);
+    let q = combine(&c.g, &from, &u, &v, &c.a, &c.field);
+    if is_zero(&q.z) {
+        return Err(OTHER);
+    }
+    let i = raise(&q.z, &c.to_divide, &c.field);
+    let ii = times(&i, &i, &c.field);
+    let x = leave(&times(&q.x, &ii, &c.field), &c.field);
+    let y = leave(&times(&q.y, &times(&ii, &i, &c.field), &c.field), &c.field);
+    let mut key = [0u8; 65];
+    key[0] = 4;
+    put(&mut key, 1, &x);
+    put(&mut key, 33, &y);
+    Ok(key)
+}
+
 pub fn secp256k1() -> Curve
     ensures { curve result ≡ the_curve }
 {
@@ -176,5 +248,6 @@ pub fn secp256k1() -> Curve
         g: Point { x: [0xd7362e5a487e2097, 0x231e295329bc66db, 0x979f48c033fd129c, 0x9981e643e9089f48], y: [0xb15ea6d2d3dbabe2, 0x8dfc5d5d1f1dc64d, 0x70b6b59aac19c136, 0xcf3f851fd4a582d6], z: [0x1000003d1, 0x0, 0x0, 0x0] },
         to_invert: [0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff],
         to_root: [0xffffffffbfffff0c, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff],
+        to_divide: [0xfffffffefffffc2d, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
     }
 }

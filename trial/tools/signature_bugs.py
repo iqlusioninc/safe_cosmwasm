@@ -19,10 +19,10 @@ BUGS = [('', 'control', '', ''),
  ('point.rt', 'v s for r (v - x)', 'times(&s, &hhh, m)', 'times(&u, &hhh, m)'),
  ('point.rt', "both digits are u's", '&qs[digit(v, place)]', '&qs[digit(u, place)]'),
  ('point.rt', "the table of the key is the generator's", 'let qs = multiples(q, a, m);', 'let qs = multiples(p, a, m);'),
- ('ecdsa.rt', 'r may be 0', 'if !in_range(&r, &c.order.number) || ', 'if '),
- ('ecdsa.rt', 's may be 0', '!in_range(&s, &c.order.number)', '!in_range(&r, &c.order.number)'),
+ ('ecdsa.rt', 'r may be 0', '        return KEY_FORMAT;\n    }\n    let r = number(signature, 0);\n    let s = number(signature, 32);\n    if !in_range(&r, &c.order.number) || ', '        return KEY_FORMAT;\n    }\n    let r = number(signature, 0);\n    let s = number(signature, 32);\n    if '),
+ ('ecdsa.rt', 's may be 0', '!in_range(&s, &c.order.number) {\n        return OTHER;', '!in_range(&r, &c.order.number) {\n        return OTHER;'),
  ('ecdsa.rt', 'r and s may be the order and more', '!is_zero(a) && below(a, order)', '!is_zero(a) && below(order, a)'),
- ('ecdsa.rt', 'a point off the curve will do', 'if same(&times(&y, &y, &c.field), &right) {', 'if same(&right, &times(&right, &c.field.one, &c.field)) {'),
+ ('ecdsa.rt', 'a point off the curve will do', '    if same(&times(&y, &y, &c.field), &right) { Some(Point { x, y, z: c.field.one }) } else { None }\n}\n\n/// Whether', '    if same(&right, &times(&right, &c.field.one, &c.field)) { Some(Point { x, y, z: c.field.one }) } else { None }\n}\n\n/// Whether'),
  ('ecdsa.rt', 'x may be past the field', 'if !below(&plain, &c.field.number) {', 'if false {'),
  ('ecdsa.rt', 'the other root', '% 2 == (key[0] % 2) as u64', '% 2 != (key[0] % 2) as u64'),
  ('ecdsa.rt', 'a point at infinity is accepted', 'if is_zero(&p.z) {\n        return false;', 'if is_zero(&p.z) {\n        return true;'),
@@ -34,7 +34,23 @@ BUGS = [('', 'control', '', ''),
  ('ecdsa.rt', 'a wrong key gets another code', 'pub const OTHER: u32 = 10;', 'pub const OTHER: u32 = 8;'),
  ('ecdsa.rt', 'the hash is checked after the signature', 'if hash.len() != 32 {\n        return HASH_FORMAT;\n    }\n    if signature.len() != 64 {\n        return SIGNATURE_FORMAT;\n    }', 'if signature.len() != 64 {\n        return SIGNATURE_FORMAT;\n    }\n    if hash.len() != 32 {\n        return HASH_FORMAT;\n    }'),
  ('ecdsa.rt', 'one digit of the generator is wrong', '0xd7362e5a487e2097', '0xd7362e5a487e2098'),
- ('ecdsa.rt', 'one digit of the order is wrong', 'order: Modulus { number: [0xbfd25e8cd0364141', 'order: Modulus { number: [0xbfd25e8cd0364143')]
+ ('ecdsa.rt', 'one digit of the order is wrong', 'order: Modulus { number: [0xbfd25e8cd0364141', 'order: Modulus { number: [0xbfd25e8cd0364143'),
+ ('ecdsa.rt', 'recovery: a wrong parameter gets another code', 'return Err(PARAMETER)', 'return Err(OTHER)'),
+ ('ecdsa.rt', 'recovery: the other root', 'parameter == 1', 'parameter == 0'),
+ ('ecdsa.rt', 'recovery: an x without a point will do', '    if same(&times(&y, &y, &c.field), &right) { Some(Point { x, y, z: c.field.one }) } else { None }\n}\n\n/// Writes', '    if same(&right, &times(&right, &c.field.one, &c.field)) { Some(Point { x, y, z: c.field.one }) } else { None }\n}\n\n/// Writes'),
+ ('ecdsa.rt', 'recovery: the hash has the wrong sign', 'difference(&[0; 4], &enter(&number(hash, 0), &c.order), &c.order)', 'difference(&enter(&number(hash, 0), &c.order), &[0; 4], &c.order)'),
+ ('ecdsa.rt', 'recovery: s is inverted', 'raise(&enter(&r, &c.order), &c.to_invert', 'raise(&enter(&s, &c.order), &c.to_invert'),
+ ('ecdsa.rt', 'recovery: r is taken for s', 'let v = leave(&times(&enter(&s, &c.order), &w', 'let v = leave(&times(&enter(&r, &c.order), &w'),
+ ('ecdsa.rt', 'recovery: u and v change places', 'combine(&c.g, &from, &u, &v,', 'combine(&c.g, &from, &v, &u,'),
+ ('ecdsa.rt', 'recovery: zero is a key', 'if is_zero(&q.z) {\n        return Err(OTHER);', 'if is_zero(&q.x) {\n        return Err(OTHER);'),
+ ('ecdsa.rt', 'recovery: y is divided by z^4', '&times(&ii, &i, &c.field), &c.field)', '&times(&ii, &ii, &c.field), &c.field)'),
+ ('ecdsa.rt', 'recovery: x is not divided', 'leave(&times(&q.x, &ii, &c.field), &c.field)', 'leave(&q.x, &c.field)'),
+ ('ecdsa.rt', 'recovery: x and y change places', 'put(&mut key, 1, &x);', 'put(&mut key, 1, &y);'),
+ ('ecdsa.rt', 'recovery: the key starts with 3', 'key[0] = 4;', 'key[0] = 3;'),
+ ('ecdsa.rt', 'recovery: y is a byte too early', 'put(&mut key, 33, &y);', 'put(&mut key, 32, &y);'),
+ ('ecdsa.rt', 'recovery: the lowest byte is first', 'let place = 2 * (31 - i);', 'let place = 2 * i;'),
+ ('ecdsa.rt', "recovery: a byte's digits change places", 'digit(number, place + 1) * 16 + digit(number, place)', 'digit(number, place) * 16 + digit(number, place + 1)'),
+ ('ecdsa.rt', "recovery: one digit of the field's order less 2 is wrong", 'to_divide: [0xfffffffefffffc2d', 'to_divide: [0xfffffffefffffc2f')]
 source = {f: open(f'{crate}/src/{f}').read() for f in {b[0] for b in BUGS if b[0]}}
 lost = [name for f, name, old, new in BUGS if f and source[f].count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')
@@ -49,7 +65,7 @@ def tried(job):
         env={**os.environ, 'THREADS': str(8 // workers)})
     errors = re.findall(r'^error.*(?:\n(?!error|\n).*)*', p.stdout + p.stderr, re.M)
     # A refusal that is only about names or a warning says nothing of the bug.
-    weak = bool(errors) and all(re.search('has no field|projects from a|not in scope(?! here)|that can be named|unused|unreachable', x) for x in errors)
+    weak = bool(errors) and all(re.search('has no field|has no `|projects from a|not in scope(?! here)|that can be named|unused|unreachable', x) for x in errors)
     fine = (p.returncode == 0) == (name == 'control') and (name == 'control' or bool(errors)) and not weak
     print('' if fine else 'WEAK' if weak else 'WRONG', name, '->', 'proved' if p.returncode == 0 else 'refused', f'{time.time() - began:.0f}s',
         ' | '.join(e.split('\n')[0] + ' ' + ' '.join(re.findall(r'--> /w/(\S+)', e)[:1]) for e in errors[:3])[:330], flush=True)

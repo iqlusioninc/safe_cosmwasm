@@ -1,0 +1,132 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps to `Recovered`: a point's own coordinates, and multiples of a point by numbers modulo the group's order.
+
+from Prim.Native.Nat use ◌%◌ as rem, ◌+◌ as add, ◌-◌ as sub
+from curves.Algorithm use Curve, inverse, on_curve
+use curves.Algorithm as A
+from curves.Formulas use Stands, neg_y_is, same_point, short
+from curves.Group use Is, Points
+from curves.Primality use cast_rem, same_rem
+from curves.Recovery use flat
+from curves.Residues use cast_add, no_residue, rem_fits, same_residue, times_fits, times_is
+from curves.Signature use Good, inverse_of, on_curve_field, on_curve_is, point
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Basic use neg-nsmul
+from mathlib.Algebra.Group.Defs use AddCommGroup
+from mathlib.Algebra.Group.DivInvMonoid use eq-neg_of_add-eq-zero_left, neg-eq_of_add-eq-zero_left
+from mathlib.Algebra.Group.Monoid use add-nsmul, mul-nsmul, mul-nsmul', nsmul-zero, zero-add
+from mathlib.Algebra.GroupWithZero.Defs use mul-inv_cancel₀
+from mathlib.Algebra.Ring.Commute use mul_self_eq-mul_self_iff
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine use Equation
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine use Point
+from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Point.WeierstrassCurve.Affine.Point use coded, add_comm_group, neg-some
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use Coded, ap, ap₂, or_elim, refl, subst, sym, ℕ, 𝟘, 𝟙, -◌, ◌-◌, ◌+◌, ◌*◌, ◌/◌, ◌•◌, ◌<◌, ◌≡◌, ◌∙◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, found, in_ring, nat_arith, ring_using, terms, ◌⨾◌
+from std.Bool use true
+from std.Logic use ◌≢◌
+mod Nat where
+  pub from mathlib.Algebra.Arithmetic.NatDiv use div-add-mod
+  pub from mathlib.Data.Nat.Cast.Basic.Nat use cast-mul
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-add, cast-zero
+  pub from mathlib.Data.Nat.Prime.Defs.Nat.Prime use one-lt
+mod Nonsingular where
+  pub from mathlib.AlgebraicGeometry.EllipticCurve.Affine.Basic.WeierstrassCurve.Affine.Nonsingular use «unfold»
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast-ZMod-val, nat_cast_self, val, val-lt
+
+-- A point that n times gives zero has multiples by numbers modulo n.
+mod _ {G : Type 0} ⦃cG : Coded G⦄ ⦃gG : AddCommGroup G⦄ (n : ℕ) ⦃hn : Fact (Primeᵖ n)⦄ (P : G) (end : n • P ≡ 𝟘) where
+  some_n : 0 < n
+  some_n = let big : 1 < n = Nat.one-lt hn.out' in omega (nat_arith, big)
+
+  by_rem : (a : ℕ) → a • P ≡ rem a n • P
+  by_rem a =
+      ap (λ m. m • P) (sym (Nat.div-add-mod a n)) ∙ add-nsmul P (n * (a / n)) _
+      ∙ ap₂ ◌+◌ (mul-nsmul P n (a / n) ∙ ap (λ X. (a / n) • X) end ∙ nsmul-zero (a / n)) (ap (λ m. m • P) (same_rem a n)) ∙ zero-add _
+
+  pub same_multiple : (a b : ℕ) → ℕ↑ {R = ZMod n} a ≡ ℕ↑ b → a • P ≡ b • P
+  same_multiple a b e =
+      by_rem a ∙ ap (λ t. t • P) (same_residue n (rem_fits n some_n a) (rem_fits n some_n b) (cast_rem n a ∙ e ∙ sym (cast_rem n b))) ∙ sym (by_rem b)
+
+  pub times_multiple : (t u : ZMod n) → ZMod.val t • ZMod.val u • P ≡ ZMod.val (t * u) • P
+  times_multiple t u =
+      sym (mul-nsmul' P (ZMod.val t) (ZMod.val u))
+      ∙ same_multiple _ _ (Nat.cast-mul _ _ ∙ ap₂ ◌*◌ (ZMod.nat_cast-ZMod-val t) (ZMod.nat_cast-ZMod-val u) ∙ sym (ZMod.nat_cast-ZMod-val _))
+
+  pub plus_multiple : (t u : ZMod n) → ZMod.val t • P + ZMod.val u • P ≡ ZMod.val (t + u) • P
+  plus_multiple t u =
+      sym (add-nsmul P (ZMod.val t) (ZMod.val u))
+      ∙ same_multiple _ _ (Nat.cast-add _ _ ∙ ap₂ ◌+◌ (ZMod.nat_cast-ZMod-val t) (ZMod.nat_cast-ZMod-val u) ∙ sym (ZMod.nat_cast-ZMod-val _))
+
+  pub no_multiple : (t : ZMod n) → t ≡ 𝟘 → ZMod.val t • P ≡ 𝟘
+  no_multiple t e = same_multiple _ n (ZMod.nat_cast-ZMod-val t ∙ e ∙ sym (ZMod.nat_cast_self n)) ∙ end
+
+  pub minus_multiple : (t : ZMod n) → ZMod.val (- t) • - P ≡ ZMod.val t • P
+  minus_multiple t =
+      neg-nsmul P (ZMod.val (- t)) ∙ neg-eq_of_add-eq-zero_left (plus_multiple t (- t) ∙ no_multiple _ (by_ring (reify terms) tt))
+
+mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ (good : Good c) where
+  -- P is the point with the coordinates x and y, which are below the field's order.
+  pub record At (P : Points c) (x y : ℕ) : Type 0 where
+    pub x_fits : x < c.field
+    pub y_fits : y < c.field
+    pub on : on_curve c x y ≡ true
+    pub is : P ≡ point c good.odd good x y on
+
+  positive : 0 < c.field
+  positive = omega (nat_arith, good.odd)
+
+  coordinates : Points c → ZMod c.field × ZMod c.field
+  coordinates Point.zero = (𝟘, 𝟘)
+  coordinates (Point.some x y h) = (x, y)
+
+  -- A point has one pair of coordinates.
+  pub at_one : (P : Points c) (x y x' y' : ℕ) → At P x y → At P x' y' → (x ≡ x') × (y ≡ y')
+  unfolding point coordinates
+  at_one P x y x' y' a b =
+      let e = ap coordinates (sym a.is ∙ b.is) in
+      (same_residue c.field a.x_fits b.x_fits (ap (λ p. p.0) e), same_residue c.field a.y_fits b.y_fits (ap (λ p. p.1) e))
+
+  pub flat_at : (p : A.Point) (P : Points c) → Is c p P → p.z ≢ 0 → At P (flat c p).0 (flat c p).1
+  unfolding Stands flat point
+  flat_at p Point.zero is some = absurd (some (no_residue c.field is.z_fits is.stands))
+  flat_at p (Point.some x y h) is some = record {
+      x_fits = times_fits c.field positive _ _; y_fits = times_fits c.field positive _ _; on = there; is = same_point h _ (sym x_is) (sym y_is) } where
+    i : ℕ
+    i = inverse c.field p.z
+    one : ℕ↑ {R = ZMod c.field} p.z * ℕ↑ i ≡ 𝟙
+    one = ap (λ t. ℕ↑ p.z * t) (inverse_of c.field p.z (omega (nat_arith, some)) is.z_fits) ∙ mul-inv_cancel₀ is.stands.0
+    x_field : (X x' z j : ZMod c.field) → z * j ≡ 𝟙 → X ≡ x' * (z * z) → X * (j * j) ≡ x'
+    x_field X x' z j k e = ring_using (in_ring (ZMod c.field) ⨾ k ⨾ e) (reify terms) found tt
+    y_field : (Y y' z j : ZMod c.field) → z * j ≡ 𝟙 → Y ≡ y' * (z * z * z) → Y * (j * j * j) ≡ y'
+    y_field Y y' z j k e = ring_using (in_ring (ZMod c.field) ⨾ k ⨾ e) (reify terms) found tt
+    x_is : ℕ↑ {R = ZMod c.field} (flat c p).0 ≡ x
+    x_is = simp times_is (x_field _ x _ _ one is.stands.1)
+    y_is : ℕ↑ {R = ZMod c.field} (flat c p).1 ≡ y
+    y_is = simp times_is (y_field _ y _ _ one is.stands.2)
+    there : on_curve c (flat c p).0 (flat c p).1 ≡ true
+    there = (on_curve_is c good.odd _ _).1 (subst (λ (q : ZMod c.field × ZMod c.field). Equation (short (ℕ↑ c.a) (ℕ↑ c.b)) q.0 q.1)
+      (ap₂ (λ s t. (s, t)) (sym x_is) (sym y_is)) (Nonsingular.unfold h).0)
+
+  -- The points with this x and the two y that add up to the field's order are opposite.
+  pub opposite : (x y y' : ℕ) (h : on_curve c x y ≡ true) (h' : on_curve c x y' ≡ true) → ℕ↑ {R = ZMod c.field} y' ≡ - ℕ↑ y
+      → point c good.odd good x y' h' ≡ - point c good.odd good x y h
+  unfolding point
+  opposite x y y' h h' e = same_point _ _ refl (e ∙ sym (neg_y_is (ℕ↑ c.a) (ℕ↑ c.b) (ℕ↑ x) (ℕ↑ y))) ∙ sym (neg-some _)
+
+  -- Two y for the same x, one odd and one even, are opposite in the field.
+  pub other_y : (x y y' : ℕ) → y < c.field → y' < c.field → on_curve c x y ≡ true → on_curve c x y' ≡ true → y ≢ y' → ℕ↑ {R = ZMod c.field} y' ≡ - ℕ↑ y
+  other_y x y y' fits fits' h h' differ =
+      or_elim (mul_self_eq-mul_self_iff.0 ((on_curve_field c good.odd x y').0 h' ∙ sym ((on_curve_field c good.odd x y).0 h)))
+        (λ e. absurd (differ (sym (same_residue c.field fits' fits e)))) λ e. e
+
+pub cast_minus : (n s : ℕ) → s < n → ℕ↑ {R = ZMod n} (sub n s) ≡ - ℕ↑ s
+cast_minus n s h =
+    let whole : add (sub n s) s ≡ n = omega (nat_arith, h) in
+    eq-neg_of_add-eq-zero_left (sym (cast_add n (sub n s) s) ∙ ap ℕ↑ whole ∙ ZMod.nat_cast_self n)

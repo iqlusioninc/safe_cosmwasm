@@ -1,0 +1,27 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the program computes to find the key that made an ECDSA signature, on natural numbers like `Algorithm`.
+--
+-- `cosmwasm-crypto` replaces an s above half the order by -s, and then takes the other root. That changes nothing, since (-s) (-R) = s R, so it isn't here.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from Rattle.sig.specs.Algorithm use Curve, Point, combine, inverse, minus, on_curve, root, times, with_parity
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.Option use Option, none, some
+
+mod _ (c : Curve) where
+  -- The point's own coordinates, for a z other than 0.
+  unfoldable pub flat : Point → ℕ × ℕ
+  flat p =
+      let t = times c.field in let i = inverse c.field p.z in let ii = t i i in
+      (t p.x ii, t p.y (t ii i))
+
+  -- s / r R - hash / r G, where R is the point whose x is r and whose y is odd or even as told.
+  unfoldable pub recovers : (hash r s : ℕ) → Bool → Option (ℕ × ℕ)
+  recovers hash r s odd =
+      let y = with_parity c (root c r) odd in let w = inverse c.order r in
+      let g : Point = record { x = c.gx; y = c.gy; z = 1 } in let from : Point = record { x = r; y = y; z = 1 } in
+      let q = combine c g from (times c.order (minus c.order 0 (hash % c.order)) w) (times c.order s w) 64 in
+      cond (on_curve c r y) (cond (eqb q.z 0) none (some (flat q))) none

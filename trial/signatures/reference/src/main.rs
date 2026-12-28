@@ -11,6 +11,16 @@ fn main() {
         let (hash, tail) = tail.split_at(*a as usize);
         let (signature, tail) = tail.split_at(*b as usize);
         let (key, tail) = tail.split_at(*c as usize);
+        // A key of one byte is the parameter of a recovery.
+        if let [parameter] = key {
+            match cosmwasm_crypto::secp256k1_recover_pubkey(hash, signature, *parameter) {
+                Ok(found) => out.extend(found.iter().map(|byte| format!("{byte:02x}"))),
+                Err(error) => out += &error.code().to_string(),
+            }
+            out += "\n";
+            rest = tail;
+            continue;
+        }
         let code = match cosmwasm_crypto::secp256k1_verify(hash, signature, key) {
             Ok(true) => 0,
             Ok(false) => 1,

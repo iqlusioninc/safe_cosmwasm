@@ -3,23 +3,26 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Ecdsa {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.sig.crate.needs {𝓁} as needs
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌*◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌*◌, ◌^◌, ◌≤◌
 from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
-from native.Nat use mod-eq_of_lt
-from native.List use get_or, length, replicate
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from native.Nat use mod-eq_of_lt, pow-zero
+from native.List use get_or, get_or-set_same, length, replicate, set
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌≢◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.sig.crate.proofs.Bytes use byte_room, found_byte, four_words, is_below, is_same, joined, next_byte
 from Rattle.sig.crate.proofs.Formulas use same_combine
+from Rattle.sig.crate.proofs.Digits use no_digits
+from Rattle.sig.crate.proofs.Recoveries use byte_put, has_key, no_key, no_lift, nowhere, other_byte, other_hash, other_number, other_parameter, other_signature, same_bytes, somewhere
 from Rattle.sig.crate.proofs.Sums use fits, found, lowest_bits
 from Rattle.sig.crate.proofs.Values use one_value, same_values, value_small, zero_shown, zero_value
 from Rattle.sig.crate.proofs.Verdicts use answered, inside_below, bad_hash, bad_key, bad_number, bad_signature, is as is_equal, is_not, key_as, no_point, parts, times_rest, x_first, x_large, x_none, x_second, x_too_large, y_too_large
 from Rattle.sig.specs.Algorithm use Curve, accepts, inverse, minus, on_curve, plus, power, root, times, with_parity, x_is, secp256k1 as the_curve
 from Rattle.sig.specs.Field use IsElement, back, value
 from Rattle.sig.specs.Point use IsPoint, shown
-from Rattle.sig.specs.Verify use IsCurve, KeyIs, curve, inside, key_known, key_point, number_at, right_side
+from Rattle.sig.specs.Recovery use flat, recovers
+from Rattle.sig.specs.Verify use IsCurve, KeyIs, Lifted, Tells, curve, inside, key_known, key_point, number_at, right_side
 from Rattle.sig.specs.Words use weight, word, words, words_below
 
 pub ecdsa-word_at-loop-i-init : needs.ecdsa-word_at-loop-i-init-goal
@@ -63,7 +66,7 @@ ecdsa-secp256k1-invariant_of-result-2 known = record { good = record { some = om
 pub ecdsa-secp256k1-invariant_of-result-3 : needs.ecdsa-secp256k1-invariant_of-result-3-goal
 unfolding weight words_below value back replicate
 ecdsa-secp256k1-invariant_of-result-3 known =
-    record { good = record { a_is = omega only; b_is = omega only; g_is = (omega only, omega only, omega only); g_flat = refl; inverts = refl; roots = refl } }
+    record { good = record { a_is = omega only; b_is = omega only; g_is = (omega only, omega only, omega only); g_flat = refl; inverts = refl; roots = refl; divides = refl; below = omega only } }
 
 pub ecdsa-secp256k1-returns : needs.ecdsa-secp256k1-returns-goal
 unfolding weight words_below value back curve the_curve replicate
@@ -294,3 +297,179 @@ ecdsa-verify-returns known =
     answered c hash signature key one two three four five (v q.x) (v q.y) known.if-x_is.value is.2 (elim known.if-x_is.branch [
       | inl way ↦ way.value-is ∙ sym (rw (answer, way.if-x_is.is) refl)
       | inr way ↦ way.value-is ∙ sym (rw (answer, way.if-x_is.is) refl) ])
+
+pub ecdsa-put-loop-i-init : needs.ecdsa-put-loop-i-init-goal
+unfolding number_at
+ecdsa-put-loop-i-init known =
+    (omega only, sym (no_digits known.args.number.now known.ranges.number-length known.ranges.number-items), λ j _. refl)
+
+pub ecdsa-put-digit-requires : needs.ecdsa-put-digit-requires-goal
+ecdsa-put-digit-requires known = omega only (known.place.is, known.loop-i-test.is)
+
+pub ecdsa-put-digit-2-requires : needs.ecdsa-put-digit-2-requires-goal
+ecdsa-put-digit-2-requires known = omega only (known.place.is, known.loop-i-test.is)
+
+pub ecdsa-put-cast-out : needs.ecdsa-put-cast-out-goal
+ecdsa-put-cast-out known = omega only (known.digit.ensures.value.1, known.digit-2.ensures.value.1)
+
+pub ecdsa-put-in_bounds-out : needs.ecdsa-put-in_bounds-out-goal
+ecdsa-put-in_bounds-out known = omega only (known.requires, known.loop-i-test.is)
+
+pub ecdsa-put-loop-i-preserved : needs.ecdsa-put-loop-i-preserved-goal
+ecdsa-put-loop-i-preserved known =
+    let inv = known.loop-i.invariant in let i = known.loop-i.i in let start = known.args.start in let out = known.loop-i.out in
+    rw known.i.is (omega only known.loop-i-test.is,
+      byte_put out (words known.args.number.now) start i known.place.result _ _ (omega only (known.requires, known.loop-i-test.is, known.ranges-loop-i.out-length)) known.loop-i-test.is known.place.is inv.1
+        known.digit.ensures.value.0 known.digit-2.ensures.value.0,
+      λ j before. other_byte out (start + i) _ j (omega only before) ∙ inv.2 j before)
+
+pub ecdsa-put-returns : needs.ecdsa-put-returns-goal
+ecdsa-put-returns known =
+    let inv = known.loop-i.invariant in let e = words known.args.number.now in
+    let last : known.loop-i.i ≡ 32 = omega only (inv.0, known.loop-i-test.is) in
+    let all : number_at known.loop-i.out known.args.start 32 ≡ e =
+      ap (number_at known.loop-i.out known.args.start) (sym last) ∙ inv.1 ∙ ap (λ i. e / 16 ^ (64 - 2 * i)) last ∙ rw (pow-zero 16) (omega only) in
+    rw known.end-out (all, inv.2)
+
+pub ecdsa-lift-difference-y-requires : needs.ecdsa-lift-difference-y-requires-goal
+unfolding words_below
+ecdsa-lift-difference-y-requires known = (omega only known.ranges.c-field-invariant.good.some, known.raise-root.ensures.value.0)
+
+same_bit : (n : ℕ) (odd : Bool) → eqb (n % 2) (cond odd 1 0) ≡ (cond odd (eqb (n % 2) 1) (not (eqb (n % 2) 1)))
+same_bit n true = refl
+same_bit n false = by_bit (n % 2) (omega only) where
+  by_bit : (b : ℕ) → b < 2 → eqb b 0 ≡ not (eqb b 1)
+  by_bit zero _ = refl
+  by_bit (suc zero) _ = refl
+  by_bit (suc (suc b)) large = absurd (omega only large)
+
+same_odd : (a odd : Bool) → cond odd a (not a) ≡ beq a odd
+same_odd true true = refl
+same_odd true false = refl
+same_odd false true = refl
+same_odd false false = refl
+
+pub ecdsa-lift-returns : needs.ecdsa-lift-returns-goal
+unfolding curve root on_curve right_side with_parity words_below weight
+ecdsa-lift-returns known =
+    let m = known.args.c.now.field in let good = known.ranges.c-field-invariant.good in let p = words m.number in let v = value 4 m.number m.negated in
+    let c = curve known.args.c.now in let r = words known.args.plain.now in let odd = known.args.odd in
+    let x : v known.enter-x.result ≡ r = known.enter-x.ensures.value.1 ∙ mod-eq_of_lt known.requires in
+    let y = known.if-leave-odd.y in
+    let is_root : root c r ≡ v known.raise-root.result =
+      sym (known.raise-root.ensures.value.1 ∙ rw (known.right_side-right.ensures.value.1, x, known.ranges.c-invariant.good.roots) refl) in
+    let low : v known.raise-root.result % 2 ≡ known.element-value.value % 2 =
+      ap (λ x. x % 2) (sym known.leave.ensures.value) ∙ lowest_bits known.leave.result known.leave.range-length (omega only) ∙ ap (λ x. x % 2) (found known.leave.result 0 known.element-value.is) in
+    let test : eqb (v known.raise-root.result % 2) (cond odd 1 0) ≡ beq (eqb (known.element-value.value % 2) 1) odd =
+      rw low (same_bit known.element-value.value odd ∙ same_odd _ odd) in
+    let chosen : (IsElement m.number y) × (with_parity c (root c r) odd ≡ v y) =
+      elim known.if-leave-odd.branch [
+        | inl way ↦ rw way.y-is (known.raise-root.ensures.value.0, rw (is_root, test, way.if-leave-odd.is) refl)
+        | inr way ↦ rw way.y-is (way.difference-y.ensures.value.0, rw (is_root, test, way.if-leave-odd.is)
+            (sym (way.difference-y.ensures.value.1 ∙ ap (λ z. minus p z (v known.raise-root.result)) (zero_value 4 m.number m.negated (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) refl)))) ] in
+    let on : on_curve c r (with_parity c (root c r) odd) ≡ known.same.result =
+      ap (on_curve c r) chosen.1 ∙ sym (known.same.ensures.value ∙ sym (same_values 4 m.number m.negated known.ranges.c-field-number-length good _ _ known.times.ensures.value.0 known.right_side-right.ensures.value.0)
+        ∙ rw (known.times.ensures.value.1, known.right_side-right.ensures.value.1, x) refl) in
+    let one = one_value 4 m.number m.negated known.ranges.c-field-number-length good in
+    elim known.if-same.branch [
+      | inl way ↦ rw way.value-is ((known.enter-x.ensures.value.0, chosen.0, one.0), rw (x, chosen.1, one.1) refl, on ∙ way.if-same.is)
+      | inr way ↦ rw way.value-is (on ∙ way.if-same.is) ]
+
+pub ecdsa-recover-returns-then-len-ne32 : needs.ecdsa-recover-returns-then-len-ne32-goal
+ecdsa-recover-returns-then-len-ne32 known = other_hash _ _ _ _ (λ e. known.if-len-ne32.is (known.len.ensures.value ∙ e))
+
+pub ecdsa-recover-returns-then-len-ne64 : needs.ecdsa-recover-returns-then-len-ne64-goal
+ecdsa-recover-returns-then-len-ne64 known =
+    other_signature _ _ _ _ (sym known.len.ensures.value ∙ known.if-len-ne32.is) (λ e. known.if-len-ne64.is (known.len-2.ensures.value ∙ e))
+
+pub ecdsa-recover-returns-then-parameter-gt1 : needs.ecdsa-recover-returns-then-parameter-gt1-goal
+ecdsa-recover-returns-then-parameter-gt1 known =
+    other_parameter _ _ _ _ (sym known.len.ensures.value ∙ known.if-len-ne32.is) (sym known.len-2.ensures.value ∙ known.if-len-ne64.is) known.if-parameter-gt1.is
+
+pub ecdsa-recover-returns-then-not-in_range : needs.ecdsa-recover-returns-then-not-in_range-goal
+unfolding curve
+ecdsa-recover-returns-then-not-in_range known =
+    let n = words known.args.c.now.order.number in
+    other_number _ _ _ _ (sym known.len.ensures.value ∙ known.if-len-ne32.is) (sym known.len-2.ensures.value ∙ known.if-len-ne64.is) known.if-parameter-gt1.is
+      (elim known.after-if-not-in_range-2.branch [
+        | inl way ↦ rw (ap (inside n) (sym known.number-r.ensures.value) ∙ sym known.in_range.ensures.value ∙ way.if-not-in_range.is) refl
+        | inr way ↦ rw (ap (inside n) (sym known.number-r.ensures.value) ∙ sym known.in_range.ensures.value ∙ way.if-not-in_range.is,
+            ap (inside n) (sym known.number-s.ensures.value) ∙ sym way.in_range-else-not-in_range.ensures.value ∙ way.if-not-in_range-else-not-in_range.is) refl ])
+
+pub ecdsa-recover-lift-from-requires : needs.ecdsa-recover-lift-from-requires-goal
+ecdsa-recover-lift-from-requires known =
+    omega only (inside_below _ _ (sym known.in_range.ensures.value ∙ known.if-not-in_range.is), known.ranges.c-invariant.good.below)
+
+pub ecdsa-recover-returns-else-lift : needs.ecdsa-recover-returns-else-lift-goal
+unfolding curve
+ecdsa-recover-returns-else-lift known =
+    let n = words known.args.c.now.order.number in let c = curve known.args.c.now in let signature = known.args.signature.now in
+    let odd = eqb known.args.parameter 1 in
+    let is = subst (Lifted known.args.c.now (words known.number-r.result) odd) known.in-None.is known.lift-from.ensures.value in
+    nowhere _ _ _ _ (sym known.len.ensures.value ∙ known.if-len-ne32.is) (sym known.len-2.ensures.value ∙ known.if-len-ne64.is) known.if-parameter-gt1.is
+      (ap (inside n) (sym known.number-r.ensures.value) ∙ sym known.in_range.ensures.value ∙ known.if-not-in_range.is)
+      (ap (inside n) (sym known.number-s.ensures.value) ∙ sym known.in_range-else-not-in_range.ensures.value ∙ known.if-not-in_range-else-not-in_range.is)
+      (no_lift c _ _ _ odd (subst (λ r. on_curve c r (with_parity c (root c r) odd) ≡ false) known.number-r.ensures.value is))
+
+pub ecdsa-recover-difference-less-requires : needs.ecdsa-recover-difference-less-requires-goal
+unfolding words_below
+ecdsa-recover-difference-less-requires known = (omega only known.ranges.c-order-invariant.good.some, known.enter-2.ensures.value.0)
+
+pub ecdsa-recover-returns-then-is_zero : needs.ecdsa-recover-returns-then-is_zero-goal
+unfolding curve inverse words_below weight
+ecdsa-recover-returns-then-is_zero known =
+    let n = words known.args.c.now.order.number in let c = curve known.args.c.now in let signature = known.args.signature.now in
+    let odd = eqb known.args.parameter 1 in let m = known.args.c.now.field in let o = known.args.c.now.order in let good = known.ranges.c-invariant.good in
+    let w = value 4 o.number o.negated in
+    let h = number_at known.args.hash.now 0 32 in let r = number_at signature 0 32 in let s = number_at signature 32 32 in
+    let four : inside n r ≡ true = ap (inside n) (sym known.number-r.ensures.value) ∙ sym known.in_range.ensures.value ∙ known.if-not-in_range.is in
+    let five : inside n s ≡ true = ap (inside n) (sym known.number-s.ensures.value) ∙ sym known.in_range-else-not-in_range.ensures.value ∙ known.if-not-in_range-else-not-in_range.is in
+    let is = subst (Lifted known.args.c.now (words known.number-r.result) odd) known.in-Some.is known.lift-from.ensures.value in
+    let rest : (x : ℕ) → inside n x ≡ true → x % n ≡ x = λ x fits. mod-eq_of_lt (inside_below n x fits) in
+    let inverted : w known.raise-w.result ≡ inverse n r =
+      known.raise-w.ensures.value.1 ∙ rw (known.enter.ensures.value.1, known.number-r.ensures.value, rest r four, good.inverts) refl in
+    let u : words known.leave-u.result ≡ times n (minus n 0 (h % n)) (inverse n r) =
+      known.leave-u.ensures.value ∙ known.times.ensures.value.1 ∙ rw (known.difference-less.ensures.value.1, zero_value 4 o.number o.negated (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) refl,
+        known.enter-2.ensures.value.1, known.number.ensures.value, inverted) refl in
+    let t : words known.leave-v.result ≡ times n s (inverse n r) =
+      known.leave-v.ensures.value ∙ known.times-2.ensures.value.1 ∙ rw (known.enter-3.ensures.value.1, known.number-s.ensures.value, rest s five, inverted) refl in
+    nowhere _ _ _ _ (sym known.len.ensures.value ∙ known.if-len-ne32.is) (sym known.len-2.ensures.value ∙ known.if-len-ne64.is) known.if-parameter-gt1.is four five
+      (no_key c h r s odd (subst (λ r. on_curve c r (with_parity c (root c r) odd) ≡ true) known.number-r.ensures.value is.2) (shown 4 m.number m.negated known.combine-q.result)
+        (rw (known.combine-q.ensures.value.1, u, t, good.g_flat, is.1, known.number-r.ensures.value) (same_combine c _ _ _ _ 64))
+        (zero_shown 4 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good _ known.combine-q.ensures.value.0.2 ∙ sym known.is_zero.ensures.value ∙ known.if-is_zero.is))
+
+pub ecdsa-recover-returns : needs.ecdsa-recover-returns-goal
+unfolding curve inverse flat words_below weight replicate
+ecdsa-recover-returns known =
+    let n = words known.args.c.now.order.number in let c = curve known.args.c.now in let signature = known.args.signature.now in
+    let odd = eqb known.args.parameter 1 in let m = known.args.c.now.field in let o = known.args.c.now.order in let good = known.ranges.c-invariant.good in
+    let w = value 4 o.number o.negated in
+    let h = number_at known.args.hash.now 0 32 in let r = number_at signature 0 32 in let s = number_at signature 32 32 in
+    let four : inside n r ≡ true = ap (inside n) (sym known.number-r.ensures.value) ∙ sym known.in_range.ensures.value ∙ known.if-not-in_range.is in
+    let five : inside n s ≡ true = ap (inside n) (sym known.number-s.ensures.value) ∙ sym known.in_range-else-not-in_range.ensures.value ∙ known.if-not-in_range-else-not-in_range.is in
+    let is = subst (Lifted known.args.c.now (words known.number-r.result) odd) known.in-Some.is known.lift-from.ensures.value in
+    let rest : (x : ℕ) → inside n x ≡ true → x % n ≡ x = λ x fits. mod-eq_of_lt (inside_below n x fits) in
+    let inverted : w known.raise-w.result ≡ inverse n r =
+      known.raise-w.ensures.value.1 ∙ rw (known.enter.ensures.value.1, known.number-r.ensures.value, rest r four, good.inverts) refl in
+    let u : words known.leave-u.result ≡ times n (minus n 0 (h % n)) (inverse n r) =
+      known.leave-u.ensures.value ∙ known.times.ensures.value.1 ∙ rw (known.difference-less.ensures.value.1, zero_value 4 o.number o.negated (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) refl,
+        known.enter-2.ensures.value.1, known.number.ensures.value, inverted) refl in
+    let t : words known.leave-v.result ≡ times n s (inverse n r) =
+      known.leave-v.ensures.value ∙ known.times-2.ensures.value.1 ∙ rw (known.enter-3.ensures.value.1, known.number-s.ensures.value, rest s five, inverted) refl in
+    let q = shown 4 m.number m.negated known.combine-q.result in
+    let x : words known.leave-x.result ≡ (flat c q).0 =
+      known.leave-x.ensures.value ∙ known.times-3.ensures.value.1 ∙ rw (known.times-ii.ensures.value.1, known.raise-i.ensures.value.1, good.divides) refl in
+    let y : words known.leave-y.result ≡ (flat c q).1 =
+      known.leave-y.ensures.value ∙ known.times-5.ensures.value.1 ∙ rw (known.times-4.ensures.value.1, known.times-ii.ensures.value.1, known.raise-i.ensures.value.1, good.divides) refl in
+    let key = known.borrow-put-2.new in let half = known.borrow-put.new in
+    let first = known.put.ensures.value in let second = known.put-2.ensures.value in
+    ((flat c q).0, (flat c q).1,
+      somewhere _ _ _ _ (sym known.len.ensures.value ∙ known.if-len-ne32.is) (sym known.len-2.ensures.value ∙ known.if-len-ne64.is) known.if-parameter-gt1.is four five (flat c q)
+        (has_key c h r s odd (subst (λ r. on_curve c r (with_parity c (root c r) odd) ≡ true) known.number-r.ensures.value is.2) q
+          (rw (known.combine-q.ensures.value.1, u, t, good.g_flat, is.1, known.number-r.ensures.value) (same_combine c _ _ _ _ 64))
+          (zero_shown 4 m.number m.negated known.ranges.c-field-number-length known.ranges.c-field-invariant.good _ known.combine-q.ensures.value.0.2 ∙ sym known.is_zero.ensures.value ∙ known.if-is_zero.is)),
+      record {
+        size = known.ranges-returned-key-2.key-length;
+        form = second.1 0 (omega only) ∙ first.1 0 (omega only) ∙ refl;
+        has_x = same_bytes half key 1 32 (λ j small. second.1 j (omega only small)) ∙ first.0 ∙ x;
+        has_y = second.0 ∙ y })

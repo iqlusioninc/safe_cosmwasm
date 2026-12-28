@@ -39,6 +39,19 @@ def verify(h,sig,key):
     w=pow(s,N-2,N); z=int.from_bytes(h,'big')%N; o=combine(G,(x,y,1),z*w%N,r*w%N)
     if o[2]==0: return 1
     zz=t(o[2],o[2]); return 0 if r*zz%P==o[0] or r+N<P and (r+N)*zz%P==o[0] else 1
+def recover(h,sig,odd):
+    """The code, or the key in hexadecimal."""
+    if len(h)!=32: return '3'
+    if len(sig)!=64: return '4'
+    if odd>1: return '6'
+    r=int.from_bytes(sig[:32],'big'); s=int.from_bytes(sig[32:],'big')
+    if not(0<r<N and 0<s<N): return '10'
+    c=(r*(r*r+A)+B)%P; y=pow(c,(P+1)//4,P)
+    if y%2!=odd: y=sub(0,y)
+    if y*y%P!=c: return '10'
+    w=pow(r,N-2,N); z=int.from_bytes(h,'big')%N; q=combine(G,(r,y,1),-z%N*w%N,s*w%N)
+    if q[2]==0: return '10'
+    i=pow(q[2],P-2,P); return '04%064x%064x'%(q[0]*i*i%P,q[1]*i*i*i%P)
 def der(b):
     """A signature in DER as r and s in 64 bytes, or None: as the tests of cosmwasm-crypto read it."""
     try:

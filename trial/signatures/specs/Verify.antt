@@ -3,16 +3,18 @@
 
 -- What `secp256k1_verify` answers, from the bytes a contract gives.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
 from Rattle.sig.specs.Algorithm use Curve, accepts, on_curve, plus, root, times, with_parity
 from Rattle.sig.specs.Field use IsElement, value
 from Rattle.sig.specs.Point use IsPoint, shown
+from Rattle.sig.specs.Recovery use recovers
 from Rattle.sig.specs.Words use words
 from Rattle.sig.types use ecdsa-Curve as Stored, field-Modulus as Modulus, point-Point as StoredPoint
 from native.Bool use eqb, ltb
 from native.List use get_or, length
-from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -61,13 +63,15 @@ curve c =
     let v = value 4 c.field.number c.field.negated in
     record { field = words c.field.number; order = words c.order.number; a = v c.a; b = v c.b; gx = v c.g.x; gy = v c.g.y }
 
-pub record IsCurve (field order : Modulus) (a b : List ℕ) (g : StoredPoint) (to_invert to_root : List ℕ) : Type 0 where
+pub record IsCurve (field order : Modulus) (a b : List ℕ) (g : StoredPoint) (to_invert to_root to_divide : List ℕ) : Type 0 where
   pub a_is : IsElement field.number a
   pub b_is : IsElement field.number b
   pub g_is : IsPoint field.number g
   pub g_flat : value 4 field.number field.negated g.z ≡ 1
   pub inverts : words to_invert ≡ words order.number - 2
   pub roots : words to_root ≡ (words field.number + 1) / 4
+  pub divides : words to_divide ≡ words field.number - 2
+  pub below : words order.number < words field.number
 
 abbrev pub KeyIs : Stored → List ℕ → Option StoredPoint → Type 0
 KeyIs c key result =
@@ -75,3 +79,37 @@ KeyIs c key result =
       | none ↦ key_point (curve c) key ≡ none
       | some p ↦ IsPoint c.field.number p × (value 4 c.field.number c.field.negated p.z ≡ 1)
           × (key_point (curve c) key ≡ some (value 4 c.field.number c.field.negated p.x, value 4 c.field.number c.field.negated p.y)) ]
+
+-- The 65 bytes that tell a point: 4, x and y.
+pub record Tells (key : List ℕ) (x y : ℕ) : Type 0 where
+  pub size : length key ≡ 65
+  pub form : get_or key 0 0 ≡ 4
+  pub has_x : number_at key 1 32 ≡ x
+  pub has_y : number_at key 33 32 ≡ y
+
+-- What `secp256k1_recover_pubkey` answers: a key, or a code. 3 and 4 are as above, 6: the parameter is neither 0 nor 1, 10: r or s is out of its range, or
+-- there is no such key.
+unfoldable pub recovery : Curve → (hash signature : List ℕ) → (odd : ℕ) → ℕ ⊎ (ℕ × ℕ)
+recovery c hash signature odd =
+    let r = number_at signature 0 32 in let s = number_at signature 32 32 in
+    cond (not (eqb (length hash) 32)) (inl 3)
+      (cond (not (eqb (length signature) 64)) (inl 4)
+        (cond (not (eqb odd 0 || eqb odd 1)) (inl 6)
+          (cond (not (inside c.order r) || not (inside c.order s)) (inl 10)
+            (elim (recovers c (number_at hash 0 32) r s (eqb odd 1)) [ none ↦ inl 10 | some key ↦ inr key ]))))
+
+abbrev pub Lifted : Stored → (x : ℕ) → (odd : Bool) → Option StoredPoint → Type 0
+Lifted c x odd result =
+    let y = with_parity (curve c) (root (curve c) x) odd in
+    elim result [
+      | none ↦ on_curve (curve c) x y ≡ false
+      | some p ↦ IsPoint c.field.number p × (shown 4 c.field.number c.field.negated p ≡ record { x = x; y = y; z = 1 }) × (on_curve (curve c) x y ≡ true) ]
+
+-- The number is in the 32 bytes from `start` on, and the others are as they were.
+abbrev pub Written : (old new : List ℕ) (start number : ℕ) → Type 0
+Written old new start number =
+    (number_at new start 32 ≡ number) × ((j : ℕ) → j < start → get_or new j 0 ≡ get_or old j 0)
+
+-- The answer of `recovery` is this key.
+abbrev pub Recovered : Curve → (hash signature : List ℕ) → (odd : ℕ) → List ℕ → Type 0
+Recovered c hash signature odd key = (x y : ℕ) × (recovery c hash signature odd ≡ inr (x, y)) × Tells key x y

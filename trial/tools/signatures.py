@@ -21,14 +21,20 @@ for i in range(count):
         for j in range(3): what=[h,s,k]; what[j]=what[j][:rnd.randrange(len(what[j]))]; cases.append((*what,False))
         for r in (0,M.N,M.N-1,2**256-1): cases.append((h,b32(r)+s[32:],k,None)); cases.append((h,s[:32]+b32(r),k,None))
         cases.append((h,s,b'\4'+b32(M.P)+k[1:33],None)); cases.append((h,s,b'\2'+b32(rnd.randrange(M.P)),None))
+# A key of one byte is the parameter of a recovery: every signature with both, and some with another.
+for h,s,k,_ in list(cases):
+    for odd in (0,1)+((rnd.randrange(2,256),) if rnd.randrange(20)==0 else ()): cases.append((h,s,bytes([odd]),None))
+# The key that is no point: s R = hash G.
+for i in range(5):
+    k=rnd.randrange(1,M.N); x,y=affine(mul(k)); s=rnd.randrange(1,M.N); cases.append((b32(s*k%M.N),b32(x)+b32(s),bytes([y%2]),None)); cases.append((b32(s*k%M.N),b32(x)+b32(M.N-s),bytes([1-y%2]),None))
 data=b''.join(bytes([len(h),len(s),len(k)])+h+s+k for h,s,k,_ in cases)
-def asked(program): t=time.time(); out=list(map(int,subprocess.run([program],input=data,capture_output=True).stdout.split())); return out,time.time()-t
+def asked(program): t=time.time(); out=subprocess.run([program],input=data,capture_output=True,text=False).stdout.decode().split(); return out,time.time()-t
 got,t=asked(sys.argv[1])
-def model(c): return M.verify(*c[:3])
+def model(c): return M.recover(*c[:2],c[2][0]) if len(c[2])==1 else str(M.verify(*c[:3]))
 with mp.Pool(4) as pool: want=pool.map(model,cases,16)
 import collections; assert len(got)==len(cases),(len(got),len(cases))
-bad=sum(a!=b or ok is not None and ok!=(a==0) for a,b,(_,_,_,ok) in zip(got,want,cases))
-n=sum(x<2 for x in got); print(len(cases),'cases',dict(collections.Counter(got)),'wrong:',bad,f'{t/n*1e6:.0f} us for each that computes'); 
+bad=sum(a!=b or ok is not None and ok!=(a=='0') and len(c[2])!=1 for a,b,c in zip(got,want,cases) for ok in [c[3]])
+n=sum(x in('0','1') or len(x)>2 for x in got); print(len(cases),'cases',dict(collections.Counter('a key' if len(x)>2 else x for x in got)),'wrong:',bad,f'{t/n*1e6:.0f} us for each that computes'); 
 if sys.argv[3:]:
     other,s=asked(sys.argv[3]); differ=sum(a!=b for a,b in zip(got,other))+abs(len(got)-len(other)); bad+=differ
     print('against cosmwasm-crypto:',differ,'differ;',f'it takes {s/n*1e6:.0f} us')

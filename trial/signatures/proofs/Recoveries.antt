@@ -1,0 +1,97 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a recovery answers in each of the program's cases, and how a key is written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.sig.crate.proofs.Bytes use next_byte
+from Rattle.sig.crate.proofs.Digits use next_digit
+from Rattle.sig.crate.proofs.Verdicts use is, is_not
+from Rattle.sig.specs.Algorithm use Curve, Point, combine, inverse, minus, on_curve, root, times, with_parity
+from Rattle.sig.specs.Recovery use flat, recovers
+from Rattle.sig.specs.Verify use inside, number_at, recovery
+
+mod _ (c : Curve) (hash r s : ℕ) (odd : Bool) where
+  abbrev pub lifted : Point
+  lifted = record { x = r; y = with_parity c (root c r) odd; z = 1 }
+
+  pub no_lift : on_curve c r (with_parity c (root c r) odd) ≡ false → recovers c hash r s odd ≡ none
+  unfolding recovers
+  no_lift off = rw off refl
+
+  mod _ (on : on_curve c r (with_parity c (root c r) odd) ≡ true) (q : Point)
+      (is_q : q ≡ combine c (record { x = c.gx; y = c.gy; z = 1 }) lifted (times c.order (minus c.order 0 (hash % c.order)) (inverse c.order r)) (times c.order s (inverse c.order r)) 64) where
+    pub no_key : eqb q.z 0 ≡ true → recovers c hash r s odd ≡ none
+    unfolding recovers
+    no_key nothing = rw (on, ← is_q, nothing) refl
+
+    pub has_key : eqb q.z 0 ≡ false → recovers c hash r s odd ≡ some (flat c q)
+    unfolding recovers
+    has_key more = rw (on, ← is_q, more) refl
+
+mod _ (c : Curve) (hash signature : List ℕ) (odd : ℕ) where
+  pub other_hash : length hash ≢ 32 → recovery c hash signature odd ≡ inl 3
+  unfolding recovery
+  other_hash other = rw (is_not other) refl
+
+  mod _ (hash_is : length hash ≡ 32) where
+    pub other_signature : length signature ≢ 64 → recovery c hash signature odd ≡ inl 4
+    unfolding recovery
+    other_signature other = rw (is hash_is, is_not other) refl
+
+    mod _ (signature_is : length signature ≡ 64) where
+      pub other_parameter : 1 < odd → recovery c hash signature odd ≡ inl 6
+      unfolding recovery
+      other_parameter large = rw (is hash_is, is signature_is, is_not {a = odd} {b = 0} (λ e. absurd (omega only (e, large))), is_not {a = odd} {b = 1} (λ e. absurd (omega only (e, large)))) refl
+
+      mod _ (small : odd ≤ 1) where
+        bit : (eqb odd 0 || eqb odd 1) ≡ true
+        bit = known odd small where
+          known : (n : ℕ) → n ≤ 1 → (eqb n 0 || eqb n 1) ≡ true
+          known zero _ = refl
+          known (suc zero) _ = refl
+          known (suc (suc n)) large = absurd (omega only large)
+
+        pub other_number : (not (inside c.order (number_at signature 0 32)) || not (inside c.order (number_at signature 32 32))) ≡ true → recovery c hash signature odd ≡ inl 10
+        unfolding recovery
+        other_number bad = rw (is hash_is, is signature_is, bit, bad) refl
+
+        mod _ (good_r : inside c.order (number_at signature 0 32) ≡ true) (good_s : inside c.order (number_at signature 32 32) ≡ true) where
+          pub nowhere : recovers c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) (eqb odd 1) ≡ none → recovery c hash signature odd ≡ inl 10
+          unfolding recovery
+          nowhere none_is = rw (is hash_is, is signature_is, bit, good_r, good_s, none_is) refl
+
+          pub somewhere : (key : ℕ × ℕ) → recovers c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) (eqb odd 1) ≡ some key → recovery c hash signature odd ≡ inr key
+          unfolding recovery
+          somewhere key is_key = rw (is hash_is, is signature_is, bit, good_r, good_s, is_key) refl
+
+-- A number told by bytes that are the same is the same.
+pub same_bytes : (old new : List ℕ) (start n : ℕ) → ((j : ℕ) → j < start + n → get_or new j 0 ≡ get_or old j 0) → number_at new start n ≡ number_at old start n
+unfolding number_at
+same_bytes old new start zero same = refl
+same_bytes old new start (suc n) same =
+    rw (same (start + n) (omega only), same_bytes old new start n (λ j small. same j (omega only small))) refl
+
+pub other_byte : (bytes : List ℕ) (at v j : ℕ) → j < at → get_or (set bytes at v) j 0 ≡ get_or bytes j 0
+other_byte bytes at v j before = get_or-set-ne bytes at j v 0 (λ e. absurd (omega only (e, before)))
+
+-- One more byte is written, with two digits of e.
+pub byte_put : (bytes : List ℕ) (e start i place high low : ℕ) → start + i < length bytes → i < 32 → place ≡ 2 * (31 - i)
+    → number_at bytes start i ≡ e / 16 ^ (64 - 2 * i) → high ≡ e / 16 ^ (place + 1) % 16 → low ≡ e / 16 ^ place % 16
+    → number_at (set bytes (start + i) (high * 16 + low)) start (i + 1) ≡ e / 16 ^ (64 - 2 * (i + 1))
+byte_put bytes e start i place high low room small is_place before is_high is_low =
+    let new = set bytes (start + i) (high * 16 + low) in
+    let above : e / 16 ^ (64 - 2 * i) ≡ e / 16 ^ suc (suc place) = ap (λ x. e / 16 ^ x) {x = 64 - 2 * i} {y = suc (suc place)} (omega only (is_place, small)) in
+    let one = next_digit e (suc place) in let two = next_digit e place in
+    let high_is : high ≡ e / 16 ^ suc place % 16 = is_high ∙ ap (λ x. e / 16 ^ x % 16) {x = place + 1} {y = suc place} (omega only) in
+    next_byte new start i
+      ∙ rw (same_bytes bytes new start i (λ j b. other_byte bytes (start + i) _ j b), get_or-set_same bytes (start + i) (high * 16 + low) 0 room)
+          (omega only (before ∙ above, high_is, is_low, one, two))
+      ∙ ap (λ x. e / 16 ^ x) {x = place} {y = 64 - 2 * (i + 1)} (omega only (is_place, small))

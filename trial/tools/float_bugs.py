@@ -1,5 +1,5 @@
-"""den1-heavy float_bugs.py TOOLCHAIN WORK [PATTERN] [WORKERS]: puts one bug at a time into what the interpreter does with floats and with the stack
-of calls, and shows what its proof says. Every bug has to be refused, and the control proved. WORK is a folder for its files."""
+"""den1-heavy float_bugs.py TOOLCHAIN WORK [PATTERN] [WORKERS]: puts one bug at a time into what the interpreter does with floats, with the stack of
+calls and with signatures, and shows what its proof says. Every bug has to be refused, and the control proved. WORK is a folder for its files."""
 import concurrent.futures as cf, os, queue, re, shutil, subprocess, sys, time
 toolchain, work = map(os.path.realpath, sys.argv[1:3]); pattern, workers = (sys.argv[3:] + [''] * 2)[:2]; workers = int(workers or 2)
 here = os.path.dirname(os.path.abspath(__file__)); runtime = f'{here}/../runtime'
@@ -12,6 +12,19 @@ BUGS = [('control', '', ''),
  ('nothing is too deep', 'let used = m.used.saturating_add(between).saturating_add(func.words);\n    if used > STACK_WORDS {', 'let used = m.used.saturating_add(between).saturating_add(func.words);\n    if false {', 'exec.rt'),
  ('two words too many fit', 'saturating_add(func.words);\n    if used > STACK_WORDS {', 'saturating_add(func.words);\n    if used > STACK_WORDS + 2 {', 'exec.rt'),
  ('an indirect call costs no more than another', 'm.used.saturating_add(between).saturating_add(func.words)', 'm.used.saturating_add(func.words)', 'exec.rt'),
+ ('secp256k1_verify costs 1 us more', 'SECP256K1_VERIFY { 96 }', 'SECP256K1_VERIFY { 97 }', 'signature.rt'),
+ ('ed25519_verify costs what secp256k1_verify does', 'ED25519_VERIFY { 35 }', 'ED25519_VERIFY { 96 }', 'signature.rt'),
+ ('the two recoveries cost the same', '{ 194 } else { 592 }', '{ 194 } else { 194 }', 'signature.rt'),
+ ('the two checks of ECDSA change curves', '    charge(fuel, SIGNATURE_FUEL + MESSAGE_FUEL * signed.len() as u64)?;', '    charge(fuel, SIGNATURE_FUEL + MESSAGE_FUEL * signed.len() as u64)?;\n    let id = id ^ 2;', 'signature.rt'),
+ ('the two recoveries change curves', '    charge(fuel, SIGNATURE_FUEL)?;', '    charge(fuel, SIGNATURE_FUEL)?;\n    let id = id ^ 2;', 'signature.rt'),
+ ('a parameter of 256 is taken', 'if parameter > 255 {', 'if parameter > 256 {', 'signature.rt'),
+ ('a parameter that is no byte has the code of the hash', 'Ok(Err(6))', 'Ok(Err(3))', 'signature.rt'),
+ ('the message and the key change places', 'edwards::verify(&edwards::ed25519(), signed, signature, key)', 'edwards::verify(&edwards::ed25519(), key, signature, signed)', 'signature.rt'),
+ ('the pointers of a check are turned round', 'verify(mem, id, signed_ptr, signature_ptr, key_ptr,', 'verify(mem, id, signed_ptr, key_ptr, signature_ptr,', 'host.rt'),
+ ('a check always says valid', 'stack.push(code as u64);', 'stack.push(0);', 'host.rt'),
+ ('the hash and the signature of a recovery change places', 'recover(&inst.memory, id, hash_ptr, signature_ptr,', 'recover(&inst.memory, id, signature_ptr, hash_ptr,', 'exec.rt'),
+ ('why there is no key is in the low half', 'code as u64 * 4294967296', 'code as u64', 'exec.rt'),
+ ('a recovery gives no key', 'give(m, inst, host::copied(&key),', 'give(m, inst, Vec::new(),', 'exec.rt'),
  ('f32.lt is le', 'op == 0x5d { x < y }', 'op == 0x5d { x <= y }'),
  ('f64.ne is eq', 'op == 0x62 { x != y }', 'op == 0x62 { x == y }'),
  ('f64.ge is gt', 'op == 0x65 { x <= y } else { x >= y }', 'op == 0x65 { x <= y } else { x > y }'),
@@ -41,15 +54,19 @@ BUGS = [(*b, 'float.rt')[:4] for b in BUGS]
 source = {f: open(f'{runtime}/wasm/src/{f}').read() for f in {b[3] for b in BUGS}}
 lost = [name for name, old, new, f in BUGS if old and source[f].count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')
+# The library of signatures, which the bugs leave alone, is proved once.
+shutil.rmtree(f'{work}/below', ignore_errors=True); shutil.copytree(f'{runtime}/scripts', f'{work}/below/scripts')
+subprocess.run([sys.executable, f'{here}/../signatures/scripts/library.py', f'{here}/../signatures', f'{work}/below/sig'], check=True)
+subprocess.run([f'{here}/jail', toolchain, f'{work}/below', 'bash', 'scripts/library.sh', '/w/slib', 'sig=/w/sig'], check=True)
 free = queue.Queue(); [free.put(i) for i in range(workers)]
 def tried(bug):
     name, old, new, file = bug; i = free.get(); at = f'{work}/float{i}'
     try:
-        shutil.rmtree(at, ignore_errors=True); shutil.copytree(runtime, f'{at}/runtime')
+        shutil.rmtree(at, ignore_errors=True); shutil.copytree(runtime, f'{at}/runtime'); shutil.copytree(f'{work}/below/slib', f'{at}/slib')
         if old: open(f'{at}/runtime/wasm/src/{file}', 'w').write(source[file].replace(old, new))
         script = open(f'{at}/runtime/scripts/prove-program.sh').read(); cut = script.index('echo "[$(date -u +%T)] $name: verdict"')
         open(f'{at}/runtime/scripts/theorem.sh', 'w').write(script[:cut]); began = time.time()
-        p = subprocess.run([f'{here}/jail', toolchain, at, 'bash', '/w/runtime/scripts/theorem.sh', '/w/runtime/wasm', 'wasm', '/w/out'],
+        p = subprocess.run([f'{here}/jail', toolchain, at, 'env', 'BELOW=/w/slib/sig', 'bash', '/w/runtime/scripts/theorem.sh', '/w/runtime/wasm', 'wasm', '/w/out'],
             capture_output=True, text=True, env={**os.environ, 'THREADS': str(8 // workers)})
         said = re.findall(r'^error.*|^    goal [^,\n]*', p.stdout + p.stderr, re.M)
     finally: free.put(i)

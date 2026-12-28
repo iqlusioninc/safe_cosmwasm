@@ -39,6 +39,7 @@ def tries(curve):
     return [(curve,*c) for c in cases]
 cases=tries(0)+tries(1)
 data=b''.join(bytes([c,len(h),len(s),len(k)])+h+s+k for c,h,s,k,_ in cases)
+if sys.argv[1]=='save': open(sys.argv[3],'wb').write(data); sys.exit()  # for `harness signatures`: save TESTDATA FILE SIGNATURES SEED
 def asked(program): t=time.time(); out=subprocess.run([program],input=data,capture_output=True).stdout.decode().split(); return out,time.time()-t
 def model(c): M.use(c[0]); return M.recover(*c[1:3],c[3][0]) if len(c[3])==1 else str(M.verify(*c[1:4]))
 got,t=asked(sys.argv[1]); assert len(got)==len(cases),(len(got),len(cases))

@@ -27,7 +27,8 @@ ghost { from Rattle.wasm.specs.Numerics use Gives, Leaves, Plain, is_plain as kn
 ghost { from Rattle.wasm.specs.Machine use Branches, Calls, Chooses, Closes, Goes, Indirect, Opens, Returned, Returns, Same, Unawaited, is_branch, past, stopped };
 ghost { from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian };
 ghost { from Rattle.wasm.specs.Access use Floats, Globals, Loads, Or_stops, Stores, Wholes, is_global, is_whole, loaded, size, slice, with_mem };
-ghost { from Rattle.wasm.specs.Region use Fills };
+ghost { from Rattle.wasm.specs.Region use Fills, Holds };
+ghost { from Rattle.wasm.specs.Signature use Recovers };
 ghost { from Rattle.wasm.specs.Iterator use item, shown };
 
 /// How many values, calls and open blocks a run may hold at once.
@@ -1095,6 +1096,31 @@ fn give(m: &mut Machine, inst: &Instance, value: Vec<u8>, between: usize, fuel: 
     enter(m, &inst.module, inst.allocate - nimports, between.saturating_add(HOST_WORDS + 1), fuel)
 }
 
+/// A key goes to the contract like an answer of the chain. Why there is none goes in the high half of the result.
+#[total]
+fn recover(m: &mut Machine, inst: &Instance, id: u8, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
+    ensures starts {
+        (s : _) (x_ptr s_ptr p : ℕ) → result ≡ Ok tt → m.old.stack ≡ s ++ [ x_ptr ] ++ [ s_ptr ] ++ [ p ]
+        → (x : _) × (g : _) × (found : _) × Holds inst.now.memory (x_ptr % 4294967296) x × Holds inst.now.memory (s_ptr % 4294967296) g
+        × Recovers id x g (p % 4294967296) found
+        × elim found [
+            Err code ↦ (m.new.stack ≡ s ++ [ code * 4294967296 ]) × (m.new.waiting ≡ m.old.waiting)
+          | Ok key ↦ m.new.waiting ≡ m.old.waiting ++ [ record { depth = length m.old.frames; value = key } ]
+          ]
+    }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+    ensures runs { Runs inst.now.module.funcs m.old → result ≡ Ok tt → Runs inst.now.module.funcs m.new }
+{
+    let parameter = lo(pop(&mut m.stack)?);
+    let signature_ptr = lo(pop(&mut m.stack)?);
+    let hash_ptr = lo(pop(&mut m.stack)?);
+    match host::recover(&inst.memory, id, hash_ptr, signature_ptr, parameter, fuel, gas)? {
+        Ok(key) => give(m, inst, host::copied(&key), between, fuel),
+        Err(code) => push(&mut m.stack, code as u64 * 4294967296),
+    }
+}
+
 /// Starts CosmWasm's `query_chain`, as `db_read` does.
 #[total]
 fn query_chain(m: &mut Machine, inst: &Instance, h: &mut Host<'_>, between: usize, fuel: &mut u64, gas: &mut Meter) -> Result<(), u8>
@@ -1250,6 +1276,9 @@ fn call(m: &mut Machine, inst: &mut Instance, h: &mut Host<'_>, f: usize, betwee
         }
         if imp.host == host::QUERY_CHAIN {
             return query_chain(m, inst, h, between, fuel, gas);
+        }
+        if imp.host == host::SECP256K1_RECOVER || imp.host == host::SECP256R1_RECOVER {
+            return recover(m, inst, imp.host, between, fuel, gas);
         }
         if imp.host == host::DB_NEXT || imp.host == host::DB_NEXT_KEY || imp.host == host::DB_NEXT_VALUE {
             return db_next(m, inst, h, imp.host, between, fuel, gas);

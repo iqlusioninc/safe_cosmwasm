@@ -67,6 +67,8 @@ Giving a region calls `allocate`, takes the 12 bytes at what it gave, puts the d
 | `addr_validate` 10 | reads one, gives one if the address is wrong: at most 7 |
 | `addr_canonicalize` 14, `addr_humanize` 15 | reads one, and then fills one that the contract has made, or gives one: at most 7 |
 | `db_scan` 16 | reads up to two: at most 5 |
+| `secp256k1_verify` 20, `secp256r1_verify` 22, `ed25519_verify` 24 | takes three regions, gives the code: at most 7 |
+| `secp256k1_recover_pubkey` 21, `secp256r1_recover_pubkey` 23 | takes two regions, and gives one with the key, or else the code × 2^32: at most 9 |
 | `db_next` 17, `db_next_key` 18, `db_next_value` 19 | gives one: at most 5 |
 | `print` 1 and the functions for a plugin's input 2 to 5 | at most 2 |
 | the others 12, among them `abort` | trap: 1 |

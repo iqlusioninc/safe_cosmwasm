@@ -1,14 +1,15 @@
 -- Copyright 2026 iqlusion
 -- SPDX-License-Identifier: Apache-2.0
 
--- The goals of `host.rt`: that `db_write` and `db_remove` get the arguments that the contract gave.
+-- The goals of `host.rt`: that its functions get the arguments that the contract gave.
 from RattleGenerated.Prelude use ThisTarget
 mod Host {𝓁} ⦃this_target : ThisTarget⦄ where
 use Rattle.wasm.crate.needs {𝓁} as needs
-from RattleGenerated.Prelude use Some, [], length, refl, take, ℕ, ◌%◌, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use List, Option, Some, [], length, refl, take, ℕ, ◌%◌, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌
 from native.List use get_elem?
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.wasm.specs.Database use Deletes, Writes
+from Rattle.wasm.specs.Region use Holds
 from Rattle.wasm.crate.proofs.Stack use last_is, rest_is
 
 pub host-call-returns-then-id-eq8-clause-db_write : needs.host-call-returns-then-id-eq8-clause-db_write-goal
@@ -34,3 +35,25 @@ host-call-returns-then-id-eq9-clause-db_remove known s k _ is stack =
     let p = known.lo-key_ptr-then-id-eq9.ensures.value known.in_ok-key_ptr-2.field-0 k known.in_ok-key_ptr-2.is top in
     subst (λ p. Deletes p known.args.mem.old known.args.h.old.store known.args.h.new.store) p
         (known.db_remove.ensures.done is)
+
+-- What a pop gives, from its two clauses.
+popped_is : {A : Type 0} (old new s : List A) (x : A) (got : Option A) → got ≡ get_elem? old (length old - 1) → new ≡ take (length old - 1) old
+    → old ≡ s ++ [ x ] → (got ≡ Some x) × (new ≡ s)
+popped_is old new s x got last rest is =
+    (last ∙ ap (λ l. get_elem? l (length l - 1)) is ∙ last_is s x, rest ∙ ap (λ l. take (length l - 1) l) is ∙ rest_is s x)
+
+pub host-call-returns-then-id-eq24-clause-verify : needs.host-call-returns-then-id-eq24-clause-verify-goal
+host-call-returns-then-id-eq24-clause-verify known s p q r _ is stack =
+    let m = known.args.mem.old in
+    let one = popped_is known.args.stack.old known.borrow-pop-then-id-eq24.new (s ++ [ p ] ++ [ q ]) r known.pop-then-id-eq24.result
+        known.pop-then-id-eq24.ensures.last known.pop-then-id-eq24.ensures.rest stack in
+    let two = popped_is known.borrow-pop-then-id-eq24.new known.borrow-pop-then-id-eq24-2.new (s ++ [ p ]) q known.pop-then-id-eq24-2.result
+        known.pop-then-id-eq24-2.ensures.last known.pop-then-id-eq24-2.ensures.rest one.1 in
+    let three = popped_is known.borrow-pop-then-id-eq24-2.new known.borrow-pop-then-id-eq24-3.new s p known.pop-then-id-eq24-3.result
+        known.pop-then-id-eq24-3.ensures.last known.pop-then-id-eq24-3.ensures.rest two.1 in
+    let c = known.lo-key_ptr-then-id-eq24.ensures.value known.in_ok-key_ptr-3.field-0 r known.in_ok-key_ptr-3.is one.0 in
+    let b = known.lo-signature_ptr.ensures.value known.in_ok-signature_ptr.field-0 q known.in_ok-signature_ptr.is two.0 in
+    let a = known.lo-signed_ptr.ensures.value known.in_ok-signed_ptr.field-0 p known.in_ok-signed_ptr.is three.0 in
+    let (x, g, k, held, signature, key, code, _) = known.verify-code.ensures.value known.in_ok-code.field-0 known.in_ok-code.is in
+    (x, g, k, subst (λ p. Holds m p x) a held, subst (λ p. Holds m p g) b signature, subst (λ p. Holds m p k) c key,
+        known.push-then-id-eq24.ensures.value ∙ ap (λ l. l ++ [ known.in_ok-code.field-0 ]) three.1 ∙ ap (λ n. s ++ [ n ]) code)

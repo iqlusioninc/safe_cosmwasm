@@ -4,12 +4,13 @@
 -- What a host function does, if the program's memory is m. The words are those of the interpreter's contracts in its
 -- `host.rt` and `exec.rt`, from its `specs/`. Here the key that a function looks up is also the one that it pays for.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use None, Option, Some, [], cond, eqb, false, length, ltb, not, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?, set
 from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price
 from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown
 from Rattle.wasm.specs.Region use Bytes, Holds, Valid, capacity, offset, word_bytes
+from Rattle.wasm.specs.Signature use Recovers, recover_price, verify_code, verify_price
 from Rattle.wasm.specs.Storage use Removes, Sets, Storage
 from Rattle.wasm.types use host-Host, iterator-Iter
 from Rattle.host.types use calls-Given as Given
@@ -25,6 +26,11 @@ u32 x = x % 4294967296
 abbrev pub region_or_0 : Option Bytes → Given
 region_or_0 None = Given.Number 0
 region_or_0 (Some v) = Given.Bytes v
+
+-- A key goes to a region like that, and the code for why there is none to the high half of the number.
+abbrev pub key_or_code : Result Bytes ℕ → Given
+key_or_code (Ok key) = Given.Bytes key
+key_or_code (Err code) = Given.Number (code * 4294967296)
 
 -- What stays as it is in any host function.
 pub record Keeps (h h' : Host) : Type 0 where
@@ -57,6 +63,12 @@ pub record Does (id a b c : ℕ) (m : Bytes) (h h' : Host) (gas gas' : ℕ) (giv
       × (h'.iterators ≡ cond (ltb it.at (length it.entries))
           (set h.iterators (u32 a - 1) (record { entries = it.entries; back = it.back; at = it.at + 1 })) h.iterators)
       × (gas' + next_price h.prices (item it.entries it.back it.at) + 18000 ≡ gas)
+  pub verify : (id ≡ 20) ⊎ (id ≡ 22) ⊎ (id ≡ 24) → (x : Bytes) × (s : Bytes) × (k : Bytes) × Holds m (u32 a) x × Holds m (u32 b) s × Holds m (u32 c) k
+      × (given ≡ Given.Number (verify_code id x s k))
+      × (gas' + verify_price id + region_price (length k) + region_price (length s) + region_price (length x) + 18000 ≡ gas)
+  pub recover : (id ≡ 21) ⊎ (id ≡ 23) → (x : Bytes) × (s : Bytes) × (found : Result Bytes ℕ) × Holds m (u32 a) x × Holds m (u32 b) s
+      × Recovers id x s (u32 c) found × (given ≡ key_or_code found)
+      × (gas' + recover_price id (u32 c) + region_price (length s) + region_price (length x) + 18000 ≡ gas)
   -- An address that is right gives 0, and `addr_canonicalize` and `addr_humanize` fill the contract's region b. A wrong one gives a message.
   pub address : (id ≡ 10) ⊎ (id ≡ 14) ⊎ (id ≡ 15) → (k : Bytes) × Holds m (u32 a) k
       × (gas' + region_price (length k) + 18000 ≤ gas)

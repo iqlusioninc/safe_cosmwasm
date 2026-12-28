@@ -1,0 +1,75 @@
+// Copyright 2026 iqlusion
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checking signatures and recovering keys, for the contract's calls. The interpreter and the host of a compiled contract both run these, on the
+//! bytes of the contract's regions. The crate `sig` does the work, and `specs/Signature.antt` says what comes of it.
+
+use crate::exec::charge;
+use crate::gas;
+use crate::gas::Meter;
+use crate::host::{ED25519_VERIFY, SECP256K1_RECOVER, SECP256K1_VERIFY};
+use sig::ecdsa;
+use sig::edwards;
+
+ghost { from Rattle.wasm.specs.Signature use Recovers, recover_price, verify_code, verify_price };
+
+/// The gas of a microsecond, as cosmwasm-vm counts it.
+const MICROSECOND: u64 = 1000000;
+/// The fuel for a signature, and for each byte of its message.
+const SIGNATURE_FUEL: u64 = 100000;
+const MESSAGE_FUEL: u64 = 2;
+
+/// The most bytes of what is signed, of a signature and of a key.
+#[total]
+pub fn most_signed(id: u8) -> u32
+    ensures { result ≤ 131072 }
+{
+    if id == ED25519_VERIFY { 131072 } else { 32 }
+}
+pub const MOST_SIGNATURE: u32 = 64;
+
+#[total]
+pub fn most_key(id: u8) -> u32 {
+    if id == ED25519_VERIFY { 32 } else { 65 }
+}
+
+/// Checks a signature. Gives CosmWasm's code: 0 if it is valid, 1 if it isn't, or what is wrong with the arguments.
+#[total]
+pub fn verify(id: u8, signed: &[u8], signature: &[u8], key: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+    requires { length signed.now ≤ 131072 }
+    ensures { (code : _) → result ≡ Ok code → code ≡ verify_code id signed.now signature.now key.now }
+    ensures paid { (code : _) → result ≡ Ok code → gas.new.left + verify_price id ≡ gas.old.left }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let price = if id == ED25519_VERIFY { 35 } else if id == SECP256K1_VERIFY { 96 } else { 279 };
+    gas::take(gas, price * MICROSECOND)?;
+    charge(fuel, SIGNATURE_FUEL + MESSAGE_FUEL * signed.len() as u64)?;
+    if id == ED25519_VERIFY {
+        return Ok(edwards::verify(&edwards::ed25519(), signed, signature, key));
+    }
+    if id == SECP256K1_VERIFY {
+        return Ok(ecdsa::verify(&ecdsa::secp256k1(), signed, signature, key));
+    }
+    Ok(ecdsa::verify(&ecdsa::secp256r1(), signed, signature, key))
+}
+
+/// The key that made a signature, or CosmWasm's code for why there is none. A parameter that hasn't one byte costs nothing.
+#[total]
+pub fn recover(id: u8, hash: &[u8], signature: &[u8], parameter: u32, fuel: &mut u64, gas: &mut Meter) -> Result<Result<[u8; 65], u32>, u8>
+    ensures { (found : _) → result ≡ Ok found → Recovers id hash.now signature.now parameter found }
+    ensures paid { (found : _) → result ≡ Ok found → gas.new.left + recover_price id parameter ≡ gas.old.left }
+    ensures fuel { fuel.new ≤ fuel.old }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    if parameter > 255 {
+        return Ok(Err(6));
+    }
+    let price = if id == SECP256K1_RECOVER { 194 } else { 592 };
+    gas::take(gas, price * MICROSECOND)?;
+    charge(fuel, SIGNATURE_FUEL)?;
+    if id == SECP256K1_RECOVER {
+        return Ok(ecdsa::recover(&ecdsa::secp256k1(), hash, signature, parameter));
+    }
+    Ok(ecdsa::recover(&ecdsa::secp256r1(), hash, signature, parameter))
+}

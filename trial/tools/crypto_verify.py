@@ -1,0 +1,26 @@
+"""crypto_verify.py COSMWASM: queries for CosmWasm's own contract crypto-verify, one in each line, for `harness queries`. They use the values of its tests in
+contracts/crypto-verify/tests/integration.rs, as they are and damaged. Those for BLS12-381 and for batches are left out, as the engines don't have these."""
+import base64, json, re, sys
+text = open(sys.argv[1] + '/contracts/crypto-verify/tests/integration.rs').read(); b = lambda x: base64.b64encode(bytes(x)).decode()
+const = dict(re.findall(r'const (\w+): &str\s*=\s*r?#?"((?:[^"]|"(?!#?;))*)"#?;', text)); raw = {k: bytes.fromhex(v) for k, v in re.findall(r'const (\w+): &\[u8\]\s*=\s*&hex!\("(\w+)"\)', text)}
+said = lambda kind, **m: print(json.dumps({kind: m}, separators=(',', ':')))
+def flipped(x, i=5): x = bytearray(x); x[i % len(x)] ^= 1; return x
+for kind, name in (('verify_cosmos_signature', 'SECP256K1'), ('verify_secp256_r1_signature', 'SECP256R1'), ('verify_tendermint_signature', 'ED25519')):
+    m, s, k = [bytes.fromhex(const[f'{name}_{x}_HEX']) for x in ('MESSAGE', 'SIGNATURE', 'PUBLIC_KEY')]
+    keys = [k, b'', k[:-1], flipped(k)] + ([bytes([2 + k[64] % 2]) + k[1:33], bytes([3 - k[64] % 2]) + k[1:33]] if len(k) == 65 else [])
+    for mm in (m, flipped(m), b''):
+        for ss in (s, flipped(s), flipped(s, 40), s[:-1], s + b'x', bytes(64), b'\xff' * 64):
+            for kk in keys: said(kind, message=b(mm), signature=b(ss), public_key=b(kk))
+m, s, who = const['ETHEREUM_MESSAGE'], bytes.fromhex(const['ETHEREUM_SIGNATURE_HEX']), const['ETHEREUM_SIGNER_ADDRESS']
+for mm in (m, m + '!'):
+    for ss in (s, flipped(s), flipped(s, 40), s[:64] + b'\x1c', s[:64] + b'\x1d', s[:64] + b'\0', b'\x1c' * 65, s[:-1]):
+        for ww in (who, who.lower(), who[:-1] + 'd'): said('verify_ethereum_text', message=mm, signature=b(ss), signer_address=ww)
+body = text[text.index('fn verify_ethereum_transaction_works'):]; hexed = {k: bytes.fromhex(v) for k, v in re.findall(r'let (data|r|s) = hex!\("(\w+)"\)', body)}
+for r in (hexed['r'], flipped(hexed['r'])):
+    for v in (0x2b, 0x2c, 27): said('verify_ethereum_transaction', **{'from': re.search(r'let from = "(\w+)"', body)[1]}, to=re.search(r'let to = "(\w+)"', body)[1], nonce=0xe1, gas_limit=str(0x226c8), gas_price=str(0x3b9aca00),
+        value=str(0x53177c), data=b(hexed['data']), chain_id=4, r=b(r), s=b(hexed['s']), v=v)
+w = {k[9:]: v for k, v in raw.items() if k.startswith('WEBAUTHN_')}
+for json_ in (const['WEBAUTHN_CLIENT_DATA_JSON'], const['WEBAUTHN_CLIENT_DATA_JSON'] + 'tampering'):
+    for r in (w['SIGNATURE_R'], flipped(w['SIGNATURE_R'], 0)):
+        for x in (w['PUBLIC_KEY_X'], flipped(w['PUBLIC_KEY_X'])): said('verify_webauthn', authenticator_data=b(w['AUTHENTICATOR_DATA']), client_data_json=json_, challenge=b(w['CHALLENGE']), x=b(x), y=b(w['PUBLIC_KEY_Y']), r=b(r), s=b(w['SIGNATURE_S']))
+print('{"list_verification_schemes":{}}')

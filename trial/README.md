@@ -22,7 +22,7 @@ answers its host calls. Its proof rests on three assumptions about foreign funct
 `host/` is the process that holds the storage and answers a compiled contract's host calls. `joined/` has the theorem on the two together:
 a reply that the host has is one that the contract gave, with that storage and that gas.
 
-`signatures/` checks secp256k1, secp256r1 and Ed25519 signatures as `cosmwasm-crypto` does, and recovers the keys of the first two, proved down to the curve's group. No engine calls it yet.
+`signatures/` checks secp256k1, secp256r1 and Ed25519 signatures as `cosmwasm-crypto` does, and recovers the keys of the first two, proved down to the curve's group. The interpreter, the host and the engine take it as a library.
 
 ## Storage
 
@@ -34,7 +34,7 @@ pushing an ordinary frame, so the interpreter still never recurses.
 - `harness probe WORK` and `tools/chain.py WORK RUNNER` do the same for 12,023 addresses and requests, good and bad.
 - `tools/refusals.py WORK RUNNER` tries what has to be refused, such as a write in a query.
 - `tools/try TOOLCHAIN WORK dev|goals|prove` builds or proves the runtime in the jail.
-- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions and 8 into how it counts the stack of calls, one at a time, and the proof has to refuse each.
+- `tools/float_bugs.py TOOLCHAIN WORK` puts 25 bugs into its float instructions, 8 into how it counts the stack of calls and 13 into its calls of the checks of signatures, one at a time, and the proof has to refuse each.
 
 WORK holds `contracts/` (from `scan.py`) and `seq.txt` (from `harness seq`). On 113 calls of 27 contracts,
 all are equal.
@@ -62,6 +62,16 @@ queries takes up to n + 1 runs, and nothing here limits n.
 
 `addr_validate`, `addr_canonicalize` and `addr_humanize` do bech32 with the prefix that the job gives, and give the
 contract the same messages as `cosmwasm-vm`'s `MockApi`. A real chain may use other messages or allow other lengths.
+
+## Signatures
+
+`secp256k1_verify`, `secp256k1_recover_pubkey`, `secp256r1_verify`, `secp256r1_recover_pubkey` and `ed25519_verify` give the code or the key of [`signatures/`](signatures/README.md), at CosmWasm's price,
+in the interpreter, in compiled contracts and in the engine. The proofs of both say which bytes of the contract's memory are the hash or message, the signature and the key, what the contract gets, and the gas.
+
+`harness signatures DIR FILE...` asks `cosmwasm-vm` about signatures from `tools/signatures.py` and `tools/eddsa.py` through a small contract, with some that have regions that are too long and parameters that aren't a byte.
+`tools/contracts.py --inputs signatures` repeats the calls: 9,769, and 1,800 more with exactly the gas, 1 less, or a random limit. In the interpreter, in compiled programs with their host, and in the engine, all give the same reply and gas.
+CosmWasm's own contract `crypto-verify` does too, on 399 queries of `tools/crypto_verify.py` (for `harness queries`) with the values of its tests, as they are and damaged, and 1,965 runs with little gas.
+Six of the 399 come to `abort`, which ends the run here.
 
 ## Gas
 
@@ -191,5 +201,5 @@ stopped where they should each time.
 
 A function that could never run by this rule, and one with more than 1,000 blocks open in one another, is refused when the module is decoded. The most in 63 real contracts was 178.
 
-**Not done:** cryptography and `abort`, which end the run. A failed call's
+**Not done:** `ed25519_batch_verify`, `bls12_381_*` and `abort`, which end the run. A failed call's
 writes aren't rolled back; that is left to the caller, as it is by `cosmwasm-vm`.

@@ -12,4 +12,4 @@ C=/tc/crates
   machine=$C/machine/src/lib.rt,core,std x64=$C/x64/src/lib.rt,core,std,machine \
   x64_support=$C/x64_support/src/lib.rt,core,std,machine,x64 parts=$C/parts/src/lib.rt,core,std,machine,x64,x64_support \
   x64_encode=$C/x64_encode/src/lib.rt,core,std,machine,x64,x64_support,parts \
-  wasm=/w/runtime/src/lib.rt,core,std wasmc=$d/src/main.rt,core,std,machine,x64,x64_encode,wasm
+  sig=/w/sig/src/lib.rt,core,std wasm=/w/runtime/src/lib.rt,core,std,sig wasmc=$d/src/main.rt,core,std,machine,x64,x64_encode,sig,wasm

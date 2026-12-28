@@ -13,7 +13,7 @@ WORK has what `harness` makes, and an input that isn't there is an error:
 N calls (by default all of seq and 200 of the others) again with exactly the gas that they took, with 1 less, and with --cuts random amounts below that (0). The verdicts:
   equal      all of that is the same
   expected   the runners can't agree, for a reason that is known beforehand, and that is checked as far as it can be:
-             - both came to a host function that neither has (signatures, `abort`), and all is the same up to there;
+             - both came to a host function that neither has (`bls12_381_*`, `ed25519_batch_verify`, `abort`), and all is the same up to there;
              - the compiled code called a function that wasmc left out, or wasmc refused the whole module. survey.py has to find such a function where the
                call can reach it, or a reason for refusing. Otherwise it is a mismatch;
              - the first runner, the interpreter, came to the end of its fuel. The limit of open calls is the same for both, so that isn't an excuse.
@@ -186,16 +186,16 @@ def selftest(a):
                 f'in {len(f.planted)} calls, found in {len(found)}, blamed on {dict(collections.Counter(" and ".join(sorted(v)) for v in found.values()))}')
         # Differences that are expected, with contracts made for it, and the same excuses where they don't hold
         call = lambda wasm: R.Call('made', '0', wasm, 'execute', (b'{}', b'{}', b'{}'), {b'k': b'v'}, {}, False)
-        reply = b'\x20\2'; signature = call(tiny(b'\x41\0\x10\0', [b'secp256k1_verify'])); again = call(tiny(b'\x20\0\x20\1\x20\2\x10\2'))
+        reply = b'\x20\2'; missing = call(tiny(b'\x41\0\x10\0', [b'bls12_381_aggregate_g1'])); again = call(tiny(b'\x20\0\x20\1\x20\2\x10\2'))
         init = b'\x41\0' * 3 + b'\xfc\x08\0\0\x20\0'; left_out = call(tiny(b'\x41\1\x10\3\x1a' + reply, extra=[init], data=True)); plain = call(tiny(reply)); idle = call(tiny(reply, extra=[init], data=True))
         def verdict(call, one, two):
             c = Comparison(one, two, plans, show=0).run([(call, None, False)]); return next(iter(c.verdicts))
         slow = R.Interpreter(a.interpreter, fuel=1)
         try:
             for what, want, got in [
-                ('a signature check in both', EXPECTED, verdict(signature, first, first)),
-                ('a signature check, and then a reply in one', MISMATCH, verdict(signature, first, Says(first, end=R.REPLY, reply=b''))),
-                ('a signature check, and another storage', MISMATCH, verdict(signature, first, Says(first, storage={}))),
+                ('a missing function in both', EXPECTED, verdict(missing, first, first)),
+                ('a missing function, and then a reply in one', MISMATCH, verdict(missing, first, Says(first, end=R.REPLY, reply=b''))),
+                ('a missing function, and another storage', MISMATCH, verdict(missing, first, Says(first, storage={}))),
                 ("the interpreter's limit of open calls, and another end", MISMATCH, verdict(again, first, Says(first, end=R.SPENT, left=0))),
                 ('the limit of open calls in both', UNTOLD, verdict(again, first, Says(first, left=None))),
                 ("the interpreter's fuel", EXPECTED, verdict(plain, slow, first)),

@@ -40,5 +40,6 @@ def heavy(work):
         for n in names for m, t in ((64, 5), (256, 20))]
 
 def read_inputs(work, names):
-    read = {'seq': lambda: sequences_of(work, work + '/seq.txt'), 'drive': lambda: sequences_of(work + '/drive', work + '/drive/seq.txt'), 'probe': lambda: probes(work), 'heavy': lambda: heavy(work)}
+    read = {'seq': lambda: sequences_of(work, work + '/seq.txt'), 'drive': lambda: sequences_of(work + '/drive', work + '/drive/seq.txt'), 'probe': lambda: probes(work), 'heavy': lambda: heavy(work),
+            'signatures': lambda: sequences_of(work + '/signatures', work + '/signatures/seq.txt')}
     return {n: read[n]() for n in names}

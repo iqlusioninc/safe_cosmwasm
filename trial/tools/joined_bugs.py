@@ -40,7 +40,7 @@ BUGS = [('control', C, '', ''),
  ('the memory may end within a page', T, '(length w.memory % 65536 ≡ 0)', '(length w.memory ≡ length w.memory)'),
  ('the memory may be larger than 4 GiB', T, '(w.most ≤ 65536)', '(w.most ≤ 65537)'),
  ('an import may have the number 0', T, '(1 ≤ id)', '(0 ≤ id)'),
- ('an import may have the number 20', T, '(id ≤ 19)', '(id ≤ 20)'),
+ ('an import may have the number 25', T, '(id ≤ 24)', '(id ≤ 25)'),
  ('the host may hear what the program never said', T, '(heard ++ rest ≡ numbers (output HOST trace))', '(rest ≡ numbers (output HOST trace))'),
  ('the program may hear what the host never said', T, '(numbers (List.flatMap bytes_heard trace) ++ rest ≡ sent)', '(rest ≡ sent)'),
  # What the two theorems say for it

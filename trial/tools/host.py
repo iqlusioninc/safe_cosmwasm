@@ -208,7 +208,7 @@ def broken(jails):
     check('it begins twice', WRONG, lambda f: (f.send(BEGIN(G)), f.recv(), f.send(BEGIN(G)), f.recv()))
     check('its gas grows', WRONG, lambda f: (f.send(BEGIN(G)), f.recv(), f.send(words(0, 64, 0, 0, 0, G + 1)), f.recv()))
     check('it begins with too much gas, and keeps it', WRONG, lambda f: (f.send(BEGIN(2**64 - 1)), f.recv(), f.send(words(0, 64, 0, 0, 0, 2**64 - 1)), f.recv()))
-    for id in (20, 100, 254, 256, 263, 2**32 + 7, 2**64 - 1):
+    for id in (25, 100, 254, 256, 263, 2**32 + 7, 2**64 - 1):
         check(f'host function {id}', WRONG, lambda f: (opened(f), f.send(words(id, 16, 16, 16, 0, 1000)), f.recv()))
     check('host function 12', 'trap: host function not done yet', lambda f: (opened(f), f.send(words(12, 16, 0, 0, 0, 10**6)), f.recv()))
     check('host function 6 gives 0', 'ended', lambda f: (opened(f), f.send(words(6, 16, 0, 0, 0, 10**6)), f.recv()))
@@ -272,7 +272,7 @@ def chaos(a):
             if kind in (5, 6): assert f.recv() is None; return 'refused'
             gas = max(0, gas - rng.randrange(1000)) if rng.random() < .98 else odd()
             if rng.random() < .35: f.send(words(0, 16 * rng.randrange(1, 256) if rng.random() < .95 else odd(), 0, 0, 0, gas))
-            else: f.send(words(rng.randrange(20) if rng.random() < .98 else odd(), *[16 * rng.randrange(256) if rng.random() < .8 else odd() for _ in range(4)], gas))
+            else: f.send(words(rng.randrange(25) if rng.random() < .98 else odd(), *[16 * rng.randrange(256) if rng.random() < .8 else odd() for _ in range(4)], gas))
         return 'left'
     data = jobs(PLAIN, [b'\3', call('run', [b'x'] * rng.randrange(4), rng.choice([0, 3, 1000]), G), b'\3'], {b'a': b'1', b'b': b''}, read_only=rng.random() < .3, priced=True)
     status, lines, how = P.host(jails[1], data, play, 60)

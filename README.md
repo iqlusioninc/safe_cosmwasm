@@ -15,7 +15,7 @@ The work is in [`trial/`](trial). The Cargo workspace in `crates/` is still empt
 | [`trial/inside`](trial/inside) | A copy of `wasmc` whose code runs in its host's own process. Its proof is done, and so is that of the switch between host and contract, but there is no whole host for it here yet |
 | [`trial/host`](trial/host) | The process that holds the storage and answers a compiled contract's host calls |
 | [`trial/joined`](trial/joined) | The theorem about a compiled contract and its host together |
-| [`trial/signatures`](trial/signatures) | Checks secp256k1, secp256r1 and Ed25519 signatures, and recovers the keys of the first two. No engine calls it yet |
+| [`trial/signatures`](trial/signatures) | Checks secp256k1, secp256r1 and Ed25519 signatures, and recovers the keys of the first two. The interpreter, the host and the engine use it as a library |
 | [`trial/tools`](trial/tools), [`trial/harness`](trial/harness) | Comparisons with `cosmwasm-vm`, and deliberate bugs that the proofs have to refuse |
 
 All of these programs are written in Rattle, with contracts and proofs that Rattle's proof assistant, AnTT, checks. A contract that `trial/compiler` compiled and its host are two separate processes that talk over a socket.
@@ -46,7 +46,7 @@ The READMEs of the parts have the exact statements and all the limits.
 
 ## What is missing
 
-- The functions that check signatures (secp256k1, secp256r1, ed25519, BLS12-381), and `abort`. Many contracts import some of these. A call that reaches one ends the run. All but those for BLS12-381 are written and proved, but not connected.
+- `ed25519_batch_verify`, the functions for BLS12-381, and `abort`. A call that reaches one ends the run. The first is written and proved, but not connected.
 - Anything but x86-64 Linux.
 - A way to use it from a chain.
 

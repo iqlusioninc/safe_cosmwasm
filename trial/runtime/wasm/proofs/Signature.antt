@@ -1,0 +1,86 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The goals of `signature.rt`: that each function uses the curve that its name says.
+from RattleGenerated.Prelude use ThisTarget
+mod Signature {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.wasm.crate.needs {𝓁} as needs
+from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, inl, inr, refl, ℕ, ◌≡◌, ◌≢◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.sig.specs.Algorithm use Curve, secp256k1, secp256r1
+from Rattle.sig.specs.Eddsa use verdict as ed25519_verdict
+from Rattle.sig.specs.Verify use Recovered, curve as curve_of, recovery, verdict
+from Rattle.wasm.specs.Region use Bytes
+from Rattle.wasm.specs.Signature use Recovers, recover_curve, verify_code
+
+is_ed25519 : (id : ℕ) (x s k : Bytes) → id ≡ 24 → verify_code id x s k ≡ ed25519_verdict x s k
+unfolding verify_code
+is_ed25519 id x s k is = subst (λ i. verify_code i x s k ≡ ed25519_verdict x s k) (sym is) refl
+
+is_k1 : (id : ℕ) (x s k : Bytes) → id ≡ 20 → verify_code id x s k ≡ verdict secp256k1 x s k
+unfolding verify_code
+is_k1 id x s k is = subst (λ i. verify_code i x s k ≡ verdict secp256k1 x s k) (sym is) refl
+
+is_r1 : (id : ℕ) (x s k : Bytes) → id ≢ 24 → id ≢ 20 → verify_code id x s k ≡ verdict secp256r1 x s k
+unfolding verify_code
+is_r1 id x s k a b = grind_qf (a, b)
+
+pub signature-verify-returns-then-id-eq24 : needs.signature-verify-returns-then-id-eq24-goal
+signature-verify-returns-then-id-eq24 known code is =
+    let v = known.verify.ensures.value in
+    let same : code ≡ known.verify.result = grind_qf (is) in
+    same ∙ v ∙ sym (is_ed25519 known.args.id _ _ _ known.if-id-eq24-2.is)
+
+pub signature-verify-returns-then-id-eq20 : needs.signature-verify-returns-then-id-eq20-goal
+signature-verify-returns-then-id-eq20 known code is =
+    let same : code ≡ known.verify-then-id-eq20.result = grind_qf (is) in
+    let curve = ap (λ c. verdict c known.args.signed.now known.args.signature.now known.args.key.now) known.secp256k1.ensures.value.0 in
+    same ∙ known.verify-then-id-eq20.ensures.value ∙ curve ∙ sym (is_k1 known.args.id _ _ _ known.if-id-eq20-2.is)
+
+pub signature-verify-returns : needs.signature-verify-returns-goal
+signature-verify-returns known code is =
+    let same : code ≡ known.verify-2.result = grind_qf (is) in
+    let curve = ap (λ c. verdict c known.args.signed.now known.args.signature.now known.args.key.now) known.secp256r1.ensures.value.0 in
+    same ∙ known.verify-2.ensures.value ∙ curve ∙ sym (is_r1 known.args.id _ _ _ known.if-id-eq24-2.is known.if-id-eq20-2.is)
+
+k1_curve : (id : ℕ) → id ≡ 21 → recover_curve id ≡ secp256k1
+unfolding recover_curve
+k1_curve id is = subst (λ i. recover_curve i ≡ secp256k1) (sym is) refl
+
+other_curve : (id : ℕ) → id ≢ 21 → recover_curve id ≡ secp256r1
+unfolding recover_curve
+other_curve id a = grind_qf (a)
+
+-- What `sig` says of a recovery, for the curve that the import number means.
+found_on : (id most : ℕ) (c : Curve) (hash signature : Bytes) (parameter : ℕ) (found : Result Bytes ℕ) → parameter ≤ 255
+    → c ≡ recover_curve id → most ≡ cond (eqb id 21) 1 3
+    → elim found [
+        | Ok key ↦ Recovered c most hash signature parameter key
+        | Err code ↦ recovery c most hash signature parameter ≡ inl code ]
+    → Recovers id hash signature parameter found
+found_on id most c hash signature parameter (Ok key) low c_is most_is known =
+    (low, subst (λ m. Recovered (recover_curve id) m hash signature parameter key) most_is (subst (λ c. Recovered c most hash signature parameter key) c_is known))
+found_on id most c hash signature parameter (Err code) low c_is most_is known =
+    let there = subst (λ m. recovery (recover_curve id) m hash signature parameter ≡ inl code) most_is
+        (subst (λ c. recovery c most hash signature parameter ≡ inl code) c_is known) in
+    grind_qf (low, there)
+
+pub signature-recover-returns-then-id-eq21 : needs.signature-recover-returns-then-id-eq21-goal
+signature-recover-returns-then-id-eq21 known found is =
+    let id_is = known.if-id-eq21-2.is in
+    let low : known.args.parameter ≤ 255 = omega (known.if-parameter-gt255.is) in
+    let same : known.recover.result ≡ found = grind_qf (is) in
+    let curve = known.secp256k1.ensures.value in
+    subst (λ f. Recovers known.args.id known.args.hash.now known.args.signature.now known.args.parameter f) same
+        (found_on known.args.id known.secp256k1.result.most (curve_of known.secp256k1.result) _ _ _ known.recover.result low
+            (curve.0 ∙ sym (k1_curve known.args.id id_is)) (curve.1 ∙ sym (ap (λ i. cond (eqb i 21) 1 3) id_is)) known.recover.ensures.value)
+
+pub signature-recover-returns : needs.signature-recover-returns-goal
+signature-recover-returns known found is =
+    let id_is = known.if-id-eq21-2.is in
+    let low : known.args.parameter ≤ 255 = omega (known.if-parameter-gt255.is) in
+    let same : known.recover-2.result ≡ found = grind_qf (is) in
+    let curve = known.secp256r1.ensures.value in
+    subst (λ f. Recovers known.args.id known.args.hash.now known.args.signature.now known.args.parameter f) same
+        (found_on known.args.id known.secp256r1.result.most (curve_of known.secp256r1.result) _ _ _ known.recover-2.result low
+            (curve.0 ∙ sym (other_curve known.args.id id_is)) (curve.1 ∙ grind_qf (id_is)) known.recover-2.ensures.value)

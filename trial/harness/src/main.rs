@@ -631,6 +631,167 @@ fn limited(dir: &str, n: usize) {
     });
 }
 
+/// A contract that hands the parts of its message to the function on signatures that the first byte tells, and gives the key or the 8 bytes of the result.
+/// The message goes on with three lengths, and then the parts. For a recovery the third length is the parameter.
+const SIGNATURES: &str = r#"(module
+  (import "env" "secp256k1_verify" (func $f0 (param i32 i32 i32) (result i32)))
+  (import "env" "secp256k1_recover_pubkey" (func $f1 (param i32 i32 i32) (result i64)))
+  (import "env" "secp256r1_verify" (func $f2 (param i32 i32 i32) (result i32)))
+  (import "env" "secp256r1_recover_pubkey" (func $f3 (param i32 i32 i32) (result i64)))
+  (import "env" "ed25519_verify" (func $f4 (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 8)
+  (global $next (mut i32) (i32.const 1024))
+  (func (export "interface_version_8"))
+  (func $allocate (export "allocate") (param $n i32) (result i32) (local $p i32)
+    (local.set $p (global.get $next))
+    (global.set $next (i32.add (i32.add (local.get $p) (i32.const 12)) (local.get $n)))
+    (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 12)))
+    (i32.store offset=4 (local.get $p) (local.get $n))
+    (i32.store offset=8 (local.get $p) (i32.const 0))
+    (local.get $p))
+  (func (export "deallocate") (param i32))
+  (func $region (param $p i32) (param $at i32) (param $n i32) (result i32)
+    (i32.store (local.get $p) (local.get $at))
+    (i32.store offset=4 (local.get $p) (local.get $n))
+    (i32.store offset=8 (local.get $p) (local.get $n))
+    (i32.add (local.get $at) (local.get $n)))
+  (func (export "instantiate") (param i32 i32 i32) (result i32) (local.get 2))
+  (func (export "query") (param $env i32) (param $d i32) (result i32) (local $op i32) (local $at i32) (local $c i32) (local $r i64)
+    (local.set $d (i32.load (local.get $d)))
+    (local.set $op (i32.load8_u (local.get $d)))
+    (local.set $at (call $region (i32.const 64) (i32.add (local.get $d) (i32.const 13)) (i32.load offset=1 (local.get $d))))
+    (local.set $at (call $region (i32.const 76) (local.get $at) (i32.load offset=5 (local.get $d))))
+    (local.set $c (i32.load offset=9 (local.get $d)))
+    (if (i32.and (local.get $op) (i32.const 1)) (then) (else
+      (drop (call $region (i32.const 88) (local.get $at) (local.get $c)))
+      (local.set $c (i32.const 88))))
+    (block $done (block $4 (block $3 (block $2 (block $1 (block $0 (br_table $0 $1 $2 $3 $4 (local.get $op)))
+      (local.set $r (i64.extend_i32_u (call $f0 (i32.const 64) (i32.const 76) (local.get $c)))) (br $done))
+      (local.set $r (call $f1 (i32.const 64) (i32.const 76) (local.get $c))) (br $done))
+      (local.set $r (i64.extend_i32_u (call $f2 (i32.const 64) (i32.const 76) (local.get $c)))) (br $done))
+      (local.set $r (call $f3 (i32.const 64) (i32.const 76) (local.get $c))) (br $done))
+      (local.set $r (i64.extend_i32_u (call $f4 (i32.const 64) (i32.const 76) (local.get $c)))))
+    (if (i32.and (local.get $op) (i64.gt_u (local.get $r) (i64.const 4096)))
+      (then (if (i64.eqz (i64.shr_u (local.get $r) (i64.const 32))) (then (return (i32.wrap_i64 (local.get $r)))))))
+    (local.set $at (call $allocate (i32.const 8)))
+    (i64.store offset=12 (local.get $at) (local.get $r))
+    (i32.store offset=8 (local.get $at) (i32.const 8))
+    (local.get $at)))"#;
+
+/// Asks the contract about each signature in the FILES, which are input for the program in signatures/, and about parts that are too long and parameters
+/// that aren't a byte. Writes DIR/contracts/signatures.wasm, and prints the calls as `seq` does.
+fn signatures(dir: &str, files: &[String]) {
+    let wasm = wat::parse_str(SIGNATURES).unwrap();
+    fs::create_dir_all(format!("{dir}/contracts")).unwrap();
+    fs::write(format!("{dir}/contracts/signatures.wasm"), &wasm).unwrap();
+    let message = |op: u8, a: &[u8], b: &[u8], c: &[u8], last: u32| {
+        let mut m = vec![op];
+        for n in [a.len() as u32, b.len() as u32, last] {
+            m.extend(n.to_le_bytes());
+        }
+        [&m[..], a, b, c].concat()
+    };
+    let mut cases: Vec<Vec<u8>> = vec![];
+    for file in files {
+        let data = fs::read(file).unwrap();
+        let mut rest = &data[..];
+        let mut take = |n: usize| {
+            let (now, later) = rest.split_at_checked(n)?;
+            rest = later;
+            Some(now)
+        };
+        while let Some(&[kind, a, b, c]) = take(4) {
+            if kind == 2 {
+                let mut item = || {
+                    let size = take(2).unwrap();
+                    take(size[0] as usize + 256 * size[1] as usize).unwrap()
+                };
+                let (m, s, k) = (item(), item(), item());
+                cases.push(message(4, m, s, k, k.len() as u32));
+                continue;
+            }
+            assert!(kind < 2, "no batches here");
+            let (h, s, k) = (
+                take(a as usize).unwrap(),
+                take(b as usize).unwrap(),
+                take(c as usize).unwrap(),
+            );
+            if let [parameter] = k {
+                cases.push(message(2 * kind + 1, h, s, b"", *parameter as u32));
+            } else {
+                cases.push(message(2 * kind, h, s, k, k.len() as u32));
+            }
+        }
+    }
+    let x = [7u8; 140000];
+    for op in [0, 2] {
+        for (a, b, c) in [
+            (33, 64, 65),
+            (32, 65, 65),
+            (32, 64, 66),
+            (32, 64, 65),
+            (0, 0, 0),
+        ] {
+            cases.push(message(op, &x[..a], &x[..b], &x[..c], c as u32));
+        }
+    }
+    for op in [1, 3] {
+        for (a, b, p) in [
+            (33, 64, 0),
+            (32, 65, 0),
+            (33, 64, 256),
+            (32, 65, 256),
+            (31, 64, 255),
+            (31, 64, 256),
+            (32, 63, 1 << 31),
+            (32, 64, u32::MAX),
+            (32, 64, 255),
+        ] {
+            cases.push(message(op, &x[..a], &x[..b], b"", p));
+        }
+    }
+    for (a, b, c) in [
+        (131072, 64, 32),
+        (131073, 64, 32),
+        (131072, 65, 32),
+        (5, 64, 33),
+        (5, 63, 31),
+        (0, 0, 0),
+    ] {
+        cases.push(message(4, &x[..a], &x[..b], &x[..c], c as u32));
+    }
+    queries("signatures", &wasm, &cases);
+}
+
+/// Queries the contract, each time in a new instance without storage, and prints the calls as `seq` does.
+fn queries(name: &str, wasm: &[u8], messages: &[Vec<u8>]) {
+    use cosmwasm_vm::testing::{MockStorage, mock_instance_options};
+    use cosmwasm_vm::{Backend, Instance, call_query_raw};
+    let env = serde_json::to_vec(&mock_env()).unwrap();
+    for (n, m) in messages.iter().enumerate() {
+        let backend = Backend {
+            api: MockApi::default(),
+            storage: MockStorage::default(),
+            querier: chain().0,
+        };
+        let (mut options, memory) = mock_instance_options();
+        options.gas_limit = u64::MAX / 4;
+        let mut inst = Instance::from_code(wasm, backend, options, memory).unwrap();
+        let out = call_query_raw(&mut inst, &env, m)
+            .map(hex::encode)
+            .unwrap_or_else(|x| {
+                eprintln!("{n}: {x}");
+                "error".into()
+            });
+        println!(
+            "{name} {n} query {},{} - - {out} - {}",
+            hex::encode(&env),
+            hex::encode(m),
+            gas(&mut inst)
+        );
+    }
+}
+
 /// Runs a sequence of calls on each contract, each in a new instance over the same storage, and prints for
 /// each call its arguments, the storage before and after it, what it gave, what the chain answered, and the gas.
 fn seq(dir: &str) {
@@ -858,6 +1019,16 @@ fn main() {
         drive(&a[2])
     } else if a[1] == "probe" {
         probe(&a[2])
+    } else if a[1] == "queries" {
+        // queries NAME CONTRACT FILE, with a message in each line
+        let messages: Vec<Vec<u8>> = fs::read_to_string(&a[4])
+            .unwrap()
+            .lines()
+            .map(|l| l.into())
+            .collect();
+        queries(&a[2], &fs::read(&a[3]).unwrap(), &messages)
+    } else if a[1] == "signatures" {
+        signatures(&a[2], &a[3..])
     } else if a[1] == "seq" {
         seq(&a[2])
     } else if a[1] == "mvp" {

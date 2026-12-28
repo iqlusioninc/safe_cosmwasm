@@ -5,7 +5,7 @@
 set -euo pipefail
 . /tc/scripts/common.sh
 d=/w/$1 o=/w/out
-crates=(std_lemmas goal_lemmas machine x64 x64_support parts x64_encode x64_theory x64_performs wasm)
+crates=(std_lemmas goal_lemmas machine x64 x64_support parts x64_encode x64_theory x64_performs sig wasm)
 mapfile -t logic < <(logic_args /w/logic/roots)
 i=(); for c in core std; do i+=(--interface "$RLIB/$c.rti" --codegen-interface "$RLIB/$c.rtc"); done
 for c in "${crates[@]}"; do i+=(--interface /w/clib/$c.rti --codegen-interface /w/clib/$c.rtc); done

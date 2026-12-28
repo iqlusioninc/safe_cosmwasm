@@ -5,15 +5,12 @@
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 # The library is proved again if the interpreter isn't the one that it was made from.
-made=$(cd /w/wasm; find . -type f | sort | xargs sha256sum | sha256sum)
-if [ "$(cat /w/lib/made 2>/dev/null)" != "$made" ]; then
-    rm -f /w/lib/made; bash "$(dirname "$0")/library.sh"; echo "$made" > /w/lib/made
-fi
+bash "$(dirname "$0")/library.sh" /w/lib sig=/w/sig wasm=/w/wasm
 d=/w/${CRATE:-host} out=${OUT:-/w/out}; mkdir -p $out
 mapfile -t logic < <(logic_args "$LOGIC/logic_roots.txt")
 o=(); for c in core std; do o+=(--interface "$RLIB/$c.rti" --codegen-interface "$RLIB/$c.rtc"); done
 for c in "${ORDER[@]}"; do o+=(--contracts "$RLIB/$c.contracts"); done
-o+=(--interface /w/lib/wasm.rti --codegen-interface /w/lib/wasm.rtc --contracts /w/lib/wasm.contracts)
+for c in sig wasm; do o+=(--interface /w/lib/$c.rti --codegen-interface /w/lib/$c.rtc --contracts /w/lib/$c.contracts); done
 f=(); while read -r x; do f+=(--spec "${x#specs/}=$d/$x"); done < <(cd $d; find specs -name '*.antt' | sort)
 while read -r x; do f+=(--antt "${x#proofs/}=$d/$x"); done < <(cd $d; find proofs -name '*.antt' | sort)
 s=$(date +%s)

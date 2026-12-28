@@ -34,7 +34,7 @@ The engine also has no undefined behavior in its own code, never reads or writes
 - **What it keeps.** It keeps every contract that it has seen, decoded and compiled, until it ends. Its caller has to bound how many those are. That what it finds again is the right contract is only tested.
 - **Several threads.** It runs one job at a time. The model has one thread.
 - **The gas after too many calls.** Compiled code that stops for lack of stack doesn't say how much gas is left.
-- All that [the compiler](../inside/README.md) and [the host](../host/README.md) leave out, such as signatures, timing and speculation.
+- All that [the compiler](../inside/README.md) and [the host](../host/README.md) leave out, such as `abort`, timing and speculation.
 
 ## What is tested
 
@@ -46,6 +46,8 @@ The verified engine against the interpreter, with the tools of `../tools`. How a
 | random messages with scans, writes and removals | 3,000 | 6,000 |
 | addresses and requests, good and bad | 12,023 | 3,000 |
 | calls that compute much, of 4 contracts | 8 | 40 |
+| signatures, good and bad | 9,769 | 1,800 |
+| signatures, by CosmWasm's contract `crypto-verify` | 399 | 1,965 |
 
 `../tools/engine_many.py` gives one engine 764 jobs of 27 contracts, mixed, some of them bad, and each output is that of a new engine with only this job.
 

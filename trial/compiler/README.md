@@ -85,7 +85,7 @@ write up to 32 MiB for the price of an addition, and the program has nothing els
 **Only tested:** that `job.rt` finds the function that was named, and `allocate` and `deallocate`, and reads the gas, the arguments and the
 memory's most pages right, and that the interpreter's `instantiate` gives the memory and globals that the module says. The decoder is the interpreter's, and what is proved of it is in `../README.md`.
 
-**Not done:** imports with more than 4 arguments, functions that check signatures and `abort`, which the host doesn't have either, tables that change, functions with more results than one, and branches that carry more than one number.
+**Not done:** imports with more than 4 arguments, `ed25519_batch_verify`, `bls12_381_*` and `abort`, which the host doesn't have either, tables that change, functions with more results than one, and branches that carry more than one number.
 A function that has one of these isn't compiled, and the program exits with 5 if it is called. The start function isn't run by the program. Loads and stores of floats move their bits. The memory has at most 512 pages, whatever the module says, and there
 are fewer than 8,191 globals. A table that indirect calls use has at most 100,000 places. If the frame of any function has more than
 the 65,556 words that the stack has, the whole module is refused, and the interpreter's decoder refuses it before that. The runtime doesn't check types, and neither does this: for an invalid module the program still does what

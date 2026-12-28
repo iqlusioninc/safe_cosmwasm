@@ -10,7 +10,7 @@ mapfile -t logic < <(logic_args /w/logic/roots)
 L=(--checked-logic /w/checked --logic-hashes /w/logic/hashes "${logic[@]}" --threads "$THREADS")
 i=(); for c in core std; do i+=(--interface "$RLIB/$c.rti" --codegen-interface "$RLIB/$c.rtc"); done
 k=(); for c in "${ORDER[@]}"; do k+=(--contracts "$RLIB/$c.contracts"); done
-for c in std_lemmas goal_lemmas machine x64 x64_support parts x64_encode x64_theory x64_performs wasm; do i+=(--interface /w/clib/$c.rti --codegen-interface /w/clib/$c.rtc); k+=(--contracts /w/clib/$c.contracts); done
+for c in std_lemmas goal_lemmas machine x64 x64_support parts x64_encode x64_theory x64_performs sig wasm; do i+=(--interface /w/clib/$c.rti --codegen-interface /w/clib/$c.rtc); k+=(--contracts /w/clib/$c.contracts); done
 # What the two crates say of themselves. That it holds is for host/try and compiler/try to prove.
 for c in host wasmc; do
   [ $c = host ] && d=/w/${HOST:-host} || d=/w/${WASMC:-wasmc}

@@ -10,6 +10,7 @@ use wasm::gas::Meter;
 use wasm::host;
 use wasm::host::Host;
 use wasm::memory::Memory;
+use wasm::signature;
 
 use crate::known::{Piece, Stop, bound, fill, or_ends, piece, reaches, read};
 
@@ -17,8 +18,9 @@ ghost { from native.List use get_elem?, length, set };
 ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
 ghost { from Rattle.wasm.specs.Region use Holds, Valid, capacity, offset, word_bytes };
+ghost { from Rattle.wasm.specs.Signature use Recovers, recover_price, verify_code, verify_price };
 ghost { from Rattle.wasm.specs.Storage use Removes, Sets };
-ghost { from Rattle.host.specs.Calls use Does, Keeps, region_or_0 };
+ghost { from Rattle.host.specs.Calls use Does, Keeps, key_or_code, region_or_0 };
 ghost { from Rattle.host.specs.Memory use Known };
 
 /// The most bytes that a run may write to the storage, counting 64 more for each write. The interpreter's fuel
@@ -188,6 +190,38 @@ fn address(h: &Host<'_>, known: &[Piece], id: u8, a: u32, b: u32, gas: &mut Mete
     }
 }
 
+#[total]
+fn verify(known: &[Piece], id: u8, signed_ptr: u32, signature_ptr: u32, key_ptr: u32, gas: &mut Meter) -> Result<u32, Stop>
+    ensures {
+        (code : _) (m : List ℕ) → result ≡ Ok code → Known m known.now → (x : _) × (s : _) × (k : _) × Holds m signed_ptr x × Holds m signature_ptr s
+        × Holds m key_ptr k × (code ≡ verify_code id x s k)
+        × (gas.new.left + verify_price id + region_price (length k) + region_price (length s) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let signed = read(known, signed_ptr, signature::most_signed(id), gas)?;
+    let sign = read(known, signature_ptr, signature::MOST_SIGNATURE, gas)?;
+    let key = read(known, key_ptr, signature::most_key(id), gas)?;
+    or_ends(signature::verify(id, signed, sign, key, &mut u64::MAX, gas))
+}
+
+#[total]
+fn recover(known: &[Piece], id: u8, hash_ptr: u32, signature_ptr: u32, parameter: u32, gas: &mut Meter) -> Result<Given, Stop>
+    ensures {
+        (given : _) (m : List ℕ) → result ≡ Ok given → Known m known.now → (x : _) × (s : _) × (found : _) × Holds m hash_ptr x × Holds m signature_ptr s
+        × Recovers id x s parameter found × (given ≡ key_or_code found)
+        × (gas.new.left + recover_price id parameter + region_price (length s) + region_price (length x) ≡ gas.old.left)
+    }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let hash = read(known, hash_ptr, signature::most_signed(id), gas)?;
+    let sign = read(known, signature_ptr, signature::MOST_SIGNATURE, gas)?;
+    match or_ends(signature::recover(id, hash, sign, parameter, &mut u64::MAX, gas))? {
+        Ok(key) => Ok(Given::Bytes { value: host::copied(&key) }),
+        Err(code) => Ok(Given::Number { r: code as u64 * 4294967296 }),
+    }
+}
+
 /// A plugin's `print`. If its bytes don't go to the output, it matters only whether the memory has them.
 #[total]
 fn print(h: &mut Host<'_>, known: &[Piece], ptr: u32, len: u32) -> Result<(), Stop>
@@ -285,6 +319,13 @@ pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64,
     }
     if id == host::ADDR_VALIDATE || id == host::ADDR_CANONICALIZE || id == host::ADDR_HUMANIZE {
         return address(h, known, id, lo(a), lo(b), gas);
+    }
+    if id == host::SECP256K1_VERIFY || id == host::SECP256R1_VERIFY || id == host::ED25519_VERIFY {
+        let code = verify(known, id, lo(a), lo(b), lo(c), gas)?;
+        return Ok(Given::Number { r: code as u64 });
+    }
+    if id == host::SECP256K1_RECOVER || id == host::SECP256R1_RECOVER {
+        return recover(known, id, lo(a), lo(b), lo(c), gas);
     }
     if id == host::PRINT {
         print(h, known, lo(a), lo(b))?;

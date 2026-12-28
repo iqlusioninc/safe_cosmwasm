@@ -1,0 +1,38 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What CosmWasm's functions on signatures answer, and their gas: the `GasConfig` of cosmwasm-vm 2.3.7. The words on signatures are those of the
+-- crate `sig`.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, ltb, ◌≡◌
+from std.Logic use inl
+from Rattle.sig.specs.Algorithm use Curve, secp256k1, secp256r1
+from Rattle.sig.specs.Verify use Recovered, recovery, verdict
+from Rattle.sig.specs.Eddsa use verdict as ed25519_verdict
+from Rattle.wasm.specs.Region use Bytes
+
+-- 20 is `secp256k1_verify`, 22 is `secp256r1_verify`, and 24 is `ed25519_verify`.
+unfoldable pub verify_code : (id : ℕ) → (signed signature key : Bytes) → ℕ
+verify_code id signed signature key =
+    cond (eqb id 24) (ed25519_verdict signed signature key) (verdict (cond (eqb id 20) secp256k1 secp256r1) signed signature key)
+
+abbrev pub verify_price : ℕ → ℕ
+verify_price id = cond (eqb id 24) 35000000 (cond (eqb id 20) 96000000 279000000)
+
+-- 21 is `secp256k1_recover_pubkey`, and 23 is `secp256r1_recover_pubkey`. Their parameter has to fit in a byte before anything else counts.
+abbrev pub recover_price : (id parameter : ℕ) → ℕ
+recover_price id parameter = cond (ltb 255 parameter) 0 (cond (eqb id 21) 194000000 592000000)
+
+unfoldable pub recover_curve : ℕ → Curve
+recover_curve id = cond (eqb id 21) secp256k1 secp256r1
+
+abbrev pub recover_most : ℕ → ℕ
+recover_most id = cond (eqb id 21) 1 3
+
+-- This key, or this code
+abbrev pub Recovers : (id : ℕ) → (hash signature : Bytes) → (parameter : ℕ) → Result Bytes ℕ → Type 0
+Recovers id hash signature parameter found =
+    elim found [
+      | Ok key ↦ (parameter ≤ 255) × Recovered (recover_curve id) (recover_most id) hash signature parameter key
+      | Err code ↦ cond (ltb 255 parameter) (inl 6) (recovery (recover_curve id) (recover_most id) hash signature parameter) ≡ inl code ]

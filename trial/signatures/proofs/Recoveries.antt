@@ -4,7 +4,7 @@
 -- What a recovery answers in each of the program's cases, and how a key is written.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from native.Bool use eqb
+from native.Bool use eqb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use get_or, get_or-set-ne, get_or-set_same, length, set
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
@@ -18,59 +18,61 @@ from Rattle.sig.specs.Algorithm use Curve, Point, combine, inverse, minus, on_cu
 from Rattle.sig.specs.Recovery use flat, recovers
 from Rattle.sig.specs.Verify use inside, number_at, recovery
 
-mod _ (c : Curve) (hash r s : ℕ) (odd : Bool) where
+mod _ (c : Curve) (hash r s x : ℕ) (odd : Bool) where
   abbrev pub lifted : Point
-  lifted = record { x = r; y = with_parity c (root c r) odd; z = 1 }
+  lifted = record { x = x; y = with_parity c (root c x) odd; z = 1 }
 
-  pub no_lift : on_curve c r (with_parity c (root c r) odd) ≡ false → recovers c hash r s odd ≡ none
+  pub no_lift : on_curve c x (with_parity c (root c x) odd) ≡ false → recovers c hash r s x odd ≡ none
   unfolding recovers
   no_lift off = rw off refl
 
-  mod _ (on : on_curve c r (with_parity c (root c r) odd) ≡ true) (q : Point)
+  mod _ (on : on_curve c x (with_parity c (root c x) odd) ≡ true) (q : Point)
       (is_q : q ≡ combine c (record { x = c.gx; y = c.gy; z = 1 }) lifted (times c.order (minus c.order 0 (hash % c.order)) (inverse c.order r)) (times c.order s (inverse c.order r)) 64) where
-    pub no_key : eqb q.z 0 ≡ true → recovers c hash r s odd ≡ none
+    pub no_key : eqb q.z 0 ≡ true → recovers c hash r s x odd ≡ none
     unfolding recovers
     no_key nothing = rw (on, ← is_q, nothing) refl
 
-    pub has_key : eqb q.z 0 ≡ false → recovers c hash r s odd ≡ some (flat c q)
+    pub has_key : eqb q.z 0 ≡ false → recovers c hash r s x odd ≡ some (flat c q)
     unfolding recovers
     has_key more = rw (on, ← is_q, more) refl
 
-mod _ (c : Curve) (hash signature : List ℕ) (odd : ℕ) where
-  pub other_hash : length hash ≢ 32 → recovery c hash signature odd ≡ inl 3
+mod _ (c : Curve) (most : ℕ) (hash signature : List ℕ) (parameter : ℕ) where
+  pub other_hash : length hash ≢ 32 → recovery c most hash signature parameter ≡ inl 3
   unfolding recovery
   other_hash other = rw (is_not other) refl
 
   mod _ (hash_is : length hash ≡ 32) where
-    pub other_signature : length signature ≢ 64 → recovery c hash signature odd ≡ inl 4
+    pub other_signature : length signature ≢ 64 → recovery c most hash signature parameter ≡ inl 4
     unfolding recovery
     other_signature other = rw (is hash_is, is_not other) refl
 
     mod _ (signature_is : length signature ≡ 64) where
-      pub other_parameter : 1 < odd → recovery c hash signature odd ≡ inl 6
+      pub other_parameter : most < parameter → recovery c most hash signature parameter ≡ inl 6
       unfolding recovery
-      other_parameter large = rw (is hash_is, is signature_is, is_not {a = odd} {b = 0} (λ e. absurd (omega only (e, large))), is_not {a = odd} {b = 1} (λ e. absurd (omega only (e, large)))) refl
+      other_parameter large = rw (is hash_is, is signature_is, (ltb-eq-true_iff most parameter).1 large) refl
 
-      mod _ (small : odd ≤ 1) where
-        bit : (eqb odd 0 || eqb odd 1) ≡ true
-        bit = known odd small where
-          known : (n : ℕ) → n ≤ 1 → (eqb n 0 || eqb n 1) ≡ true
-          known zero _ = refl
-          known (suc zero) _ = refl
-          known (suc (suc n)) large = absurd (omega only large)
+      mod _ (small : parameter ≤ most) where
+        bit : ltb most parameter ≡ false
+        bit = (ltb-eq-false_iff most parameter).1 small
 
-        pub other_number : (not (inside c.order (number_at signature 0 32)) || not (inside c.order (number_at signature 32 32))) ≡ true → recovery c hash signature odd ≡ inl 10
+        pub other_number : (not (inside c.order (number_at signature 0 32)) || not (inside c.order (number_at signature 32 32))) ≡ true → recovery c most hash signature parameter ≡ inl 10
         unfolding recovery
         other_number bad = rw (is hash_is, is signature_is, bit, bad) refl
 
-        mod _ (good_r : inside c.order (number_at signature 0 32) ≡ true) (good_s : inside c.order (number_at signature 32 32) ≡ true) where
-          pub nowhere : recovers c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) (eqb odd 1) ≡ none → recovery c hash signature odd ≡ inl 10
+        mod _ (good_r : inside c.order (number_at signature 0 32) ≡ true) (good_s : inside c.order (number_at signature 32 32) ≡ true)
+            (x : ℕ) (is_x : cond (ltb 1 parameter) (number_at signature 0 32 + c.order) (number_at signature 0 32) ≡ x) where
+          pub too_large : ltb x c.field ≡ false → recovery c most hash signature parameter ≡ inl 10
           unfolding recovery
-          nowhere none_is = rw (is hash_is, is signature_is, bit, good_r, good_s, none_is) refl
+          too_large large = rw (is hash_is, is signature_is, bit, good_r, good_s, is_x, large) refl
 
-          pub somewhere : (key : ℕ × ℕ) → recovers c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) (eqb odd 1) ≡ some key → recovery c hash signature odd ≡ inr key
-          unfolding recovery
-          somewhere key is_key = rw (is hash_is, is signature_is, bit, good_r, good_s, is_key) refl
+          mod _ (x_fits : ltb x c.field ≡ true) where
+            pub nowhere : recovers c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) x (eqb (parameter % 2) 1) ≡ none → recovery c most hash signature parameter ≡ inl 10
+            unfolding recovery
+            nowhere none_is = rw (is hash_is, is signature_is, bit, good_r, good_s, is_x, x_fits, none_is) refl
+
+            pub somewhere : (key : ℕ × ℕ) → recovers c (number_at hash 0 32) (number_at signature 0 32) (number_at signature 32 32) x (eqb (parameter % 2) 1) ≡ some key → recovery c most hash signature parameter ≡ inr key
+            unfolding recovery
+            somewhere key is_key = rw (is hash_is, is signature_is, bit, good_r, good_s, is_x, x_fits, is_key) refl
 
 -- A number told by bytes that are the same is the same.
 pub same_bytes : (old new : List ℕ) (start n : ℕ) → ((j : ℕ) → j < start + n → get_or new j 0 ≡ get_or old j 0) → number_at new start n ≡ number_at old start n

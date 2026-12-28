@@ -36,7 +36,7 @@ BUGS = [('', 'control', '', ''),
  ('ecdsa.rt', 'one digit of the generator is wrong', '0xd7362e5a487e2097', '0xd7362e5a487e2098'),
  ('ecdsa.rt', 'one digit of the order is wrong', 'order: Modulus { number: [0xbfd25e8cd0364141', 'order: Modulus { number: [0xbfd25e8cd0364143'),
  ('ecdsa.rt', 'recovery: a wrong parameter gets another code', 'return Err(PARAMETER)', 'return Err(OTHER)'),
- ('ecdsa.rt', 'recovery: the other root', 'parameter == 1', 'parameter == 0'),
+ ('ecdsa.rt', 'recovery: the other root', 'parameter % 2 == 1) else', 'parameter % 2 == 0) else'),
  ('ecdsa.rt', 'recovery: an x without a point will do', '    if same(&times(&y, &y, &c.field), &right) { Some(Point { x, y, z: c.field.one }) } else { None }\n}\n\n/// Writes', '    if same(&right, &times(&right, &c.field.one, &c.field)) { Some(Point { x, y, z: c.field.one }) } else { None }\n}\n\n/// Writes'),
  ('ecdsa.rt', 'recovery: the hash has the wrong sign', 'difference(&[0; 4], &enter(&number(hash, 0), &c.order), &c.order)', 'difference(&enter(&number(hash, 0), &c.order), &[0; 4], &c.order)'),
  ('ecdsa.rt', 'recovery: s is inverted', 'raise(&enter(&r, &c.order), &c.to_invert', 'raise(&enter(&s, &c.order), &c.to_invert'),
@@ -50,7 +50,14 @@ BUGS = [('', 'control', '', ''),
  ('ecdsa.rt', 'recovery: y is a byte too early', 'put(&mut key, 33, &y);', 'put(&mut key, 32, &y);'),
  ('ecdsa.rt', 'recovery: the lowest byte is first', 'let place = 2 * (31 - i);', 'let place = 2 * i;'),
  ('ecdsa.rt', "recovery: a byte's digits change places", 'digit(number, place + 1) * 16 + digit(number, place)', 'digit(number, place) * 16 + digit(number, place + 1)'),
- ('ecdsa.rt', "recovery: one digit of the field's order less 2 is wrong", 'to_divide: [0xfffffffefffffc2d', 'to_divide: [0xfffffffefffffc2f')]
+ ('ecdsa.rt', "recovery: one digit of the field's order less 2 is wrong", 'to_divide: [0xfffffffefffffc2d', 'to_divide: [0xfffffffefffffc2f'),
+ ('ecdsa.rt', 'recovery: x is made of s', 'let mut x = r;', 'let mut x = s;'),
+ ('ecdsa.rt', 'recovery: the field is added', 'add(&mut x, &c.order.number)', 'add(&mut x, &c.field.number)'),
+ ('ecdsa.rt', 'recovery: an x past the field will do', 'if !below(&x, &c.field.number) {', 'if !below(&r, &c.field.number) {'),
+ ('ecdsa.rt', 'recovery: r plus the order may pass 2^256', ') {\n        return Err(OTHER);\n    }\n    if !below(&x', ') && parameter > 9 {\n        return Err(OTHER);\n    }\n    if !below(&x'),
+ ('ecdsa.rt', 'secp256r1: another a', 'a: [0xfffffffffffffffc', 'a: [0xfffffffffffffffb'),
+ ('ecdsa.rt', 'secp256r1: the parameter 4 will do', 'most: 3,', 'most: 4,'),
+ ('ecdsa.rt', 'secp256r1: 2 is no parameter', 'most: 3,', 'most: 1,')]
 source = {f: open(f'{crate}/src/{f}').read() for f in {b[0] for b in BUGS if b[0]}}
 lost = [name for f, name, old, new in BUGS if f and source[f].count(old) != 1]
 if lost: sys.exit(f'not found once: {lost}')

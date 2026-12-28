@@ -7,13 +7,14 @@ fn main() {
     std::io::stdin().read_to_end(&mut input).unwrap();
     let mut out = String::new();
     let mut rest = &input[..];
-    while let [a, b, c, tail @ ..] = rest {
+    while let [curve, a, b, c, tail @ ..] = rest {
         let (hash, tail) = tail.split_at(*a as usize);
         let (signature, tail) = tail.split_at(*b as usize);
         let (key, tail) = tail.split_at(*c as usize);
         // A key of one byte is the parameter of a recovery.
         if let [parameter] = key {
-            match cosmwasm_crypto::secp256k1_recover_pubkey(hash, signature, *parameter) {
+            let recover = if *curve == 0 { cosmwasm_crypto::secp256k1_recover_pubkey } else { cosmwasm_crypto::secp256r1_recover_pubkey };
+            match recover(hash, signature, *parameter) {
                 Ok(found) => out.extend(found.iter().map(|byte| format!("{byte:02x}"))),
                 Err(error) => out += &error.code().to_string(),
             }
@@ -21,7 +22,8 @@ fn main() {
             rest = tail;
             continue;
         }
-        let code = match cosmwasm_crypto::secp256k1_verify(hash, signature, key) {
+        let verify = if *curve == 0 { cosmwasm_crypto::secp256k1_verify } else { cosmwasm_crypto::secp256r1_verify };
+        let code = match verify(hash, signature, key) {
             Ok(true) => 0,
             Ok(false) => 1,
             Err(error) => error.code(),

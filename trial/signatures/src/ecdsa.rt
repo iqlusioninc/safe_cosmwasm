@@ -10,7 +10,7 @@ use crate::words::{add, is_zero, take};
 ghost { from Rattle.sig.specs.Words use words };
 ghost { from Rattle.sig.specs.Field use IsElement, value };
 ghost { from Rattle.sig.specs.Point use IsPoint, shown };
-ghost { from Rattle.sig.specs.Algorithm use on_curve, plus, root, secp256k1 as the_curve, times as product, x_is as has_x };
+ghost { from Rattle.sig.specs.Algorithm use on_curve, plus, root, secp256k1 as the_curve, secp256r1 as the_other_curve, times as product, x_is as has_x };
 ghost { from Rattle.sig.specs.Verify use IsCurve, KeyIs, Lifted, Recovered, Written, curve, inside, key_known, key_point as told, number_at, recovery, right_side as cubic, verdict };
 
 #[derive(Drop)]
@@ -25,6 +25,8 @@ pub struct Curve {
     pub to_root: [u64; 4],
     /// The field's order less 2.
     pub to_divide: [u64; 4],
+    /// The largest parameter of a recovery: 1, or 3 if x may also be r plus the order.
+    pub most: u32,
     ghost good: { IsCurve field order a b g to_invert to_root to_divide },
 }
 
@@ -193,12 +195,13 @@ fn put(out: &mut [u8; 65], start: usize, number: &[u64; 4])
     }
 }
 
-/// The key of 65 bytes whose signature this is, if y of the point that made it is odd just if `parameter` is 1.
+/// The key of 65 bytes whose signature this is, if the point that made it is the one that `parameter` tells: its y is odd for 1 and 3, and its x is
+/// r for 0 and 1, and r plus the order for 2 and 3.
 pub fn recover(c: &Curve, hash: &[u8], signature: &[u8], parameter: u32) -> Result<[u8; 65], u32>
     ensures {
         elim result [
-          | Ok key ↦ Recovered (curve c.now) hash.now signature.now parameter key
-          | Err code ↦ recovery (curve c.now) hash.now signature.now parameter ≡ inl code ]
+          | Ok key ↦ Recovered (curve c.now) c.now.most hash.now signature.now parameter key
+          | Err code ↦ recovery (curve c.now) c.now.most hash.now signature.now parameter ≡ inl code ]
     }
 {
     if hash.len() != 32 {
@@ -207,7 +210,7 @@ pub fn recover(c: &Curve, hash: &[u8], signature: &[u8], parameter: u32) -> Resu
     if signature.len() != 64 {
         return Err(SIGNATURE_FORMAT);
     }
-    if parameter > 1 {
+    if parameter > c.most {
         return Err(PARAMETER);
     }
     let r = number(signature, 0);
@@ -215,7 +218,14 @@ pub fn recover(c: &Curve, hash: &[u8], signature: &[u8], parameter: u32) -> Resu
     if !in_range(&r, &c.order.number) || !in_range(&s, &c.order.number) {
         return Err(OTHER);
     }
-    let Some(from) = lift(c, &r, parameter == 1) else {
+    let mut x = r;
+    if parameter > 1 && add(&mut x, &c.order.number) {
+        return Err(OTHER);
+    }
+    if !below(&x, &c.field.number) {
+        return Err(OTHER);
+    }
+    let Some(from) = lift(c, &x, parameter % 2 == 1) else {
         return Err(OTHER);
     };
     let w = raise(&enter(&r, &c.order), &c.to_invert, &c.order);
@@ -238,7 +248,7 @@ pub fn recover(c: &Curve, hash: &[u8], signature: &[u8], parameter: u32) -> Resu
 }
 
 pub fn secp256k1() -> Curve
-    ensures { curve result ≡ the_curve }
+    ensures { (curve result ≡ the_curve) × (result.most ≡ 1) }
 {
     Curve {
         field: Modulus { number: [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff], negated: 0xd838091dd2253531, one: [0x1000003d1, 0x0, 0x0, 0x0], square: [0x7a2000e90a1, 0x1, 0x0, 0x0] },
@@ -249,5 +259,23 @@ pub fn secp256k1() -> Curve
         to_invert: [0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff],
         to_root: [0xffffffffbfffff0c, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff],
         to_divide: [0xfffffffefffffc2d, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff],
+        most: 1,
+    }
+}
+
+/// secp256r1, which is NIST's P-256.
+pub fn secp256r1() -> Curve
+    ensures { (curve result ≡ the_other_curve) × (result.most ≡ 3) }
+{
+    Curve {
+        field: Modulus { number: [0xffffffffffffffff, 0xffffffff, 0x0, 0xffffffff00000001], negated: 0x1, one: [0x1, 0xffffffff00000000, 0xffffffffffffffff, 0xfffffffe], square: [0x3, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x4fffffffd] },
+        order: Modulus { number: [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000], negated: 0xccd1c8aaee00bc4f, one: [0xc46353d039cdaaf, 0x4319055258e8617b, 0x0, 0xffffffff], square: [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620] },
+        a: [0xfffffffffffffffc, 0x3ffffffff, 0x0, 0xfffffffc00000004],
+        b: [0xd89cdf6229c4bddf, 0xacf005cd78843090, 0xe5a220abf7212ed6, 0xdc30061d04874834],
+        g: Point { x: [0x79e730d418a9143c, 0x75ba95fc5fedb601, 0x79fb732b77622510, 0x18905f76a53755c6], y: [0xddf25357ce95560a, 0x8b4ab8e4ba19e45c, 0xd2e88688dd21f325, 0x8571ff1825885d85], z: [0x1, 0xffffffff00000000, 0xffffffffffffffff, 0xfffffffe] },
+        to_invert: [0xf3b9cac2fc63254f, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000],
+        to_root: [0x0, 0x40000000, 0x4000000000000000, 0x3fffffffc0000000],
+        to_divide: [0xfffffffffffffffd, 0xffffffff, 0x0, 0xffffffff00000001],
+        most: 3,
     }
 }

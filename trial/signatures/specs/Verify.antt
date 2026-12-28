@@ -1,7 +1,7 @@
 -- Copyright 2026 iqlusion
 -- SPDX-License-Identifier: Apache-2.0
 
--- What `secp256k1_verify` answers, from the bytes a contract gives.
+-- What `secp256k1_verify` and `secp256r1_verify` answer, from the bytes a contract gives.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
 from Rattle.sig.specs.Algorithm use Curve, accepts, on_curve, plus, root, times, with_parity
@@ -87,16 +87,17 @@ pub record Tells (key : List ℕ) (x y : ℕ) : Type 0 where
   pub has_x : number_at key 1 32 ≡ x
   pub has_y : number_at key 33 32 ≡ y
 
--- What `secp256k1_recover_pubkey` answers: a key, or a code. 3 and 4 are as above, 6: the parameter is neither 0 nor 1, 10: r or s is out of its range, or
--- there is no such key.
-unfoldable pub recovery : Curve → (hash signature : List ℕ) → (odd : ℕ) → ℕ ⊎ (ℕ × ℕ)
-recovery c hash signature odd =
-    let r = number_at signature 0 32 in let s = number_at signature 32 32 in
+-- What `secp256k1_recover_pubkey` and `secp256r1_recover_pubkey` answer: a key, or a code. 3 and 4 are as above, 6: the parameter is above `most`, 10: r or s is
+-- out of its range, or there is no such key. The first takes 0 and 1, the other also 2 and 3.
+unfoldable pub recovery : Curve → (most : ℕ) → (hash signature : List ℕ) → (parameter : ℕ) → ℕ ⊎ (ℕ × ℕ)
+recovery c most hash signature parameter =
+    let r = number_at signature 0 32 in let s = number_at signature 32 32 in let x = cond (ltb 1 parameter) (r + c.order) r in
     cond (not (eqb (length hash) 32)) (inl 3)
       (cond (not (eqb (length signature) 64)) (inl 4)
-        (cond (not (eqb odd 0 || eqb odd 1)) (inl 6)
+        (cond (ltb most parameter) (inl 6)
           (cond (not (inside c.order r) || not (inside c.order s)) (inl 10)
-            (elim (recovers c (number_at hash 0 32) r s (eqb odd 1)) [ none ↦ inl 10 | some key ↦ inr key ]))))
+            (cond (not (ltb x c.field)) (inl 10)
+              (elim (recovers c (number_at hash 0 32) r s x (eqb (parameter % 2) 1)) [ none ↦ inl 10 | some key ↦ inr key ])))))
 
 abbrev pub Lifted : Stored → (x : ℕ) → (odd : Bool) → Option StoredPoint → Type 0
 Lifted c x odd result =
@@ -111,5 +112,5 @@ Written old new start number =
     (number_at new start 32 ≡ number) × ((j : ℕ) → j < start → get_or new j 0 ≡ get_or old j 0)
 
 -- The answer of `recovery` is this key.
-abbrev pub Recovered : Curve → (hash signature : List ℕ) → (odd : ℕ) → List ℕ → Type 0
-Recovered c hash signature odd key = (x y : ℕ) × (recovery c hash signature odd ≡ inr (x, y)) × Tells key x y
+abbrev pub Recovered : Curve → (most : ℕ) → (hash signature : List ℕ) → (parameter : ℕ) → List ℕ → Type 0
+Recovered c most hash signature parameter key = (x y : ℕ) × (recovery c most hash signature parameter ≡ inr (x, y)) × Tells key x y

@@ -1,0 +1,157 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No point of secp256r1 has y = 0: its x would be a root of the cubic x³ + a x + b.
+--
+-- Such a root t is a number of the field, so t to the power of the field's order is t. Modulo the cubic the same power of the variable x is a
+-- quadratic. Take x from it: at t the rest is 0. But times another quadratic it is 1 modulo the cubic, and so at t. Both are computed here.
+
+from Prim.Native.Nat use ◌%◌, ◌-◌ as sub, ◌/◌, suc, zero
+from curves.Algorithm use on_curve, plus, secp256r1, times
+from curves.Primes use secp256r1_p, secp256r1_p_prime
+from curves.Recovering use cast_minus
+from curves.Residues use no_residue, plus_is, times_is
+from curves.Signature use on_curve_field
+from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
+from mathlib.Algebra.Group.Basic use mul-pow
+from mathlib.Algebra.Group.Monoid use mul-one, one-mul, pow-add, pow-one, pow-zero
+from mathlib.Algebra.GroupWithZero.Defs use mul-zero
+from mathlib.Basic.Logic.Basic use Fact
+from mathlib.Data.Nat.Prime.Defs.Nat use Primeᵖ
+from mathlib.Data.ZMod.Defs use ZMod
+from mathlib.Instances.Ring use all_rings
+from mathlib.Prelude.Base use ap, ap₂, refl, sym, ℕ, 𝟘, 𝟙, -◌, ◌-◌, ◌+◌, ◌*◌, ◌<◌, ◌≡◌, ◌∙◌, ◌^◌, ◌^ₙ◌
+from mathlib.SolverAdapter.Calls use by_default, by_ring, found, in_ring, nat_arith, ring_using, terms, ◌⨾◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌≢◌
+mod Fact where
+  pub from mathlib.Basic.Logic.Basic.Fact use mk
+mod Nat where
+  pub from mathlib.Data.Nat.Cast.Defs.Nat use cast-one, cast-zero
+  pub from mathlib.Data.Nat.Prime.Defs.Nat.Prime use one-lt
+mod ZMod where
+  pub from mathlib.Data.ZMod.Basic.ZMod use nat_cast_self
+  pub from mathlib.FieldTheory.Finite.Basic.ZMod use pow-card
+
+-- one + first x + second x², its coefficients modulo m.
+record Quadratic : Type 0 where
+  one : ℕ
+  first : ℕ
+  second : ℕ
+
+-- For x³ = A x + B.
+mod _ (m A B : ℕ) where
+  product : Quadratic → Quadratic → Quadratic
+  product p q =
+      let t = times m in let s = plus m in
+      let third = s (t p.first q.second) (t p.second q.first) in let fourth = t p.second q.second in
+      record {
+        one = s (t p.one q.one) (t B third);
+        first = s (s (t p.one q.first) (t p.first q.one)) (s (t A third) (t B fourth));
+        second = s (s (t p.one q.second) (t p.first q.first)) (s (t p.second q.one) (t A fourth)) }
+
+  -- result * p ^ exponent, by squaring, like `power_mod`.
+  power_of : (steps : ℕ) (p : Quadratic) (exponent : ℕ) (result : Quadratic) → Quadratic
+  power_of zero p exponent result = result
+  power_of (suc k) p exponent result = power_of k (product p p) (exponent / 2) (cond (eqb (exponent % 2) 1) (product result p) result)
+
+  -- x to the power m, less x.
+  rest : Quadratic
+  rest =
+      let x = power_of 256 (record { one = 0; first = 1; second = 0 }) m (record { one = 1; first = 0; second = 0 }) in
+      record { one = x.one; first = plus m x.first (sub m 1); second = x.second }
+
+  mod _ ⦃hm : Fact (Primeᵖ m)⦄ (T : ZMod m) (root : T * (T * T) ≡ ℕ↑ A * T + ℕ↑ B) where
+    big : 1 < m
+    big = Nat.one-lt hm.out'
+
+    at : Quadratic → ZMod m
+    at p = ℕ↑ p.one + ℕ↑ p.first * T + ℕ↑ p.second * (T * T)
+
+    product_at : (p q : Quadratic) → at (product p q) ≡ at p * at q
+    unfolding at product
+    product_at p q = simp (plus_is, times_is) (spread (ℕ↑ p.one) (ℕ↑ p.first) (ℕ↑ p.second) (ℕ↑ q.one) (ℕ↑ q.first) (ℕ↑ q.second) (ℕ↑ A) (ℕ↑ B) root) where
+      spread : (a b c d e f A' B' : ZMod m) → T * (T * T) ≡ A' * T + B' →
+          a * d + B' * (b * f + c * e) + (a * e + b * d + (A' * (b * f + c * e) + B' * (c * f))) * T
+            + (a * f + b * e + (c * d + A' * (c * f))) * (T * T)
+          ≡ (a + b * T + c * (T * T)) * (d + e * T + f * (T * T))
+      spread a b c d e f A' B' h = ring_using (in_ring (ZMod m) ⨾ h) (reify terms) found tt
+
+    power_at : (k : ℕ) (p : Quadratic) (exponent : ℕ) (result : Quadratic) → exponent < 2 ^ₙ k → at (power_of k p exponent result) ≡ at result * at p ^ exponent
+    unfolding power_of
+    power_at zero p exponent result h = let none : exponent ≡ 0 = omega nat_arith in rw (none, pow-zero, mul-one) refl
+    power_at (suc k) p exponent result h =
+        power_at k (product p p) (exponent / 2) _ (omega (nat_arith, h)) ∙ ap₂ ◌*◌ (step (eqb (exponent % 2) 1) refl) (ap (λ t. t ^ (exponent / 2)) (product_at p p) ∙ mul-pow _ _ _)
+        ∙ join (at result) (at p) (exponent / 2) (exponent % 2) ∙ ap (λ (n : ℕ). at result * at p ^ n) (omega nat_arith) where
+      join : (R P : ZMod m) (h b : ℕ) → R * P ^ b * (P ^ h * P ^ h) ≡ R * P ^ (h + h + b)
+      join R P h b = sym (ap (λ t. R * t) (pow-add P (h + h) b ∙ ap (λ t. t * P ^ b) (pow-add P h h)) ∙ by_ring (reify terms) tt)
+      step : (b : Bool) → eqb (exponent % 2) 1 ≡ b → at (cond b (product result p) result) ≡ at result * at p ^ (exponent % 2)
+      step true e = product_at result p ∙ ap (λ t. at result * t) (sym (pow-one _) ∙ ap (λ n. at p ^ n) (sym ((eqb-eq-true_iff _ _).0 e)))
+      step false e =
+          let none : exponent % 2 ≡ 0 = omega (nat_arith, (eqb-eq-false_iff (exponent % 2) 1).0 e) in
+          sym (mul-one _) ∙ ap (λ t. at result * t) (sym (pow-zero _) ∙ ap (λ n. at p ^ n) (sym none))
+
+    rest_at : m < 2 ^ₙ 256 → at rest ≡ 𝟘
+    unfolding rest at
+    rest_at h =
+        let x = power_of 256 (record { one = 0; first = 1; second = 0 }) m (record { one = 1; first = 0; second = 0 }) in
+        let whole : ℕ↑ x.one + ℕ↑ x.first * T + ℕ↑ x.second * (T * T) ≡ T =
+          power_at 256 _ m _ h
+          ∙ ap₂ ◌*◌ (ap₂ (λ s t. s + t * T + t * (T * T)) Nat.cast-one Nat.cast-zero ∙ by_ring (reify terms) tt)
+              (ap (λ t. t ^ m) (ap₂ (λ s t. t + s * T + t * (T * T)) Nat.cast-one Nat.cast-zero ∙ by_ring (reify terms) tt) ∙ ZMod.pow-card T)
+          ∙ one-mul T in
+        let less : ℕ↑ {R = ZMod m} (sub m 1) ≡ - 𝟙 = cast_minus m 1 big ∙ ap (λ t. - t) Nat.cast-one in
+        ap (λ t. ℕ↑ x.one + t * T + ℕ↑ x.second * (T * T)) (plus_is m x.first (sub m 1) ∙ ap (λ t. ℕ↑ x.first + t) less) ∙ take _ _ _ whole where
+      take : (a b c' : ZMod m) → a + b * T + c' * (T * T) ≡ T → a + (b + - 𝟙) * T + c' * (T * T) ≡ 𝟘
+      take a b c' h = ring_using (in_ring (ZMod m) ⨾ h) (reify terms) found tt
+
+    never : m < 2 ^ₙ 256 → (u : Quadratic) → product u rest ≢ record { one = 1; first = 0; second = 0 }
+    unfolding at
+    never h u e =
+        let gone : at (product u rest) ≡ 𝟘 = product_at u rest ∙ ap (λ t. at u * t) (rest_at h) ∙ mul-zero _ in
+        let there : ℕ↑ 1 + ℕ↑ 0 * T + ℕ↑ 0 * (T * T) ≡ 𝟘 = ap at (sym e) ∙ gone in
+        let none : ℕ↑ {R = ZMod m} 1 ≡ 𝟘 = sym (ap (λ t. ℕ↑ 1 + t * T + t * (T * T)) Nat.cast-zero ∙ by_ring (reify terms) tt) ∙ there in
+        absurd (omega (nat_arith, no_residue m big none))
+
+-- Modulo x³ - 3 x + b for secp256r1's b: x³ = 3 x - b. `inverse` is found outside, and that it is one is computed here.
+minus_b : ℕ
+minus_b = sub secp256r1_p 41058363725152142129326129780047268409114441015993725554835256314039467401291
+
+inverse : Quadratic
+inverse = record {
+  one = 76626890310466861426869089647039036757962535851890885406097439786770458211455;
+  first = 74462945259064871768191128030512052509059297803194871526163573358218695456204;
+  second = 34768139465301476436978405170953382516735956999154666452188405812258086013549 }
+
+is_inverse : product secp256r1_p 3 minus_b inverse (rest secp256r1_p 3 minus_b) ≡ record { one = 1; first = 0; second = 0 }
+unfolding product rest power_of inverse minus_b plus times
+is_inverse = refl
+
+instance field : Fact (Primeᵖ secp256r1_p)
+field = Fact.mk secp256r1_p_prime
+
+no_root : (T A K : ZMod secp256r1_p) → A ≡ - ℕ↑ 3 → K ≡ - ℕ↑ minus_b → T * (T * T + A) + K ≢ 𝟘
+no_root T A K a k h = never secp256r1_p 3 minus_b T (ring_using (in_ring (ZMod secp256r1_p) ⨾ a ⨾ k ⨾ h) (reify terms) found tt) short inverse is_inverse where
+  short : secp256r1_p < 2 ^ₙ 256
+  short = omega nat_arith
+
+a_is : ℕ↑ {R = ZMod secp256r1_p} secp256r1.a ≡ - ℕ↑ 3
+unfolding secp256r1
+a_is = cast_minus secp256r1_p 3 (omega nat_arith)
+
+b_is : ℕ↑ {R = ZMod secp256r1_p} secp256r1.b ≡ - ℕ↑ minus_b
+unfolding secp256r1 minus_b
+b_is = cast_minus secp256r1_p minus_b (omega nat_arith)
+
+pub no_flat_r1 : (x : ℕ) → on_curve secp256r1 x 0 ≡ false
+unfolding secp256r1
+no_flat_r1 x = pick (on_curve secp256r1 x 0) refl where
+  odd : 2 < secp256r1_p
+  odd = omega nat_arith
+  pick : (b : Bool) → on_curve secp256r1 x 0 ≡ b → on_curve secp256r1 x 0 ≡ false
+  pick false e = e
+  pick true e =
+      let on : ◌≡◌ {A = ZMod secp256r1_p} (ℕ↑ 0 * ℕ↑ 0) (ℕ↑ x * (ℕ↑ x * ℕ↑ x + ℕ↑ secp256r1.a) + ℕ↑ secp256r1.b) =
+        (on_curve_field secp256r1 odd x 0).0 e in
+      absurd (no_root (ℕ↑ x) _ _ a_is b_is (sym on ∙ ap (λ t. t * t) Nat.cast-zero ∙ mul-zero _))

@@ -3,23 +3,24 @@
 
 -- What `Recovery` computes, in the group of the curve's points as Mathlib defines it. `Recovering` has the steps.
 --
--- A signature's r and the parity of y give at most one point R (`the_nonce`; `not_on_curve` where there is none). The key is then -hash / r times the
--- generator plus s / r times R: `recovers_some` and `recovers_none`. `recovered_accepts` says that this key accepts the signature, and `normalised`
--- that -s with the other parity gives the same key. Both need that the group's order times R is zero. That isn't proved: it would take counting the
--- curve's points.
+-- A number x and the parity of y give at most one point R (`the_nonce`; `not_on_curve` where there is none). A signature gives r, and x is r or
+-- r + order (`x_is_r`, `x_is_r_and_order`). The key is then -hash / r times the generator plus s / r times R: `recovers_some` and `recovers_none`.
+-- `recovered_accepts` says that this key accepts the signature, and `normalised` that -s with the other parity gives the same key. Both need that the
+-- group's order times R is zero. That isn't proved: it would take counting the curve's points.
 
-from Prim.Native.Nat use ◌%◌, ◌-◌ as sub, ◌^◌ as pow
-from curves.Algorithm use Curve, accepts, combine, inverse, minus, on_curve, root, secp256k1, times, with_parity
+from Prim.Native.Nat use ◌%◌, ◌+◌ as add, ◌-◌ as sub, ◌^◌ as pow
+from curves.Algorithm use Curve, accepts, combine, inverse, minus, on_curve, root, secp256k1, secp256r1, times, with_parity
 use curves.Algorithm as A
-from curves.Ecdsa use Key, accepts_is_ecdsa, generator, no_key, secp256k1_field, secp256k1_generator, secp256k1_good, secp256k1_order, secp256k1_three, the_key
+from curves.Ecdsa use Key, accepts_is_ecdsa, generator, no_key, secp256k1_field, secp256k1_generator, secp256k1_good, secp256k1_order, secp256k1_three, secp256r1_field, secp256r1_generator, secp256r1_good, secp256r1_order, secp256r1_three, the_key
 from curves.Flat use no_flat
+from curves.FlatR1 use no_flat_r1
 from curves.Formulas use zero_stands
 from curves.Group use Is, Points, combine_is
 from curves.Primality use cast_rem
 from curves.Recovering use At, at_one, cast_minus, flat_at, minus_multiple, no_multiple, opposite, other_y, plus_multiple, same_multiple, times_multiple
 from curves.Recovery use flat, recovers
 from curves.Residues use minus_is, no_residue, rem_fits, times_fits
-from curves.Signature use Good, HasX, factor_is, parity_fits, parity_on_curve, point, point_is, rem_small, root_fits, root_is
+from curves.Signature use Good, HasX, factor_is, parity_fits, parity_on_curve, point, point_is, rem_over, rem_small, root_fits, root_is
 from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
 from mathlib.Algebra.Group.Basic use nsmul-add
 from mathlib.Algebra.Group.DivInvMonoid use zero-sub
@@ -57,47 +58,54 @@ mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ ⦃order_prime : F
   pub flat_is : (p : A.Point) (P : Points c) → Is c p P → p.z ≢ 0 → At c good P (flat c p).0 (flat c p).1
   flat_is = flat_at c good
 
-  -- The y that recovery takes for r.
+  -- The y that recovery takes for x.
   abbrev pub nonce_y : ℕ → Bool → ℕ
-  nonce_y r odd = with_parity c (root c r) odd
+  nonce_y x odd = with_parity c (root c x) odd
 
   -- The point R of a signature, and its key.
-  abbrev pub nonce : (r : ℕ) (odd : Bool) → on_curve c r (nonce_y r odd) ≡ true → Points c
-  nonce r odd on = point c good.odd good r (nonce_y r odd) on
+  abbrev pub nonce : (x : ℕ) (odd : Bool) → on_curve c x (nonce_y x odd) ≡ true → Points c
+  nonce x odd on = point c good.odd good x (nonce_y x odd) on
 
-  abbrev pub key : (hash r s : ℕ) (odd : Bool) → on_curve c r (nonce_y r odd) ≡ true → Points c
-  key hash r s odd on =
-      ZMod.val (- ℕ↑ {R = ZMod c.order} hash * (ℕ↑ r) ⁻¹) • generator c good + ZMod.val (ℕ↑ {R = ZMod c.order} s * (ℕ↑ r) ⁻¹) • nonce r odd on
+  abbrev pub key : (hash r s x : ℕ) (odd : Bool) → on_curve c x (nonce_y x odd) ≡ true → Points c
+  key hash r s x odd on =
+      ZMod.val (- ℕ↑ {R = ZMod c.order} hash * (ℕ↑ r) ⁻¹) • generator c good + ZMod.val (ℕ↑ {R = ZMod c.order} s * (ℕ↑ r) ⁻¹) • nonce x odd on
 
-  nonce_fits : (r : ℕ) (odd : Bool) → nonce_y r odd < c.field
-  nonce_fits r odd = parity_fits c good.odd _ odd (root_fits c good.odd r)
+  nonce_fits : (x : ℕ) (odd : Bool) → nonce_y x odd < c.field
+  nonce_fits x odd = parity_fits c good.odd _ odd (root_fits c good.odd x)
 
-  nonce_has : (r : ℕ) (odd : Bool) (on : on_curve c r (nonce_y r odd) ≡ true) → r < c.order → HasX c (nonce r odd on) r
+  nonce_has : (r x : ℕ) (odd : Bool) (on : on_curve c x (nonce_y x odd) ≡ true) → x < c.field → x % c.order ≡ r → HasX c (nonce x odd on) r
   unfolding HasX point
-  nonce_has r odd on r_fits = ap (λ t. t % c.order) (ZMod.val-nat_cast_of_lt (omega (nat_arith, r_fits, good.below))) ∙ rem_small r_fits
+  nonce_has r x odd on x_fits meets = ap (λ t. t % c.order) (ZMod.val-nat_cast_of_lt x_fits) ∙ meets
+
+  -- The two x that a program takes, r and r + order, both have the remainder r.
+  pub x_is_r : (r : ℕ) → r < c.order → r % c.order ≡ r
+  x_is_r r h = rem_small h
+
+  pub x_is_r_and_order : (r : ℕ) → r < c.order → add r c.order % c.order ≡ r
+  x_is_r_and_order r h = rem_over h
 
   -- The computed sum, and what is then done with it.
-  sum : (hash r s : ℕ) → Bool → A.Point
-  sum hash r s odd =
-      combine c (record { x = c.gx; y = c.gy; z = 1 }) (record { x = r; y = nonce_y r odd; z = 1 })
+  sum : (hash r s x : ℕ) → Bool → A.Point
+  sum hash r s x odd =
+      combine c (record { x = c.gx; y = c.gy; z = 1 }) (record { x = x; y = nonce_y x odd; z = 1 })
         (times c.order (minus c.order 0 (hash % c.order)) (inverse c.order r)) (times c.order s (inverse c.order r)) 64
 
   read : A.Point → Option (ℕ × ℕ)
   read q = cond (eqb q.z 0) none (some (flat c q))
 
-  recovers_reads : (hash r s : ℕ) (odd b : Bool) → on_curve c r (nonce_y r odd) ≡ b → recovers c hash r s odd ≡ cond b (read (sum hash r s odd)) none
+  recovers_reads : (hash r s x : ℕ) (odd b : Bool) → on_curve c x (nonce_y x odd) ≡ b → recovers c hash r s x odd ≡ cond b (read (sum hash r s x odd)) none
   unfolding recovers read sum
-  recovers_reads hash r s odd b e = ap (λ b. cond b (read (sum hash r s odd)) none) e
+  recovers_reads hash r s x odd b e = ap (λ b. cond b (read (sum hash r s x odd)) none) e
 
-  sum_is : (hash r s : ℕ) (odd : Bool) (on : on_curve c r (nonce_y r odd) ≡ true) → 0 < r → r < c.order → Is c (sum hash r s odd) (key hash r s odd on)
+  sum_is : (hash r s x : ℕ) (odd : Bool) (on : on_curve c x (nonce_y x odd) ≡ true) → x < c.field → 0 < r → r < c.order → Is c (sum hash r s x odd) (key hash r s x odd on)
   unfolding sum
-  sum_is hash r s odd on r_some r_fits =
+  sum_is hash r s x odd on x_fits r_some r_fits =
       let first : times c.order (minus c.order 0 (hash % c.order)) (inverse c.order r) ≡ ZMod.val (- ℕ↑ {R = ZMod c.order} hash * (ℕ↑ r) ⁻¹) =
         factor_is c good.odd _ r r_some r_fits ∙ ap (λ t. ZMod.val (t * (ℕ↑ r) ⁻¹)) negative in
-      subst (Is c (sum hash r s odd))
-        (ap₂ (λ (m n : ℕ). m • generator c good + n • nonce r odd on) first (factor_is c good.odd s r r_some r_fits))
+      subst (Is c (sum hash r s x odd))
+        (ap₂ (λ (m n : ℕ). m • generator c good + n • nonce x odd on) first (factor_is c good.odd s r r_some r_fits))
         (combine_is c good.odd _ _ _ _ (point_is c good.odd good c.gx c.gy good.generates good.gx_fits good.gy_fits)
-          (point_is c good.odd good r _ on (omega (nat_arith, r_fits, good.below)) (nonce_fits r odd)) _ _ (digits _ _) (digits _ _)) where
+          (point_is c good.odd good x _ on x_fits (nonce_fits x odd)) _ _ (digits _ _) (digits _ _)) where
     n_some : 0 < c.order
     n_some = omega (nat_arith, r_some, r_fits)
     digits : (a b : ℕ) → times c.order a b < pow 16 64
@@ -129,24 +137,25 @@ mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ ⦃order_prime : F
         let a = flat_at c good q Q is ((eqb-eq-false_iff _ _).0 e) in
         ((λ n. absurd (none≢some (sym n))), λ z. absurd (some-ne-zero _ (sym a.is ∙ z)))
 
-  mod _ (hash r s : ℕ) (odd : Bool) (r_some : 0 < r) (r_fits : r < c.order) (on : on_curve c r (nonce_y r odd) ≡ true) where
-    -- The result is (x, y) just if the key is the point (x, y), with both numbers below the field's order.
-    pub recovers_some : (x y : ℕ) → recovers c hash r s odd ≡ some (x, y) ↔ At c good (key hash r s odd on) x y
-    recovers_some x y =
-        subst (λ o. o ≡ some (x, y) ↔ At c good (key hash r s odd on) x y) (sym (recovers_reads hash r s odd true on))
-          (read_some _ _ (sum_is hash r s odd on r_some r_fits) x y)
+  mod _ (hash r s x : ℕ) (odd : Bool) (x_fits : x < c.field) (r_some : 0 < r) (r_fits : r < c.order) (on : on_curve c x (nonce_y x odd) ≡ true) where
+    -- The result is (key_x, key_y) just if the key is the point (key_x, key_y), with both numbers below the field's order.
+    pub recovers_some : (key_x key_y : ℕ) → recovers c hash r s x odd ≡ some (key_x, key_y) ↔ At c good (key hash r s x odd on) key_x key_y
+    recovers_some key_x key_y =
+        subst (λ o. o ≡ some (key_x, key_y) ↔ At c good (key hash r s x odd on) key_x key_y) (sym (recovers_reads hash r s x odd true on))
+          (read_some _ _ (sum_is hash r s x odd on x_fits r_some r_fits) key_x key_y)
 
     -- There is no result just if the key is zero.
-    pub recovers_none : recovers c hash r s odd ≡ none ↔ key hash r s odd on ≡ 𝟘
+    pub recovers_none : recovers c hash r s x odd ≡ none ↔ key hash r s x odd on ≡ 𝟘
     recovers_none =
-        subst (λ o. o ≡ none ↔ key hash r s odd on ≡ 𝟘) (sym (recovers_reads hash r s odd true on)) (read_none _ _ (sum_is hash r s odd on r_some r_fits))
+        subst (λ o. o ≡ none ↔ key hash r s x odd on ≡ 𝟘) (sym (recovers_reads hash r s x odd true on)) (read_none _ _ (sum_is hash r s x odd on x_fits r_some r_fits))
 
-    -- That key accepts the signature, if the order times the generator and times R is zero.
-    pub recovered_accepts : 0 < s → s < c.order → c.order • generator c good ≡ 𝟘 → c.order • nonce r odd on ≡ 𝟘
-        → (x y : ℕ) → recovers c hash r s odd ≡ some (x, y) → accepts c hash r s x y ≡ true
-    recovered_accepts s_some s_fits g_end end x y e = (accepts_is_ecdsa c good hash r s x y a.on r_fits s_some s_fits a.x_fits a.y_fits).1 (subst (λ P. HasX c P r) (sym total) (nonce_has r odd on r_fits)) where
-      a : At c good (key hash r s odd on) x y
-      a = (recovers_some x y).0 e
+    -- That key accepts the signature, if the order times the generator and times R is zero, and r is x modulo
+    -- the order, as in `x_is_r` and `x_is_r_and_order`.
+    pub recovered_accepts : x % c.order ≡ r → 0 < s → s < c.order → c.order • generator c good ≡ 𝟘 → c.order • nonce x odd on ≡ 𝟘
+        → (key_x key_y : ℕ) → recovers c hash r s x odd ≡ some (key_x, key_y) → accepts c hash r s key_x key_y ≡ true
+    recovered_accepts meets s_some s_fits g_end end key_x key_y e = (accepts_is_ecdsa c good hash r s key_x key_y a.on r_fits s_some s_fits a.x_fits a.y_fits).1 (subst (λ P. HasX c P r) (sym total) (nonce_has r x odd on x_fits meets)) where
+      a : At c good (key hash r s x odd on) key_x key_y
+      a = (recovers_some key_x key_y).0 e
       H : ZMod c.order
       H = ℕ↑ hash
       R : ZMod c.order
@@ -164,14 +173,14 @@ mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ ⦃order_prime : F
       G : Points c
       G = generator c good
       N : Points c
-      N = nonce r odd on
+      N = nonce x odd on
       gone : (h r' i j : ZMod c.order) → r' * i ≡ 𝟙 → h * j + r' * j * (- h * i) ≡ 𝟘
       gone h r' i j k = ring_using (in_ring (ZMod c.order) ⨾ k) (reify terms) found tt
       left : (r' s' i j : ZMod c.order) → r' * i ≡ 𝟙 → s' * j ≡ 𝟙 → r' * j * (s' * i) ≡ 𝟙
       left r' s' i j k l = ring_using (in_ring (ZMod c.order) ⨾ k ⨾ l) (reify terms) found tt
       whole : ZMod.val (R * J * (S * I)) • N ≡ N
       whole = same_multiple c.order N end _ 1 (ZMod.nat_cast-ZMod-val _ ∙ left R S I J r_one s_one ∙ sym Nat.cast-one) ∙ one-nsmul N
-      total : ZMod.val (H * J) • G + ZMod.val (R * J) • point c good.odd good x y a.on ≡ N
+      total : ZMod.val (H * J) • G + ZMod.val (R * J) • point c good.odd good key_x key_y a.on ≡ N
       total =
           ap (λ P. ZMod.val (H * J) • G + ZMod.val (R * J) • P) (sym a.is)
           ∙ ap (λ P. ZMod.val (H * J) • G + P) (nsmul-add _ _ (ZMod.val (R * J))
@@ -181,51 +190,51 @@ mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ ⦃order_prime : F
           ∙ zero-add N
 
   mod _ (three : c.field % 4 ≡ 3) (no_flat : (x : ℕ) → on_curve c x 0 ≡ false) where
-    root_on : (r : ℕ) (odd : Bool) → on_curve c r (nonce_y r odd) ≡ true → on_curve c r (root c r) ≡ true
-    root_on r odd h = root_is c good.odd three r _ h
+    root_on : (x : ℕ) (odd : Bool) → on_curve c x (nonce_y x odd) ≡ true → on_curve c x (root c x) ≡ true
+    root_on x odd h = root_is c good.odd three x _ h
 
     -- Where the y taken isn't on the curve, there is no result, and no point has this x.
-    pub not_on_curve : (hash r s : ℕ) (odd : Bool) → on_curve c r (nonce_y r odd) ≡ false
-        → (recovers c hash r s odd ≡ none) × ((y : ℕ) → on_curve c r y ≡ false)
-    not_on_curve hash r s odd off = (recovers_reads hash r s odd false off, no_key c good three no_flat r (pick (on_curve c r (root c r)) refl)) where
-      pick : (b : Bool) → on_curve c r (root c r) ≡ b → on_curve c r (root c r) ≡ false
+    pub not_on_curve : (hash r s x : ℕ) (odd : Bool) → on_curve c x (nonce_y x odd) ≡ false
+        → (recovers c hash r s x odd ≡ none) × ((y : ℕ) → on_curve c x y ≡ false)
+    not_on_curve hash r s x odd off = (recovers_reads hash r s x odd false off, no_key c good three no_flat x (pick (on_curve c x (root c x)) refl)) where
+      pick : (b : Bool) → on_curve c x (root c x) ≡ b → on_curve c x (root c x) ≡ false
       pick false e = e
-      pick true e = absurd (false≢true (sym off ∙ parity_on_curve c good.odd r _ odd (root_fits c good.odd r) e))
+      pick true e = absurd (false≢true (sym off ∙ parity_on_curve c good.odd x _ odd (root_fits c good.odd x) e))
 
     -- Where it is, it is the only y below the field's order that is on the curve and odd or even as asked.
-    pub the_nonce : (r : ℕ) (odd : Bool) → on_curve c r (nonce_y r odd) ≡ true → Key c good three no_flat r odd (nonce_y r odd)
-    the_nonce r odd on = the_key c good three no_flat r odd (root_on r odd on)
+    pub the_nonce : (x : ℕ) (odd : Bool) → on_curve c x (nonce_y x odd) ≡ true → Key c good three no_flat x odd (nonce_y x odd)
+    the_nonce x odd on = the_key c good three no_flat x odd (root_on x odd on)
 
     -- For -s and the other parity the result is the same, if the order times R is zero.
-    pub normalised : (hash r s : ℕ) (odd : Bool) → 0 < r → r < c.order → 0 < s → s < c.order
-        → ((on : on_curve c r (nonce_y r odd) ≡ true) → c.order • nonce r odd on ≡ 𝟘)
-        → recovers c hash r (sub c.order s) (not odd) ≡ recovers c hash r s odd
-    normalised hash r s odd r_some r_fits s_some s_fits end = pick (on_curve c r (nonce_y r odd)) refl where
-      both : (o p : Option (ℕ × ℕ)) → ((x y : ℕ) → p ≡ some (x, y) → o ≡ some (x, y)) → (p ≡ none → o ≡ none) → o ≡ p
+    pub normalised : (hash r s x : ℕ) (odd : Bool) → x < c.field → 0 < r → r < c.order → 0 < s → s < c.order
+        → ((on : on_curve c x (nonce_y x odd) ≡ true) → c.order • nonce x odd on ≡ 𝟘)
+        → recovers c hash r (sub c.order s) x (not odd) ≡ recovers c hash r s x odd
+    normalised hash r s x odd x_fits r_some r_fits s_some s_fits end = pick (on_curve c x (nonce_y x odd)) refl where
+      both : (o p : Option (ℕ × ℕ)) → ((key_x key_y : ℕ) → p ≡ some (key_x, key_y) → o ≡ some (key_x, key_y)) → (p ≡ none → o ≡ none) → o ≡ p
       both o none f g = g refl
       both o (some z) f g = f z.0 z.1 refl
       unlike : (b : Bool) → ◌≢◌ {A = ℕ} (cond b 1 0) (cond (not b) 1 0)
       unlike true e = absurd (omega (nat_arith, e))
       unlike false e = absurd (omega (nat_arith, e))
-      pick : (b : Bool) → on_curve c r (nonce_y r odd) ≡ b → recovers c hash r (sub c.order s) (not odd) ≡ recovers c hash r s odd
+      pick : (b : Bool) → on_curve c x (nonce_y x odd) ≡ b → recovers c hash r (sub c.order s) x (not odd) ≡ recovers c hash r s x odd
       pick false off =
-          let n = not_on_curve hash r s odd off in
-          (not_on_curve hash r (sub c.order s) (not odd) (n.1 _)).0 ∙ sym n.0
+          let n = not_on_curve hash r s x odd off in
+          (not_on_curve hash r (sub c.order s) x (not odd) (n.1 _)).0 ∙ sym n.0
       pick true on = both _ _
-          (λ x y e. (recovers_some hash r (sub c.order s) (not odd) r_some r_fits on' x y).1
-            (subst (λ Q. At c good Q x y) (sym same) ((recovers_some hash r s odd r_some r_fits on x y).0 e)))
-          (λ e. (recovers_none hash r (sub c.order s) (not odd) r_some r_fits on').1 (same ∙ (recovers_none hash r s odd r_some r_fits on).0 e)) where
-        on' : on_curve c r (nonce_y r (not odd)) ≡ true
-        on' = parity_on_curve c good.odd r _ (not odd) (root_fits c good.odd r) (root_on r odd on)
-        differ : nonce_y r odd ≢ nonce_y r (not odd)
-        differ e = unlike odd (sym (the_nonce r odd on).parity ∙ ap (λ t. t % 2) e ∙ (the_nonce r (not odd) on').parity)
+          (λ key_x key_y e. (recovers_some hash r (sub c.order s) x (not odd) x_fits r_some r_fits on' key_x key_y).1
+            (subst (λ Q. At c good Q key_x key_y) (sym same) ((recovers_some hash r s x odd x_fits r_some r_fits on key_x key_y).0 e)))
+          (λ e. (recovers_none hash r (sub c.order s) x (not odd) x_fits r_some r_fits on').1 (same ∙ (recovers_none hash r s x odd x_fits r_some r_fits on).0 e)) where
+        on' : on_curve c x (nonce_y x (not odd)) ≡ true
+        on' = parity_on_curve c good.odd x _ (not odd) (root_fits c good.odd x) (root_on x odd on)
+        differ : nonce_y x odd ≢ nonce_y x (not odd)
+        differ e = unlike odd (sym (the_nonce x odd on).parity ∙ ap (λ t. t % 2) e ∙ (the_nonce x (not odd) on').parity)
         N : Points c
-        N = nonce r odd on
-        turned : nonce r (not odd) on' ≡ - N
-        turned = opposite c good r _ _ on on' (other_y c good r _ _ (nonce_fits r odd) (nonce_fits r (not odd)) on on' differ)
+        N = nonce x odd on
+        turned : nonce x (not odd) on' ≡ - N
+        turned = opposite c good x _ _ on on' (other_y c good x _ _ (nonce_fits x odd) (nonce_fits x (not odd)) on on' differ)
         factor : ℕ↑ {R = ZMod c.order} (sub c.order s) * (ℕ↑ r) ⁻¹ ≡ - (ℕ↑ s * (ℕ↑ r) ⁻¹)
         factor = ap (λ t. t * (ℕ↑ r) ⁻¹) (cast_minus c.order s s_fits) ∙ neg-mul _ _
-        same : key hash r (sub c.order s) (not odd) on' ≡ key hash r s odd on
+        same : key hash r (sub c.order s) x (not odd) on' ≡ key hash r s x odd on
         same = ap (λ P. ZMod.val (- ℕ↑ {R = ZMod c.order} hash * (ℕ↑ r) ⁻¹) • generator c good + P)
           (ap₂ (λ (t : ZMod c.order) (P : Points c). ZMod.val t • P) factor turned ∙ minus_multiple c.order N (end on) _)
 
@@ -233,30 +242,64 @@ mod _ (c : Curve) ⦃field_prime : Fact (Primeᵖ c.field)⦄ ⦃order_prime : F
 pub secp256k1_flat : (p : A.Point) (P : Points secp256k1) → Is secp256k1 p P → p.z ≢ 0 → At secp256k1 secp256k1_good P (flat secp256k1 p).0 (flat secp256k1 p).1
 secp256k1_flat = flat_is secp256k1 secp256k1_good
 
-pub secp256k1_recovers_some : (hash r s : ℕ) (odd : Bool) → 0 < r → r < secp256k1.order → (on : on_curve secp256k1 r (nonce_y secp256k1 secp256k1_good r odd) ≡ true)
-    → (x y : ℕ) → recovers secp256k1 hash r s odd ≡ some (x, y) ↔ At secp256k1 secp256k1_good (key secp256k1 secp256k1_good hash r s odd on) x y
+pub secp256k1_recovers_some : (hash r s x : ℕ) (odd : Bool) → x < secp256k1.field → 0 < r → r < secp256k1.order
+    → (on : on_curve secp256k1 x (nonce_y secp256k1 secp256k1_good x odd) ≡ true) (key_x key_y : ℕ)
+    → recovers secp256k1 hash r s x odd ≡ some (key_x, key_y) ↔ At secp256k1 secp256k1_good (key secp256k1 secp256k1_good hash r s x odd on) key_x key_y
 secp256k1_recovers_some = recovers_some secp256k1 secp256k1_good
 
-pub secp256k1_recovers_none : (hash r s : ℕ) (odd : Bool) → 0 < r → r < secp256k1.order → (on : on_curve secp256k1 r (nonce_y secp256k1 secp256k1_good r odd) ≡ true)
-    → recovers secp256k1 hash r s odd ≡ none ↔ key secp256k1 secp256k1_good hash r s odd on ≡ 𝟘
+pub secp256k1_recovers_none : (hash r s x : ℕ) (odd : Bool) → x < secp256k1.field → 0 < r → r < secp256k1.order
+    → (on : on_curve secp256k1 x (nonce_y secp256k1 secp256k1_good x odd) ≡ true) → recovers secp256k1 hash r s x odd ≡ none ↔ key secp256k1 secp256k1_good hash r s x odd on ≡ 𝟘
 secp256k1_recovers_none = recovers_none secp256k1 secp256k1_good
 
-pub secp256k1_not_on_curve : (hash r s : ℕ) (odd : Bool) → on_curve secp256k1 r (nonce_y secp256k1 secp256k1_good r odd) ≡ false
-    → (recovers secp256k1 hash r s odd ≡ none) × ((y : ℕ) → on_curve secp256k1 r y ≡ false)
+pub secp256k1_not_on_curve : (hash r s x : ℕ) (odd : Bool) → on_curve secp256k1 x (nonce_y secp256k1 secp256k1_good x odd) ≡ false
+    → (recovers secp256k1 hash r s x odd ≡ none) × ((y : ℕ) → on_curve secp256k1 x y ≡ false)
 secp256k1_not_on_curve = not_on_curve secp256k1 secp256k1_good secp256k1_three no_flat
 
-pub secp256k1_the_nonce : (r : ℕ) (odd : Bool) → on_curve secp256k1 r (nonce_y secp256k1 secp256k1_good r odd) ≡ true
-    → Key secp256k1 secp256k1_good secp256k1_three no_flat r odd (nonce_y secp256k1 secp256k1_good r odd)
+pub secp256k1_the_nonce : (x : ℕ) (odd : Bool) → on_curve secp256k1 x (nonce_y secp256k1 secp256k1_good x odd) ≡ true
+    → Key secp256k1 secp256k1_good secp256k1_three no_flat x odd (nonce_y secp256k1 secp256k1_good x odd)
 secp256k1_the_nonce = the_nonce secp256k1 secp256k1_good secp256k1_three no_flat
 
-pub secp256k1_recovered_accepts : (hash r s : ℕ) (odd : Bool) → 0 < r → r < secp256k1.order → 0 < s → s < secp256k1.order
-    → (on : on_curve secp256k1 r (nonce_y secp256k1 secp256k1_good r odd) ≡ true) → secp256k1.order • nonce secp256k1 secp256k1_good r odd on ≡ 𝟘
-    → (x y : ℕ) → recovers secp256k1 hash r s odd ≡ some (x, y) → accepts secp256k1 hash r s x y ≡ true
-secp256k1_recovered_accepts hash r s odd r_some r_fits s_some s_fits on end =
-    recovered_accepts secp256k1 secp256k1_good hash r s odd r_some r_fits on s_some s_fits
+pub secp256k1_recovered_accepts : (hash r s x : ℕ) (odd : Bool) → x < secp256k1.field → 0 < r → r < secp256k1.order → x % secp256k1.order ≡ r → 0 < s → s < secp256k1.order
+    → (on : on_curve secp256k1 x (nonce_y secp256k1 secp256k1_good x odd) ≡ true) → secp256k1.order • nonce secp256k1 secp256k1_good x odd on ≡ 𝟘
+    → (key_x key_y : ℕ) → recovers secp256k1 hash r s x odd ≡ some (key_x, key_y) → accepts secp256k1 hash r s key_x key_y ≡ true
+secp256k1_recovered_accepts hash r s x odd x_fits r_some r_fits meets s_some s_fits on end =
+    recovered_accepts secp256k1 secp256k1_good hash r s x odd x_fits r_some r_fits on meets s_some s_fits
       (ap (λ n. n • generator secp256k1 secp256k1_good) (sym secp256k1_generator) ∙ add_order_of-nsmul-eq-zero _) end
 
-pub secp256k1_normalised : (hash r s : ℕ) (odd : Bool) → 0 < r → r < secp256k1.order → 0 < s → s < secp256k1.order
-    → ((on : on_curve secp256k1 r (nonce_y secp256k1 secp256k1_good r odd) ≡ true) → secp256k1.order • nonce secp256k1 secp256k1_good r odd on ≡ 𝟘)
-    → recovers secp256k1 hash r (sub secp256k1.order s) (not odd) ≡ recovers secp256k1 hash r s odd
+pub secp256k1_normalised : (hash r s x : ℕ) (odd : Bool) → x < secp256k1.field → 0 < r → r < secp256k1.order → 0 < s → s < secp256k1.order
+    → ((on : on_curve secp256k1 x (nonce_y secp256k1 secp256k1_good x odd) ≡ true) → secp256k1.order • nonce secp256k1 secp256k1_good x odd on ≡ 𝟘)
+    → recovers secp256k1 hash r (sub secp256k1.order s) x (not odd) ≡ recovers secp256k1 hash r s x odd
 secp256k1_normalised = normalised secp256k1 secp256k1_good secp256k1_three no_flat
+
+-- For secp256r1, with the same hypothesis.
+pub secp256r1_flat : (p : A.Point) (P : Points secp256r1) → Is secp256r1 p P → p.z ≢ 0 → At secp256r1 secp256r1_good P (flat secp256r1 p).0 (flat secp256r1 p).1
+secp256r1_flat = flat_is secp256r1 secp256r1_good
+
+pub secp256r1_recovers_some : (hash r s x : ℕ) (odd : Bool) → x < secp256r1.field → 0 < r → r < secp256r1.order
+    → (on : on_curve secp256r1 x (nonce_y secp256r1 secp256r1_good x odd) ≡ true) (key_x key_y : ℕ)
+    → recovers secp256r1 hash r s x odd ≡ some (key_x, key_y) ↔ At secp256r1 secp256r1_good (key secp256r1 secp256r1_good hash r s x odd on) key_x key_y
+secp256r1_recovers_some = recovers_some secp256r1 secp256r1_good
+
+pub secp256r1_recovers_none : (hash r s x : ℕ) (odd : Bool) → x < secp256r1.field → 0 < r → r < secp256r1.order
+    → (on : on_curve secp256r1 x (nonce_y secp256r1 secp256r1_good x odd) ≡ true) → recovers secp256r1 hash r s x odd ≡ none ↔ key secp256r1 secp256r1_good hash r s x odd on ≡ 𝟘
+secp256r1_recovers_none = recovers_none secp256r1 secp256r1_good
+
+pub secp256r1_not_on_curve : (hash r s x : ℕ) (odd : Bool) → on_curve secp256r1 x (nonce_y secp256r1 secp256r1_good x odd) ≡ false
+    → (recovers secp256r1 hash r s x odd ≡ none) × ((y : ℕ) → on_curve secp256r1 x y ≡ false)
+secp256r1_not_on_curve = not_on_curve secp256r1 secp256r1_good secp256r1_three no_flat_r1
+
+pub secp256r1_the_nonce : (x : ℕ) (odd : Bool) → on_curve secp256r1 x (nonce_y secp256r1 secp256r1_good x odd) ≡ true
+    → Key secp256r1 secp256r1_good secp256r1_three no_flat_r1 x odd (nonce_y secp256r1 secp256r1_good x odd)
+secp256r1_the_nonce = the_nonce secp256r1 secp256r1_good secp256r1_three no_flat_r1
+
+pub secp256r1_recovered_accepts : (hash r s x : ℕ) (odd : Bool) → x < secp256r1.field → 0 < r → r < secp256r1.order → x % secp256r1.order ≡ r → 0 < s → s < secp256r1.order
+    → (on : on_curve secp256r1 x (nonce_y secp256r1 secp256r1_good x odd) ≡ true) → secp256r1.order • nonce secp256r1 secp256r1_good x odd on ≡ 𝟘
+    → (key_x key_y : ℕ) → recovers secp256r1 hash r s x odd ≡ some (key_x, key_y) → accepts secp256r1 hash r s key_x key_y ≡ true
+secp256r1_recovered_accepts hash r s x odd x_fits r_some r_fits meets s_some s_fits on end =
+    recovered_accepts secp256r1 secp256r1_good hash r s x odd x_fits r_some r_fits on meets s_some s_fits
+      (ap (λ n. n • generator secp256r1 secp256r1_good) (sym secp256r1_generator) ∙ add_order_of-nsmul-eq-zero _) end
+
+pub secp256r1_normalised : (hash r s x : ℕ) (odd : Bool) → x < secp256r1.field → 0 < r → r < secp256r1.order → 0 < s → s < secp256r1.order
+    → ((on : on_curve secp256r1 x (nonce_y secp256r1 secp256r1_good x odd) ≡ true) → secp256r1.order • nonce secp256r1 secp256r1_good x odd on ≡ 𝟘)
+    → recovers secp256r1 hash r (sub secp256r1.order s) x (not odd) ≡ recovers secp256r1 hash r s x odd
+secp256r1_normalised = normalised secp256r1 secp256r1_good secp256r1_three no_flat_r1

@@ -4,14 +4,15 @@
 -- What `Algorithm` computes is ECDSA on the group of the curve's points, as Mathlib defines it. `Signature` has the proofs.
 --
 -- For any curve: `accepts_is_ecdsa` for signatures, `equation` for keys with two coordinates, and `no_key` and `the_key` for keys with one coordinate
--- and the other's parity. Below stands what they need of the curve, and that secp256k1 has it.
+-- and the other's parity. Below stands what they need of the curve, and that secp256k1 and secp256r1 have it.
 
 from Prim.Native.Nat use ◌%◌, suc, zero
-from curves.Algorithm use Curve, accepts, combine, double, add as add_points, add_apart, minus, multiple, nothing, on_curve, plus, root, secp256k1, times, with_parity
+from curves.Algorithm use Curve, accepts, combine, double, add as add_points, add_apart, minus, multiple, nothing, on_curve, plus, root, secp256k1, secp256r1, times, with_parity
 from curves.Flat use no_flat
+from curves.FlatR1 use no_flat_r1
 from curves.Formulas use short, zero_stands
 from curves.Group use Points, combine_is, nothing_is
-from curves.Primes use secp256k1_n_prime, secp256k1_p_prime
+from curves.Primes use secp256k1_n_prime, secp256k1_p_prime, secp256r1_n_prime, secp256r1_p_prime
 from curves.Signature use Good, HasX, accepts_is, on_curve_is, parity_finds, parity_fits, parity_is, parity_on_curve, point, point_is, root_fits, root_is
 from mathlib.Algebra.Arithmetic.NatCast use ℕ↑
 from mathlib.Algebra.Group.Monoid use add-zero, zero-nsmul
@@ -132,3 +133,41 @@ secp256k1_no_key = no_key secp256k1 secp256k1_good secp256k1_three no_flat
 pub secp256k1_the_key : (x : ℕ) (odd : Bool) → on_curve secp256k1 x (root secp256k1 x) ≡ true
     → Key secp256k1 secp256k1_good secp256k1_three no_flat x odd (with_parity secp256k1 (root secp256k1 x) odd)
 secp256k1_the_key = the_key secp256k1 secp256k1_good secp256k1_three no_flat
+
+-- secp256r1 is another.
+instance pub secp256r1_field : Fact (Primeᵖ secp256r1.field)
+unfolding secp256r1
+secp256r1_field = Fact.mk secp256r1_p_prime
+
+instance pub secp256r1_order : Fact (Primeᵖ secp256r1.order)
+unfolding secp256r1
+secp256r1_order = Fact.mk secp256r1_n_prime
+
+pub secp256r1_good : Good secp256r1
+unfolding mathlib.Prelude.Base.◌<ᵖ◌ mathlib.Algebra.Arithmetic.NatPrelude.Leᵖ secp256r1 on_curve times plus
+secp256r1_good = record {
+  odd = omega nat_arith; smooth = λ e. absurd (omega (nat_arith, e)); below = omega nat_arith; near = omega nat_arith; digits = omega nat_arith;
+  gx_fits = omega nat_arith; gy_fits = omega nat_arith; generates = refl }
+
+pub secp256r1_generator : add_order_of (generator secp256r1 secp256r1_good) ≡ secp256r1.order
+unfolding combine add_points double times minus plus secp256r1 nothing multiple add_apart
+secp256r1_generator = generator_order secp256r1 secp256r1_good refl
+
+-- The same for secp256r1. No point of it has y = 0 (`FlatR1`).
+pub secp256r1_accepts : (hash r s x y : ℕ) (h : on_curve secp256r1 x y ≡ true) → r < secp256r1.order → 0 < s → s < secp256r1.order
+    → x < secp256r1.field → y < secp256r1.field
+    → accepts secp256r1 hash r s x y ≡ true
+      ↔ HasX secp256r1 (ZMod.val (ℕ↑ {R = ZMod secp256r1.order} hash * (ℕ↑ s) ⁻¹) • generator secp256r1 secp256r1_good
+          + ZMod.val (ℕ↑ {R = ZMod secp256r1.order} r * (ℕ↑ s) ⁻¹) • point secp256r1 secp256r1_good.odd secp256r1_good x y h) r
+secp256r1_accepts = accepts_is_ecdsa secp256r1 secp256r1_good
+
+pub secp256r1_three : secp256r1.field % 4 ≡ 3
+unfolding secp256r1
+secp256r1_three = refl
+
+pub secp256r1_no_key : (x : ℕ) → on_curve secp256r1 x (root secp256r1 x) ≡ false → (y : ℕ) → on_curve secp256r1 x y ≡ false
+secp256r1_no_key = no_key secp256r1 secp256r1_good secp256r1_three no_flat_r1
+
+pub secp256r1_the_key : (x : ℕ) (odd : Bool) → on_curve secp256r1 x (root secp256r1 x) ≡ true
+    → Key secp256r1 secp256r1_good secp256r1_three no_flat_r1 x odd (with_parity secp256r1 (root secp256r1 x) odd)
+secp256r1_the_key = the_key secp256r1 secp256r1_good secp256r1_three no_flat_r1

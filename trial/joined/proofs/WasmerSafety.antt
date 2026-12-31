@@ -1,0 +1,51 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Explicit two-process safety corollary theorems derived strictly from
+-- `trial/joined/specs/Together.antt` (zero FFI, final-ELF proof, zero new
+-- axioms, postulates, admits, or sorry).
+
+from Prim.Native.Nat use min, ℕ
+from Rattle.host.specs.Calls use Host
+from Rattle.host.specs.Talk use Fresh, Whole_run
+from Rattle.host.types use talk-End as End, talk-Now as Now, talk-Session as Session
+from Rattle.joined.specs.Contract use Contract_run, Result, Stops
+from Rattle.joined.specs.Together use Failed, Cut_off, No_reply, Replied, Together
+from Rattle.wasmc.specs.Module use Finish, Parts
+from Rattle.wasmc.specs.Process use ExitStatus, exited
+from Rattle.wasmc.specs.Served use starter, status_of
+from Rattle.wasmc.specs.World use World
+from Rattle.wasmc.types use elf-STACK_WORDS
+from std.List use List, []
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+pub two_process_safety_of_together : (all : Parts) (w : World) (gas : ℕ)
+    (status : ExitStatus) (heard sent : List ℕ)
+    → Together all w gas status heard sent
+    → (end : Finish)
+      × (status ≡ exited (status_of end))
+      × (((heard ≡ []) × (sent ≡ []))
+         ⊎ ((s s' : Session) × Fresh s × Whole_run s s' heard sent
+            × (Replied all w gas s s' end
+               ⊎ Failed all w gas s s' end
+               ⊎ Cut_off all w gas s s' end)))
+two_process_safety_of_together all w gas status heard sent tog = tog
+
+pub no_spurious_reply_on_failure : (all : Parts) (w : World) (gas : ℕ)
+    (s s' : Session) (end : Finish)
+    → Failed all w gas s s' end ⊎ Cut_off all w gas s s' end
+    → No_reply all w gas s s' end
+no_spurious_reply_on_failure all w gas s s' end (inl (no_rep, _, _, _, _, _)) = no_rep
+no_spurious_reply_on_failure all w gas s s' end (inr (no_rep, _)) = no_rep
+
+pub failed_run_preserves_storage_to_contract_run : (all : Parts) (w : World) (gas : ℕ)
+    (s s' : Session) (end : Finish)
+    → Failed all w gas s s' end
+    → (h : Host)
+      × (h.store ≡ s'.host.store)
+      × Stops end
+      × (end ≢ Finish.Broken)
+      × Contract_run all starter.words elf-STACK_WORDS s.args w (min gas s.gas) s.host (Result.Fails end) h
+failed_run_preserves_storage_to_contract_run all w gas s s' end (_, stops, not_broken, h, store_eq, runs) =
+    (h, store_eq, stops, not_broken, runs)

@@ -9,7 +9,7 @@
 
 #define STACK 524456u
 #define SPACE 0x2010000u
-#define SWITCH 124
+#define SWITCH 131
 enum { HEARS, LEAVES, HOST_STACK, STACK_AT, GAS_AT, NEXT_AT, QUESTION_AT, STATUS_AT, TOP_AT, WORDS };
 
 static uint64_t go(const uint8_t *code, uint8_t *top) {

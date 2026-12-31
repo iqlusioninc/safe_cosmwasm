@@ -503,30 +503,38 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
     -- ---- The end
 
     abbrev n₅ : ℕ → ℕ
-    n₅ = store_bytes k.mem 8 (top + STATUS_AT) (k.gpr 7)
+    n₅ = store_bytes k.mem 8 (top + GAS_AT) (k.gpr 3)
+    abbrev n₆ : ℕ → ℕ
+    n₆ = store_bytes n₅ 8 (top + STATUS_AT) (k.gpr 7)
     abbrev done : Core
-    done = set_gpr (set_mem w n₅) 0 0
+    done = set_gpr (set_mem w n₆) 0 0
 
     done_base : done.gpr 15 ≡ top
     unfolding update
     done_base = base
 
-    done_same : (a : ℕ) → Outside a (top + HOST_STACK) (top + END) → n₅ a ≡ k.mem a
-    done_same a out = store_bytes_outside k.mem 8 (top + STATUS_AT) (k.gpr 7) a (grind_qf only out)
+    done_same : (a : ℕ) → Outside a (top + HOST_STACK) (top + END) → n₆ a ≡ k.mem a
+    done_same a out =
+        store_bytes_outside n₅ 8 (top + STATUS_AT) (k.gpr 7) a (grind_qf only out)
+        ∙ store_bytes_outside k.mem 8 (top + GAS_AT) (k.gpr 3) a (grind_qf only out)
 
-    done_host : load_bytes n₅ 8 (top + HOST_STACK) ≡ b
-    done_host = load_bytes-store_bytes_apart k.mem 8 (top + STATUS_AT) (k.gpr 7) 8 (top + HOST_STACK) (inl omega) ∙ host_word_still
+    done_host : load_bytes n₆ 8 (top + HOST_STACK) ≡ b
+    done_host =
+        load_bytes-store_bytes_apart n₅ 8 (top + STATUS_AT) (k.gpr 7) 8 (top + HOST_STACK) (inl omega)
+        ∙ load_bytes-store_bytes_apart k.mem 8 (top + GAS_AT) (k.gpr 3) 8 (top + HOST_STACK) (inl omega)
+        ∙ host_word_still
 
-    done_stack : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → load_bytes n₅ 8 s ≡ load_bytes entered 8 s
+    done_stack : (s : ℕ) → b ≤ s → s + 8 ≤ b + 56 → load_bytes n₆ 8 s ≡ load_bytes entered 8 s
     done_stack s from to =
-        load_bytes_alike n₅ k.mem 8 s s (λ j below. done_same (s + j) (elim apart_own [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr omega ]))
+        load_bytes_alike n₆ k.mem 8 s s (λ j below. done_same (s + j) (elim apart_own [ inl under ↦ inl (omega (x.fits)) | inr over ↦ inr omega ]))
         ∙ stack_word_still s from to
 
     walks_done : Walk ending pc w (at (back_of c) (left done done_base refl done_host done_stack))
     unfolding update
     walks_done =
-        (set_mem w n₅, puts_word w STATUS_AT 7 _ top base (omega (x.fits)) (may_put STATUS_AT omega omega),
-         (done, sets (set_mem w n₅) 0 0 _ omega, walks_out done done_base refl done_host done_stack _))
+        (set_mem w n₅, puts_word w GAS_AT 3 _ top base (omega (x.fits)) (may_put GAS_AT omega omega),
+         (set_mem w n₆, puts_word (set_mem w n₅) STATUS_AT 7 _ top base (omega (x.fits)) (may_put STATUS_AT omega omega),
+          (done, sets (set_mem w n₆) 0 0 _ omega, walks_out done done_base refl done_host done_stack _)))
 
     -- From where the code ends, it returns 0, and the status is in its place.
     pub returns_end : pc ≡ x.leaves → (Goal : Process → Type 0)
@@ -545,8 +553,34 @@ mod _ (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x
         let r = left done done_base refl done_host done_stack in
         let fits : IsWellFormed w = stands.fits in
           (walks c.setup c.trace has_baseline ending
-            (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits))
+            (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits)))
             pc w (at (back_of c) r) coded low refl ran Goal
             (λ end arrived. arrived_at _ _ end Goal (on r end
               (gives done done_base refl done_host done_stack 0 end refl (walk_formed ending pc w (at (back_of c) r) ran fits) done_same arrived)
-              (load_bytes-store_bytes k.mem 8 (top + STATUS_AT) (k.gpr 7) (fits.0 7)))) at_host stands.is)
+              (load_bytes-store_bytes n₅ 8 (top + STATUS_AT) (k.gpr 7) (fits.0 7)))) at_host stands.is)
+
+    -- Same end transition, also exposing that `k.gpr 3` (gas) is saved at `[top + GAS_AT]`.
+    pub returns_end_gas : pc ≡ x.leaves → (Goal : Process → Type 0)
+        → ((r : Core) (end : Process) → Returned x c 0 r end
+            → (load_bytes r.mem 8 (top + STATUS_AT) ≡ k.gpr 7) × (load_bytes r.mem 8 (top + GAS_AT) ≡ k.gpr 3) → Goal end)
+        → Reaches c.setup.config no_calls at_host Goal
+    unfolding update
+    returns_end_gas here Goal on =
+        let ran = walks_done in
+        let there : pc ≡ sw + length ENTER + length HEAR = here ∙ called.leaves in
+        let coded : Coded c.setup c.trace has_baseline k.mem pc (spelling ending) =
+          rw ending_bytes (λ j byte found.
+            let place : pc + j ≡ sw + (length ENTER + (length HEAR + j)) = omega (there) in
+            rw place (switch_still (length ENTER + (length HEAR + j)) byte
+              (get_after ENTER (HEAR ++ LEAVE) (length HEAR + j) ∙ get_after HEAR LEAVE j ∙ found))) in
+        let low : pc + length (spelling ending) < 2 ^ 47 = rw ending_bytes (omega (there, called.low)) in
+        let r = left done done_base refl done_host done_stack in
+        let fits : IsWellFormed w = stands.fits in
+          (walks c.setup c.trace has_baseline ending
+            (legal tt (omega, omega) refl refl, (legal tt (omega, omega) refl refl, (legal omega omega refl refl, leave_legits)))
+            pc w (at (back_of c) r) coded low refl ran Goal
+            (λ end arrived. arrived_at _ _ end Goal (on r end
+              (gives done done_base refl done_host done_stack 0 end refl (walk_formed ending pc w (at (back_of c) r) ran fits) done_same arrived)
+              (load_bytes-store_bytes n₅ 8 (top + STATUS_AT) (k.gpr 7) (fits.0 7),
+               load_bytes-store_bytes_apart n₅ 8 (top + STATUS_AT) (k.gpr 7) 8 (top + GAS_AT) (inl omega)
+                 ∙ load_bytes-store_bytes k.mem 8 (top + GAS_AT) (k.gpr 3) (fits.0 3)))) at_host stands.is)

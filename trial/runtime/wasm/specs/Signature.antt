@@ -5,7 +5,7 @@
 -- crate `sig`.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
-from RattleGenerated.Prelude use Err, List, Ok, Result, cond, eqb, ltb, ◌≡◌
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, cond, eqb, ltb, ◌≡◌
 from RattleOwnership.References use RefValue
 from native.List use length
 from std.Logic use inl
@@ -40,15 +40,18 @@ Recovers id hash signature parameter found =
       | Ok key ↦ (parameter ≤ 255) × Recovered (recover_curve id) (recover_most id) hash signature parameter key
       | Err code ↦ cond (ltb 255 parameter) (inl 6) (recovery (recover_curve id) (recover_most id) hash signature parameter) ≡ inl code ]
 
--- `ed25519_batch_verify`: the price in cosmwasm-vm 2.3.7, and for a message that several signatures share 2,000 for each byte that is hashed again.
--- cosmwasm-vm doesn't have that yet: github.com/CosmWasm/cosmwasm/pull/2728.
-abbrev pub batch_price : (messages signatures keys : List (RefValue Bytes)) → ℕ
-batch_price messages signatures keys =
+-- `ed25519_batch_verify`:
+-- When `legacy` is false: the price in cosmwasm-vm 2.3.7, and for a message that several signatures share 2,000 for each byte that is hashed again
+-- (github.com/CosmWasm/cosmwasm/pull/2728), with messages of at most 128 KiB.
+-- When `legacy` is true: the price in cosmwasm-vm 2.2.11 (no extra shared-message charge, no per-message 128 KiB cap).
+abbrev pub batch_price : (messages signatures keys : List (RefValue Bytes)) (legacy : Bool) → ℕ
+batch_price messages signatures keys legacy =
     cond (eqb (length keys) 1) (36000000 + 10000000 * length signatures) (24000000 + 21000000 * length signatures)
-    + cond (eqb (length messages) 1) (2000 * (length (at messages 0) * (length signatures - 1))) 0
+    + cond legacy 0 (cond (eqb (length messages) 1) (2000 * (length (at messages 0) * (length signatures - 1))) 0)
 
--- The three regions are sections, with messages of at most 128 KiB, and this is the code of the batch and its price.
-abbrev pub Batched : (messages signatures keys : Bytes) (code price : ℕ) → Type 0
-Batched messages signatures keys code price =
-    (ms : List (RefValue Bytes)) × (ss : List (RefValue Bytes)) × (ks : List (RefValue Bytes)) × Sections 131072 ms messages
-    × Sections (length signatures) ss signatures × Sections (length keys) ks keys × (code ≡ batch ms ss ks) × (price ≡ batch_price ms ss ks)
+-- The three regions are sections, with messages of at most 128 KiB (or `length messages` in legacy mode), and this is the code of the batch and its price.
+abbrev pub Batched : (messages signatures keys : Bytes) (legacy : Bool) (code price : ℕ) → Type 0
+Batched messages signatures keys legacy code price =
+    (ms : List (RefValue Bytes)) × (ss : List (RefValue Bytes)) × (ks : List (RefValue Bytes))
+    × Sections (cond legacy (length messages) 131072) ms messages
+    × Sections (length signatures) ss signatures × Sections (length keys) ks keys × (code ≡ batch ms ss ks) × (price ≡ batch_price ms ss ks legacy)

@@ -5,7 +5,7 @@ NAMES = [("print", 1), ("print_i32", 2), ("print_i64", 3), ("input_len", 4), ("i
          ("db_next_value", 19), ("query_chain", 13), ("addr_canonicalize", 14), ("addr_humanize", 15), ("secp256k1_verify", 20),
          ("secp256k1_recover_pubkey", 21), ("secp256r1_verify", 22), ("secp256r1_recover_pubkey", 23), ("ed25519_verify", 24),
          ("ed25519_batch_verify", 25), ("bls12_381_aggregate_g1", 26), ("bls12_381_hash_to_g1", 27), ("bls12_381_hash_to_g2", 28),
-         ("bls12_381_pairing_equality", 29), ("abort", 12), ("bls12_381_aggregate_g2", 12)]
+         ("bls12_381_pairing_equality", 29), ("abort", 30), ("bls12_381_aggregate_g2", 12)]
 SPECTEST = ["print", "print_i32", "print_i64", "print_i32_i32", "print_i64_i64"]
 I32, I64 = 127, 126
 T = {I32: 'i32', I64: 'i64'}
@@ -15,7 +15,7 @@ SIG = {1: ([I32, I32], []), 2: ([I32], []), 3: ([I64], []), 4: ([], [I32]), 5: (
        15: ([I32, I32], [I32]), 16: ([I32, I32, I32], [I32]), 17: ([I32], [I32]), 18: ([I32], [I32]), 19: ([I32], [I32]),
        20: ([I32, I32, I32], [I32]), 21: ([I32, I32, I32], [I64]), 22: ([I32, I32, I32], [I32]), 23: ([I32, I32, I32], [I64]),
        24: ([I32, I32, I32], [I32]), 25: ([I32, I32, I32], [I32]), 26: ([I32, I32], [I32]), 27: ([I32] * 4, [I32]),
-       28: ([I32] * 4, [I32]), 29: ([I32] * 4, [I32])}
+       28: ([I32] * 4, [I32]), 29: ([I32] * 4, [I32]), 30: ([I32], [])}
 by = lambda s: '[ ' + ', '.join(str(c) for c in s.encode()) + ' ]'
 ls = lambda l: '[ ' + ', '.join(map(str, l)) + ' ]' if l else '[]'
 o = ["-- Copyright 2026 iqlusion", "-- SPDX-License-Identifier: Apache-2.0", "",

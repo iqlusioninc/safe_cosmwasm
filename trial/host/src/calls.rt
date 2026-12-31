@@ -4,7 +4,7 @@
 //! The host functions, on the parts of the memory that the program has sent. Each reads its regions as the interpreter's
 //! does, in the same order, and then runs the interpreter's own code on what they hold.
 
-use wasm::exec::{GAS, HOST, Near};
+use wasm::exec::{ABORTED, GAS, HOST, Near};
 use wasm::gas;
 use wasm::gas::Meter;
 use wasm::host;
@@ -17,6 +17,7 @@ use wasm::curves::{G1, G2, MOST_DST, MOST_MESSAGE, MOST_POINTS};
 use crate::known::{Piece, Stop, bound, fill, or_ends, piece, reaches, read};
 
 ghost { from native.List use get_elem?, length, set };
+ghost { from Rattle.wasm.specs.Abort use Aborts };
 ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
 ghost { from Rattle.wasm.specs.Iterator use Bound, Scans, item, shown };
 ghost { from Rattle.wasm.specs.Region use Holds, Valid, capacity, offset, word_bytes };
@@ -210,10 +211,10 @@ fn verify(known: &[Piece], id: u8, signed_ptr: u32, signature_ptr: u32, key_ptr:
 
 /// Checks a batch of Ed25519 signatures, from the regions with the messages, the signatures and the keys.
 #[total]
-fn batch(known: &[Piece], messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32, gas: &mut Meter) -> Result<u32, Stop>
+fn batch(known: &[Piece], messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32, legacy: bool, gas: &mut Meter) -> Result<u32, Stop>
     ensures {
         (code : _) (m : List ℕ) → result ≡ Ok code → Known m known.now → (x : _) × (s : _) × (k : _) × (price : _) × Holds m messages_ptr x
-        × Holds m signatures_ptr s × Holds m keys_ptr k × Batched x s k code price
+        × Holds m signatures_ptr s × Holds m keys_ptr k × Batched x s k legacy code price
         × (gas.new.left + price + region_price (length k) + region_price (length s) + region_price (length x) ≡ gas.old.left)
     }
     ensures gas { gas.new.left ≤ gas.old.left }
@@ -221,7 +222,23 @@ fn batch(known: &[Piece], messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32,
     let messages = read(known, messages_ptr, signature::MOST_MESSAGES, gas)?;
     let signatures = read(known, signatures_ptr, signature::MOST_SIGNATURES, gas)?;
     let keys = read(known, keys_ptr, signature::MOST_KEYS, gas)?;
-    or_ends(signature::batch(messages, signatures, keys, &mut u64::MAX, gas))
+    or_ends(signature::batch(messages, signatures, keys, legacy, &mut u64::MAX, gas))
+}
+
+/// Aborts the call with the message in the region at ptr (at most 2 MiB), charging `string_from_bytes_cost`.
+#[total]
+fn abort(h: &mut Host<'_>, known: &[Piece], ptr: u32, gas: &mut Meter) -> Result<(), Stop>
+    ensures aborts { (m : List ℕ) → result ≡ Ok tt → Known m known.now → Aborts ptr m gas.old.left gas.new.left h.new.aborted 19 }
+    ensures waits { (at n : ℕ) → result ≡ Err (types.known-Stop.Wants at n) → h.new ≡ h.old }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures keeps { Keeps h.old h.new }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let msg = read(known, ptr, host::MAX_ABORT, gas)?;
+    or_ends(gas::take(gas, gas::TEXT_FLAT))?;
+    or_ends(gas::times(gas, gas::TEXT_BYTE, msg.len() as u64))?;
+    h.aborted = Some(host::copied(msg));
+    Ok(())
 }
 
 #[total]
@@ -433,7 +450,7 @@ pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64,
         return Ok(Given::Number { r: code as u64 });
     }
     if id == host::ED25519_BATCH {
-        let code = batch(known, lo(a), lo(b), lo(c), gas)?;
+        let code = batch(known, lo(a), lo(b), lo(c), h.legacy_ed25519_batch, gas)?;
         return Ok(Given::Number { r: code as u64 });
     }
     if id == host::SECP256K1_RECOVER || id == host::SECP256R1_RECOVER {
@@ -455,6 +472,10 @@ pub fn answer(h: &mut Host<'_>, known: &[Piece], id: u8, a: u64, b: u64, c: u64,
     }
     if id == host::INPUT_READ {
         return Ok(input_read(h, lo(a), lo(b), lo(c)));
+    }
+    if id == host::ABORT {
+        abort(h, known, lo(a), gas)?;
+        return Err(Stop::Ends { code: ABORTED });
     }
     plain(h, id, a, gas)
 }

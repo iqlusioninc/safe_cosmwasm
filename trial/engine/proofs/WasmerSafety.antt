@@ -1,0 +1,51 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Explicit Wasmer-class memory-safety corollary theorems for the engine crate.
+-- Derived strictly from `Playing.antt` and `Foreign.antt` (zero new axioms,
+-- postulates, admits, or sorry).
+--
+-- Trusted boundary documented explicitly:
+--   `trial/engine/specs/Foreign.antt` states the 3 assumptions about `guest.c`
+--   (not proof-checked against C):
+--     1. `Is_place` / `Shows_place`: the place layout in memory (stack, memory,
+--        table, switch words, and the 1-word `TOP_IN` pointer).
+--     2. `First` / `Next` / `Ran`: calling `guest_begin` / `guest_resume` runs
+--        the proved x86 model from a `Called` state and exposes `(how, p)` on return.
+--     3. `TOP_IN` immutability: `word_in p TOP_IN ≡ x.place.top` (neither the
+--        compiled code nor the switch can write to `TOP_IN`).
+
+from Prim.Native.Nat use ℕ
+from Rattle.engine.crate.proofs.Playing use first_safe
+from Rattle.engine.specs.Foreign use Safe_first
+from Rattle.engine.specs.Playing use Compiled, Has_run, Is_of, Played, Plays, Went, parts_of
+from Rattle.host.types use talk-Session as Session
+from Rattle.wasmc.specs.Inside use Ruled_end
+from Rattle.wasmc.specs.Messages use Log
+from Rattle.wasmc.specs.Module use Named
+from Rattle.wasmc.specs.Served use status_of
+from std.List use List
+from std.Path use ◌≡◌
+
+pub engine_memory_safety_of_has_run : (code : List ℕ) (s s' : Session) (status : ℕ)
+    → Has_run code s s' status
+    → (it : Compiled)
+      × Named it.m
+      × Plays (parts_of it) it.w it.gas code
+      × (log : Log)
+      × Went s log s'
+      × Ruled_end (parts_of it) it.w it.gas log status
+engine_memory_safety_of_has_run code s s' status (it, (named, _, plays), (log, went, ruled)) =
+    (it, named, plays, log, went, ruled)
+
+pub engine_status_matches_ruled_end : (code : List ℕ) (s s' : Session) (status : ℕ)
+    → Has_run code s s' status
+    → (it : Compiled) × (log : Log) × (ruled : Ruled_end (parts_of it) it.w it.gas log status) × (status ≡ status_of ruled.end)
+engine_status_matches_ruled_end code s s' status (it, _, (log, _, ruled)) =
+    (it, log, ruled, ruled.status_is)
+
+pub engine_first_call_returns_safely : (it : Compiled) (code : List ℕ)
+    → Is_of it code
+    → Safe_first code
+engine_first_call_returns_safely it code is_of =
+    first_safe it code is_of

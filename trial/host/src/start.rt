@@ -6,9 +6,9 @@
 //! before and after it.
 
 use wasm::host::{Host, ITERATOR_ROOM, copied};
-use wasm::exec::QUERY;
+use wasm::exec::{ABORTED, QUERY};
 use wasm::job;
-use wasm::job::{Job, sized, trap, u32_le, u64_le, unlimited, write_storage};
+use wasm::job::{Job, LEGACY_ED25519_BATCH, sized, trap, u32_le, u64_le, unlimited, write_storage};
 use wasm::module;
 use wasm::module::{I32, Module};
 use wasm::reader::byte;
@@ -99,6 +99,7 @@ pub fn ready<'a>(bytes: &'a [u8], pos: usize, it: Job<'a>, m: &Module) -> Plan<'
     let host = Host {
         input, out: says(b"module: ok\n"), echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None,
         crypto, wants: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices, costs,
+        aborted: None, legacy_ed25519_batch: flags & LEGACY_ED25519_BATCH != 0,
     };
     let session = Session {
         host, args: Vec::new(), ptrs: Vec::new(),
@@ -165,7 +166,7 @@ fn entry<'a>(bytes: &'a [u8], plan: &mut Plan<'a>, m: &Module) -> bool
 pub fn finish(bytes: &[u8], plan: Plan<'_>) -> Vec<u8> {
     let Plan { session, pos, count, priced, wasm: _, entry: _ } = plan;
     let Session { host, args: _, ptrs: _, allocates: _, frees: _, fits: _, waiting: _, held: _, now, gas, spare, left: _, room: _ } = session;
-    let Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, crypto: _, wants, iterators: _, room: _, prices: _, costs: _ } = host;
+    let Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, crypto: _, wants, iterators: _, room: _, prices: _, costs: _, aborted, legacy_ed25519_batch: _ } = host;
     let mut out = out;
     let mut pos = pos;
     let mut gas = gas;
@@ -179,7 +180,15 @@ pub fn finish(bytes: &[u8], plan: Plan<'_>) -> Vec<u8> {
         }
         Now::Over { end: End::Code { code } } => {
             // The request stands at the end.
-            if code != QUERY {
+            if code == ABORTED {
+                if let Some(msg) = aborted {
+                    push_str(&mut out, b"abort ");
+                    push_hex(&mut out, &msg);
+                    out.push(b'\n');
+                } else {
+                    trap(&mut out, code);
+                }
+            } else if code != QUERY {
                 trap(&mut out, code);
             }
             true

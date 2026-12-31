@@ -1,0 +1,331 @@
+-- Copyright 2026 iqlusion
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Explicit Wasmer-class memory-safety corollary theorems derived strictly from
+-- the proved compiler, switch, place, runtime access, and module contracts.
+-- Zero new axioms, postulates, admits, or sorry.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.parts.specs.Lay use lay_head, lay_rm
+use Rattle.parts.specs.Lay
+from Rattle.wasm.specs.Access use Loads, Stores, size
+from Rattle.wasm.types use module-Ins
+from Rattle.wasmc.crate.proofs.Switch use Words, rest, returns_end_gas, returns_question
+from Rattle.wasmc.specs.Called use Asked, Call, Called, Outside, Returned, back_of, bytes_now, low_of, question
+from Rattle.wasmc.specs.Flow use At
+from Rattle.wasmc.specs.Inside use Ruled_end, Runs_inside
+from Rattle.wasmc.specs.Module use Finish, Func, Hand, Parts, Talk, found, run, words_of
+from Rattle.wasmc.specs.Place use HasFile, HasTable, Rest, Setting, Stands_at, TABLE, layout
+from Rattle.wasmc.specs.Process use no_calls
+from Rattle.wasmc.specs.Straight use top, under
+from Rattle.wasmc.specs.Switch use END, ENTER, GAS_AT, HEAR, HOST_STACK, LEAVE, STATUS_AT, SWITCH, ending, spelling
+from Rattle.wasmc.specs.World use World, copies, fills, grows, loads, stores
+from Rattle.wasmc.types use elf-ROOM, elf-SPACE, elf-STACK
+from Rattle.x64.specs.State use Core
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write, load_bytes
+from WasmThread.Cores use IsCore
+from WasmThread.Setup use Process
+from WasmThread.Thread use Reaches
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use Err, None, Result, Some, ⊤
+
+-- ============================================================================
+-- 1. No host memory corruption
+--    Every byte outside the contract place ([low_of x, x.place.top + elf-SPACE)),
+--    the switch's 6 private words ([x.place.top + HOST_STACK, x.place.top + END)),
+--    and the 48-byte host callee-save frame ([rsp - 48, rsp)) is identically
+--    preserved across any call to the switch.
+-- ============================================================================
+
+pub no_host_memory_corruption : (x : Setting) (c : Call) (how : ℕ) (r : Core) (process : Process)
+    → Returned x c how r process
+    → (a : ℕ)
+    → Outside a (low_of x) (x.place.top + elf-SPACE)
+    → Outside a (x.place.top + HOST_STACK) (x.place.top + END)
+    → Outside a (c.core.gpr 4 - 48) (c.core.gpr 4)
+    → r.mem a ≡ c.core.mem a
+no_host_memory_corruption x c how r process ret a out_place out_own out_stack =
+    ret.others a out_place out_own out_stack
+
+-- ============================================================================
+-- 2. No zero-page or u32-wraparound out-of-bounds access (GHSA-xv44-vp5v-pq59)
+--    All effective addresses are computed in unbounded ℕ (p % 2^32 + offset + size).
+--    For 0-page dynamic memory (length memory ≡ 0), EVERY load/store traps
+--    with Err 4 (OUT_OF_BOUNDS) and leaves memory unmodified.
+--    For u32 wraparound (e.g. addr = 0xffff_fff0, offset = 0x20 on 1-page memory),
+--    NO load/store succeeds.
+-- ============================================================================
+
+size_positive : (op : ℕ) → 1 ≤ size op
+unfolding size
+size_positive op = grind_qf
+
+pub access_loads_oob_no_wrap : (i : module-Ins) (memory before after : List ℕ) (result : Result ⊤ ℕ)
+    → Loads i memory before after result
+    → (s : List ℕ) (p : ℕ)
+    → before ≡ s ++ [ p ]
+    → length memory < p % 4294967296 + i.a + size i.op
+    → result ≡ Err 4
+access_loads_oob_no_wrap i memory before after result ld s p is_before oob =
+    ld.outside s p is_before oob
+
+pub access_stores_oob_no_wrap : (i : module-Ins) (memory memory' before after : List ℕ) (result : Result ⊤ ℕ)
+    → Stores i memory memory' before after result
+    → (s : List ℕ) (p v : ℕ)
+    → before ≡ s ++ [ p ] ++ [ v ]
+    → length memory < p % 4294967296 + i.a + size i.op
+    → (result ≡ Err 4) × (memory' ≡ memory)
+access_stores_oob_no_wrap i memory memory' before after result st s p v is_before oob =
+    st.outside s p v is_before oob
+
+pub access_loads_zero_page_oob : (i : module-Ins) (memory before after : List ℕ) (result : Result ⊤ ℕ)
+    → Loads i memory before after result
+    → length memory ≡ 0
+    → (s : List ℕ) (p : ℕ)
+    → before ≡ s ++ [ p ]
+    → result ≡ Err 4
+access_loads_zero_page_oob i memory before after result ld empty s p is_before =
+    ld.outside s p is_before (omega (empty, size_positive i.op))
+
+pub access_stores_zero_page_oob : (i : module-Ins) (memory memory' before after : List ℕ) (result : Result ⊤ ℕ)
+    → Stores i memory memory' before after result
+    → length memory ≡ 0
+    → (s : List ℕ) (p v : ℕ)
+    → before ≡ s ++ [ p ] ++ [ v ]
+    → (result ≡ Err 4) × (memory' ≡ memory)
+access_stores_zero_page_oob i memory memory' before after result st empty s p v is_before =
+    st.outside s p v is_before (omega (empty, size_positive i.op))
+
+pub access_loads_u32_wrap_oob : (i : module-Ins) (memory before after : List ℕ) (result : Result ⊤ ℕ)
+    → Loads i memory before after result
+    → length memory ≡ 65536
+    → i.a ≡ 32
+    → (s : List ℕ)
+    → before ≡ s ++ [ 4294967280 ]
+    → result ≡ Err 4
+access_loads_u32_wrap_oob i memory before after result ld one_page off s is_before =
+    ld.outside s 4294967280 is_before (omega (one_page, off, size_positive i.op))
+
+pub access_stores_u32_wrap_oob : (i : module-Ins) (memory memory' before after : List ℕ) (result : Result ⊤ ℕ)
+    → Stores i memory memory' before after result
+    → length memory ≡ 65536
+    → i.a ≡ 32
+    → (s : List ℕ) (v : ℕ)
+    → before ≡ s ++ [ 4294967280 ] ++ [ v ]
+    → (result ≡ Err 4) × (memory' ≡ memory)
+access_stores_u32_wrap_oob i memory memory' before after result st one_page off s v is_before =
+    st.outside s 4294967280 v is_before (omega (one_page, off, size_positive i.op))
+
+pub world_loads_zero_page_oob : (i : module-Ins) (w : World) (s : List ℕ)
+    → length w.memory ≡ 0
+    → loads i w s ≡ None
+unfolding loads
+world_loads_zero_page_oob i w s empty = grind_qf only (empty, size_positive i.op)
+
+pub world_stores_zero_page_oob : (i : module-Ins) (w : World) (s : List ℕ)
+    → length w.memory ≡ 0
+    → stores i w s ≡ None
+unfolding stores
+world_stores_zero_page_oob i w s empty = grind_qf only (empty, size_positive i.op)
+
+pub world_loads_oob_no_wrap : (i : module-Ins) (w : World) (s : List ℕ)
+    → length w.memory < top 0 s % 4294967296 + i.a + size i.op
+    → loads i w s ≡ None
+unfolding loads
+world_loads_oob_no_wrap i w s oob = grind_qf only oob
+
+pub world_stores_oob_no_wrap : (i : module-Ins) (w : World) (s : List ℕ)
+    → length w.memory < top 1 s % 4294967296 + i.a + size i.op
+    → stores i w s ≡ None
+unfolding stores
+world_stores_oob_no_wrap i w s oob = grind_qf only oob
+
+pub world_copies_oob : (w : World) (s : List ℕ)
+    → (length w.memory < top 2 s % 4294967296 + top 0 s % 4294967296)
+      ⊎ (length w.memory < top 1 s % 4294967296 + top 0 s % 4294967296)
+    → copies w s ≡ None
+unfolding copies
+world_copies_oob w s oob = grind_qf only oob
+
+pub world_fills_oob : (w : World) (s : List ℕ)
+    → length w.memory < top 2 s % 4294967296 + top 0 s % 4294967296
+    → fills w s ≡ None
+unfolding fills
+world_fills_oob w s oob = grind_qf only oob
+
+pub no_zero_page_or_wrap_oob : (i : module-Ins) (w : World) (s : List ℕ)
+    → ((length w.memory ≡ 0) ⊎ (length w.memory < top 0 s % 4294967296 + i.a + size i.op))
+    → loads i w s ≡ None
+no_zero_page_or_wrap_oob i w s (inl empty) = world_loads_zero_page_oob i w s empty
+no_zero_page_or_wrap_oob i w s (inr oob) = world_loads_oob_no_wrap i w s oob
+
+pub grows_over_limit_fails : (w : World) (s : List ℕ)
+    → w.most < length w.memory / 65536 + top 0 s % 4294967296
+    → grows w s ≡ (under 1 s ++ [ 4294967295 ], w)
+unfolding grows
+grows_over_limit_fails w s over = grind_qf only over
+
+-- ============================================================================
+-- 3. No sandbox escape or W^X violation (CWA-2026-006 class)
+--    In `layout x.place`:
+--      - The code region (`HasFile`) is executable and NOT writable.
+--      - The 2-entry trampoline table (`HasTable`) is readable and NOT writable.
+--      - Every address outside place/table/code is unmapped.
+--    Under `no_calls`, zero Linux syscalls can reply or move.
+--    Control returns from `Called` only to `back_of c`, and `x.hears` / `x.leaves`
+--    are pinned strictly into `SWITCH`.
+-- ============================================================================
+
+pub code_region_not_writable : (x : Setting) (a : ℕ)
+    → x.place.code ≤ a → a < x.place.code + x.place.size
+    → (can_write (layout x.place a) ≡ false) × (can_fetch (layout x.place a) ≡ true)
+unfolding layout
+code_region_not_writable x a low high = grind_qf only (x.fits, low, high)
+
+pub table_region_not_writable : (x : Setting) (a : ℕ)
+    → x.place.top + TABLE ≤ a → a < x.place.top + TABLE + 16
+    → (can_write (layout x.place a) ≡ false) × (can_read (layout x.place a) ≡ true)
+unfolding layout
+table_region_not_writable x a low high = grind_qf only (x.fits, low, high)
+
+pub outside_place_unmapped : (x : Setting) (a : ℕ)
+    → Outside a (low_of x) (x.place.top + elf-SPACE)
+    → Outside a (x.place.top + TABLE) (x.place.top + TABLE + 16)
+    → Outside a x.place.code (x.place.code + x.place.size)
+    → layout x.place a ≡ Permission.unmapped
+unfolding layout
+outside_place_unmapped x a out_mem out_tbl out_code = grind_qf only (out_mem, out_tbl, out_code)
+
+pub no_sandbox_escape_or_wx_violation : (x : Setting) (r0 : Rest) (pc : ℕ) (core : Core) (process : Process)
+    (sw : ℕ) (c : Call) (call_proc : Process) (how : ℕ) (r : Core) (ret_proc : Process)
+    → Stands_at x r0 pc core process
+    → Called x sw c call_proc
+    → Returned x c how r ret_proc
+    → HasFile core.mem x
+      × HasTable core.mem x
+      × ((a : ℕ) → x.place.code ≤ a → a < x.place.code + x.place.size → can_write (layout x.place a) ≡ false)
+      × ((a : ℕ) → x.place.top + TABLE ≤ a → a < x.place.top + TABLE + 16 → can_write (layout x.place a) ≡ false)
+      × ((a : ℕ) → can_write (layout x.place a) ≡ false → core.mem a ≡ r0.others a)
+      × IsCore view c.setup c.trace r (back_of c) ret_proc
+no_sandbox_escape_or_wx_violation x r0 pc core process sw c call_proc how r ret_proc stands called ret =
+    (stands.has_file,
+     stands.has_table,
+     (λ a low high. (code_region_not_writable x a low high).0),
+     (λ a low high. (table_region_not_writable x a low high).0),
+     stands.outside,
+     ret.is)
+
+pub no_syscalls_will_reply : no_calls.willReply ≡ λ _ _ _. false
+no_syscalls_will_reply = refl
+
+pub no_syscalls_will_move : no_calls.willMove ≡ λ _ _. false
+no_syscalls_will_move = refl
+
+-- ============================================================================
+-- 4. No stack overflow or host register clobber (wasmvm #744 class)
+--    `Returned` restores host `rsp` (`c.core.gpr 4 + 8`) and all callee-saved
+--    registers (`rbx`, `rbp`, `r12`..`r15`).
+--    `Asked` bounds `question` within `[low_of x, x.place.top - 48]` and
+--    `bytes_now` within `[0, elf-ROOM]`.
+--    In `Module.run`, exceeding remaining stack `room` returns `Finish.Deep`.
+-- ============================================================================
+
+pub no_stack_overflow_or_register_clobber : (x : Setting) (c : Call) (how : ℕ) (r : Core) (process : Process)
+    → Returned x c how r process
+    → (r.gpr 4 ≡ c.core.gpr 4 + 8)
+      × (r.gpr 3 ≡ c.core.gpr 3)
+      × (r.gpr 5 ≡ c.core.gpr 5)
+      × (r.gpr 12 ≡ c.core.gpr 12)
+      × (r.gpr 13 ≡ c.core.gpr 13)
+      × (r.gpr 14 ≡ c.core.gpr 14)
+      × (r.gpr 15 ≡ c.core.gpr 15)
+no_stack_overflow_or_register_clobber x c how r process ret =
+    (ret.stack, ret.rbx, ret.rbp, ret.r12, ret.r13, ret.r14, ret.r15)
+
+pub asked_question_in_stack_bounds : (x : Setting) (r : Core)
+    → Asked x r
+    → (low_of x ≤ question x r) × (question x r + 48 ≤ x.place.top) × (bytes_now x r ≤ elf-ROOM)
+asked_question_in_stack_bounds x r asked = (asked.above, asked.below, asked.sized)
+
+pub call_depth_overflow_ends_deep : (all : Parts) (n : ℕ) (f : Func) (room : ℕ) (m : At) (t : Talk)
+    (i : module-Ins) (g : _)
+    → get_elem? f.code m.pc ≡ some i
+    → i.cost ≤ m.gas
+    → i.op ≡ 16
+    → get_elem? all.funcs i.a ≡ some (some g)
+    → room < f.words + 1 + words_of g
+    → run all (suc n) f room m t ≡ Some (Finish.Deep, t)
+unfolding run found
+call_depth_overflow_ends_deep all n f room m t i g has_i has_gas is_call has_g too_deep =
+    let not_spent : ltb m.gas i.cost ≡ false = grind_qf only has_gas in
+    let deep : ltb room (f.words + 1 + words_of g) ≡ true = grind_qf only too_deep in
+    rw (has_i, not_spent, is_call, has_g, deep) refl
+
+-- ============================================================================
+-- 5. No table OOB, null, or signature-mismatch dispatch (`call_indirect`)
+--    Whenever `get_elem? h.aims (top 0 m.s % 2^32)` is `None` (OOB) or
+--    `Some None` (null or wrong function signature), `run` returns
+--    `Some (Finish.Trapped, t)`.
+-- ============================================================================
+
+pub no_table_oob_or_null_dispatch : (all : Parts) (n : ℕ) (f : Func) (room : ℕ) (m : At) (t : Talk)
+    (i : module-Ins) (h : Hand)
+    → get_elem? f.code m.pc ≡ some i
+    → i.cost ≤ m.gas
+    → i.op ≡ 17
+    → get_elem? all.hands i.a ≡ some (some h)
+    → f.words + 1 + h.words ≤ room
+    → ((get_elem? h.aims (top 0 m.s % 4294967296) ≡ None)
+       ⊎ (get_elem? h.aims (top 0 m.s % 4294967296) ≡ Some None))
+    → run all (suc n) f room m t ≡ Some (Finish.Trapped, t)
+unfolding run found
+no_table_oob_or_null_dispatch all n f room m t i h has_i has_gas is_ind has_h has_room (inl bad_slot) =
+    let not_spent : ltb m.gas i.cost ≡ false = grind_qf only has_gas in
+    let enough : ltb room (f.words + 1 + h.words) ≡ false = grind_qf only has_room in
+    rw (has_i, not_spent, is_ind, has_h, enough, bad_slot) refl
+no_table_oob_or_null_dispatch all n f room m t i h has_i has_gas is_ind has_h has_room (inr bad_slot) =
+    let not_spent : ltb m.gas i.cost ≡ false = grind_qf only has_gas in
+    let enough : ltb room (f.words + 1 + h.words) ≡ false = grind_qf only has_room in
+    rw (has_i, not_spent, is_ind, has_h, enough, bad_slot) refl
+
+-- ============================================================================
+-- 6. Gas saved on every exit of the 131-byte SWITCH
+--    `SWITCH` has length 131 (ENTER: 43, HEAR: 51, LEAVE: 37).
+--    On BOTH `hearing` (how ≡ 1) and `ending` (how ≡ 0), the switch saves
+--    `k.gpr 3` (gas) into `[x.place.top + GAS_AT]` before returning to the host.
+-- ============================================================================
+
+pub switch_length_131 : length SWITCH ≡ 131
+switch_length_131 = refl
+
+pub switch_part_lengths : (length ENTER ≡ 43) × (length HEAR ≡ 51) × (length LEAVE ≡ 37)
+switch_part_lengths = (refl, refl, refl)
+
+pub gas_saved_on_hearing_exit : (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x sw c process)
+    (pc : ℕ) (k : Core) (at_host : Process) (stands : Stands_at x (rest x sw c process called) pc k at_host)
+    (base : k.gpr 15 ≡ x.place.top) (here : pc ≡ x.hears)
+    (Goal : Process → Type 0)
+    → ((r : Core) (end : Process) → Returned x c 1 r end
+        → load_bytes r.mem 8 (x.place.top + GAS_AT) ≡ k.gpr 3 → Goal end)
+    → Reaches c.setup.config no_calls at_host Goal
+gas_saved_on_hearing_exit x sw c process called pc k at_host stands base here Goal on =
+    returns_question x sw c process called pc k at_host stands base here Goal
+      (λ r end ret words. on r end ret words.gas)
+
+pub gas_saved_on_every_exit : (x : Setting) (sw : ℕ) (c : Call) (process : Process) (called : Called x sw c process)
+    (pc : ℕ) (k : Core) (at_host : Process) (stands : Stands_at x (rest x sw c process called) pc k at_host)
+    (base : k.gpr 15 ≡ x.place.top) (here : pc ≡ x.leaves)
+    (Goal : Process → Type 0)
+    → ((r : Core) (end : Process) → Returned x c 0 r end
+        → load_bytes r.mem 8 (x.place.top + GAS_AT) ≡ k.gpr 3 → Goal end)
+    → Reaches c.setup.config no_calls at_host Goal
+gas_saved_on_every_exit x sw c process called pc k at_host stands base here Goal on =
+    returns_end_gas x sw c process called pc k at_host stands base here Goal
+      (λ r end ret (_, gas_saved). on r end ret gas_saved)

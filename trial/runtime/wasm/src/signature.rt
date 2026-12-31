@@ -90,19 +90,26 @@ fn hashed_again(messages: &[&[u8]], count: u64) -> u64
 
 /// Checks a batch of Ed25519 signatures, each by itself. The three regions hold sections.
 #[total]
-pub fn batch(messages: &[u8], signatures: &[u8], keys: &[u8], fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+pub fn batch(messages: &[u8], signatures: &[u8], keys: &[u8], legacy: bool, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
     requires { (length messages.now ≤ 33555456) × (length signatures.now ≤ 17408) × (length keys.now ≤ 9216) }
     ensures {
-        (code : _) → result ≡ Ok code → (price : _) × Batched messages.now signatures.now keys.now code price × (gas.new.left + price ≡ gas.old.left)
+        (code : _) → result ≡ Ok code → (price : _) × Batched messages.now signatures.now keys.now legacy code price × (gas.new.left + price ≡ gas.old.left)
     }
     ensures fuel { fuel.new ≤ fuel.old }
     ensures gas { gas.new.left ≤ gas.old.left }
 {
     charge(fuel, MESSAGE_FUEL * (messages.len() + signatures.len() + keys.len()) as u64)?;
-    let Some(ms) = sections(messages, MOST_MESSAGE) else { return Err(HOST) };
+    let msg_limit = if legacy { messages.len() } else { MOST_MESSAGE };
+    let Some(ms) = sections(messages, msg_limit) else { return Err(HOST) };
     let Some(ss) = sections(signatures, signatures.len()) else { return Err(HOST) };
     let Some(ks) = sections(keys, keys.len()) else { return Err(HOST) };
     let count = ss.len() as u64;
+    if legacy {
+        gas::take(gas, checks(ks.len(), count) * MICROSECOND)?;
+        let extra = if ms.len() != 1 || count == 0 { 0 } else { ms[0].len() as u64 * (count - 1) };
+        charge(fuel, SIGNATURE_FUEL * count + MESSAGE_FUEL * extra)?;
+        return Ok(edwards::batch(&edwards::ed25519(), &ms, &ss, &ks));
+    }
     let again = hashed_again(&ms, count);
     gas::take(gas, checks(ks.len(), count) * MICROSECOND + again * HASHED_BYTE)?;
     charge(fuel, SIGNATURE_FUEL * count + MESSAGE_FUEL * again)?;

@@ -11,9 +11,14 @@ mod machine;
 
 /// The status if no code ran. The others are the compiled code's.
 const NOTHING: u64 = 255;
+/// The most contracts kept decoded and compiled in memory at once.
+const MAX_CONTRACTS: usize = 128;
 
 use host::start;
+use wasm::job::write_storage;
 use wasm::module::Module;
+use wasm::reader::byte;
+use wasm::text::{push_dec, push_str};
 use host::talk;
 use host::talk::Now;
 use machine::Code;
@@ -52,6 +57,10 @@ fn contract(known: &mut Vec<Contract>, wasm: &[u8], max: usize) -> Result<usize,
         k += 1;
     }
     let module = start::read(wasm, max)?;
+    if known.len() >= MAX_CONTRACTS {
+        let _ = known.remove(0);
+        k = known.len();
+    }
     known.push(Contract { wasm: wasm.to_vec(), max, module, programs: Vec::new() });
     Ok(k)
 }
@@ -74,6 +83,42 @@ fn program(known: &mut Vec<Program>, wasm: &[u8], entry: &[u8]) -> Option<usize>
     let code = Code::new(&file)?;
     known.push(Program { entry: entry.to_vec(), code });
     Some(k)
+}
+
+/// Formats an `End::Gone { asked: false }` exit with the gas saved by the switch's `ending`.
+fn finish_ended(bytes: &[u8], plan: start::Plan<'_>, gas_left: u64) -> Vec<u8> {
+    let start::Plan { session, pos, count, priced, wasm: _, entry: _ } = plan;
+    let talk::Session { host, args: _, ptrs: _, allocates: _, frees: _, fits: _, waiting: _, held: _, now: _, gas: _, spare: _, left: _, room: _ } = session;
+    let wasm::host::Host { input: _, out, echo: _, store, read_only: _, prefix: _, answers: _, asked, crypto: _, wants, iterators: _, room: _, prices: _, costs: _, aborted: _, legacy_ed25519_batch: _ } = host;
+    let mut out = out;
+    let mut pos = pos;
+    push_str(&mut out, b"ended\n");
+    if priced {
+        push_str(&mut out, b"gas ");
+        push_dec(&mut out, gas_left);
+        out.push(b'\n');
+    }
+    if let Some(request) = asked {
+        push_str(&mut out, b"query ");
+        wasm::text::push_hex(&mut out, &request);
+        out.push(b'\n');
+        return out;
+    }
+    if let Some(request) = wants {
+        push_str(&mut out, b"crypto ");
+        wasm::text::push_hex(&mut out, &request);
+        out.push(b'\n');
+        return out;
+    }
+    for _ in 0..count {
+        let Some(kind) = byte(bytes, &mut pos) else { break };
+        if kind != 3 {
+            push_str(&mut out, b"error: bad job\n");
+            break;
+        }
+        write_storage(&store, &mut out);
+    }
+    out
 }
 
 /// Gives the status and the output.
@@ -100,12 +145,20 @@ fn run(known: &mut Vec<Contract>, job: &[u8]) -> (u64, Vec<u8>)
         let Some(k) = program(&mut contract.programs, plan.wasm, plan.entry) else {
             return (NOTHING, b"error: can't compile\n".to_vec());
         };
-        status = machine::play(&mut plan.session, contract.programs[k].code.bytes());
+        let (st, gas_left) = machine::play(&mut plan.session, contract.programs[k].code.bytes());
+        status = st;
         let over = match &plan.session.now {
             Now::Over { .. } => true,
             _ => false,
         };
         if !over {
+            let was_asking = match &plan.session.now {
+                Now::Works { .. } => true,
+                _ => false,
+            };
+            if !was_asking {
+                return (status, finish_ended(job, plan, gas_left));
+            }
             talk::gone(&mut plan.session);
         }
     }

@@ -103,6 +103,12 @@ again_most n count a b =
     let less : count - 1 ≤ 4352 = omega only b in
     le_trans (mul-le-mul a less) (omega only)
 
+-- In legacy mode, messages can be up to the whole region (33,555,456 bytes).
+legacy_extra_most : (n count : ℕ) → n ≤ 33555456 → count ≤ 4352 → n * (count - 1) ≤ 146033344512
+legacy_extra_most n count a b =
+    let less : count - 1 ≤ 4352 = omega only b in
+    le_trans (mul-le-mul a less) (omega only)
+
 at_first : (l : List (RefValue Bytes)) (x : RefValue Bytes) → get_elem? l 0 ≡ Some x → at l 0 ≡ x.now
 unfolding at
 at_first l x is = rw is refl
@@ -117,16 +123,84 @@ signature-hashed_again-returns known =
     let first = at_first known.args.messages.now _ known.element-messages.is in
     rw (first, ← known.len-2.ensures.value) grind_qf
 
+pub signature-batch-overflow_mul-extra : needs.signature-batch-overflow_mul-extra-goal
+signature-batch-overflow_mul-extra known =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    let small = section_small {𝓁} _ _ _ ms.0 0 known.element-value.value
+        (subst (λ (l : List (RefValue Bytes)). get_elem? l 0 ≡ Some known.element-value.value) known.deref.ensures.value known.element-value.is) in
+    let limit_le : known.if-legacy.msg_limit ≤ 33555456 =
+        elim known.if-legacy.branch [
+          | inl way ↦ omega only (way.msg_limit-is, way.len-msg_limit.ensures.value, known.requires)
+          | inr way ↦ omega only way.msg_limit-is ] in
+    let n_le : known.len-else-count-eq0.result ≤ 33555456 = omega only (known.len-else-count-eq0.ensures.value, small, limit_le) in
+    let count_le : known.count.result ≤ 4352 =
+        let ss = read _ _ _ _ known.in-Some-sections.is known.sections-ss.ensures.value in
+        omega only (known.count.is, known.len-6.ensures.value, ss.1, known.requires) in
+    omega only (legacy_extra_most known.len-else-count-eq0.result known.count.result n_le count_le)
+
+pub signature-batch-overflow_mul-extra-then-legacy : needs.signature-batch-overflow_mul-extra-then-legacy-goal
+signature-batch-overflow_mul-extra-then-legacy known =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    let ss = read _ _ _ _ known.in-Some-sections.is known.sections-ss.ensures.value in
+    let count_le : known.count.result ≤ 4352 = omega only (known.count.is, known.len-6.ensures.value, ss.1, known.requires) in
+    let limit_le : known.if-legacy.msg_limit ≤ 33555456 =
+        elim known.if-legacy.branch [
+          | inl way ↦ omega only (way.msg_limit-is, way.len-msg_limit.ensures.value, known.requires)
+          | inr way ↦ omega only way.msg_limit-is ] in
+    elim known.after-if-len-ne1.branch [
+      | inl way ↦ omega only way.extra-is
+      | inr way ↦
+        let small = section_small {𝓁} _ _ _ ms.0 0 way.element-value.value
+            (subst (λ (l : List (RefValue Bytes)). get_elem? l 0 ≡ Some way.element-value.value) way.deref.ensures.value way.element-value.is) in
+        let n_le : way.len-else-count-eq0.result ≤ 33555456 = omega only (way.len-else-count-eq0.ensures.value, small, limit_le) in
+        omega only (way.extra-is, way.extra.is, legacy_extra_most way.len-else-count-eq0.result known.count.result n_le count_le) ]
+
+pub signature-batch-overflow_add-count : needs.signature-batch-overflow_add-count-goal
+signature-batch-overflow_add-count known =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    let ss = read _ _ _ _ known.in-Some-sections.is known.sections-ss.ensures.value in
+    let count_le : known.count.result ≤ 4352 = omega only (known.count.is, known.len-6.ensures.value, ss.1, known.requires) in
+    let limit_le : known.if-legacy.msg_limit ≤ 33555456 =
+        elim known.if-legacy.branch [
+          | inl way ↦ omega only (way.msg_limit-is, way.len-msg_limit.ensures.value, known.requires)
+          | inr way ↦ omega only way.msg_limit-is ] in
+    elim known.after-if-len-ne1.branch [
+      | inl way ↦ omega only (way.extra-is, count_le)
+      | inr way ↦
+        let small = section_small {𝓁} _ _ _ ms.0 0 way.element-value.value
+            (subst (λ (l : List (RefValue Bytes)). get_elem? l 0 ≡ Some way.element-value.value) way.deref.ensures.value way.element-value.is) in
+        let n_le : way.len-else-count-eq0.result ≤ 33555456 = omega only (way.len-else-count-eq0.ensures.value, small, limit_le) in
+        omega only (way.extra-is, way.extra.is, count_le, legacy_extra_most way.len-else-count-eq0.result known.count.result n_le count_le) ]
+
 pub signature-batch-hashed_again-again-requires-clause-short : needs.signature-batch-hashed_again-again-requires-clause-short-goal
 signature-batch-hashed_again-again-requires-clause-short known i item at =
     let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
-    section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref.ensures.value at)
+    let small = section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref-2.ensures.value at) in
+    let limit_is : known.if-legacy.msg_limit ≡ 131072 =
+        elim known.if-legacy.branch [
+          | inl way ↦ absurd (grind_qf (way.if-legacy.is, known.if-legacy-2.is))
+          | inr way ↦ way.msg_limit-is ] in
+    subst (λ m. length item.now ≤ m) limit_is small
 
 pub signature-batch-batch-requires : needs.signature-batch-batch-requires-goal
 signature-batch-batch-requires known i item at =
     let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
-    let small = section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref-2.ensures.value at) in
-    omega only small
+    let small = section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref-then-legacy.ensures.value at) in
+    let limit_le : known.if-legacy.msg_limit ≤ 33555456 =
+        elim known.if-legacy.branch [
+          | inl way ↦ omega only (way.msg_limit-is, way.len-msg_limit.ensures.value, known.requires)
+          | inr way ↦ omega only way.msg_limit-is ] in
+    omega only (small, limit_le)
+
+pub signature-batch-batch-2-requires : needs.signature-batch-batch-2-requires-goal
+signature-batch-batch-2-requires known i item at =
+    let ms = read _ _ _ _ known.in-Some.is known.sections-ms.ensures.value in
+    let small = section_small {𝓁} _ _ _ ms.0 i item (subst (λ (l : List (RefValue Bytes)). get_elem? l i ≡ Some item) known.deref-3.ensures.value at) in
+    let limit_le : known.if-legacy.msg_limit ≤ 33555456 =
+        elim known.if-legacy.branch [
+          | inl way ↦ omega only (way.msg_limit-is, way.len-msg_limit.ensures.value, known.requires)
+          | inr way ↦ omega only way.msg_limit-is ] in
+    omega only (small, limit_le)
 
 pub signature-batch-returns : needs.signature-batch-returns-goal
 signature-batch-returns known code is =

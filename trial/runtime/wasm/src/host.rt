@@ -14,7 +14,7 @@
 use crate::address;
 use crate::curves;
 use crate::curves::{G1, G2, MOST_DST, MOST_MESSAGE, MOST_POINTS};
-use crate::exec::{HOST, QUERY, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
+use crate::exec::{ABORTED, HOST, QUERY, OUTPUT_LIMIT, OUT_OF_BOUNDS, INPUT, INVALID_CODE, FAR, Near, charge, for_bytes};
 use crate::gas;
 use crate::gas::{Meter, Prices};
 use crate::iterator;
@@ -27,6 +27,7 @@ use crate::store::Store;
 use crate::text;
 
 ghost { from native.List use get_elem?, length, set };
+ghost { from Rattle.wasm.specs.Abort use Aborts };
 ghost { from Rattle.wasm.specs.Database use Deletes, Reads, Writes };
 ghost { from Rattle.wasm.specs.Gas use bound_price, get_price, next_price, number, region_price, remove_price, set_price };
 ghost { from Rattle.wasm.specs.Region use Holds };
@@ -74,6 +75,7 @@ pub const BLS_AGGREGATE_G1: u8 = 26;
 pub const BLS_HASH_G1: u8 = 27;
 pub const BLS_HASH_G2: u8 = 28;
 pub const BLS_PAIRING: u8 = 29;
+pub const ABORT: u8 = 30;
 
 /// The limits of cosmwasm-vm 2.3.7's imports.rs.
 pub const MAX_KEY: u32 = 65536;
@@ -81,13 +83,14 @@ pub const MAX_VALUE: u32 = 131072;
 /// The most iterators in a call of a contract, and the most bytes that they may keep. cosmwasm-vm has only gas
 /// to limit them.
 const MAX_ITERATORS: usize = 65536;
-pub const ITERATOR_ROOM: usize = 1 << 26;
+pub const ITERATOR_ROOM: usize = 1 << 28;
 pub const MAX_REQUEST: u32 = 65536;
 const MAX_ADDRESS: u32 = 256;
 const MAX_CANONICAL: u32 = 64;
 /// What a conversion of an address costs. That takes at most 256 characters, each compared with 32.
 const ADDRESS_FUEL: u64 = 1000;
 pub const MAX_DEBUG: u32 = 2097152;
+pub const MAX_ABORT: u32 = 2097152;
 
 /// The most output that a job may write.
 pub const MAX_OUTPUT: usize = 1 << 26;
@@ -116,6 +119,10 @@ pub struct Host<'a> {
     pub prices: Prices,
     /// The gas that the chain took for each answer, by request, as a little-endian u64.
     pub costs: Store,
+    /// The message passed to `env.abort`, if the contract aborted.
+    pub aborted: Option<Vec<u8>>,
+    /// Whether `ed25519_batch_verify` uses cosmwasm-vm 2.2.11 gas pricing (no extra shared-message charge).
+    pub legacy_ed25519_batch: bool,
 }
 
 /// Pays for looking through the whole store for a key of n bytes.
@@ -161,7 +168,7 @@ pub fn find(place: &[u8], field: &[u8]) -> u8
         else if same_is(field, b"bls12_381_hash_to_g1") { BLS_HASH_G1 }
         else if same_is(field, b"bls12_381_hash_to_g2") { BLS_HASH_G2 }
         else if same_is(field, b"bls12_381_pairing_equality") { BLS_PAIRING }
-        else if same_is(field, b"abort") { NOT_YET }
+        else if same_is(field, b"abort") { ABORT }
         else if same_is(field, b"bls12_381_aggregate_g2") { NOT_YET }
         else { 0 }
     } else if same_is(place, b"spectest") {
@@ -209,7 +216,7 @@ pub fn fits(id: u8, t: &FuncType) -> bool
     else if id == DB_WRITE { types(t, &TWO_I32, &NO_TYPES) }
     else if id == BLS_AGGREGATE_G1 { types(t, &TWO_I32, &ONE_I32) }
     else if id == BLS_HASH_G1 || id == BLS_HASH_G2 || id == BLS_PAIRING { types(t, &FOUR_I32, &ONE_I32) }
-    else if id == DB_REMOVE || id == DEBUG { types(t, &ONE_I32, &NO_TYPES) }
+    else if id == DB_REMOVE || id == DEBUG || id == ABORT { types(t, &ONE_I32, &NO_TYPES) }
     else if id == NOT_YET { true }
     else { false }
 }
@@ -217,6 +224,7 @@ pub fn fits(id: u8, t: &FuncType) -> bool
 #[total]
 fn lo(v: Option<u64>) -> Result<u32, u8>
     ensures { (p : _) (x : _) → result ≡ Ok p → v ≡ Some x → p ≡ x % 4294967296 }
+    ensures stops { (code : _) → result ≡ Err code → code ≡ 10 }
 {
     match v {
         Some(x) => Ok((x % 4294967296) as u32),
@@ -588,10 +596,10 @@ fn verify(memory: &Memory, id: u8, signed_ptr: u32, signature_ptr: u32, key_ptr:
 
 /// Checks a batch of Ed25519 signatures, from the regions with the messages, the signatures and the keys.
 #[total]
-fn batch(memory: &Memory, messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
+fn batch(memory: &Memory, messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32, legacy: bool, fuel: &mut u64, gas: &mut Meter) -> Result<u32, u8>
     ensures {
         (code : _) → result ≡ Ok code → (x : _) × (s : _) × (k : _) × (price : _) × Holds memory.now messages_ptr x × Holds memory.now signatures_ptr s
-        × Holds memory.now keys_ptr k × Batched x s k code price
+        × Holds memory.now keys_ptr k × Batched x s k legacy code price
         × (gas.new.left + region_price (length x) + region_price (length s) + region_price (length k) + price ≡ gas.old.left)
     }
     ensures fuel { fuel.new ≤ fuel.old }
@@ -600,7 +608,24 @@ fn batch(memory: &Memory, messages_ptr: u32, signatures_ptr: u32, keys_ptr: u32,
     let messages = region::read(memory, messages_ptr, signature::MOST_MESSAGES, gas)?;
     let signatures = region::read(memory, signatures_ptr, signature::MOST_SIGNATURES, gas)?;
     let keys = region::read(memory, keys_ptr, signature::MOST_KEYS, gas)?;
-    signature::batch(messages, signatures, keys, fuel, gas)
+    signature::batch(messages, signatures, keys, legacy, fuel, gas)
+}
+
+/// Aborts the call with the message in the region at ptr (at most 2 MiB), charging `string_from_bytes_cost`.
+#[total]
+pub fn abort(h: &mut Host<'_>, memory: &Memory, ptr: u32, gas: &mut Meter) -> Result<(), u8>
+    ensures aborts { result ≡ Err 19 → Aborts ptr memory.now gas.old.left gas.new.left h.new.aborted 19 }
+    ensures store { h.new.store ≡ h.old.store }
+    ensures input { h.new.input ≡ h.old.input }
+    ensures flag { h.new.read_only ≡ h.old.read_only }
+    ensures prices { h.new.prices ≡ h.old.prices }
+    ensures gas { gas.new.left ≤ gas.old.left }
+{
+    let msg = region::read(memory, ptr, MAX_ABORT, gas)?;
+    gas::take(gas, gas::TEXT_FLAT)?;
+    gas::times(gas, gas::TEXT_BYTE, msg.len() as u64)?;
+    h.aborted = Some(copied(msg));
+    Err(ABORTED)
 }
 
 /// The key that made the signature in the region at signature_ptr.
@@ -892,7 +917,11 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
     ensures batch {
         (rest : _) (p q r : ℕ) → id ≡ 25 → result ≡ Ok tt → stack.old ≡ rest ++ [ p ] ++ [ q ] ++ [ r ]
         → (x : _) × (s : _) × (k : _) × (code : _) × (price : _) × Holds mem.old (p % 4294967296) x × Holds mem.old (q % 4294967296) s
-        × Holds mem.old (r % 4294967296) k × Batched x s k code price × (stack.new ≡ rest ++ [ code ])
+        × Holds mem.old (r % 4294967296) k × Batched x s k h.old.legacy_ed25519_batch code price × (stack.new ≡ rest ++ [ code ])
+    }
+    ensures aborts {
+        (rest : _) (p : ℕ) → id ≡ 30 → result ≡ Err 19 → stack.old ≡ rest ++ [ p ]
+        → Aborts (p % 4294967296) mem.old gas.old.left gas.new.left h.new.aborted 19
     }
     ensures aggregate {
         (rest : _) (p q : ℕ) → id ≡ 26 → result ≡ Ok tt → stack.old ≡ rest ++ [ p ] ++ [ q ]
@@ -924,6 +953,10 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
     if id == DB_REMOVE {
         let key_ptr = lo(stack.pop())?;
         return db_remove(h, mem, key_ptr, fuel, gas);
+    }
+    if id == ABORT {
+        let ptr = lo(stack.pop())?;
+        return abort(h, mem, ptr, gas);
     }
     if id == DB_SCAN {
         let order = lo(stack.pop())?;
@@ -970,7 +1003,7 @@ pub fn call(h: &mut Host<'_>, mem: &mut Memory, near: &mut Near, id: u8, np: usi
         let keys_ptr = lo(stack.pop())?;
         let signatures_ptr = lo(stack.pop())?;
         let messages_ptr = lo(stack.pop())?;
-        let code = batch(mem, messages_ptr, signatures_ptr, keys_ptr, fuel, gas)?;
+        let code = batch(mem, messages_ptr, signatures_ptr, keys_ptr, h.legacy_ed25519_batch, fuel, gas)?;
         stack.push(code as u64);
         return Ok(());
     }

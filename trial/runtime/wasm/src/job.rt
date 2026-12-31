@@ -6,7 +6,8 @@
 //! The format, with numbers little-endian: `WJOB`, a u32 length and the module's bytes, a u32 length
 //! and the input's bytes, a u32 cap on memory in pages, a u8 of flags (1: let the plugin's prints
 //! through; 2: a module size limit follows; 4: a storage follows; 8: the calls may only read the storage;
-//! 16: a chain follows; 32: gas prices follow, and calls of entry points have a gas limit; 64: cosmwasm-crypto's answers follow; any other bit makes the job bad), a u64 of fuel for the start function, with flag 2 a u32
+//! 16: a chain follows; 32: gas prices follow, and calls of entry points have a gas limit; 64: cosmwasm-crypto's answers follow;
+//! 128: use cosmwasm-vm 2.2.11 legacy `ed25519_batch_verify` gas pricing), a u64 of fuel for the start function, with flag 2 a u32
 //! limit on the module's size in bytes (otherwise `module::MAX_MODULE`, 128 MiB), with flag 4 a u32
 //! count of storage entries, each a u32 length and the key, and a u32 length and the value, with flag 16 a
 //! u32 length and the prefix of the chain's addresses, and the chain's answers to queries in the way of a
@@ -27,7 +28,8 @@
 //! each entry, in hexadecimal and in the order of the keys, and then `ok`. If a contract asks the
 //! chain something that the job has no answer to, the output ends with a line `query REQUEST`, in hexadecimal:
 //! run the job again with the answer. If it needs an answer of cosmwasm-crypto that the job doesn't have, the output ends with a line
-//! `crypto REQUEST`, in the same way. With flag 32, a line `gas N` after each call of an entry point says how much
+//! `crypto REQUEST`, in the same way. If a contract calls `env.abort`, the line is `abort MESSAGE`, in hexadecimal.
+//! With flag 32, a line `gas N` after each call of an entry point says how much
 //! gas is left, and before a `query` line, how much the chain may take for the answer.
 
 use crate::address;
@@ -44,6 +46,9 @@ use crate::text::{push_dec, push_hex, push_str};
 
 ghost { from Rattle.wasm.specs.Blocks use AllWhole };
 ghost { from Rattle.wasm.specs.Gas use AllPriced };
+
+/// Job flag bit enabling cosmwasm-vm 2.2.11 legacy `ed25519_batch_verify` gas pricing.
+pub const LEGACY_ED25519_BATCH: u8 = 128;
 
 #[total]
 pub fn u32_le(b: &[u8], pos: &mut usize) -> Option<u32> {
@@ -86,6 +91,7 @@ pub fn trap_message(code: u8) -> &'static [u8] {
     else if code == exec::HOST { b"refused by the host" }
     else if code == exec::NOT_YET { b"host function not done yet" }
     else if code == exec::GAS { b"out of gas" }
+    else if code == exec::ABORTED { b"aborted" }
     else if code == exec::QUERY { b"no answer from the chain" }
     else if code == exec::OUTPUT_LIMIT { b"output limit reached" }
     else if code == crate::float::BAD_CONVERSION { b"invalid conversion to integer" }
@@ -266,6 +272,7 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>, 
     };
     h.iterators = Vec::new();
     h.room = ITERATOR_ROOM;
+    h.aborted = None;
     match enter(inst, h, f, &args, fuel, &mut gas) {
         Ok(data) => {
             push_str(&mut h.out, b"ok ");
@@ -274,6 +281,15 @@ fn contract(job: &[u8], pos: &mut usize, inst: &mut Instance, h: &mut Host<'_>, 
         }
         // `run` writes the request.
         Err(exec::QUERY) => {}
+        Err(exec::ABORTED) => {
+            if let Some(msg) = &h.aborted {
+                push_str(&mut h.out, b"abort ");
+                push_hex(&mut h.out, msg);
+                h.out.push(b'\n');
+            } else {
+                trap(&mut h.out, exec::ABORTED);
+            }
+        }
         Err(code) => trap(&mut h.out, code),
     }
     if priced {
@@ -398,9 +414,6 @@ pub fn head<'a>(job: &'a [u8], pos: &mut usize) -> Option<Job<'a>> {
     let Some(cap) = u32_le(job, pos) else { return None };
     let Some(flags) = byte(job, pos) else { return None };
     let Some(start_fuel) = u64_le(job, pos) else { return None };
-    if flags & !127 != 0 {
-        return None;
-    }
     let mut max_module = module::MAX_MODULE;
     if flags & 2 != 0 {
         let Some(limit) = u32_le(job, pos) else { return None };
@@ -477,12 +490,12 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             return out;
         }
     };
-    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, crypto, wants: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices: given_prices, costs };
+    let mut h = Host { input, out, echo: flags & 1 != 0, store, read_only: flags & 8 != 0, prefix, answers, asked: None, crypto, wants: None, iterators: Vec::new(), room: ITERATOR_ROOM, prices: given_prices, costs, aborted: None, legacy_ed25519_batch: flags & LEGACY_ED25519_BATCH != 0 };
     if let Some(f) = start {
         if let Err(code) = exec::invoke(&mut inst, &mut h, f, &[], start_fuel, &mut unlimited()) {
             push_str(&mut h.out, b"module: ");
             trap(&mut h.out, code);
-            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, crypto: _, wants: _, iterators: _, room: _, prices: _, costs: _ } = h;
+            let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, crypto: _, wants: _, iterators: _, room: _, prices: _, costs: _, aborted: _, legacy_ed25519_batch: _ } = h;
             return out;
         }
     }
@@ -518,6 +531,6 @@ pub fn run(job: &[u8]) -> Vec<u8> {
             break;
         }
     }
-    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, crypto: _, wants: _, iterators: _, room: _, prices: _, costs: _ } = h;
+    let Host { input: _, out, echo: _, store: _, read_only: _, prefix: _, answers: _, asked: _, crypto: _, wants: _, iterators: _, room: _, prices: _, costs: _, aborted: _, legacy_ed25519_batch: _ } = h;
     out
 }

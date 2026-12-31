@@ -43,7 +43,7 @@ static int run(uint32_t m) {
     if (question[0] != 7 || (uint8_t *)question < p || (uint8_t *)question + 48 > p + STACK) return 11;
     question[0] = 5; p[STACK] = 9;
     if (guest_resume(c, size, p, ROOM) != 0) return 12;
-    return words(p)[STATUS_AT] == 14 ? 0 : 13;
+    return words(p)[STATUS_AT] == 14 && words(p)[GAS_AT] == 11 ? 0 : 13;
 }
 static int plain(void) { return run(0x1f80); }
 static int flags(void) { return run(0x1fbf); } /* Past exceptions are no setting. */

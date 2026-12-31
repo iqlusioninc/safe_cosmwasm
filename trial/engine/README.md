@@ -22,11 +22,11 @@ The engine also has no undefined behavior in its own code, never reads or writes
 3. `guest_resume` is the same for each later call.
 
 `specs/Foreign.antt` has the words of 2 and 3. Nothing in them says what compiled code does: that comes from the compiler's theorem, and the engine has to prove that each call comes back before it may make it.
-`guest.c` is 40 lines. It writes five words into a new place, and calls the proved switch. It ends the process if the thread's float settings aren't the default, if the processor has no SSE4.1, or if the place or the code has moved.
+`guest.c` is ~50 lines. It writes five words into a new place, checks SSE4.1 via `cpuid`, and calls the proved switch. It ends the process if the thread's float settings aren't the default, if the processor has no SSE4.1, or if the place or the code has moved. `runtime.c` is a minimal zero-libc freestanding x86-64 Linux shim (`_start`, `exit`, `abort`, `mprotect`, and single-threaded `pthread_*` TLS stubs) so `out/engine` links statically with `-static -no-pie -nostdlib` and runs inside an empty `chroot`.
 
 ## What isn't
 
-- **The executable.** With foreign functions, Rattle's verdict is about the program as Rattle's compiler has it before it makes machine code (its MIR), and holds if the assumptions do. So the engine's own machine code, the link, libc and the C compiler
+- **The executable.** With foreign functions, Rattle's verdict is about the program as Rattle's compiler has it before it makes machine code (its MIR), and holds if the assumptions do. So the engine's own machine code, the link, the C shim (`guest.c`, `runtime.c`) and the C compiler
   are trusted here. For the separate programs in `../compiler` and `../host` the verdict covers the executable. The machine code of the *contracts* is proved in both.
 - **That a run ends.** A run whose host answers and whose gas is finite does end by the compiler's theorem, but the engine's own contract speaks only of runs that did.
 - **What comes in and goes out.** That the job is read right, that the code is of the module and the entry point in the job, and that the output says how the run ended are only tested. `main` has no contract, so the verdict on it says only that it is safe.

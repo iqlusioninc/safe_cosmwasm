@@ -12,12 +12,18 @@
 #define SWITCH 131
 enum { HEARS, LEAVES, HOST_STACK, STACK_AT, GAS_AT, NEXT_AT, QUESTION_AT, STATUS_AT, TOP_AT, WORDS };
 
+static int has_sse41(void) {
+    uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
+    __asm__("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return (ecx >> 19) & 1u;
+}
+
 static uint64_t go(const uint8_t *code, uint8_t *top) {
     uint32_t mode;
     __asm__("stmxcsr %0" : "=m"(mode));
     /* Rounds to nearest, keeps subnormals, and no exception traps. */
     if ((mode & 0xffc0) != 0x1f80) abort();
-    if (!__builtin_cpu_supports("sse4.1")) abort();
+    if (!has_sse41()) abort();
     return ((uint64_t(*)(void *))code)(top);
 }
 

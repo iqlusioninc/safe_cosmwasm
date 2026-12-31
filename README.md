@@ -44,8 +44,8 @@ The proved core lives in [`trial/`](trial) (written in Rattle, checked by AnTT w
 
 `cw-launcher` supports two proved backends behind the same interface:
 
-- **`--two-process` (`BackendMode::TwoProcess`):** Runs the proved `trial/compiler/wasmc` and `trial/host` ELFs in separate `cw-jail` processes (`seccomp-bpf` ON, empty `chroot`, user namespace) with lazy per-entry compilation. **Zero C/FFI axioms** — Rattle's verdict covers the final linked executables, composed by `trial/joined`. This mode runs fully statically inside `cw-jail` today and is what passed the live Osmosis mainnet replay.
-- **Default (`BackendMode::Inside`):** Runs the proved `trial/inside` machine code in-process inside `trial/engine` with a 131-byte proved `SWITCH` and bounded cache (`MAX_CONTRACTS = 128`). Much faster per call (~0.3 ms vs ~2–5 ms), **but** rests on 3 unproved C/FFI assumptions in `trial/engine/src/guest.c` (`mprotect`, `guest_begin`, `guest_resume`), and Rattle's verdict covers MIR rather than the final linked C/libc binary. Currently `trial/engine/out/engine` dynamically links `libc.so.6`, so running `Inside` mode inside `cw-jail`'s empty `chroot` still requires static libc / `musl`.
+- **`--two-process` (`BackendMode::TwoProcess`):** Runs the proved `trial/compiler/wasmc` and `trial/host` ELFs in separate `cw-jail` processes (`seccomp-bpf` ON, empty `chroot`, user namespace) with lazy per-entry compilation. **Zero C/FFI axioms** — Rattle's verdict covers the final linked executables, composed by `trial/joined`.
+- **Default (`BackendMode::Inside`):** Runs the proved `trial/inside` machine code in-process inside `trial/engine` with a 131-byte proved `SWITCH` and bounded cache (`MAX_CONTRACTS = 128`). `trial/engine/out/engine` is a zero-libc freestanding static ELF (`src/guest.c` + `src/runtime.c`, `-static -no-pie -nostdlib`), so it runs directly inside `cw-jail`'s empty `chroot` with a tightened `seccomp-bpf` allowlist (W^X-only `mprotect`, zero glibc startup syscalls). Much faster per call (~0.3 ms vs ~2–5 ms), **but** rests on 3 unproved C/FFI assumptions in `trial/engine/src/guest.c` (`mprotect`, `guest_begin`, `guest_resume`), and Rattle's verdict covers MIR rather than the final linked C/static binary.
 
 ## What we know about Osmosis mainnet
 
@@ -73,7 +73,7 @@ Using `osmosis-rs --no-default-features --features rocksdb,safe-wasm` against a 
 | Block `79,255,002` | `app_hash=177426EEBC8D35BE4256F13EA31BA4EE528B6FCA9181E5111CE40DC3D6901200` (`writes=31`, verified by `79,255,003`) |
 | Block `79,255,003` (real `code=0`, 413,961-gas, 3-contract Skip router swap) | `app_hash=3DBA1C6F485AD59128203AA437688B011922D01EAED9AC1517860E382F8D6B1B` (`writes=39`, verified by `79,255,004`) |
 
-`Inside` (`wasm-engine`) produced the exact same `smart` query JSON and app hashes (run via a diagnostic no-chroot shim due to dynamic `libc.so.6`).
+Both default `Inside` mode (zero-libc static `wasm-engine`) and `--two-process` (`wasmc` + `host`) produced the exact same `smart` query JSON and app hashes inside the unmodified `cw-jail` (`seccomp-bpf` ON, empty `chroot`). Default `Inside` mode replayed blocks `79,255,002`–`79,255,003` in `11.4 s` wall time.
 
 ## What is proved
 
@@ -114,7 +114,6 @@ Exported in [`trial/inside/wasmc/proofs/WasmerSafety.antt`](trial/inside/wasmc/p
 
 - **Independent audit & research toolchain:** Neither the code nor the hand-written WebAssembly/CosmWasm specs (`Numerics.antt`, `Access.antt`, `Machine.antt`, `Gas.antt`, `ArmThread`, `Sha512.antt`) have had an independent audit. Proofs rest on AnTT's checker and Rattle's processor/Linux models.
 - **Unproved glue & parsers:** `crates/{admission,jail,launcher,safe-cosmwasm}`, `go/engine`, `job.rt`, `start.rt`, import-name byte decoding, `address.rt` (bech32), `gas::price`, and `stack.rt` frame-size accuracy are only tested.
-- **Static linking of `trial/engine`:** `trial/engine/out/engine` dynamically links `libc.so.6`, so running `Inside` mode inside `cw-jail`'s empty `chroot` requires static libc / `musl`. (`TwoProcess` already runs statically inside `cw-jail` with `seccomp-bpf`.)
 - **Live P2P full-node sync soak test:** Only blocks `79,255,002`–`79,255,003` have been replayed through `osmosis-rs`. Full `osmosisd --safe-cosmwasm-socket` live mainnet sync across thousands of blocks has not been run yet.
 - **`go/engine` caveats:** `sdk.ExecModeCheck` is also used during `InitChain`, and `wasmd`'s `WasmEngine.AnalyzeCode(checksum)` has no `sdk.Context` parameter. `08-wasm` in Osmosis has no `WithWasmEngine` hook yet (currently empty on mainnet).
 - **Protocol / gas divergences:**

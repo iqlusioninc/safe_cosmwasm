@@ -176,25 +176,11 @@ pub fn build_filter(role: Role, allow_execve: bool) -> Vec<SockFilter> {
             }
         }
         Role::Engine => {
-            // `wasm-engine` links libc + `guest.c` (no filesystem/network/exec/spawn).
-            for nr in [
-                libc::SYS_mremap,
-                libc::SYS_sigaltstack,
-                libc::SYS_set_tid_address,
-                libc::SYS_set_robust_list,
-                libc::SYS_getpid,
-                libc::SYS_gettid,
-                libc::SYS_futex,
-                libc::SYS_fstat,
-                libc::SYS_prlimit64,
-                libc::SYS_clock_gettime,
-            ] {
+            // `wasm-engine` is a zero-libc freestanding static ELF (`guest.c` + `runtime.c`).
+            // Only `getpid`/`gettid` are added for `abort()`; no filesystem/network/exec/spawn.
+            for nr in [libc::SYS_getpid, libc::SYS_gettid] {
                 push_allow_nr(&mut f, nr);
             }
-            #[cfg(target_arch = "x86_64")]
-            push_allow_nr(&mut f, libc::SYS_arch_prctl);
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            push_allow_nr(&mut f, libc::SYS_rseq);
         }
     }
 
